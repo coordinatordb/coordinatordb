@@ -1580,7 +1580,7 @@ mod tests {
         // Statement-level INSERT ... SETTINGS overrides only for that statement and restores session.
         db.run_program("SET async_insert = 0, wait_for_async_insert = 1")
             .unwrap();
-        db.run_program("CREATE TABLE sc (id UInt64) ENGINE = Memory")
+        db.run_program("CREATE TABLE sc (id UInt64) ENGINE = MemoryStore")
             .unwrap();
         db.run_program(
             "INSERT INTO sc SETTINGS async_insert = 1, wait_for_async_insert = 1, async_insert_busy_timeout_ms = 20 VALUES (1)",

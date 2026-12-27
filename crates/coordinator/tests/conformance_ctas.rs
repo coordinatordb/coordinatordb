@@ -243,7 +243,7 @@ fn ctas_column_reference_copies_the_column_type() {
         text(
             "CREATE TABLE default.t2\n(\n    `i` Nullable(Int64),\n    `t` Nullable(String),\n    \
              `r` Nullable(Float64),\n    `b` Nullable(String),\n    `n` Nullable(Decimal(10, 0)),\n    \
-             `x` Nullable(Int64),\n    `k` Int32\n)\nENGINE = MergeColumns\nORDER BY tuple()\nSETTINGS index_step = 8192",
+             `x` Nullable(Int64),\n    `k` Int32\n)\nENGINE = ColumnStore\nORDER BY tuple()\nSETTINGS index_step = 8192",
         ),
     );
 }
@@ -269,7 +269,7 @@ fn ctas_expression_takes_the_expression_type() {
         &mut db,
         "SHOW CREATE TABLE t2",
         text(
-            "CREATE TABLE default.t2\n(\n    `x` Nullable(Int64),\n    `y` Nullable(String)\n)\nENGINE = MergeColumns\nORDER BY tuple()\nSETTINGS index_step = 8192",
+            "CREATE TABLE default.t2\n(\n    `x` Nullable(Int64),\n    `y` Nullable(String)\n)\nENGINE = ColumnStore\nORDER BY tuple()\nSETTINGS index_step = 8192",
         ),
     );
 }
@@ -292,7 +292,7 @@ fn ctas_cast_expression_takes_the_target_type() {
         &mut db,
         "SHOW CREATE TABLE t2",
         text(
-            "CREATE TABLE default.t2\n(\n    `s` String,\n    `i` Int32\n)\nENGINE = MergeColumns\nORDER BY tuple()\nSETTINGS index_step = 8192",
+            "CREATE TABLE default.t2\n(\n    `s` String,\n    `i` Int32\n)\nENGINE = ColumnStore\nORDER BY tuple()\nSETTINGS index_step = 8192",
         ),
     );
 }

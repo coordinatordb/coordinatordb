@@ -57,7 +57,7 @@ Annual demographic indicators (population, density, median age, fertility, life 
         fertility_rate Nullable(Float64),
         life_expectancy Nullable(Float64)
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     ORDER BY (location_type, region, year);
     ```
   </Step>

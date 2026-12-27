@@ -1,5 +1,5 @@
 /*!
- * End-to-end tests for IEEE 754 binary16 `Float16`: storage in Memory and MergeColumns,
+ * End-to-end tests for IEEE 754 binary16 `Float16`: storage in MemoryStore and ColumnStore,
  * conversions, arithmetic, math, aggregates, WHERE/GROUP BY/JOIN, JSON typed paths,
  * QBit, HNSW vector_similarity, and Parquet/Arrow/NumPy round-trips.
  */
@@ -102,7 +102,7 @@ fn float16_tables_queries_aggregates_and_json() {
                 v Float16,
                 nv Nullable(Float16),
                 meta JSON(score Float16)
-            ) ENGINE = MergeColumns ORDER BY id",
+            ) ENGINE = ColumnStore ORDER BY id",
             "INSERT INTO t_mc VALUES
                 (1, 1.5, 2.5, '{\"score\": 1.25}'),
                 (2, -2.5, NULL, '{\"score\": 3.5}'),
@@ -110,7 +110,7 @@ fn float16_tables_queries_aggregates_and_json() {
             "CREATE TABLE t_mem (
                 id UInt64,
                 v Float16
-            ) ENGINE = Memory",
+            ) ENGINE = MemoryStore",
             "INSERT INTO t_mem VALUES (1, 1.5), (3, 0.0)",
         ],
     );
@@ -171,7 +171,7 @@ fn float16_vector_search_and_qbit() {
                 emb Array(Float16),
                 q QBit(Float16, 4),
                 INDEX idx_emb emb TYPE vector_similarity('hnsw', 'cosine_distance', 4) GRANULARITY 1
-            ) ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 1",
+            ) ENGINE = ColumnStore ORDER BY id SETTINGS index_step = 1",
             "INSERT INTO vecs VALUES
                 (1, [1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]),
                 (2, [0.5, 0.5, 0.0, 0.0], [0.5, 0.5, 0.0, 0.0]),

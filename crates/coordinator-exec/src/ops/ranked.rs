@@ -664,7 +664,7 @@ struct RankedWindowSpec {
  * Sums row counts per encoded leading key (`u64` where smaller is better for both `ASC`
  * and `DESC`) across all scan lanes so the global leading-key cutoff tightens as soon as
  * the collective count reaches `retain`, and simultaneously publishes the decoded `Value`
- * into `shared_threshold` for stage-0 `MergeColumns::leading_rows` pruning.
+ * into `shared_threshold` for stage-0 `ColumnStore::leading_rows` pruning.
  */
 struct SharedLeadingCutoff {
     retain: usize,

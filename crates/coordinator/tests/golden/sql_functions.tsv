@@ -1,4 +1,4 @@
-setup	CREATE TABLE t (i Int32, n Nullable(Int32), s String, ns Nullable(String)) ENGINE = Memory	
+setup	CREATE TABLE t (i Int32, n Nullable(Int32), s String, ns Nullable(String)) ENGINE = MemoryStore	
 setup	INSERT INTO t VALUES (1, 1, 'Hello', 'a'), (2, NULL, 'héllo', NULL), (-3, 3, '', 'xyz')	
 SELECT length('héllo'), OCTET_LENGTH('héllo'), upper('héllo'), lower('HÉLLO')	UInt64	UInt64	String	String\n6	6	HéLLO	hÉllo
 SELECT substr('hello', 2), substr('hello', 2, 2), substr('hello', -3), substr('hello', -3, 2), substr('hello', 0), substr('hello', 0, 2)	String	String	String	String	String	String\nello	el	llo	ll		

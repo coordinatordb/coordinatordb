@@ -32,7 +32,7 @@ LIMIT 10;
 
 ### Persistent Query History (`system.query_log`)
 
-Every completed query (`ok`, `error`, `cancelled`, or `timeout`) is recorded once in memory and flushed into the persistent `MergeColumns` table `system.query_log` (`ORDER BY (finished_at, query_id)`, 14-day default `TTL`). That covers regular statements, streaming `SELECT`s (including early client disconnects), multi-chunk streaming `INSERT`s, prepared statements, and transport parse errors.
+Every completed query (`ok`, `error`, `cancelled`, or `timeout`) is recorded once in memory and flushed into the persistent `ColumnStore` table `system.query_log` (`ORDER BY (finished_at, query_id)`, 14-day default `TTL`). That covers regular statements, streaming `SELECT`s (including early client disconnects), multi-chunk streaming `INSERT`s, prepared statements, and transport parse errors.
 
 Find the slowest or highest-memory queries over the last hour:
 
@@ -116,7 +116,7 @@ Tune buffering, retention, filtering, and memory protection under `<query_log>` 
 | `<flush_interval_ms>` | `7500` | Background flush interval in milliseconds (minimum `100`). |
 | `<flush_batch_size>` | `1024` | Buffered entries triggering an early background flush (must be `> 0`). |
 | `<max_buffer_rows>` | `16384` | Hard RAM cap on buffered rows (must be `> 0`); incoming entries are dropped rather than growing memory unboundedly. |
-| `<ttl_days>` | `14` | Automatic `MergeColumns` TTL retention window in days (`0` disables automatic deletion). |
+| `<ttl_days>` | `14` | Automatic `ColumnStore` TTL retention window in days (`0` disables automatic deletion). |
 | `<min_duration_ms>` | `0` | Skip successful (`'ok'`) queries faster than this threshold in milliseconds (`0` logs all). Errors, timeouts, and cancellations are always recorded. |
 | `<log_internal_queries>` | `false` | Record inter-node and replication queries (`is_internal_query = 1`). Internal log flushes, `SYSTEM FLUSH LOGS`, and DDL/writes targeting `system.query_log` never log themselves. |
 | `<max_query_text_bytes>` | `65536` | Maximum UTF-8 byte length stored in `query_text` (`0` disables truncation). |
@@ -124,7 +124,7 @@ Tune buffering, retention, filtering, and memory protection under `<query_log>` 
 Operational notes:
 
 - **Immediate visibility and flushing:** reading `system.query_log` automatically flushes buffered rows first, and clean server shutdown flushes remaining rows to disk. You can also flush explicitly with `SYSTEM FLUSH LOGS system.query_log;` (or `SYSTEM FLUSH LOGS;`).
-- **Retention and cleanup:** `system.query_log` is a regular `MergeColumns` table and supports `ALTER TABLE system.query_log MODIFY TTL ...`, `OPTIMIZE TABLE system.query_log`, `TRUNCATE TABLE system.query_log`, and `DROP TABLE system.query_log` (buffer contents are cleared safely on `TRUNCATE` and `DROP`).
+- **Retention and cleanup:** `system.query_log` is a regular `ColumnStore` table and supports `ALTER TABLE system.query_log MODIFY TTL ...`, `OPTIMIZE TABLE system.query_log`, `TRUNCATE TABLE system.query_log`, and `DROP TABLE system.query_log` (buffer contents are cleared safely on `TRUNCATE` and `DROP`).
 - **RBAC:** grant read-only monitoring roles `SELECT ON system.query_log` or global `SYSTEM` privilege (`GRANT SELECT ON system.query_log TO monitoring_role;`).
 
 ## 2. Error Counters Since Startup

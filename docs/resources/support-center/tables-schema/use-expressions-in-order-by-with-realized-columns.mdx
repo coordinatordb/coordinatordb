@@ -20,7 +20,7 @@ CREATE TABLE events (
     tenant_id UInt64,
     payload String
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 ORDER BY (tenant_id, day, ts);
 ```
 

@@ -37,14 +37,14 @@ harness = false
 
 # The engine conformance suite (`tests/engine_conformance.rs`) and the error-code tests
 # (`tests/error_codes.rs`) register their own table engines, built from the storage
-# interface and its shared building blocks. The `MergeColumns` tests
-# (`tests/mergecolumns*.rs`) register that engine with an observer that watches it work;
+# interface and its shared building blocks. The `ColumnStore` tests
+# (`tests/columnstore*.rs`) register that engine with an observer that watches it work;
 # its file tests read delete masks with `roaring`, the bitmap format the engine writes.
-# The `Memory` tests (`tests/memory*.rs`) register that engine with an observer that
+# The `MemoryStore` tests (`tests/memory*.rs`) register that engine with an observer that
 # reads the rows and bytes a commit leaves a table with.
 [dev-dependencies]
-coordinator-storage-mergecolumns = { path = "../coordinator-storage-mergecolumns" }
-coordinator-storage-memory = { path = "../coordinator-storage-memory" }
+coordinator-storage-columnstore = { path = "../coordinator-storage-columnstore" }
+coordinator-storage-memorystore = { path = "../coordinator-storage-memorystore" }
 coordinator-sql = { path = "../coordinator-sql" }
 coordinator-catalog = { path = "../coordinator-catalog" }
 coordinator-storage = { path = "../coordinator-storage" }

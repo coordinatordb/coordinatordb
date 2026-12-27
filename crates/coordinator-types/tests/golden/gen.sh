@@ -108,7 +108,7 @@ type_name() {
 column_type() {
     query "DROP TABLE IF EXISTS golden_t" >/dev/null
     local created
-    created="$(query "CREATE TABLE golden_t (c $1) ENGINE = Memory")"
+    created="$(query "CREATE TABLE golden_t (c $1) ENGINE = MemoryStore")"
     if [[ "$created" == !* ]]; then printf '%s\n' "$created"; return; fi
     query "SELECT type FROM system.columns WHERE database = currentDatabase() AND table = 'golden_t'"
     query "DROP TABLE golden_t" >/dev/null
@@ -275,7 +275,7 @@ operator_case_line() {
 # its result (empty on success); any other line is a query, printed as `query`
 # prints it. Both run in the shared session, so the tables a setup line creates stay
 # for the queries after it. An outer join NULL-extends the columns of its missing side
-# (`join_use_nulls = 1`) and a table without an ENGINE clause is a Memory table, as in
+# (`join_use_nulls = 1`) and a table without an ENGINE clause is a MemoryStore table, as in
 # the engine under test.
 type_inference() {
     local sql="$1"
@@ -300,7 +300,7 @@ family() {
     if [[ "$rest" == *$'\t'* ]]; then read="${rest#*$'\t'}"; fi
     local url="$URL&allow_experimental_qbit_type=1&enable_time_time64_type=1"
     curl -sS "$url" --data-binary "DROP TABLE IF EXISTS golden_f" >/dev/null
-    for sql in "CREATE TABLE golden_f (c $type) ENGINE = Memory" "INSERT INTO golden_f $insert"; do
+    for sql in "CREATE TABLE golden_f (c $type) ENGINE = MemoryStore" "INSERT INTO golden_f $insert"; do
         out="$(curl -sS "$url" --data-binary "$sql" || true)"
         if [[ "$out" == Code:* ]]; then print_result "$out"; return; fi
     done

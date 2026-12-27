@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use coordinator::ErrorCode;
 use coordinator_engine::{Engine, EngineRegistry};
-use coordinator_storage_mergecolumns::{MergeColumnsEngine, Observer};
+use coordinator_storage_columnstore::{ColumnStoreEngine, Observer};
 use coordinator_types::Value;
 
 fn run(db: &mut Box<dyn Engine>, statements: &[&str]) {
@@ -34,7 +34,7 @@ fn hnsw_and_qbit_select_candidates_and_skip_deleted_rows() {
     run(
         &mut db,
         &[
-            "CREATE TABLE vectors(id UInt64, vec Array(Float32), INDEX ann vec TYPE vector_similarity('hnsw', 'cosine_distance', 2) GRANULARITY 1) ENGINE = MergeColumns ORDER BY id",
+            "CREATE TABLE vectors(id UInt64, vec Array(Float32), INDEX ann vec TYPE vector_similarity('hnsw', 'cosine_distance', 2) GRANULARITY 1) ENGINE = ColumnStore ORDER BY id",
             "INSERT INTO vectors VALUES (1, [1, 0]), (2, [0, 1]), (3, [-1, 0])",
         ],
     );
@@ -64,7 +64,7 @@ fn hnsw_and_qbit_select_candidates_and_skip_deleted_rows() {
     run(
         &mut db,
         &[
-            "CREATE TABLE qvectors(id UInt64, vec QBit(Float64, 2)) ENGINE = MergeColumns ORDER BY id",
+            "CREATE TABLE qvectors(id UInt64, vec QBit(Float64, 2)) ENGINE = ColumnStore ORDER BY id",
             "INSERT INTO qvectors VALUES (1, [1, 0]), (2, [0, 1]), (3, [-1, 0])",
         ],
     );
@@ -108,7 +108,7 @@ fn vector_index_rejects_an_inconsistent_dimension() {
     run(
         &mut db,
         &[
-            "CREATE TABLE vectors(id UInt64, vec Array(Float32), INDEX ann vec TYPE vector_similarity('hnsw', 'l2_distance', 3)) ENGINE = MergeColumns ORDER BY id",
+            "CREATE TABLE vectors(id UInt64, vec Array(Float32), INDEX ann vec TYPE vector_similarity('hnsw', 'l2_distance', 3)) ENGINE = ColumnStore ORDER BY id",
         ],
     );
     let error = db
@@ -174,8 +174,8 @@ fn observed() -> (Box<dyn Engine>, Arc<Watch>) {
     let watch = Arc::new(Watch::default());
     let mut registry = EngineRegistry::new();
     registry
-        .register(Arc::new(MergeColumnsEngine::with_observer(watch.clone())))
-        .expect("one MergeColumns engine");
+        .register(Arc::new(ColumnStoreEngine::with_observer(watch.clone())))
+        .expect("one ColumnStore engine");
     (
         coordinator_engine::open_in_memory_with(Arc::new(registry))
             .expect("open observed database"),
@@ -196,7 +196,7 @@ fn parallel_ann_matches_sequential_candidates_and_materializes_winners() {
     run(
         &mut db,
         &[
-            "CREATE TABLE vectors(id UInt64, payload String, vec Array(Float32), INDEX ann vec TYPE vector_similarity('hnsw', 'cosine_distance', 2) GRANULARITY 2) ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 1",
+            "CREATE TABLE vectors(id UInt64, payload String, vec Array(Float32), INDEX ann vec TYPE vector_similarity('hnsw', 'cosine_distance', 2) GRANULARITY 2) ENGINE = ColumnStore ORDER BY id SETTINGS index_step = 1",
             "INSERT INTO vectors VALUES (1, 'payload-1', [1, 0]), (2, 'payload-2', [1, 0]), (3, 'payload-3', [0, 1])",
             "INSERT INTO vectors VALUES (4, 'payload-4', [1, 0]), (5, 'payload-5', [-1, 0]), (6, 'payload-6', [0, -1])",
             "INSERT INTO vectors VALUES (7, 'payload-7', [1, 0]), (8, 'payload-8', [0.5, 0.5]), (9, 'payload-9', [0, 1])",
@@ -282,7 +282,7 @@ fn auto_filters_choose_a_strategy_and_fill_the_limit() {
     run(
         &mut db,
         &[
-            "CREATE TABLE vectors(id UInt64, vec Array(Float32), INDEX ann vec TYPE vector_similarity('hnsw', 'l2_distance', 2) GRANULARITY 1) ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 1",
+            "CREATE TABLE vectors(id UInt64, vec Array(Float32), INDEX ann vec TYPE vector_similarity('hnsw', 'l2_distance', 2) GRANULARITY 1) ENGINE = ColumnStore ORDER BY id SETTINGS index_step = 1",
         ],
     );
     let values = (0..256)
@@ -341,10 +341,10 @@ fn float64_l2_and_bfloat16_dot_product_keep_their_metric_direction() {
     run(
         &mut db,
         &[
-            "CREATE TABLE l2(id UInt64, vec Array(Float64), INDEX ann vec TYPE vector_similarity('hnsw', 'l2_distance', 2) GRANULARITY 1) ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 1",
+            "CREATE TABLE l2(id UInt64, vec Array(Float64), INDEX ann vec TYPE vector_similarity('hnsw', 'l2_distance', 2) GRANULARITY 1) ENGINE = ColumnStore ORDER BY id SETTINGS index_step = 1",
             "INSERT INTO l2 VALUES (1, [0, 0]), (2, [2, 0])",
             "INSERT INTO l2 VALUES (3, [1, 0]), (4, [-3, 0])",
-            "CREATE TABLE dot(id UInt64, vec Array(BFloat16), INDEX ann vec TYPE vector_similarity('hnsw', 'dot_product', 2) GRANULARITY 1) ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 1",
+            "CREATE TABLE dot(id UInt64, vec Array(BFloat16), INDEX ann vec TYPE vector_similarity('hnsw', 'dot_product', 2) GRANULARITY 1) ENGINE = ColumnStore ORDER BY id SETTINGS index_step = 1",
             "INSERT INTO dot VALUES (1, [1, 0]), (2, [2, 0])",
             "INSERT INTO dot VALUES (3, [3, 0]), (4, [-4, 0])",
         ],
@@ -382,9 +382,9 @@ fn vector_optimizer_skips_nulls_first_and_correlated_outer_columns() {
     run(
         &mut db,
         &[
-            "CREATE TABLE v(vec Array(Float32), id UInt64, INDEX ann vec TYPE vector_similarity('hnsw', 'cosine_distance', 2) GRANULARITY 1) ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 1",
+            "CREATE TABLE v(vec Array(Float32), id UInt64, INDEX ann vec TYPE vector_similarity('hnsw', 'cosine_distance', 2) GRANULARITY 1) ENGINE = ColumnStore ORDER BY id SETTINGS index_step = 1",
             "INSERT INTO v VALUES ([1, 0], 1), ([0, 0], 2), ([0, 1], 3)",
-            "CREATE TABLE q(outer_vec Array(Float32)) ENGINE = MergeColumns ORDER BY ()",
+            "CREATE TABLE q(outer_vec Array(Float32)) ENGINE = ColumnStore ORDER BY ()",
             "INSERT INTO q VALUES ([1, 0])",
         ],
     );
@@ -419,7 +419,7 @@ fn realize_vector_index_after_lightweight_delete_keeps_physical_rows() {
     run(
         &mut db,
         &[
-            "CREATE TABLE v(id UInt64, vec Array(Float64)) ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 2",
+            "CREATE TABLE v(id UInt64, vec Array(Float64)) ENGINE = ColumnStore ORDER BY id SETTINGS index_step = 2",
             "INSERT INTO v VALUES (1, [10, 0]), (2, [0, 1]), (3, [20, 0]), (4, [0, 0])",
             "DELETE FROM v WHERE id IN (1, 3)",
             "CREATE INDEX ann ON v(vec) TYPE vector_similarity('hnsw', 'l2_distance', 2) GRANULARITY 1",

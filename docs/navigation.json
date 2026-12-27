@@ -739,7 +739,7 @@
         {
           "group": "Cloud storage & backups",
           "pages": [
-            "resources/support-center/cloud-storage/store-mergecolumns-tables-on-s3-or-r2"
+            "resources/support-center/cloud-storage/store-columnstore-tables-on-s3-or-r2"
           ]
         },
         {

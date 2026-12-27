@@ -1,4 +1,4 @@
-/*! INSERT operator tests use real Memory tables and statement publication. */
+/*! INSERT operator tests use real MemoryStore tables and statement publication. */
 mod support;
 
 use coordinator_exec::Runtime;

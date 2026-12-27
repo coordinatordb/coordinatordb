@@ -10,14 +10,14 @@ navigation:
 
 ## Setup
 
-Create a `Memory` inventory table (for strict `UNIQUE` keys), a restock queue, and an error log:
+Create a `MemoryStore` inventory table (for strict `UNIQUE` keys), a restock queue, and an error log:
 
 ```sql
 CREATE TABLE inventory (
     sku String UNIQUE,
     stock Int64,
     reorder_level Int64
-) ENGINE = Memory;
+) ENGINE = MemoryStore;
 
 CREATE TABLE restock_orders (sku String, qty Int64) ORDER BY sku;
 CREATE TABLE job_errors (err_code Int64, err_state String, err_message String) ORDER BY err_code;

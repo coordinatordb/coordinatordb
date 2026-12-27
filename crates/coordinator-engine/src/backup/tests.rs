@@ -99,9 +99,9 @@ fn roundtrip_all_three_storage_engines_and_zstd_snapshot() {
 
     let mut src = open_with_backup_root(&src_dir, &bk_root);
     src.execute(
-        "CREATE TABLE mc(id Int64, label String) ENGINE = MergeColumns ORDER BY id;
+        "CREATE TABLE mc(id Int64, label String) ENGINE = ColumnStore ORDER BY id;
          INSERT INTO mc VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma');
-         CREATE TABLE mem(id Int64 UNIQUE, val String) ENGINE = Memory;
+         CREATE TABLE mem(id Int64 UNIQUE, val String) ENGINE = MemoryStore;
          INSERT INTO mem VALUES (10, 'm1'), (20, 'm2');
          CREATE TABLE vec(
              id UInt64,
@@ -196,12 +196,12 @@ fn database_backup_and_restore_as_preserves_sequences_views_mvs_triggers_and_pro
          CREATE TABLE app.orders(
              id Int64 GENERATED ALWAYS AS IDENTITY,
              amount Int64
-         ) ENGINE = MergeColumns ORDER BY id;
+         ) ENGINE = ColumnStore ORDER BY id;
          INSERT INTO app.orders(amount) VALUES (10), (20), (30);
          CREATE VIEW app.v_orders AS SELECT id, amount FROM app.orders WHERE amount >= 20;
-         CREATE MATERIALIZED VIEW app.mv_orders ENGINE = MergeColumns ORDER BY id POPULATE
+         CREATE MATERIALIZED VIEW app.mv_orders ENGINE = ColumnStore ORDER BY id POPULATE
              AS SELECT id, amount FROM app.orders;
-         CREATE TABLE app.audit(val Int64) ENGINE = MergeColumns ORDER BY val;
+         CREATE TABLE app.audit(val Int64) ENGINE = ColumnStore ORDER BY val;
          CREATE TRIGGER trg_audit AFTER INSERT ON app.orders FOR EACH ROW
              BEGIN INSERT INTO app.audit VALUES (NEW.amount); END;
          ALTER TABLE app.orders DISABLE TRIGGER trg_audit;
@@ -272,7 +272,7 @@ fn incremental_backup_local_hardlinks_and_remote_references() {
 
     let mut db = open_with_backup_root(&db_dir, &bk_root);
     db.execute(
-        "CREATE TABLE events(id Int64, part Int64) ENGINE = MergeColumns PARTITION BY part ORDER BY id;
+        "CREATE TABLE events(id Int64, part Int64) ENGINE = ColumnStore PARTITION BY part ORDER BY id;
          INSERT INTO events VALUES (1, 1), (2, 1);",
     )
     .unwrap();
@@ -387,7 +387,7 @@ fn partition_backup_restore_and_conflict_modes() {
 
     let mut db = open_with_backup_root(&db_dir, &bk_root);
     db.execute(
-        "CREATE TABLE logs(id Int64, ym Int64, msg String) ENGINE = MergeColumns PARTITION BY ym ORDER BY id;
+        "CREATE TABLE logs(id Int64, ym Int64, msg String) ENGINE = ColumnStore PARTITION BY ym ORDER BY id;
          INSERT INTO logs VALUES (1, 202601, 'jan-1'), (2, 202601, 'jan-2');
          INSERT INTO logs VALUES (3, 202602, 'feb-1');",
     )
@@ -431,7 +431,7 @@ fn partition_backup_restore_and_conflict_modes() {
 
     // Schema mismatch on append fails with `BackupSchemaMismatch`.
     db.execute(
-        "CREATE TABLE wrong_schema(id Int64, extra Float64) ENGINE = MergeColumns ORDER BY id",
+        "CREATE TABLE wrong_schema(id Int64, extra Float64) ENGINE = ColumnStore ORDER BY id",
     )
     .unwrap();
     let mismatch = db
@@ -472,7 +472,7 @@ fn security_error_codes_corruption_and_rbac() {
 
     let mut db = open_with_backup_root(&db_dir, &bk_root);
     db.execute(
-        "CREATE TABLE t(id Int64, payload String) ENGINE = MergeColumns ORDER BY id;
+        "CREATE TABLE t(id Int64, payload String) ENGINE = ColumnStore ORDER BY id;
          INSERT INTO t VALUES (1, 'hello world');
          CREATE TEMPORARY TABLE tmp_t(x Int64);",
     )
@@ -612,7 +612,7 @@ fn async_backup_throttling_and_kill_backup_cancellation() {
     fs::create_dir_all(&bk_root).unwrap();
 
     let mut db = open_with_backup_root(&db_dir, &bk_root);
-    db.execute("CREATE TABLE big(id Int64, pad String) ENGINE = MergeColumns ORDER BY id")
+    db.execute("CREATE TABLE big(id Int64, pad String) ENGINE = ColumnStore ORDER BY id")
         .unwrap();
     // Write ~600 KiB of distinct incompressible-ish data across multiple parts so throttling takes time.
     for batch in 0..6 {
@@ -695,7 +695,7 @@ fn disk_destination_and_cluster_hooks_single_node_restore() {
 
     let mut db = crate::open_with_config(&db_dir, cfg.clone()).unwrap();
     db.execute(
-        "CREATE TABLE items(id Int64, shard_tag String) ENGINE = MergeColumns ORDER BY id;
+        "CREATE TABLE items(id Int64, shard_tag String) ENGINE = ColumnStore ORDER BY id;
          INSERT INTO items VALUES (1, 's1'), (2, 's1');",
     )
     .unwrap();
@@ -850,7 +850,7 @@ fn async_insert_flush_barrier_and_too_many_backups_limit() {
 
     let mut db = crate::open_with_config(&db_dir, cfg.clone()).unwrap();
     db.execute(
-        "CREATE TABLE buffered(id Int64, v String) ENGINE = MergeColumns ORDER BY id;
+        "CREATE TABLE buffered(id Int64, v String) ENGINE = ColumnStore ORDER BY id;
          INSERT INTO buffered VALUES (1, 'from_async_1'), (2, 'from_async_2');",
     )
     .unwrap();
@@ -932,7 +932,7 @@ fn backup_verify_checksums_zero_still_produces_valid_crcs_for_default_restore() 
     };
     let mut src = crate::open_with_config(&src_dir, cfg.clone()).unwrap();
     src.execute(
-        "CREATE TABLE items(id Int64, name String) ENGINE = MergeColumns ORDER BY id;
+        "CREATE TABLE items(id Int64, name String) ENGINE = ColumnStore ORDER BY id;
          INSERT INTO items VALUES (1, 'a'), (2, 'b');",
     )
     .unwrap();
@@ -976,7 +976,7 @@ fn restore_rejects_intermediate_directory_symlink_escape() {
     };
     let mut src = crate::open_with_config(&src_dir, cfg.clone()).unwrap();
     src.execute(
-        "CREATE TABLE t(id Int64) ENGINE = MergeColumns ORDER BY id;
+        "CREATE TABLE t(id Int64) ENGINE = ColumnStore ORDER BY id;
          INSERT INTO t VALUES (1);",
     )
     .unwrap();
@@ -1018,11 +1018,11 @@ fn restore_identity_sequence_as_rename_and_view_mv_dependencies_and_atomicity() 
     let mut src = crate::open_with_config(&src_dir, cfg.clone()).unwrap();
     src.execute(
         "CREATE DATABASE app;
-         CREATE TABLE app.orders(id Int64 GENERATED ALWAYS AS IDENTITY, note String) ENGINE = MergeColumns ORDER BY id;
+         CREATE TABLE app.orders(id Int64 GENERATED ALWAYS AS IDENTITY, note String) ENGINE = ColumnStore ORDER BY id;
          INSERT INTO app.orders(note) VALUES ('first'), ('second'), ('third');
          CREATE VIEW app.z_base AS SELECT id, note FROM app.orders;
          CREATE VIEW app.a_summary AS SELECT id, note FROM app.z_base;
-         CREATE MATERIALIZED VIEW app.mv_from_view ENGINE = MergeColumns ORDER BY id POPULATE AS SELECT id, note FROM app.a_summary;",
+         CREATE MATERIALIZED VIEW app.mv_from_view ENGINE = ColumnStore ORDER BY id POPULATE AS SELECT id, note FROM app.a_summary;",
     )
     .unwrap();
 
@@ -1100,7 +1100,7 @@ fn restore_identity_sequence_as_rename_and_view_mv_dependencies_and_atomicity() 
 
     // (b) Replace-mode restore over incompatible existing live table must fail WITHOUT dropping it!
     dst.execute(
-        "CREATE TABLE default.live_keep(x Int64, extra String) ENGINE = MergeColumns ORDER BY x;
+        "CREATE TABLE default.live_keep(x Int64, extra String) ENGINE = ColumnStore ORDER BY x;
          INSERT INTO default.live_keep VALUES (42, 'must_survive');",
     )
     .unwrap();

@@ -581,8 +581,8 @@ mod tests {
         let mut bootstrap = Connection::open_in_memory().unwrap();
         bootstrap
             .execute(
-                "CREATE TABLE default.t_wide (id Int64) ENGINE = Memory;
-                 CREATE TABLE default.t_narrow (id Int64) ENGINE = Memory;
+                "CREATE TABLE default.t_wide (id Int64) ENGINE = MemoryStore;
+                 CREATE TABLE default.t_narrow (id Int64) ENGINE = MemoryStore;
                  CREATE USER admin WITH PASSWORD 'admin-pw' ADMIN;",
             )
             .unwrap();

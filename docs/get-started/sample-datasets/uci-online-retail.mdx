@@ -55,7 +55,7 @@ Invoice line items from a UK online retailer (December 2010–December 2011) fro
         customer_id Nullable(UInt32),
         country LowCardinality(String)
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     ORDER BY (country, invoice_date, invoice_no);
     ```
   </Step>

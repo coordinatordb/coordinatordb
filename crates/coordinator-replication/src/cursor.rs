@@ -60,7 +60,7 @@ pub struct ReplicationCursor {
     pub lsn: u64,
 }
 
-/** Identity of one published `MergeColumns` part referenced by a replication entry. */
+/** Identity of one published `ColumnStore` part referenced by a replication entry. */
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartRef {
     pub partition_id: String,
@@ -81,11 +81,11 @@ pub enum ReplicationEntry {
     Ddl { db: String, sql: String },
 
     /**
-     * One or more newly published `MergeColumns` parts (from `INSERT`, `UPDATE`/`DELETE`
+     * One or more newly published `ColumnStore` parts (from `INSERT`, `UPDATE`/`DELETE`
      * mutation rewrite, or `MERGE`). The actual compressed files are read from `FileStore`
      * when streaming to replicas (or coalesced to a covering active part if already merged).
      */
-    MergeColumnsParts {
+    ColumnStoreParts {
         db: String,
         table_id: u128,
         parts: Vec<PartRef>,
@@ -93,26 +93,26 @@ pub enum ReplicationEntry {
         replace_range: Option<(u64, u64)>,
     },
 
-    /** Truncate all active parts of one `MergeColumns` table. */
-    MergeColumnsTruncate { db: String, table_id: u128 },
+    /** Truncate all active parts of one `ColumnStore` table. */
+    ColumnStoreTruncate { db: String, table_id: u128 },
 
-    /** Drop/detach all active parts of one `MergeColumns` partition. */
-    MergeColumnsDropPartition {
+    /** Drop/detach all active parts of one `ColumnStore` partition. */
+    ColumnStoreDropPartition {
         db: String,
         table_id: u128,
         partition_id: String,
     },
 
-    /** One committed delta frame of a single `Memory` table (`format::encode_frame` payload). */
-    MemoryFrame {
+    /** One committed delta frame of a single `MemoryStore` table (`format::encode_frame` payload). */
+    MemoryStoreFrame {
         db: String,
         table_id: u128,
         sequence: u64,
         frame_bytes: Vec<u8>,
     },
 
-    /** Atomic multi-table `Memory` constraint-group commit (UNIQUE / FOREIGN KEY cascades). */
-    MemoryGroup {
+    /** Atomic multi-table `MemoryStore` constraint-group commit (UNIQUE / FOREIGN KEY cascades). */
+    MemoryStoreGroup {
         db: String,
         frames: Vec<(u128, u64, Vec<u8>)>,
     },
@@ -127,12 +127,12 @@ pub enum ReplicationEntry {
 }
 
 const TAG_DDL: u8 = 1;
-const TAG_MERGECOLUMNS_PARTS: u8 = 2;
-const TAG_MERGECOLUMNS_TRUNCATE: u8 = 3;
-const TAG_MEMORY_FRAME: u8 = 4;
-const TAG_MEMORY_GROUP: u8 = 5;
+const TAG_COLUMNSTORE_PARTS: u8 = 2;
+const TAG_COLUMNSTORE_TRUNCATE: u8 = 3;
+const TAG_MEMORYSTORE_FRAME: u8 = 4;
+const TAG_MEMORYSTORE_GROUP: u8 = 5;
 const TAG_SEQUENCE_ADVANCE: u8 = 6;
-const TAG_MERGECOLUMNS_DROP_PARTITION: u8 = 7;
+const TAG_COLUMNSTORE_DROP_PARTITION: u8 = 7;
 
 impl ReplicationEntry {
     /** Encode `self` into a self-contained binary payload. */
@@ -144,13 +144,13 @@ impl ReplicationEntry {
                 put_str(&mut out, db);
                 put_str(&mut out, sql);
             }
-            Self::MergeColumnsParts {
+            Self::ColumnStoreParts {
                 db,
                 table_id,
                 parts,
                 replace_range,
             } => {
-                out.push(TAG_MERGECOLUMNS_PARTS);
+                out.push(TAG_COLUMNSTORE_PARTS);
                 put_str(&mut out, db);
                 out.extend_from_slice(&table_id.to_be_bytes());
                 out.extend_from_slice(&(parts.len() as u32).to_be_bytes());
@@ -171,35 +171,35 @@ impl ReplicationEntry {
                     None => out.push(0),
                 }
             }
-            Self::MergeColumnsTruncate { db, table_id } => {
-                out.push(TAG_MERGECOLUMNS_TRUNCATE);
+            Self::ColumnStoreTruncate { db, table_id } => {
+                out.push(TAG_COLUMNSTORE_TRUNCATE);
                 put_str(&mut out, db);
                 out.extend_from_slice(&table_id.to_be_bytes());
             }
-            Self::MergeColumnsDropPartition {
+            Self::ColumnStoreDropPartition {
                 db,
                 table_id,
                 partition_id,
             } => {
-                out.push(TAG_MERGECOLUMNS_DROP_PARTITION);
+                out.push(TAG_COLUMNSTORE_DROP_PARTITION);
                 put_str(&mut out, db);
                 out.extend_from_slice(&table_id.to_be_bytes());
                 put_str(&mut out, partition_id);
             }
-            Self::MemoryFrame {
+            Self::MemoryStoreFrame {
                 db,
                 table_id,
                 sequence,
                 frame_bytes,
             } => {
-                out.push(TAG_MEMORY_FRAME);
+                out.push(TAG_MEMORYSTORE_FRAME);
                 put_str(&mut out, db);
                 out.extend_from_slice(&table_id.to_be_bytes());
                 out.extend_from_slice(&sequence.to_be_bytes());
                 put_bytes(&mut out, frame_bytes);
             }
-            Self::MemoryGroup { db, frames } => {
-                out.push(TAG_MEMORY_GROUP);
+            Self::MemoryStoreGroup { db, frames } => {
+                out.push(TAG_MEMORYSTORE_GROUP);
                 put_str(&mut out, db);
                 out.extend_from_slice(&(frames.len() as u32).to_be_bytes());
                 for (table_id, sequence, frame_bytes) in frames {
@@ -233,7 +233,7 @@ impl ReplicationEntry {
                 let sql = take_str(&mut input)?;
                 Self::Ddl { db, sql }
             }
-            TAG_MERGECOLUMNS_PARTS => {
+            TAG_COLUMNSTORE_PARTS => {
                 let db = take_str(&mut input)?;
                 let table_id = take_u128(&mut input)?;
                 let count = take_u32(&mut input)? as usize;
@@ -262,41 +262,41 @@ impl ReplicationEntry {
                 } else {
                     None
                 };
-                Self::MergeColumnsParts {
+                Self::ColumnStoreParts {
                     db,
                     table_id,
                     parts,
                     replace_range,
                 }
             }
-            TAG_MERGECOLUMNS_TRUNCATE => {
+            TAG_COLUMNSTORE_TRUNCATE => {
                 let db = take_str(&mut input)?;
                 let table_id = take_u128(&mut input)?;
-                Self::MergeColumnsTruncate { db, table_id }
+                Self::ColumnStoreTruncate { db, table_id }
             }
-            TAG_MERGECOLUMNS_DROP_PARTITION => {
+            TAG_COLUMNSTORE_DROP_PARTITION => {
                 let db = take_str(&mut input)?;
                 let table_id = take_u128(&mut input)?;
                 let partition_id = take_str(&mut input)?;
-                Self::MergeColumnsDropPartition {
+                Self::ColumnStoreDropPartition {
                     db,
                     table_id,
                     partition_id,
                 }
             }
-            TAG_MEMORY_FRAME => {
+            TAG_MEMORYSTORE_FRAME => {
                 let db = take_str(&mut input)?;
                 let table_id = take_u128(&mut input)?;
                 let sequence = take_u64(&mut input)?;
                 let frame_bytes = take_bytes(&mut input)?;
-                Self::MemoryFrame {
+                Self::MemoryStoreFrame {
                     db,
                     table_id,
                     sequence,
                     frame_bytes,
                 }
             }
-            TAG_MEMORY_GROUP => {
+            TAG_MEMORYSTORE_GROUP => {
                 let db = take_str(&mut input)?;
                 let count = take_u32(&mut input)? as usize;
                 let mut frames = Vec::with_capacity(count.min(256));
@@ -306,7 +306,7 @@ impl ReplicationEntry {
                     let frame_bytes = take_bytes(&mut input)?;
                     frames.push((table_id, sequence, frame_bytes));
                 }
-                Self::MemoryGroup { db, frames }
+                Self::MemoryStoreGroup { db, frames }
             }
             TAG_SEQUENCE_ADVANCE => {
                 let db = take_str(&mut input)?;

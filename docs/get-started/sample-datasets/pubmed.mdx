@@ -40,7 +40,7 @@ navigation:
         INDEX idx_q question TYPE full_text('simple', 1.2, 0.75),
         INDEX idx_a long_answer TYPE full_text('simple', 1.2, 0.75)
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     ORDER BY (final_decision, pubid);
     ```
   </Step>

@@ -20,7 +20,7 @@ CREATE TABLE trades (
     price Float64 CODEC(Gorilla, ZSTD(3)),
     qty UInt32 CODEC(T64, ZSTD(3))
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 PARTITION BY to_yyyymm(ts)
 ORDER BY (symbol, ts, trade_id);
 
@@ -30,7 +30,7 @@ CREATE TABLE quotes (
     bid Float64 CODEC(Gorilla, ZSTD(3)),
     ask Float64 CODEC(Gorilla, ZSTD(3))
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 PARTITION BY to_yyyymm(ts)
 ORDER BY (symbol, ts);
 ```
@@ -122,7 +122,7 @@ CREATE TABLE bars_1m (
     volume UInt64,
     vwap_state AggregateFunction(avgWeighted, Float64, UInt32)
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 PARTITION BY to_yyyymm(bar_start)
 ORDER BY (symbol, bar_start);
 

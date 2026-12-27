@@ -27,7 +27,7 @@ navigation:
         repo_name String,
         created_at DateTime
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     ORDER BY (event_type, created_at, repo_name);
     ```
   </Step>

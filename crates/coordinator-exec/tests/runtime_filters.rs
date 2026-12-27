@@ -80,10 +80,10 @@ fn sort_rows(rows: &mut [Row]) {
 #[test]
 fn runtime_filters_match_baseline_across_join_types_and_parallelism() {
     let (mut session, cat) = support::database(
-        "CREATE TABLE fact (id UInt64, dim_id UInt64, tag String, amount Float64) ENGINE = Memory;
-         CREATE TABLE dim (id UInt64, label String) ENGINE = Memory;
-         CREATE TABLE dim_empty (id UInt64, label String) ENGINE = Memory;
-         CREATE TABLE dim_nulls (id Nullable(UInt64), label String) ENGINE = Memory;",
+        "CREATE TABLE fact (id UInt64, dim_id UInt64, tag String, amount Float64) ENGINE = MemoryStore;
+         CREATE TABLE dim (id UInt64, label String) ENGINE = MemoryStore;
+         CREATE TABLE dim_empty (id UInt64, label String) ENGINE = MemoryStore;
+         CREATE TABLE dim_nulls (id Nullable(UInt64), label String) ENGINE = MemoryStore;",
     );
 
     // Seed enough rows to exercise both serial and parallel morsel scans (> 64 rows).
@@ -158,9 +158,9 @@ fn runtime_filters_match_baseline_across_join_types_and_parallelism() {
 #[test]
 fn producer_publishes_ready_and_empty_filters_to_registry() {
     let (mut session, cat) = support::database(
-        "CREATE TABLE fact (id UInt64, dim_id UInt64) ENGINE = Memory;
-         CREATE TABLE dim (id UInt64, name String) ENGINE = Memory;
-         CREATE TABLE dim_empty (id UInt64, name String) ENGINE = Memory;",
+        "CREATE TABLE fact (id UInt64, dim_id UInt64) ENGINE = MemoryStore;
+         CREATE TABLE dim (id UInt64, name String) ENGINE = MemoryStore;
+         CREATE TABLE dim_empty (id UInt64, name String) ENGINE = MemoryStore;",
     );
     support::seed(
         &mut session,
@@ -222,8 +222,8 @@ fn producer_publishes_ready_and_empty_filters_to_registry() {
 #[test]
 fn swapped_join_bypasses_runtime_filter_with_zero_false_negatives() {
     let (mut session, cat) = support::database(
-        "CREATE TABLE small_left (k Int64, v String) ENGINE = Memory;
-         CREATE TABLE big_right (k Int64, v String) ENGINE = Memory;",
+        "CREATE TABLE small_left (k Int64, v String) ENGINE = MemoryStore;
+         CREATE TABLE big_right (k Int64, v String) ENGINE = MemoryStore;",
     );
 
     // Intentionally make `small_left` much smaller than `big_right` so `should_swap_join`
@@ -320,10 +320,10 @@ fn swapped_join_bypasses_runtime_filter_with_zero_false_negatives() {
 #[test]
 fn float_nan_and_signed_zero_and_negative_int_runtime_filters_have_zero_false_negatives() {
     let (mut session, cat) = support::database(
-        "CREATE TABLE f_left (k Float64, id UInt64) ENGINE = Memory;
-         CREATE TABLE f_right (k Float64, tag String) ENGINE = Memory;
-         CREATE TABLE s_left (k Int64, id UInt64) ENGINE = Memory;
-         CREATE TABLE s_right (k Int64, tag String) ENGINE = Memory;",
+        "CREATE TABLE f_left (k Float64, id UInt64) ENGINE = MemoryStore;
+         CREATE TABLE f_right (k Float64, tag String) ENGINE = MemoryStore;
+         CREATE TABLE s_left (k Int64, id UInt64) ENGINE = MemoryStore;
+         CREATE TABLE s_right (k Int64, tag String) ENGINE = MemoryStore;",
     );
 
     let mut fl: Vec<Row> = (0u64..300)
@@ -378,8 +378,8 @@ fn float_nan_and_signed_zero_and_negative_int_runtime_filters_have_zero_false_ne
 #[test]
 fn explain_executes_cleanly_with_runtime_filters() {
     let (mut session, cat) = support::database(
-        "CREATE TABLE big (id UInt64, dim_id UInt64) ENGINE = Memory;
-         CREATE TABLE small (id UInt64, name String) ENGINE = Memory;",
+        "CREATE TABLE big (id UInt64, dim_id UInt64) ENGINE = MemoryStore;
+         CREATE TABLE small (id UInt64, name String) ENGINE = MemoryStore;",
     );
     support::seed(
         &mut session,
@@ -407,8 +407,9 @@ fn explain_executes_cleanly_with_runtime_filters() {
 
 #[test]
 fn sliding_window_sum_avg_and_ranking_preserve_exact_semantics() {
-    let (mut session, cat) =
-        support::database("CREATE TABLE series (p UInt64, ord UInt64, x Float64) ENGINE = Memory;");
+    let (mut session, cat) = support::database(
+        "CREATE TABLE series (p UInt64, ord UInt64, x Float64) ENGINE = MemoryStore;",
+    );
 
     // Include extreme magnitude (1e16), NaN, +Inf, -Inf, and enough rows for wide windows (>= 32).
     let mut rows = Vec::new();

@@ -21,7 +21,7 @@ CREATE TABLE sensor_telemetry (
     temp_max_c Float32 CODEC(Gorilla, ZSTD(3)),
     samples UInt64 DEFAULT 1
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 PARTITION BY to_yyyymm(ts)
 ORDER BY (device_id, hour_bucket, ts)
 TTL

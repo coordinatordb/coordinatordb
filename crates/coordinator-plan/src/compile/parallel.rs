@@ -51,7 +51,7 @@ const MAX_SINGLE_THREAD_ROWS: u64 = 65_409;
  * # Examples
  *
  * ```ignore
- * // SELECT k, sum(v) FROM t WHERE v > 0 GROUP BY k, t a MergeColumns table
+ * // SELECT k, sum(v) FROM t WHERE v > 0 GROUP BY k, t a ColumnStore table
  * mark_parallel(catalog, &mut plan);
  * // Sort(Parallel(Aggregate(Filter(SortingKeyScan t))))
  * ```

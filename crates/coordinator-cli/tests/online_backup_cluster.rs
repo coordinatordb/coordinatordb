@@ -272,7 +272,7 @@ fn distributed_cluster_full_incremental_backup_and_restore() {
     n1.query_ok("CREATE DATABASE app");
     n1.query_ok(
         "CREATE TABLE app.events (id Int64, ym Int64, origin String) \
-         ENGINE = MergeColumns PARTITION BY ym ORDER BY id",
+         ENGINE = ColumnStore PARTITION BY ym ORDER BY id",
     );
     // `fill_local_first` places each shard's inserts locally so both shards hold unique partitions.
     n1.query_ok("INSERT INTO app.events VALUES (1, 202601, 'from-a'), (2, 202601, 'from-a')");

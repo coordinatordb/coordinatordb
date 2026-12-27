@@ -239,7 +239,7 @@ fn sum_case_else_zero_with_nullable_branch_returns_zero_not_null() {
     let mut db = mem();
     exec(
         &mut db,
-        "CREATE TABLE t(cond UInt8, x Nullable(Int64)) ENGINE = Memory;
+        "CREATE TABLE t(cond UInt8, x Nullable(Int64)) ENGINE = MemoryStore;
          INSERT INTO t VALUES (0, 5), (0, NULL)",
     );
     assert_rows(

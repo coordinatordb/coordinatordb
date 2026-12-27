@@ -72,7 +72,7 @@ fn expect_err(db: &mut Connection, sql: &str, expected: ErrorCode) {
 
 #[test]
 fn asof_join_operators_using_nulls_and_errors() {
-    for engine in ["Memory", "MergeColumns ORDER BY (sym, ts)"] {
+    for engine in ["MemoryStore", "ColumnStore ORDER BY (sym, ts)"] {
         let mut db = Connection::open_in_memory().unwrap();
         db.execute(&format!(
             "CREATE TABLE trades (sym String, ts Int64, qty Int64) ENGINE = {engine}"
@@ -241,10 +241,12 @@ fn asof_join_operators_using_nulls_and_errors() {
 #[test]
 fn lateral_subqueries_and_table_functions() {
     let mut db = Connection::open_in_memory().unwrap();
-    db.execute("CREATE TABLE dept (id Int64, name String, lim Int64) ENGINE = Memory")
+    db.execute("CREATE TABLE dept (id Int64, name String, lim Int64) ENGINE = MemoryStore")
         .unwrap();
-    db.execute("CREATE TABLE emp (dept_id Int64, emp_name String, salary Int64) ENGINE = Memory")
-        .unwrap();
+    db.execute(
+        "CREATE TABLE emp (dept_id Int64, emp_name String, salary Int64) ENGINE = MemoryStore",
+    )
+    .unwrap();
     db.execute("INSERT INTO dept VALUES (1, 'eng', 2), (2, 'ops', 1), (3, 'empty', 2)")
         .unwrap();
     db.execute(
@@ -300,7 +302,7 @@ fn lateral_subqueries_and_table_functions() {
     );
 
     // Comma LATERAL shorthand + memoization on repeated correlated keys.
-    db.execute("CREATE TABLE keys (k Int64) ENGINE = Memory")
+    db.execute("CREATE TABLE keys (k Int64) ENGINE = MemoryStore")
         .unwrap();
     db.execute("INSERT INTO keys VALUES (1), (1), (2), (1)")
         .unwrap();
@@ -355,7 +357,7 @@ fn lateral_subqueries_and_table_functions() {
 
 #[test]
 fn array_join_and_left_array_join() {
-    for engine in ["Memory", "MergeColumns ORDER BY id"] {
+    for engine in ["MemoryStore", "ColumnStore ORDER BY id"] {
         let mut db = Connection::open_in_memory().unwrap();
         db.execute(&format!(
             "CREATE TABLE items (id Int64, tags Array(String), weights Array(Int64)) ENGINE = {engine}"
@@ -434,7 +436,7 @@ fn array_join_and_left_array_join() {
 
 #[test]
 fn right_semi_and_right_anti_joins() {
-    for engine in ["Memory", "MergeColumns ORDER BY id"] {
+    for engine in ["MemoryStore", "ColumnStore ORDER BY id"] {
         let mut db = Connection::open_in_memory().unwrap();
         db.execute(&format!(
             "CREATE TABLE l (id UInt64, tag String) ENGINE = {engine}"
@@ -502,7 +504,7 @@ fn right_semi_and_right_anti_joins() {
 #[test]
 fn window_exclude_ignore_nulls_and_negative_offsets() {
     let mut db = Connection::open_in_memory().unwrap();
-    db.execute("CREATE TABLE w (k Int64, v Nullable(Int64)) ENGINE = Memory")
+    db.execute("CREATE TABLE w (k Int64, v Nullable(Int64)) ENGINE = MemoryStore")
         .unwrap();
     // Peer groups on k: (1, 10), (1, 20), (2, NULL), (3, 40)
     db.execute("INSERT INTO w VALUES (1, 10), (1, 20), (2, NULL), (3, 40)")
@@ -560,7 +562,7 @@ fn window_exclude_ignore_nulls_and_negative_offsets() {
     );
 
     // IGNORE NULLS vs RESPECT NULLS on first_value, last_value, nth_value, lag, lead.
-    db.execute("CREATE TABLE wn (id Int64, v Nullable(Int64)) ENGINE = Memory")
+    db.execute("CREATE TABLE wn (id Int64, v Nullable(Int64)) ENGINE = MemoryStore")
         .unwrap();
     db.execute("INSERT INTO wn VALUES (1, NULL), (2, 10), (3, NULL), (4, 20), (5, NULL)")
         .unwrap();
@@ -711,7 +713,7 @@ fn bitwise_operators_precedence_nulls_and_json_coexistence() {
     );
 
     // NULL propagation and vectorized table evaluation.
-    db.execute("CREATE TABLE bits (a Nullable(Int64), b Int64) ENGINE = Memory")
+    db.execute("CREATE TABLE bits (a Nullable(Int64), b Int64) ENGINE = MemoryStore")
         .unwrap();
     db.execute("INSERT INTO bits VALUES (6, 3), (NULL, 3)")
         .unwrap();
@@ -745,7 +747,7 @@ fn bitwise_operators_precedence_nulls_and_json_coexistence() {
     );
 
     // Coexistence of binary `^` (exponentiation) with JSON sub-object `.^` operator.
-    db.execute("CREATE TABLE jbits (j JSON, x Int64) ENGINE = Memory")
+    db.execute("CREATE TABLE jbits (j JSON, x Int64) ENGINE = MemoryStore")
         .unwrap();
     db.execute(r#"INSERT INTO jbits VALUES ('{"a":{"k":1}}', 5)"#)
         .unwrap();
@@ -766,7 +768,7 @@ fn column_level_collate_inheritance_catalog_alter_and_persistence() {
         let mut db = dir.open();
         db.execute(
             "CREATE TABLE words (id Int64, w String COLLATE 'en-u-ks-level1') \
-             ENGINE = MergeColumns ORDER BY id",
+             ENGINE = ColumnStore ORDER BY id",
         )
         .unwrap();
         db.execute(
@@ -832,7 +834,7 @@ fn column_level_collate_inheritance_catalog_alter_and_persistence() {
         );
 
         // JOIN inherits column collation from collated key column.
-        db.execute("CREATE TABLE lookup (k String) ENGINE = Memory")
+        db.execute("CREATE TABLE lookup (k String) ENGINE = MemoryStore")
             .unwrap();
         db.execute("INSERT INTO lookup VALUES ('banana'), ('CAFE')")
             .unwrap();
@@ -849,7 +851,7 @@ fn column_level_collate_inheritance_catalog_alter_and_persistence() {
         );
 
         // ORDER BY inherits German collation ('ä' sorts before 'b', unlike binary UTF-8).
-        db.execute("CREATE TABLE de_words (w String COLLATE 'de') ENGINE = Memory")
+        db.execute("CREATE TABLE de_words (w String COLLATE 'de') ENGINE = MemoryStore")
             .unwrap();
         db.execute("INSERT INTO de_words VALUES ('b'), ('ä'), ('a')")
             .unwrap();
@@ -873,12 +875,12 @@ fn column_level_collate_inheritance_catalog_alter_and_persistence() {
         // Invalid column type for COLLATE fails with BAD_COLLATION; invalid locale fails with UNSUPPORTED_COLLATION_LOCALE.
         expect_err(
             &mut db,
-            "CREATE TABLE bad_ty (x Int64 COLLATE 'de') ENGINE = Memory",
+            "CREATE TABLE bad_ty (x Int64 COLLATE 'de') ENGINE = MemoryStore",
             ErrorCode::BadCollation,
         );
         expect_err(
             &mut db,
-            "CREATE TABLE bad_loc (x String COLLATE 'xx') ENGINE = Memory",
+            "CREATE TABLE bad_loc (x String COLLATE 'xx') ENGINE = MemoryStore",
             ErrorCode::UnsupportedCollationLocale,
         );
 
@@ -922,7 +924,7 @@ fn column_level_collate_inheritance_catalog_alter_and_persistence() {
 #[test]
 fn recursive_cte_union_distinct_cycles_and_seed_dedup() {
     let mut db = Connection::open_in_memory().unwrap();
-    db.execute("CREATE TABLE edges (src Int64, dst Int64) ENGINE = Memory")
+    db.execute("CREATE TABLE edges (src Int64, dst Int64) ENGINE = MemoryStore")
         .unwrap();
     // Cyclic directed graph: 1 -> 2 -> 3 -> 1, plus branch 2 -> 4 -> 2
     db.execute("INSERT INTO edges VALUES (1, 2), (2, 3), (3, 1), (2, 4), (4, 2)")

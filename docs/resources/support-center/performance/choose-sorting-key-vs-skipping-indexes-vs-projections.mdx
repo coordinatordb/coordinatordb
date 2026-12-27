@@ -1,6 +1,6 @@
 ---
 title: "When should I use a projection instead of a skipping index?"
-description: "Compare MergeColumns skipping indexes (lightweight granule filtering) with projections (alternate physical sort order or pre-aggregation inside each part)."
+description: "Compare ColumnStore skipping indexes (lightweight granule filtering) with projections (alternate physical sort order or pre-aggregation inside each part)."
 language: en
 kbCategory: performance
 navigation:
@@ -9,7 +9,7 @@ navigation:
 
 # When should I use a projection instead of a skipping index?
 
-Both skipping indexes and projections live inside each immutable `MergeColumns` data part and are chosen automatically by the query planner, but they solve different bottlenecks.
+Both skipping indexes and projections live inside each immutable `ColumnStore` data part and are chosen automatically by the query planner, but they solve different bottlenecks.
 
 ## Use a skipping index when filtering a secondary column
 

@@ -8,7 +8,7 @@ navigation:
 
 # CREATE TRIGGER Statement
 
-`CREATE TRIGGER` attaches a SQL trigger to a base table (`MergeColumns`, `Memory`, `VectorStore`, or `TEMPORARY`). Triggers fire before or after `INSERT`, `UPDATE` (optionally scoped with `UPDATE OF col1, col2`), or `DELETE` — including rows modified by `INSERT ... ON CONFLICT`, `REPLACE INTO`, and `MERGE INTO`.
+`CREATE TRIGGER` attaches a SQL trigger to a base table (`ColumnStore`, `MemoryStore`, `VectorStore`, or `TEMPORARY`). Triggers fire before or after `INSERT`, `UPDATE` (optionally scoped with `UPDATE OF col1, col2`), or `DELETE` — including rows modified by `INSERT ... ON CONFLICT`, `REPLACE INTO`, and `MERGE INTO`.
 
 Triggers run inside the statement's MVCC transaction (or an implicit transaction under autocommit), so multi-table side effects see prior writes and commit or roll back atomically.
 
@@ -23,7 +23,7 @@ CREATE TABLE items (
     price Int64,
     doubled Int64 REALIZED (price * 2),
     CONSTRAINT pos_price CHECK price > 0
-) ENGINE = MergeColumns ORDER BY id;
+) ENGINE = ColumnStore ORDER BY id;
 
 CREATE TRIGGER normalize_item
 BEFORE INSERT ON items
@@ -47,7 +47,7 @@ CREATE TABLE audit_log (
     item_id Int64,
     old_price Nullable(Int64),
     new_price Nullable(Int64)
-) ENGINE = Memory;
+) ENGINE = MemoryStore;
 
 CREATE TRIGGER log_item_changes
 AFTER INSERT OR UPDATE OR DELETE ON items

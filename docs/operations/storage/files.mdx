@@ -31,7 +31,7 @@ When extra local `<storage><disks>` are configured in `config.xml`, each disk st
 | File or Directory | Purpose |
 | --- | --- |
 | `<db>-head.cdb` | Alternating A/B CRC32C-checksummed superblocks, checkpoint index, embedded WAL, and SQL definitions (`metadata/`). `system-head.cdb` also holds the exclusive OS process lock (`flock`). |
-| `<db>-data-N.cdb` | Created on first write in `<db>`. Stores `MergeColumns` data parts and persistent `Memory` journals, rolling over to `-data-2.cdb`, `-data-3.cdb`, ... at `<storage><max_segment_size>` (default `1 GiB`). |
+| `<db>-data-N.cdb` | Created on first write in `<db>`. Stores `ColumnStore` data parts and persistent `MemoryStore` journals, rolling over to `-data-2.cdb`, `-data-3.cdb`, ... at `<storage><max_segment_size>` (default `1 GiB`). |
 | `user_files/` | Local file sandbox for [`file()` and `filesystem()`](../../sql/formats/data-sources.mdx). |
 | `metastore/` | Clustered servers only: Raft metastore WAL (`raft-log-*.wal`), vote/commit state (`vote.bin`, `committed.bin`, `purged.bin`), snapshots, and `applied_catalog_version.bin`. |
 | `replication/` | Replicated shards only: checksummed replication logs (`repl-*.log`) and `replica.meta`. |
@@ -40,8 +40,8 @@ When extra local `<storage><disks>` are configured in `config.xml`, each disk st
 
 ## Container Contents
 
-- **`MergeColumns` tables:** immutable sorted parts (`<partition_id>_<min>_<max>_<level>[_<mutation>]`; `all` for unpartitioned tables) containing column `.bin` streams, granule mark files (`.mrk`), `primary.idx`, optional delete masks, sparse update patches, projections, and skipping indexes. Detached parts (`ALTER TABLE ... DETACH PARTITION`) and startup-quarantined parts live in `store/<3hex>/<table-uuid>/detached/`. Staging folders (`tmp_insert_*`, `tmp_merge_*`, `tmp_mutate_*`, `tmp_delete_*`) are removed on error or restart.
-- **Persistent `Memory` tables:** `memory.bin` (base snapshot plus append-only delta journal), compacted automatically or via `OPTIMIZE TABLE`. `TEMPORARY` tables live in session RAM only.
+- **`ColumnStore` tables:** immutable sorted parts (`<partition_id>_<min>_<max>_<level>[_<mutation>]`; `all` for unpartitioned tables) containing column `.bin` streams, granule mark files (`.mrk`), `primary.idx`, optional delete masks, sparse update patches, projections, and skipping indexes. Detached parts (`ALTER TABLE ... DETACH PARTITION`) and startup-quarantined parts live in `store/<3hex>/<table-uuid>/detached/`. Staging folders (`tmp_insert_*`, `tmp_merge_*`, `tmp_mutate_*`, `tmp_delete_*`) are removed on error or restart.
+- **Persistent `MemoryStore` tables:** `memory.bin` (base snapshot plus append-only delta journal), compacted automatically or via `OPTIMIZE TABLE`. `TEMPORARY` tables live in session RAM only.
 
 ## Lifecycle Notes
 

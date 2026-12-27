@@ -1,7 +1,7 @@
 /*!
  * Explicit per-session transaction state machine (`Idle` / `Active` / `Aborted`),
  * savepoint orchestration, and the 3-phase crash-safe `COMMIT` coordinator across
- * `AtomicCatalog`, `Memory`, and `MergeColumns`.
+ * `AtomicCatalog`, `MemoryStore`, and `ColumnStore`.
  */
 
 use std::collections::HashSet;
@@ -586,8 +586,8 @@ impl SqlEngine {
     }
 
     /**
-     * Commit the current transaction atomically across `AtomicCatalog`, `Memory`, and
-     * `MergeColumns` using the 3-phase protocol anchored on `TxCommitLog`.
+     * Commit the current transaction atomically across `AtomicCatalog`, `MemoryStore`, and
+     * `ColumnStore` using the 3-phase protocol anchored on `TxCommitLog`.
      *
      * On conflict or prepare failure, the transaction is rolled back completely and the
      * session returns to `Idle`.
@@ -649,7 +649,7 @@ impl SqlEngine {
         let multi_engine = usize::from(catalog_dirty) + dirty_engines > 1;
         let sync = true;
 
-        // Phase 1: Acquire locks in strict global order (Catalog L0 -> Memory L10 -> MergeColumns L20).
+        // Phase 1: Acquire locks in strict global order (Catalog L0 -> MemoryStore L10 -> ColumnStore L20).
         let needs_ddl_lock = catalog_dirty || has_checked_tables;
         let ddl_guard = needs_ddl_lock.then(|| self.catalog.lock_ddl());
 

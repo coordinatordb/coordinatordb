@@ -1196,7 +1196,7 @@ impl SqlEngine {
      *
      * Evaluates all bypass rules (settings, explicit MVCC transaction, replication replay,
      * `TEMPORARY`/`system.*` databases, external table function targets, `INSERT ... SELECT`,
-     * `ON CONFLICT`/`REPLACE`, `RETURNING`, `INSERT` triggers, and `Memory` tables with
+     * `ON CONFLICT`/`REPLACE`, `RETURNING`, `INSERT` triggers, and `MemoryStore` tables with
      * `UNIQUE`/`FOREIGN KEY` constraints).
      */
     pub(crate) fn is_async_insert_eligible(

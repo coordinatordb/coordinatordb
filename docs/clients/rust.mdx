@@ -382,7 +382,7 @@ Per-query `SETTINGS` (`&<name>=<val>`) inherit into `Session`/`Tx`, reject empty
 
 ### Streaming Batch Inserts
 
-`db.batch()` streams rows over chunked HTTP `POST` without buffering the full batch in memory, avoiding `TOO_MANY_PARTS` on `MergeColumns` tables. `send()` returns an `InsertResult` (`rows_sent`, `batches`, `meta()`):
+`db.batch()` streams rows over chunked HTTP `POST` without buffering the full batch in memory, avoiding `TOO_MANY_PARTS` on `ColumnStore` tables. `send()` returns an `InsertResult` (`rows_sent`, `batches`, `meta()`):
 
 ```rust
 use coordinatordb::{BatchOptions, Decimal, Value};

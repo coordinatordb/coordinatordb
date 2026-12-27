@@ -11,7 +11,7 @@ navigation:
 CoordinatorDB supports local disks and remote object storage (**AWS S3**, S3-compatible stores such as MinIO/Ceph/Wasabi/Backblaze B2, and **Cloudflare R2**) under `<storage>` in `config.xml`.
 
 - **Local disks (`<type>local</type>`, default):** store per-database `.cdb` container files on local disks.
-- **Object storage disks (`<type>s3</type>`, `<type>r2</type>`):** store immutable `MergeColumns` part files as write-once blobs (`<prefix>/blobs/<2hex>/<uuid>.blob`) with a local metadata index (`meta.ckpt` + CRC32C `meta.wal`) for O(1) `hard_link` and atomic `rename_dir`. Reads can use a persistent 16-sharded local block cache (default `1 MiB` aligned blocks, HTTP Range GET coalescing, single-flight deduplication, write-through, and CRC32C verification), and `<remote_metadata_sync>` optionally syncs `_meta/` snapshots to the bucket for cold-start recovery.
+- **Object storage disks (`<type>s3</type>`, `<type>r2</type>`):** store immutable `ColumnStore` part files as write-once blobs (`<prefix>/blobs/<2hex>/<uuid>.blob`) with a local metadata index (`meta.ckpt` + CRC32C `meta.wal`) for O(1) `hard_link` and atomic `rename_dir`. Reads can use a persistent 16-sharded local block cache (default `1 MiB` aligned blocks, HTTP Range GET coalescing, single-flight deduplication, write-through, and CRC32C verification), and `<remote_metadata_sync>` optionally syncs `_meta/` snapshots to the bucket for cold-start recovery.
 
 ## Configuring Cloudflare R2 and Tiered Policies
 
@@ -110,14 +110,14 @@ With `<credentials_from_env>true</credentials_from_env>`, R2 reads `R2_ACCESS_KE
 - **Direct object storage (`r2_only`):**
   ```sql
   CREATE TABLE events (id UInt64, ts DateTime, payload String)
-  ENGINE = MergeColumns
+  ENGINE = ColumnStore
   ORDER BY (ts, id)
   SETTINGS storage_policy = 'r2_only';
   ```
 - **Hot-to-cold spillover and TTL (`tiered_r2`):**
   ```sql
   CREATE TABLE logs (ts DateTime, service String, message String)
-  ENGINE = MergeColumns
+  ENGINE = ColumnStore
   PARTITION BY to_yyyymm(ts)
   ORDER BY (service, ts)
   TTL ts + INTERVAL 14 DAY TO DISK 'r2_cold'
@@ -135,7 +135,7 @@ Moves copy the part to the destination disk, record a move intent in `.disk_move
 
 ## Shared-Bucket Replication and Cold-Start Recovery
 
-- **Shared-bucket replication (`<shared_bucket>true</shared_bucket>`):** when a shard primary and its replicas share an S3/R2 bucket and prefix, live replication and online bootstrap transfer ~80-byte `RemoteBlobRef` pointers (`REQUEST_REPL_BLOB_REF` / `BOOTSTRAP_KIND_MERGECOLUMNS_BLOB_REF`) instead of part bytes. Only the shard primary runs remote batch GC after `<gc_grace_period_sec>` (default `3600` when `shared_bucket` is enabled).
+- **Shared-bucket replication (`<shared_bucket>true</shared_bucket>`):** when a shard primary and its replicas share an S3/R2 bucket and prefix, live replication and online bootstrap transfer ~80-byte `RemoteBlobRef` pointers (`REQUEST_REPL_BLOB_REF` / `BOOTSTRAP_KIND_COLUMNSTORE_BLOB_REF`) instead of part bytes. Only the shard primary runs remote batch GC after `<gc_grace_period_sec>` (default `3600` when `shared_bucket` is enabled).
 - **Cold-start recovery and read-only compute (`<remote_metadata_sync>true</remote_metadata_sync>`):** CoordinatorDB uploads compressed, CRC32C-verified metadata snapshots to `<prefix>/_meta/`. A new or `<read_only>true</read_only>` node starting with an empty `<metadata_path>` hydrates from `_meta/latest.json` without copying data blobs.
 
 ## Observability and Admin Commands

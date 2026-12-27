@@ -18,7 +18,7 @@ CREATE TABLE eval_corpus (
     title String,
     vec QBit(Float16, 4)
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 ORDER BY doc_id;
 
 INSERT INTO eval_corpus VALUES

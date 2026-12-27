@@ -450,7 +450,7 @@ impl RowCursor for SortingKeyScanCursor<'_> {
 
     /**
      * Fast `count(*)`: the storage cursor's count, which an engine may answer without
-     * reading a row (a `MergeColumns` table sums the row counts of its parts when no
+     * reading a row (a `ColumnStore` table sums the row counts of its parts when no
      * range skips any). Generated columns never add or remove a row, so none is computed.
      */
     fn count_rows(&mut self, rt: &mut Runtime) -> Result<usize> {

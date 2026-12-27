@@ -110,7 +110,7 @@ WHERE array_contains(n.ring, h3_lat_lng_to_cell(s.lat, s.lon, 7))
 ORDER BY km_away ASC;
 ```
 
-When `h3_cell` is stored as a `UInt64` column, filtering on it uses `MergeColumns` primary-key and skipping indexes automatically.
+When `h3_cell` is stored as a `UInt64` column, filtering on it uses `ColumnStore` primary-key and skipping indexes automatically.
 
 ## See Also
 

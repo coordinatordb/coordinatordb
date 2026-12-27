@@ -28,14 +28,14 @@ Two [Stanford SNAP](https://snap.stanford.edu/data/) directed graph datasets: US
         citing_id UInt32,
         cited_id UInt32
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     ORDER BY (citing_id, cited_id);
 
     CREATE TABLE ca_roads (
         from_node UInt32,
         to_node UInt32
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     ORDER BY (from_node, to_node);
     ```
   </Step>

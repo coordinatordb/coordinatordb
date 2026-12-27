@@ -45,7 +45,7 @@ ORDER BY id;
 | 4 | Carol | EU | 180 |
 :::
 
-Use `EXCLUDE`, not `EXCEPT`. On wide tables, selecting explicit columns is still faster than `*` because `MergeColumns` reads only requested columns.
+Use `EXCLUDE`, not `EXCEPT`. On wide tables, selecting explicit columns is still faster than `*` because `ColumnStore` reads only requested columns.
 
 ## Reusable `SELECT` Aliases
 

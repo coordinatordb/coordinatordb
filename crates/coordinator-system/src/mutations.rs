@@ -1,7 +1,7 @@
 /*!
  * `system.table_changes`: one row per command of every mutation a table remembers, ordered
  * by database, table, then number. A table that applies its mutations
- * before the statement returns (`Memory`) shows none. `block_numbers.partition_id` holds the one
+ * before the statement returns (`MemoryStore`) shows none. `block_numbers.partition_id` holds the one
  * partition a table has (`''`) and `partition_block_numbers` the number the mutation took. `was_cancelled` is 0: a killed mutation is
  * forgotten at once, so it has no row.
  */

@@ -39,9 +39,9 @@ mod tests {
         let entries = vec![
             ReplicationEntry::Ddl {
                 db: "analytics".into(),
-                sql: "CREATE TABLE t UUID '00000000-0000-0000-0000-000000000001' (id UInt64) ENGINE = MergeColumns ORDER BY id".into(),
+                sql: "CREATE TABLE t UUID '00000000-0000-0000-0000-000000000001' (id UInt64) ENGINE = ColumnStore ORDER BY id".into(),
             },
-            ReplicationEntry::MergeColumnsParts {
+            ReplicationEntry::ColumnStoreParts {
                 db: "analytics".into(),
                 table_id: 42,
                 parts: vec![PartRef {
@@ -54,22 +54,22 @@ mod tests {
                 }],
                 replace_range: Some((1, 5)),
             },
-            ReplicationEntry::MergeColumnsTruncate {
+            ReplicationEntry::ColumnStoreTruncate {
                 db: "analytics".into(),
                 table_id: 42,
             },
-            ReplicationEntry::MergeColumnsDropPartition {
+            ReplicationEntry::ColumnStoreDropPartition {
                 db: "analytics".into(),
                 table_id: 42,
                 partition_id: "202612".into(),
             },
-            ReplicationEntry::MemoryFrame {
+            ReplicationEntry::MemoryStoreFrame {
                 db: "default".into(),
                 table_id: 99,
                 sequence: 7,
                 frame_bytes: vec![1, 2, 3, 4, 5],
             },
-            ReplicationEntry::MemoryGroup {
+            ReplicationEntry::MemoryStoreGroup {
                 db: "default".into(),
                 frames: vec![(10, 1, vec![9, 8]), (20, 2, vec![7, 6, 5])],
             },
@@ -99,7 +99,7 @@ mod tests {
                     .append(
                         ReplicationEntry::Ddl {
                             db: "default".into(),
-                            sql: format!("CREATE TABLE t_{i} (id UInt64) ENGINE = Memory -- padding-padding-padding"),
+                            sql: format!("CREATE TABLE t_{i} (id UInt64) ENGINE = MemoryStore -- padding-padding-padding"),
                         },
                         false,
                     )

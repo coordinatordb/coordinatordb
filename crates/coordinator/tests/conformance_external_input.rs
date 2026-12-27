@@ -56,7 +56,7 @@ fn removed_format_names_are_rejected_by_all_sql_input_sources() {
     let mut db = files.open();
     exec(
         &mut db,
-        "CREATE TABLE legacy_input(id UInt8) ENGINE = Memory",
+        "CREATE TABLE legacy_input(id UInt8) ENGINE = MemoryStore",
     );
     for name in [
         "Arrow",
@@ -220,7 +220,7 @@ fn reference_native_golden_runs_through_every_local_source() {
         &[vec![int(1)]],
     );
 
-    for engine in ["Memory", "MergeColumns"] {
+    for engine in ["MemoryStore", "ColumnStore"] {
         exec(
             &mut db,
             &format!(
@@ -241,7 +241,7 @@ fn native_insert_streams_arbitrary_binary_chunks_and_checks_final_truncation() {
     let mut db = mem();
     exec(
         &mut db,
-        "CREATE TABLE native_wire(id Int32, name Nullable(String)) ENGINE = Memory",
+        "CREATE TABLE native_wire(id Int32, name Nullable(String)) ENGINE = MemoryStore",
     );
     let fixture = format_fixtures::fixture("simple.native");
     for byte in fixture.bytes() {
@@ -292,7 +292,7 @@ fn native_insert_executes_every_bounded_batch() {
     let mut db = mem();
     exec(
         &mut db,
-        "CREATE TABLE native_many(id UInt64) ENGINE = Memory",
+        "CREATE TABLE native_many(id UInt64) ENGINE = MemoryStore",
     );
     let columns = vec![InputColumn::new("id", DataType::UInt64)];
     let rows: Vec<_> = (0..2_500).map(|id| vec![uint(id)]).collect();
@@ -396,7 +396,7 @@ fn numpy_npy_goldens_run_through_every_local_source_and_type() {
             .all(|row| matches!(&row[0], Value::Array(values) if values.is_empty()))
     );
 
-    for engine in ["Memory", "MergeColumns"] {
+    for engine in ["MemoryStore", "ColumnStore"] {
         exec(
             &mut db,
             &format!(
@@ -459,7 +459,10 @@ fn npy_insert_streams_one_byte_frames_and_checks_errors() {
     let object = format_fixtures::fixture("object.npy");
     files.write(object.name, object.bytes());
     let mut db = files.open();
-    exec(&mut db, "CREATE TABLE npy_wire(id Int32) ENGINE = Memory");
+    exec(
+        &mut db,
+        "CREATE TABLE npy_wire(id Int32) ENGINE = MemoryStore",
+    );
     for byte in fixture.bytes() {
         db.query_batch_bytes_with_settings("INSERT INTO npy_wire", "numpy", &[*byte], &[], false)
             .unwrap();
@@ -897,7 +900,7 @@ fn every_header_variant_reports_sql_header_errors_with_exact_codes() {
 
 #[test]
 fn native_insert_keeps_text_and_binary_header_state_across_batches() {
-    for engine in ["Memory", "MergeColumns"] {
+    for engine in ["MemoryStore", "ColumnStore"] {
         for (suffix, format, header, rows) in [
             (
                 "csvwithnamesandtypes",
@@ -1088,7 +1091,7 @@ fn frozen_schema_is_shared_by_star_ctas_and_insert_on_both_engines() {
     );
     assert_eq!(result.rows.len(), 2);
 
-    for engine in ["Memory", "MergeColumns"] {
+    for engine in ["MemoryStore", "ColumnStore"] {
         exec(
             &mut db,
             &format!(
@@ -1191,7 +1194,7 @@ fn json_inference_still_unions_keys_and_native_string_batches_use_raw_csv() {
 
     exec(
         &mut db,
-        "CREATE TABLE native_dst(a Int64, b String) ENGINE = Memory",
+        "CREATE TABLE native_dst(a Int64, b String) ENGINE = MemoryStore",
     );
     db.query_batch_records_with_settings(
         "INSERT INTO native_dst",
@@ -1209,7 +1212,7 @@ fn json_inference_still_unions_keys_and_native_string_batches_use_raw_csv() {
 
     exec(
         &mut db,
-        "CREATE TABLE native_named(a Int64, b String) ENGINE = Memory",
+        "CREATE TABLE native_named(a Int64, b String) ENGINE = MemoryStore",
     );
     db.query_batch_records_with_settings(
         "INSERT INTO native_named",
@@ -1246,7 +1249,7 @@ fn json_inference_still_unions_keys_and_native_string_batches_use_raw_csv() {
 
     exec(
         &mut db,
-        "CREATE TABLE native_binary(a UInt16, b String) ENGINE = Memory",
+        "CREATE TABLE native_binary(a UInt16, b String) ENGINE = MemoryStore",
     );
     let prefix = "INSERT INTO native_binary";
     let bytes = [1, 0, 3, b'f', b'o', b'o', 2, 0, 1, b'x'];
@@ -1293,7 +1296,7 @@ fn json_inference_still_unions_keys_and_native_string_batches_use_raw_csv() {
 
     exec(
         &mut db,
-        "CREATE TABLE native_empty(t Tuple()) ENGINE = Memory",
+        "CREATE TABLE native_empty(t Tuple()) ENGINE = MemoryStore",
     );
     let error = db
         .query_batch_bytes_with_settings(
@@ -1344,8 +1347,8 @@ fn native_values_and_insert_column_defaults_keep_their_previous_semantics() {
     let mut db = mem();
     exec(
         &mut db,
-        "CREATE TABLE native_values(a Int64, b String) ENGINE = Memory;
-         CREATE TABLE native_defaults(a Int64, b String DEFAULT 'default', c Int64 DEFAULT 5) ENGINE = Memory",
+        "CREATE TABLE native_values(a Int64, b String) ENGINE = MemoryStore;
+         CREATE TABLE native_defaults(a Int64, b String DEFAULT 'default', c Int64 DEFAULT 5) ENGINE = MemoryStore",
     );
     db.query_batch_records_with_settings(
         "INSERT INTO native_values",
@@ -1447,7 +1450,7 @@ fn url_infers_plain_and_gzip_with_one_preview_and_one_execution_get() {
 
 #[test]
 fn url_insert_select_uses_the_generic_path_on_both_engines_and_schema_modes() {
-    for engine in ["Memory", "MergeColumns"] {
+    for engine in ["MemoryStore", "ColumnStore"] {
         for compressed in [false, true] {
             for explicit in [false, true] {
                 let plain = b"id,name,tags\n1,one,\"[1,2]\"\n2,two,[3]\n".as_slice();
@@ -1504,7 +1507,7 @@ fn url_insert_select_uses_the_generic_path_on_both_engines_and_schema_modes() {
 
 #[test]
 fn url_midstream_disconnect_fails_and_preserves_engine_publication_semantics() {
-    for engine in ["Memory", "MergeColumns"] {
+    for engine in ["MemoryStore", "ColumnStore"] {
         let body = b"id\n1\n2\n3\n4\n5\n".to_vec();
         let response = Response::new(body).disconnect_after(b"id\n1\n2\n3\n".len());
         assert_failed_url_insert(
@@ -1519,7 +1522,7 @@ fn url_midstream_disconnect_fails_and_preserves_engine_publication_semantics() {
 
 #[test]
 fn url_midstream_gzip_failure_fails_and_preserves_engine_publication_semantics() {
-    for engine in ["Memory", "MergeColumns"] {
+    for engine in ["MemoryStore", "ColumnStore"] {
         let valid = gzip(b"id\n1\n2\n3\n4\n");
         let response = Response::new(valid[..valid.len() - 3].to_vec());
         assert_failed_url_insert(
@@ -1534,7 +1537,7 @@ fn url_midstream_gzip_failure_fails_and_preserves_engine_publication_semantics()
 
 #[test]
 fn url_midstream_parse_failure_fails_and_preserves_engine_publication_semantics() {
-    for engine in ["Memory", "MergeColumns"] {
+    for engine in ["MemoryStore", "ColumnStore"] {
         let response = Response::new(b"id\n1\n2\n3\nbad\n".to_vec());
         assert_failed_url_insert(
             engine,
@@ -1555,7 +1558,7 @@ fn assert_failed_url_insert(
 ) {
     let server = Server::start(vec![response]);
     let mut db = mem();
-    let settings = if engine == "MergeColumns" {
+    let settings = if engine == "ColumnStore" {
         " SETTINGS max_insert_batch_rows = 2"
     } else {
         ""
@@ -2139,7 +2142,7 @@ fn messagepack_runs_through_every_local_source_and_native_insert() {
     assert_eq!(inferred.types[0].to_string(), "Nullable(UInt8)");
     assert_eq!(inferred.types[1].to_string(), "Nullable(String)");
 
-    for engine in ["Memory", "MergeColumns"] {
+    for engine in ["MemoryStore", "ColumnStore"] {
         for (index, format) in ["message_pack", "mEsSaGe_PaCk"].into_iter().enumerate() {
             let table = format!("messagepack_dst_{engine}_{index}");
             exec(
@@ -2297,7 +2300,7 @@ fn regexp_line_policies_native_insert_and_errors_are_exact() {
         assert_eq!(error.error_code(), code, "{sql}");
     }
 
-    for engine in ["Memory", "MergeColumns"] {
+    for engine in ["MemoryStore", "ColumnStore"] {
         exec(
             &mut db,
             &format!("CREATE TABLE regexp_dst_{engine}(id UInt8, text String) ENGINE = {engine}"),
@@ -2375,7 +2378,7 @@ fn arrow_stream_golden_runs_through_every_local_source() {
         "SELECT id FROM file('simple.arrowstream') LIMIT 1",
         &[vec![int(1)]],
     );
-    for engine in ["Memory", "MergeColumns"] {
+    for engine in ["MemoryStore", "ColumnStore"] {
         exec(
             &mut db,
             &format!(
@@ -2449,7 +2452,7 @@ fn arrow_file_golden_uses_random_access_and_bounded_spooling() {
     assert_eq!(error.error_code(), ErrorCode::SqlLimitExceeded);
     assert_no_input_spools(&files.root);
 
-    for engine in ["Memory", "MergeColumns"] {
+    for engine in ["MemoryStore", "ColumnStore"] {
         exec(
             &mut db,
             &format!(
@@ -2478,7 +2481,7 @@ fn arrow_native_insert_accepts_one_byte_frames_for_both_ipc_modes() {
         exec(
             &mut db,
             &format!(
-                "CREATE TABLE arrow_wire_{format}(id Int32, name Nullable(String)) ENGINE = Memory"
+                "CREATE TABLE arrow_wire_{format}(id Int32, name Nullable(String)) ENGINE = MemoryStore"
             ),
         );
         let prefix = format!("INSERT INTO arrow_wire_{format}");
@@ -2628,7 +2631,7 @@ fn parquet_golden_runs_through_every_local_source() {
     assert_eq!(error.error_code(), ErrorCode::SqlLimitExceeded);
     assert_no_input_spools(&files.root);
 
-    for engine in ["Memory", "MergeColumns"] {
+    for engine in ["MemoryStore", "ColumnStore"] {
         exec(
             &mut db,
             &format!(
@@ -2745,7 +2748,7 @@ fn parquet_native_insert_accepts_one_byte_frames_and_cleans_spools() {
     let mut db = files.open();
     exec(
         &mut db,
-        "CREATE TABLE parquet_wire(id Int32, name Nullable(String)) ENGINE = Memory",
+        "CREATE TABLE parquet_wire(id Int32, name Nullable(String)) ENGINE = MemoryStore",
     );
     let fixture = format_fixtures::fixture("simple.parquet");
     for (index, byte) in fixture.bytes().iter().enumerate() {

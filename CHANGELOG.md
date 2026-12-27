@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.42] - 2026-12-27
+
+### Changed
+
+- **Unified `*Store` table engine names (`coordinator-storage-columnstore`, `coordinator-storage-memorystore`, `coordinator-engine`, `coordinator-replication`, `coordinator-cli`, `coordinator-catalog`, `coordinator-functions`, `docs`):**
+  - Renamed the built-in table engines to match `VectorStore` across SQL DDL, `system.table_catalog`, `SHOW CREATE TABLE`, replication entries, CLI help, benchmarks, and documentation (no legacy aliases):
+    - `MergeColumns` → `ColumnStore` (default engine for persistent tables; crate `coordinator-storage-columnstore`)
+    - `Memory` → `MemoryStore` (default engine for `TEMPORARY` tables; crate `coordinator-storage-memorystore`)
+
 ## [0.1.41] - 2026-12-27
 
 ### Added

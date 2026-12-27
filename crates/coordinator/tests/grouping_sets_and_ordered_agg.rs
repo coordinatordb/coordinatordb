@@ -8,7 +8,7 @@
  * - `ORDER BY` inside aggregates (`agg(x ORDER BY ...)`) and `WITHIN GROUP (ORDER BY ...)`
  * - Ordered-set aggregates: `percentile_cont`, `percentile_disc`, `mode`
  * - Spill-to-disk parity (`max_group_by_memory`) for grouping sets, WITH TOTALS, and ordered aggregates
- * - Views, prepared statements (`PREPARE`/`EXECUTE`), transactions, and both Memory and MergeColumns engines
+ * - Views, prepared statements (`PREPARE`/`EXECUTE`), transactions, and both MemoryStore and ColumnStore engines
  */
 
 use std::path::PathBuf;
@@ -69,8 +69,8 @@ fn seed_sales(db: &mut Connection, engine: &str) {
 }
 
 #[test]
-fn rollup_cube_and_grouping_sets_on_memory_and_merge_columns() {
-    for engine in ["Memory", "MergeColumns ORDER BY (region, ord)"] {
+fn rollup_cube_and_grouping_sets_on_memorystore_and_columnstore() {
+    for engine in ["MemoryStore", "ColumnStore ORDER BY (region, ord)"] {
         let dir = TempDir::new("rollup_cube");
         let mut db = dir.open();
         seed_sales(&mut db, engine);
@@ -233,7 +233,7 @@ fn rollup_cube_and_grouping_sets_on_memory_and_merge_columns() {
 fn with_rollup_with_cube_and_with_totals_semantics() {
     let dir = TempDir::new("with_modifiers");
     let mut db = dir.open();
-    seed_sales(&mut db, "Memory");
+    seed_sales(&mut db, "MemoryStore");
 
     // WITH ROLLUP matches ROLLUP(...)
     let with_rollup = query_rows(
@@ -292,7 +292,7 @@ fn with_rollup_with_cube_and_with_totals_semantics() {
 fn empty_table_grouping_sets_and_grouping_errors() {
     let dir = TempDir::new("empty_and_errors");
     let mut db = dir.open();
-    db.execute("CREATE TABLE empty_t (a Int64, b String) ENGINE = Memory")
+    db.execute("CREATE TABLE empty_t (a Int64, b String) ENGINE = MemoryStore")
         .unwrap();
 
     // Empty grouping set () emits 1 row even on 0 input rows.
@@ -415,7 +415,7 @@ fn ordered_aggregates_and_within_group_ordered_set_functions() {
     let dir = TempDir::new("ordered_agg");
     let mut db = dir.open();
     db.execute(
-        "CREATE TABLE items (grp String, tag String NULL, val Int64 NULL, prio Int64 NULL) ENGINE = Memory",
+        "CREATE TABLE items (grp String, tag String NULL, val Int64 NULL, prio Int64 NULL) ENGINE = MemoryStore",
     )
     .unwrap();
     db.execute(
@@ -481,8 +481,10 @@ fn ordered_aggregates_and_within_group_ordered_set_functions() {
     );
 
     // Ordered-set aggregates: percentile_cont, percentile_disc, mode.
-    db.execute("CREATE TABLE scores (grp String, x Int64 NULL, label String NULL) ENGINE = Memory")
-        .unwrap();
+    db.execute(
+        "CREATE TABLE scores (grp String, x Int64 NULL, label String NULL) ENGINE = MemoryStore",
+    )
+    .unwrap();
     db.execute(
         "INSERT INTO scores VALUES \
             ('g1', 10, 'b'), \
@@ -600,7 +602,7 @@ fn spill_parity_for_grouping_sets_totals_and_ordered_aggregates() {
     let dir = TempDir::new("spill_parity");
     let mut db = dir.open();
     db.execute(
-        "CREATE TABLE big (k1 Int64, k2 Int64, tag String, seq Int64, val Int64) ENGINE = Memory",
+        "CREATE TABLE big (k1 Int64, k2 Int64, tag String, seq Int64, val Int64) ENGINE = MemoryStore",
     )
     .unwrap();
     let mut sql = String::from("INSERT INTO big VALUES ");
@@ -651,7 +653,7 @@ fn spill_parity_for_grouping_sets_totals_and_ordered_aggregates() {
 fn views_prepared_statements_and_transactions() {
     let dir = TempDir::new("views_prepared_tx");
     let mut db = dir.open();
-    seed_sales(&mut db, "Memory");
+    seed_sales(&mut db, "MemoryStore");
 
     // Views preserve GROUP BY ROLLUP and WITHIN GROUP through SHOW CREATE VIEW + execution.
     db.execute(
@@ -721,7 +723,7 @@ fn views_prepared_statements_and_transactions() {
 fn phase3a_edge_cases_qualified_alias_decimal_collation_and_types() {
     let dir = TempDir::new("edge_cases");
     let mut db = dir.open();
-    seed_sales(&mut db, "Memory");
+    seed_sales(&mut db, "MemoryStore");
 
     // Qualified column aliased in SELECT and referenced by alias inside grouping().
     let qual_alias = query_rows(
@@ -753,7 +755,7 @@ fn phase3a_edge_cases_qualified_alias_decimal_collation_and_types() {
     );
 
     // Multiple empty grouping sets emit one row per set on both empty and non-empty input.
-    db.execute("CREATE TABLE empty_only (x Int64) ENGINE = Memory")
+    db.execute("CREATE TABLE empty_only (x Int64) ENGINE = MemoryStore")
         .unwrap();
     assert_eq!(
         query_rows(
@@ -772,7 +774,7 @@ fn phase3a_edge_cases_qualified_alias_decimal_collation_and_types() {
 
     // Non-nullable LowCardinality(String) promotes to Nullable fill; Array(Int64) uses default [].
     db.execute(
-        "CREATE TABLE typed_keys (lc LowCardinality(String), arr Array(Int64), v Int64) ENGINE = Memory",
+        "CREATE TABLE typed_keys (lc LowCardinality(String), arr Array(Int64), v Int64) ENGINE = MemoryStore",
     )
     .unwrap();
     db.execute("INSERT INTO typed_keys VALUES ('k1', [1, 2], 10), ('k2', [3], 20)")
@@ -831,7 +833,7 @@ fn phase3a_edge_cases_qualified_alias_decimal_collation_and_types() {
     );
 
     // Locale collation inside aggregate ORDER BY and WITHIN GROUP.
-    db.execute("CREATE TABLE words (w String) ENGINE = Memory")
+    db.execute("CREATE TABLE words (w String) ENGINE = MemoryStore")
         .unwrap();
     db.execute("INSERT INTO words VALUES ('b'), ('A'), ('c')")
         .unwrap();

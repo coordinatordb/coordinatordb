@@ -67,7 +67,7 @@ navigation:
         value Int32 CODEC(T64, ZSTD(3)),
         q_flag LowCardinality(String)
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     PARTITION BY year(obs_date)
     ORDER BY (element, station, obs_date);
     ```

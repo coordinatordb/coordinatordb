@@ -37,7 +37,7 @@ navigation:
         text String,
         INDEX idx_text text TYPE full_text('simple', 1.2, 0.75)
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     ORDER BY (label, seq_id);
     ```
   </Step>

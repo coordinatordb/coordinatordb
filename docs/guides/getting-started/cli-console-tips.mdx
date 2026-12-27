@@ -81,7 +81,7 @@ Only five formats (`table`, `tsv`, `one_field_per_line`, `json_lines`, and `char
 
 ## Search History in `system.client_history`
 
-Interactive history is stored server-side in `system.client_history` (`MergeColumns`, 180-day default TTL) and shared across CLI and Playground sessions for the same user.
+Interactive history is stored server-side in `system.client_history` (`ColumnStore`, 180-day default TTL) and shared across CLI and Playground sessions for the same user.
 
 Flush buffered entries and query with SQL:
 

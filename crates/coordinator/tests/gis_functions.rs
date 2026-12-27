@@ -11,7 +11,7 @@
  * - Formats & H3: `st_geom_from_wkt`, `st_as_wkt`, `st_geom_from_geojson`, `st_as_geojson`,
  *   `h3_lat_lng_to_cell`, `h3_cell_to_lat_lng`, `h3_cell_to_parent`, `h3_cell_to_children`,
  *   `h3_grid_disk`, `h3_grid_distance`, `h3_resolution`, `h3_is_valid`
- * - Storage integration (Memory & MergeColumns), NULL propagation, case-insensitivity,
+ * - Storage integration (MemoryStore & ColumnStore), NULL propagation, case-insensitivity,
  *   `system.sql_functions` introspection, and error codes.
  */
 
@@ -135,13 +135,13 @@ fn predicates_spatial_joins_and_storage_engines() {
     let dir = TempDir::new("predicates");
     let mut db = dir.open();
 
-    // MergeColumns table with Point and Polygon columns.
+    // ColumnStore table with Point and Polygon columns.
     db.query(
         "CREATE TABLE zones (
             zone_id UInt32,
             name String,
             area Polygon
-        ) ENGINE = MergeColumns ORDER BY zone_id",
+        ) ENGINE = ColumnStore ORDER BY zone_id",
     )
     .unwrap();
     db.query(
@@ -151,13 +151,13 @@ fn predicates_spatial_joins_and_storage_engines() {
     )
     .unwrap();
 
-    // Memory table with Point and Geometry columns.
+    // MemoryStore table with Point and Geometry columns.
     db.query(
         "CREATE TABLE sensors (
             id UInt32,
             loc Point,
             shape Geometry
-        ) ENGINE = Memory",
+        ) ENGINE = MemoryStore",
     )
     .unwrap();
     db.query(
@@ -348,7 +348,7 @@ fn h3_sql_workflow_and_errors() {
             id UInt32,
             lat Float64,
             lng Float64
-        ) ENGINE = MergeColumns ORDER BY id",
+        ) ENGINE = ColumnStore ORDER BY id",
     )
     .unwrap();
     db.query(

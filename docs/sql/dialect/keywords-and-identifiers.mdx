@@ -44,7 +44,7 @@ SELECT `select`, "full name", `a.b` FROM "user events";
 | Database names | Yes | User databases and `default` / `system` match exact case. |
 | Tables, views, columns, indexes | No (preserves case) | Lookups are case-insensitive; original casing is kept in metadata and output headers. |
 | `system.*` tables | Yes | Must be lowercase (for example, `system.table_catalog`). |
-| Table engines | Yes | `MergeColumns`, `Memory`, and `VectorStore` must match exact case. |
+| Table engines | Yes | `ColumnStore`, `MemoryStore`, and `VectorStore` must match exact case. |
 | Query settings (`SET` / `SETTINGS`) | Yes | Lowercase `snake_case` (for example, `max_workers`). |
 | Data types and functions | Mixed | Core types (`UInt64`, `String`, `DateTime`) and many specialized functions are case-sensitive; standard SQL aliases (`INT`, `TEXT`, `SUM`, `UPPER`) are case-insensitive. |
 

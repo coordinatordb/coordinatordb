@@ -17,40 +17,40 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const FIXTURE: &str = "
     SET wait_for_mutations = 2;
-    CREATE TABLE t(id Int64, name String, qty Nullable(Int64), CONSTRAINT qty_valid CHECK qty >= 0) ENGINE = Memory;
+    CREATE TABLE t(id Int64, name String, qty Nullable(Int64), CONSTRAINT qty_valid CHECK qty >= 0) ENGINE = MemoryStore;
     INSERT INTO t VALUES (1, 'a', 1), (2, 'b', 2);
-    CREATE TABLE r(x String) ENGINE = Memory;
+    CREATE TABLE r(x String) ENGINE = MemoryStore;
     INSERT INTO r VALUES ('one'), ('two');
-    CREATE TABLE c(id Int64, pid Nullable(Int64)) ENGINE = Memory;
+    CREATE TABLE c(id Int64, pid Nullable(Int64)) ENGINE = MemoryStore;
     INSERT INTO c VALUES (1, 1);
-    CREATE TABLE g(a Int64, b Int64 ALIAS (a + 1)) ENGINE = Memory;
+    CREATE TABLE g(a Int64, b Int64 ALIAS (a + 1)) ENGINE = MemoryStore;
     INSERT INTO g(a) VALUES (1);
-    CREATE TABLE ga(a Int64, b Int64 REALIZED (a + 1)) ENGINE = Memory;
+    CREATE TABLE ga(a Int64, b Int64 REALIZED (a + 1)) ENGINE = MemoryStore;
     CREATE TABLE w(k String PRIMARY KEY, v Nullable(Int64));
     INSERT INTO w VALUES ('k', 1);
     CREATE VIEW v AS SELECT id, name FROM t;
-    CREATE TABLE nest(id Int64, n Nested(a UInt8, b String)) ENGINE = Memory;
+    CREATE TABLE nest(id Int64, n Nested(a UInt8, b String)) ENGINE = MemoryStore;
     INSERT INTO nest VALUES (1, [1], ['x']);
-    CREATE TABLE st(k Nullable(Int64), s AggregateFunction(sum, UInt64)) ENGINE = Memory;
+    CREATE TABLE st(k Nullable(Int64), s AggregateFunction(sum, UInt64)) ENGINE = MemoryStore;
     INSERT INTO st SELECT 1, sumState(to_uint64(id)) FROM t;
-    CREATE TABLE mc(k Int64, v String) ENGINE = MergeColumns ORDER BY k SETTINGS part_limit = 1;
+    CREATE TABLE mc(k Int64, v String) ENGINE = ColumnStore ORDER BY k SETTINGS part_limit = 1;
     SYSTEM STOP MERGES mc;
     INSERT INTO mc VALUES (1, 'a');
-    CREATE TABLE mcp(p Int64, k Int64) ENGINE = MergeColumns PARTITION BY p ORDER BY k SETTINGS max_partitions_per_insert_block = 2;
-    CREATE TABLE mcfail(k Int64, v String) ENGINE = MergeColumns ORDER BY k;
+    CREATE TABLE mcp(p Int64, k Int64) ENGINE = ColumnStore PARTITION BY p ORDER BY k SETTINGS max_partitions_per_insert_block = 2;
+    CREATE TABLE mcfail(k Int64, v String) ENGINE = ColumnStore ORDER BY k;
     INSERT INTO mcfail VALUES (1, 'bad');
-    CREATE TABLE mem(k Int64) ENGINE = Memory SETTINGS max_rows = 10;
+    CREATE TABLE mem(k Int64) ENGINE = MemoryStore SETTINGS max_rows = 10;
     INSERT INTO mem VALUES (1), (2);
-    CREATE TABLE mcg(k Int64, a Int64, f Int64 REALIZED (a * 2)) ENGINE = MergeColumns ORDER BY k;
-    CREATE TABLE mck(a Int64, k Int64 REALIZED (a * 2)) ENGINE = MergeColumns ORDER BY k;
-    CREATE TABLE memb(k Int64) ENGINE = Memory;
+    CREATE TABLE mcg(k Int64, a Int64, f Int64 REALIZED (a * 2)) ENGINE = ColumnStore ORDER BY k;
+    CREATE TABLE mck(a Int64, k Int64 REALIZED (a * 2)) ENGINE = ColumnStore ORDER BY k;
+    CREATE TABLE memb(k Int64) ENGINE = MemoryStore;
     INSERT INTO memb VALUES (1);
     ALTER TABLE memb ADD COLUMN b Int64;
-    CREATE TABLE uk(id UInt64 UNIQUE, name String) ENGINE = Memory;
+    CREATE TABLE uk(id UInt64 UNIQUE, name String) ENGINE = MemoryStore;
     INSERT INTO uk VALUES (1, 'one');
-    CREATE TABLE fk(pid UInt64, FOREIGN KEY (pid) REFERENCES uk(id)) ENGINE = Memory;
-    CREATE TABLE secret(id UInt64) ENGINE = Memory;
-    CREATE TABLE id_always(id Int64 GENERATED ALWAYS AS IDENTITY, v String) ENGINE = Memory;
+    CREATE TABLE fk(pid UInt64, FOREIGN KEY (pid) REFERENCES uk(id)) ENGINE = MemoryStore;
+    CREATE TABLE secret(id UInt64) ENGINE = MemoryStore;
+    CREATE TABLE id_always(id Int64 GENERATED ALWAYS AS IDENTITY, v String) ENGINE = MemoryStore;
     CREATE SEQUENCE seq_exhausted MINVALUE 1 MAXVALUE 1 START WITH 1 NO CYCLE;
     SELECT nextval('seq_exhausted');
     CREATE USER default WITH PASSWORD 'defaultpass' ADMIN;
@@ -211,11 +211,11 @@ fn cases() -> Vec<Case> {
         case(UnknownColumn, "ALTER TABLE t DROP COLUMN qty"),
         case(DependentObjectsExist, "ALTER TABLE ga DROP COLUMN a"),
         case(UnknownStorage, "CREATE TABLE x(a Int64) ENGINE = UnknownEngine"),
-        case(InvalidEngineArguments, "CREATE TABLE x(a Int64) ENGINE = Memory(1)"),
-        case(InvalidEngineArguments, "CREATE TABLE x(a Int64) ENGINE = Memory('x')"),
-        case(SortingKeyNotSupportedByEngine, "CREATE TABLE x(a Int64) ENGINE = Memory PRIMARY KEY a"),
-        case(SortingKeyNotSupportedByEngine, "CREATE TABLE x(a Int64) ENGINE = Memory ORDER BY a"),
-        case(UnknownSetting, "CREATE TABLE x(a Int64) ENGINE = Memory SETTINGS absent = 1"),
+        case(InvalidEngineArguments, "CREATE TABLE x(a Int64) ENGINE = MemoryStore(1)"),
+        case(InvalidEngineArguments, "CREATE TABLE x(a Int64) ENGINE = MemoryStore('x')"),
+        case(SortingKeyNotSupportedByEngine, "CREATE TABLE x(a Int64) ENGINE = MemoryStore PRIMARY KEY a"),
+        case(SortingKeyNotSupportedByEngine, "CREATE TABLE x(a Int64) ENGINE = MemoryStore ORDER BY a"),
+        case(UnknownSetting, "CREATE TABLE x(a Int64) ENGINE = MemoryStore SETTINGS absent = 1"),
         case(CheckViolation, "INSERT INTO t VALUES (3, 'c', NULL)"),
         case(ReadOnly, "INSERT INTO mcg(k, a, f) VALUES (1, 2, 4)"),
         case(
@@ -251,7 +251,7 @@ fn cases() -> Vec<Case> {
         case(UnknownColumn, "INSERT INTO t(nope) VALUES (1)"),
         case(UnknownColumn, "SELECT name.zz FROM t"),
         case(UnknownColumn, "ALTER TABLE t UPDATE qty = 1 WHERE qty.size0 = 1"),
-        case(UnknownColumn, "CREATE TABLE x(a Int64) ENGINE = MergeColumns ORDER BY (a, nope)"),
+        case(UnknownColumn, "CREATE TABLE x(a Int64) ENGINE = ColumnStore ORDER BY (a, nope)"),
         case(UnknownDatabase, "SELECT * FROM aux.t"),
 
         case(UnknownDatabase, "CREATE TABLE aux.created(a Int64 NULL)"),
@@ -377,7 +377,7 @@ fn cases() -> Vec<Case> {
         ),
         Case {
             code: MaterializedViewCycle,
-            sql: "CREATE TABLE _mv_a (x Int64) ENGINE = Memory; CREATE TABLE _mv_b (x Int64) ENGINE = Memory; CREATE MATERIALIZED VIEW _mv_ab TO _mv_b AS SELECT x FROM _mv_a; CREATE MATERIALIZED VIEW _mv_ba TO _mv_a AS SELECT x FROM _mv_b".into(),
+            sql: "CREATE TABLE _mv_a (x Int64) ENGINE = MemoryStore; CREATE TABLE _mv_b (x Int64) ENGINE = MemoryStore; CREATE MATERIALIZED VIEW _mv_ab TO _mv_b AS SELECT x FROM _mv_a; CREATE MATERIALIZED VIEW _mv_ba TO _mv_a AS SELECT x FROM _mv_b".into(),
             cleanup: "DROP MATERIALIZED VIEW IF EXISTS _mv_ab SYNC; DROP TABLE IF EXISTS _mv_b; DROP TABLE IF EXISTS _mv_a",
         },
         case(SqlLimitExceeded, deep_expr),
@@ -405,7 +405,7 @@ fn cases() -> Vec<Case> {
         case(IllegalTypeOfArgument, "CREATE TABLE typed(a Nullable(Int64) PRIMARY KEY)"),
         case(IllegalTypeOfArgument, "CREATE TABLE typed(a Int64 NULL,  PRIMARY KEY(a))"),
 
-        case(IllegalTypeOfArgument, "CREATE TABLE typed(a Nullable(Int64)) ENGINE = MergeColumns ORDER BY a"),
+        case(IllegalTypeOfArgument, "CREATE TABLE typed(a Nullable(Int64)) ENGINE = ColumnStore ORDER BY a"),
 
         case(IllegalTypeOfArgument, "SELECT toTypeName(name + 1) FROM t"),
         case(IllegalTypeOfArgument, "CREATE TABLE typed(a AggregateFunction(sum, String))"),
@@ -503,8 +503,8 @@ fn cases() -> Vec<Case> {
         case(UnknownIndexType, "CREATE INDEX i ON t(qty) TYPE Text(3)"),
 
         case(UnknownSetting, "CREATE TABLE x SETTINGS a = 'b' AS SELECT 1 AS a"),
-        case(UnknownSetting, "CREATE TABLE x(a Int64) ENGINE = MergeColumns SETTINGS index_step_bytes = 1"),
-        case(UnknownSetting, "CREATE TABLE x(a Int64) ENGINE = Memory SETTINGS compress = 1"),
+        case(UnknownSetting, "CREATE TABLE x(a Int64) ENGINE = ColumnStore SETTINGS index_step_bytes = 1"),
+        case(UnknownSetting, "CREATE TABLE x(a Int64) ENGINE = MemoryStore SETTINGS compress = 1"),
         case(
             UnknownSetting,
             "ALTER TABLE mem MODIFY SETTING max_rows_to_keep = 1",
@@ -512,25 +512,25 @@ fn cases() -> Vec<Case> {
         case(UnknownSetting, "SET max_threadz = 4"),
         case(UnknownSetting, "SELECT id FROM t SETTINGS Max_Workers = 1"),
 
-        case(InvalidEngineArguments, "CREATE TABLE x(a Int64) ENGINE = MergeColumns(a) ORDER BY a"),
-        case(SortingKeyNotSupportedByEngine, "CREATE TABLE x(a Int64) ENGINE = Memory ORDER BY a"),
+        case(InvalidEngineArguments, "CREATE TABLE x(a Int64) ENGINE = ColumnStore(a) ORDER BY a"),
+        case(SortingKeyNotSupportedByEngine, "CREATE TABLE x(a Int64) ENGINE = MemoryStore ORDER BY a"),
 
-        case(SortingKeyElementNotAStoredColumn, "CREATE TABLE x(a Int64) ENGINE = MergeColumns ORDER BY a + 1"),
+        case(SortingKeyElementNotAStoredColumn, "CREATE TABLE x(a Int64) ENGINE = ColumnStore ORDER BY a + 1"),
         case(
             SortingKeyElementNotAStoredColumn,
-            "CREATE TABLE x(a Int64,  b Int64 ALIAS (a * 2)) ENGINE = MergeColumns ORDER BY (a, b)",
+            "CREATE TABLE x(a Int64,  b Int64 ALIAS (a * 2)) ENGINE = ColumnStore ORDER BY (a, b)",
         ),
-        case(SortingKeyElementNotAStoredColumn, "CREATE TABLE x ENGINE = MergeColumns ORDER BY tuple(1) AS SELECT 1 AS a"),
-        case(DuplicateSortingKeyColumn, "CREATE TABLE x(a Int64,  b Int64) ENGINE = MergeColumns ORDER BY (a, b, a)"),
-        case(DuplicateSortingKeyColumn, "CREATE TABLE x(a Int64) ENGINE = MergeColumns PRIMARY KEY (a, A)"),
-        case(DuplicateSortingKeyColumn, "CREATE TABLE x ENGINE = MergeColumns ORDER BY (a,  a) AS SELECT 1 AS a"),
+        case(SortingKeyElementNotAStoredColumn, "CREATE TABLE x ENGINE = ColumnStore ORDER BY tuple(1) AS SELECT 1 AS a"),
+        case(DuplicateSortingKeyColumn, "CREATE TABLE x(a Int64,  b Int64) ENGINE = ColumnStore ORDER BY (a, b, a)"),
+        case(DuplicateSortingKeyColumn, "CREATE TABLE x(a Int64) ENGINE = ColumnStore PRIMARY KEY (a, A)"),
+        case(DuplicateSortingKeyColumn, "CREATE TABLE x ENGINE = ColumnStore ORDER BY (a,  a) AS SELECT 1 AS a"),
         case(
             PrimaryKeyNotPrefixOfSortingKey,
-            "CREATE TABLE x(a Int64,  b Int64) ENGINE = MergeColumns ORDER BY (a, b) PRIMARY KEY b",
+            "CREATE TABLE x(a Int64,  b Int64) ENGINE = ColumnStore ORDER BY (a, b) PRIMARY KEY b",
         ),
         case(
             PrimaryKeyNotPrefixOfSortingKey,
-            "CREATE TABLE x ENGINE = MergeColumns ORDER BY a PRIMARY KEY (a,  b) AS SELECT 1 AS a, 2 AS b",
+            "CREATE TABLE x ENGINE = ColumnStore ORDER BY a PRIMARY KEY (a,  b) AS SELECT 1 AS a, 2 AS b",
         ),
         case(TooManyParts, "INSERT INTO mc VALUES (2, 'b')"),
         case(TooManyParts, "INSERT INTO mc SELECT id, name FROM t"),
@@ -541,7 +541,7 @@ fn cases() -> Vec<Case> {
         ),
         case(
             PartitioningNotSupportedByEngine,
-            "CREATE TABLE x(a Int64) ENGINE = Memory PARTITION BY a",
+            "CREATE TABLE x(a Int64) ENGINE = MemoryStore PARTITION BY a",
         ),
         case(
             PartitioningNotSupportedByEngine,
@@ -588,10 +588,10 @@ fn cases() -> Vec<Case> {
         case(ReadonlySetting, "ALTER TABLE mc MODIFY SETTING index_step = 64"),
         case(ReadonlySetting, "ALTER TABLE mc MODIFY SETTING part_limit = 5, index_step = 4096"),
         case(SettingConstraintViolation, "ALTER TABLE mem MODIFY SETTING min_rows = 20"),
-        case(SettingConstraintViolation, "CREATE TABLE x(a Int64) ENGINE = Memory SETTINGS min_bytes = 1"),
+        case(SettingConstraintViolation, "CREATE TABLE x(a Int64) ENGINE = MemoryStore SETTINGS min_bytes = 1"),
         case(
             SettingConstraintViolation,
-            "CREATE TABLE x ENGINE = Memory SETTINGS min_rows = 2, max_rows = 1 AS SELECT 1 AS a",
+            "CREATE TABLE x ENGINE = MemoryStore SETTINGS min_rows = 2, max_rows = 1 AS SELECT 1 AS a",
         ),
 
         Case {
@@ -604,10 +604,10 @@ fn cases() -> Vec<Case> {
             sql: "SYSTEM STOP MERGES; OPTIMIZE TABLE default.mc".into(),
             cleanup: "SYSTEM START MERGES",
         },
-        case(InvalidSettingValue, "CREATE TABLE x(a Int64) ENGINE = MergeColumns SETTINGS index_step = 0"),
+        case(InvalidSettingValue, "CREATE TABLE x(a Int64) ENGINE = ColumnStore SETTINGS index_step = 0"),
         case(
             InvalidSettingValue,
-            "CREATE TABLE x ENGINE = MergeColumns SETTINGS max_merge_parts = 1 AS SELECT 1 AS a",
+            "CREATE TABLE x ENGINE = ColumnStore SETTINGS max_merge_parts = 1 AS SELECT 1 AS a",
         ),
         case(InvalidSettingValue, "ALTER TABLE mem MODIFY SETTING max_rows = -1"),
         case(InvalidSettingValue, "ALTER TABLE mc MODIFY SETTING part_limit = 'many'"),
@@ -655,12 +655,12 @@ fn cases() -> Vec<Case> {
         },
         Case {
             code: TriggerRecursionLimit,
-            sql: "CREATE TABLE _trig_self(id Int64) ENGINE = Memory; CREATE TRIGGER _t_self AFTER INSERT ON _trig_self FOR EACH ROW EXECUTE INSERT INTO _trig_self VALUES (NEW.id + 1); INSERT INTO _trig_self VALUES (1)".into(),
+            sql: "CREATE TABLE _trig_self(id Int64) ENGINE = MemoryStore; CREATE TRIGGER _t_self AFTER INSERT ON _trig_self FOR EACH ROW EXECUTE INSERT INTO _trig_self VALUES (NEW.id + 1); INSERT INTO _trig_self VALUES (1)".into(),
             cleanup: "DROP TABLE IF EXISTS _trig_self",
         },
         Case {
             code: TriggerRecursionLimit,
-            sql: "CREATE TABLE _trig_a(id Int64) ENGINE = Memory; CREATE TABLE _trig_b(id Int64) ENGINE = Memory; CREATE TRIGGER _t_ab AFTER INSERT ON _trig_a FOR EACH ROW EXECUTE INSERT INTO _trig_b VALUES (NEW.id + 1); CREATE TRIGGER _t_ba AFTER INSERT ON _trig_b FOR EACH ROW EXECUTE INSERT INTO _trig_a VALUES (NEW.id + 1); INSERT INTO _trig_a VALUES (1)".into(),
+            sql: "CREATE TABLE _trig_a(id Int64) ENGINE = MemoryStore; CREATE TABLE _trig_b(id Int64) ENGINE = MemoryStore; CREATE TRIGGER _t_ab AFTER INSERT ON _trig_a FOR EACH ROW EXECUTE INSERT INTO _trig_b VALUES (NEW.id + 1); CREATE TRIGGER _t_ba AFTER INSERT ON _trig_b FOR EACH ROW EXECUTE INSERT INTO _trig_a VALUES (NEW.id + 1); INSERT INTO _trig_a VALUES (1)".into(),
             cleanup: "DROP TABLE IF EXISTS _trig_a; DROP TABLE IF EXISTS _trig_b",
         },
         Case {
@@ -850,7 +850,7 @@ fn stub_registry() -> Arc<EngineRegistry> {
 }
 
 const ENGINE_FIXTURE: &str = "
-    CREATE TABLE bt(id Int64,  name String) ENGINE = Memory;
+    CREATE TABLE bt(id Int64,  name String) ENGINE = MemoryStore;
     CREATE TABLE log(a Int64, b String) ENGINE = Bare;
     CREATE TABLE keyed(id Int64) ENGINE = Keyed;
 
@@ -1063,15 +1063,15 @@ const NOT_REACHABLE_FROM_SQL: &[(ErrorCode, &str)] = &[
     ),
     (
         ErrorCode::TooManyUnexpectedDataParts,
-        "`too_many_broken_parts_refuse_the_table_until_a_setting_lets_it_load` in `mergecolumns_files`: damaged files of a table",
+        "`too_many_broken_parts_refuse_the_table_until_a_setting_lets_it_load` in `columnstore_files`: damaged files of a table",
     ),
     (
         ErrorCode::ConcurrentDdl,
-        "`an_insert_started_before_column_rename_refuses_stale_publication` in `mergecolumns_transactions`: concurrent DDL during a streaming INSERT",
+        "`an_insert_started_before_column_rename_refuses_stale_publication` in `columnstore_transactions`: concurrent DDL during a streaming INSERT",
     ),
     (
         ErrorCode::TransactionConflict,
-        "`mergecolumns_same_row_conflict_and_disjoint_rebase` and `memory_conflict_and_fk_write_skew` in `transactions`: concurrent multi-connection commit conflicts",
+        "`columnstore_same_row_conflict_and_disjoint_rebase` and `memory_conflict_and_fk_write_skew` in `transactions`: concurrent multi-connection commit conflicts",
     ),
     (
         ErrorCode::DatabaseInUse,
@@ -1367,7 +1367,7 @@ fn unknown_storage_when_a_table_names_an_unregistered_engine() {
         format!(
             "{:?}",
             [
-                [Value::string("bt"), Value::string("MergeColumns")],
+                [Value::string("bt"), Value::string("ColumnStore")],
                 [Value::string("log"), Value::string("Bare")]
             ]
         )
@@ -1463,9 +1463,9 @@ fn backup_error_codes_requiring_allowed_path() {
     };
     let mut db = Connection::open_with_config(&db_dir, cfg).expect("open db with backup root");
     db.execute(
-        "CREATE TABLE items(id Int64, name String) ENGINE = MergeColumns ORDER BY id;
+        "CREATE TABLE items(id Int64, name String) ENGINE = ColumnStore ORDER BY id;
          INSERT INTO items VALUES (1, 'alpha'), (2, 'beta');
-         CREATE TABLE incompatible(id Int64, score Float64) ENGINE = MergeColumns ORDER BY id;",
+         CREATE TABLE incompatible(id Int64, score Float64) ENGINE = ColumnStore ORDER BY id;",
     )
     .expect("seed backup tables");
 
@@ -1523,7 +1523,7 @@ fn backup_error_codes_cancellation_and_concurrency_limit() {
     };
     let mut db = Connection::open_with_config(&db_dir, cfg).expect("open db with backup limit");
     db.execute(
-        "CREATE TABLE big(id UInt64, pad String CODEC(NONE)) ENGINE = MergeColumns ORDER BY id;
+        "CREATE TABLE big(id UInt64, pad String CODEC(NONE)) ENGINE = ColumnStore ORDER BY id;
          INSERT INTO big SELECT number, repeat('x', 4096) FROM numbers(64);
          INSERT INTO big SELECT number + 64, repeat('y', 4096) FROM numbers(64);",
     )

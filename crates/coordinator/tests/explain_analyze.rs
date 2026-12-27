@@ -119,7 +119,7 @@ fn explain_analyze_tree_text_and_json_formats() {
     let mut db = Connection::open(dir.path()).unwrap();
     db.execute(
         "CREATE TABLE orders (id UInt64, region UInt64, amount Int64) \
-         ENGINE = MergeColumns ORDER BY id",
+         ENGINE = ColumnStore ORDER BY id",
     )
     .unwrap();
     db.execute(
@@ -315,7 +315,7 @@ fn explain_analyze_inside_from_subquery() {
 }
 
 #[test]
-fn mergecolumns_io_metrics_partition_pk_index_prewhere_and_runtime_filter() {
+fn columnstore_io_metrics_partition_pk_index_prewhere_and_runtime_filter() {
     let dir = TempDir::new("mc_io");
     let mut db = Connection::open(dir.path()).unwrap();
 
@@ -330,7 +330,7 @@ fn mergecolumns_io_metrics_partition_pk_index_prewhere_and_runtime_filter() {
             flag String, \
             payload String, \
             INDEX idx_tag tag TYPE minmax GRANULARITY 1 \
-         ) ENGINE = MergeColumns \
+         ) ENGINE = ColumnStore \
          PARTITION BY part_id \
          ORDER BY id \
          SETTINGS index_step = 4",
@@ -406,7 +406,7 @@ fn mergecolumns_io_metrics_partition_pk_index_prewhere_and_runtime_filter() {
     );
 
     // 4. PREWHERE pruning: WHERE filter on non-PK column `flag = 'needle'` while projecting `payload`.
-    // The planner pushes `flag = 'needle'` into MergeColumns PREWHERE so granules without matches
+    // The planner pushes `flag = 'needle'` into ColumnStore PREWHERE so granules without matches
     // skip reading `payload`.
     let pw_json = explain_json(
         &mut db,
@@ -426,7 +426,7 @@ fn mergecolumns_io_metrics_partition_pk_index_prewhere_and_runtime_filter() {
     );
 
     // 5. RuntimeFilter pruning on a join against a selective dimension table.
-    db.execute("CREATE TABLE dims (id UInt64, label String) ENGINE = MergeColumns ORDER BY id")
+    db.execute("CREATE TABLE dims (id UInt64, label String) ENGINE = ColumnStore ORDER BY id")
         .unwrap();
     db.execute("INSERT INTO dims VALUES (41, 'only_one'), (42, 'only_two')")
         .unwrap();
@@ -462,8 +462,8 @@ fn memory_and_vectorstore_tables_explain_analyze() {
     let dir = TempDir::new("mem_vec");
     let mut db = Connection::open(dir.path()).unwrap();
 
-    // 1. Memory table EXPLAIN ANALYZE
-    db.execute("CREATE TABLE mem_items (id UInt64, grp UInt64, v Int64) ENGINE = Memory")
+    // 1. MemoryStore table EXPLAIN ANALYZE
+    db.execute("CREATE TABLE mem_items (id UInt64, grp UInt64, v Int64) ENGINE = MemoryStore")
         .unwrap();
     db.execute(
         "INSERT INTO mem_items SELECT number + 1, number % 5, to_int64(number * 3) FROM numbers(50)",
@@ -571,10 +571,10 @@ fn fast_path_operators_visible_in_explain_analyze() {
 
     db.execute(
         "CREATE TABLE facts (id UInt64, dim_id UInt64, grp UInt64, score Int64) \
-         ENGINE = MergeColumns ORDER BY id",
+         ENGINE = ColumnStore ORDER BY id",
     )
     .unwrap();
-    db.execute("CREATE TABLE dims (id UInt64, label String) ENGINE = MergeColumns ORDER BY id")
+    db.execute("CREATE TABLE dims (id UInt64, label String) ENGINE = ColumnStore ORDER BY id")
         .unwrap();
     db.execute("INSERT INTO dims VALUES (1, 'north'), (2, 'south'), (3, 'east'), (4, 'west')")
         .unwrap();
@@ -679,7 +679,7 @@ fn disk_spill_reporting_for_group_by_and_sort() {
     let dir = TempDir::new("spill");
     let mut db = Connection::open(dir.path()).unwrap();
 
-    db.execute("CREATE TABLE big (k UInt64, s String, v Int64) ENGINE = MergeColumns ORDER BY k")
+    db.execute("CREATE TABLE big (k UInt64, s String, v Int64) ENGINE = ColumnStore ORDER BY k")
         .unwrap();
     db.execute(
         "INSERT INTO big \
@@ -748,10 +748,8 @@ fn explain_analyze_dml_executes_inside_tx_and_rolls_back_cleanly() {
     let dir = TempDir::new("dml_tx");
     let mut db = Connection::open(dir.path()).unwrap();
 
-    db.execute(
-        "CREATE TABLE accounts (id UInt64, balance Int64) ENGINE = MergeColumns ORDER BY id",
-    )
-    .unwrap();
+    db.execute("CREATE TABLE accounts (id UInt64, balance Int64) ENGINE = ColumnStore ORDER BY id")
+        .unwrap();
     db.execute("INSERT INTO accounts VALUES (1, 100), (2, 200), (3, 300), (4, 400)")
         .unwrap();
 

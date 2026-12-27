@@ -30,7 +30,7 @@ impl Drop for Dir {
 
 #[test]
 fn catalog_changes_are_visible_to_an_existing_connection() {
-    for engine in ["MergeColumns", "Memory"] {
+    for engine in ["ColumnStore", "MemoryStore"] {
         let dir = Dir::new();
         let mut a = dir.open();
         let mut b = dir.open();
@@ -54,7 +54,10 @@ fn catalog_changes_are_visible_to_an_existing_connection() {
         );
         exec(&mut a, "DROP TABLE renamed");
         assert_query_error(&mut b, "SELECT * FROM renamed", ErrorCode::UnknownTable);
-        exec(&mut b, "CREATE TABLE renamed(id Int64) ENGINE = Memory");
+        exec(
+            &mut b,
+            "CREATE TABLE renamed(id Int64) ENGINE = MemoryStore",
+        );
         exec(&mut b, "INSERT INTO renamed VALUES (7)");
         assert_rows(&mut a, "SELECT * FROM renamed", &[vec![int(7)]]);
     }

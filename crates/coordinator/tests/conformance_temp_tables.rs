@@ -18,7 +18,7 @@ fn temporary_table_roundtrip_and_introspection() {
     assert_rows(
         &mut db,
         "SELECT database_name, object_name, engine_name, is_session_scoped FROM system.table_catalog WHERE is_session_scoped",
-        &[vec![text(""), text("t"), text("Memory"), int(1)]],
+        &[vec![text(""), text("t"), text("MemoryStore"), int(1)]],
     );
     assert_scalar(&mut db, "EXISTS TEMPORARY TABLE t", int(1));
     assert_scalar(

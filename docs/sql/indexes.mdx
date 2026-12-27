@@ -8,7 +8,7 @@ navigation:
 
 # Indexes
 
-A `MergeColumns` table stores rows in sorted blocks of 8,192 rows called <Tooltip headline="Granule" tip="The smallest block of consecutive rows in a MergeColumns part (default 8,192 rows, set by index_step) that a query can skip as a unit.">**granules**</Tooltip>. Indexes store a per-granule (or multi-granule) summary so scans read only candidate blocks.
+A `ColumnStore` table stores rows in sorted blocks of 8,192 rows called <Tooltip headline="Granule" tip="The smallest block of consecutive rows in a ColumnStore part (default 8,192 rows, set by index_step) that a query can skip as a unit.">**granules**</Tooltip>. Indexes store a per-granule (or multi-granule) summary so scans read only candidate blocks.
 
 ## Index Types
 
@@ -18,7 +18,7 @@ Created automatically from `ORDER BY` (or `PRIMARY KEY`), storing the first key 
 
 ### Data Skipping Indexes
 
-Add data skipping indexes to non-leading `MergeColumns` columns:
+Add data skipping indexes to non-leading `ColumnStore` columns:
 
 | Type | Stored per block | Best for |
 | --- | --- | --- |
@@ -30,8 +30,8 @@ Add data skipping indexes to non-leading `MergeColumns` columns:
 
 | Type | Purpose | Supported Column |
 | --- | --- | --- |
-| `full_text('simple'[, k1, b])` | Term search and BM25 ranking with `bm25()`. | One stored `String` column (`MergeColumns`, `Memory`, `VectorStore`). |
-| `vector_similarity('hnsw', metric, dims[, quantization, connectivity, expansion_add])` | Nearest-neighbor search over embedding vectors. | One stored `Array(Float16 \| BFloat16 \| Float32 \| Float64)` column (`MergeColumns`, `Memory`, `VectorStore`). |
+| `full_text('simple'[, k1, b])` | Term search and BM25 ranking with `bm25()`. | One stored `String` column (`ColumnStore`, `MemoryStore`, `VectorStore`). |
+| `vector_similarity('hnsw', metric, dims[, quantization, connectivity, expansion_add])` | Nearest-neighbor search over embedding vectors. | One stored `Array(Float16 \| BFloat16 \| Float32 \| Float64)` column (`ColumnStore`, `MemoryStore`, `VectorStore`). |
 
 #### Full-Text Search (`full_text` and `bm25`)
 
@@ -149,5 +149,5 @@ Index events.idx_status: granules 1 -> 1
 
 ## Limitations
 
-- Data skipping indexes (`minmax`, `set`, `bloom_filter`) are used by `MergeColumns`. Search indexes (`full_text`, `vector_similarity`) work on `MergeColumns`, `Memory`, and `VectorStore` (`VectorStore` also builds automatic Roaring/range payload indexes with inline filter-aware ANN/BM25 execution).
+- Data skipping indexes (`minmax`, `set`, `bloom_filter`) are used by `ColumnStore`. Search indexes (`full_text`, `vector_similarity`) work on `ColumnStore`, `MemoryStore`, and `VectorStore` (`VectorStore` also builds automatic Roaring/range payload indexes with inline filter-aware ANN/BM25 execution).
 - Each index adds disk usage and `INSERT` overhead. See [Indexing Performance](../operations/performance/indexing.mdx) and [Search and Vector Functions](./functions/search-and-vector.mdx).

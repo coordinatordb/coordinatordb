@@ -313,7 +313,7 @@ fn block_compare_const_respects_cross_type_semantics() {
             dt DateTime('UTC'),
             dt64 DateTime64(3, 'UTC'),
             s String
-        ) ENGINE = Memory;
+        ) ENGINE = MemoryStore;
         INSERT INTO t VALUES (
             1,
             1.0,
@@ -357,9 +357,9 @@ fn block_compare_const_respects_cross_type_semantics() {
 fn sorting_key_pruning_preserves_fixed_string_and_enum_string_order() {
     let mut db = mem();
     db.execute(
-        "CREATE TABLE s_key(s String) ENGINE = MergeColumns ORDER BY s;
+        "CREATE TABLE s_key(s String) ENGINE = ColumnStore ORDER BY s;
          INSERT INTO s_key VALUES ('a'), ('b');
-         CREATE TABLE e_key(e Enum8('z' = 1, 'a' = 2)) ENGINE = MergeColumns ORDER BY e;
+         CREATE TABLE e_key(e Enum8('z' = 1, 'a' = 2)) ENGINE = ColumnStore ORDER BY e;
          INSERT INTO e_key VALUES ('z'), ('a')",
     )
     .unwrap();

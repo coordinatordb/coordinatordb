@@ -107,18 +107,18 @@ SELECT * FROM ((SELECT 1))
 SELECT * FROM (SELECT 1 UNION ALL SELECT 2)
 SELECT a FROM t LIMIT 1 UNION ALL SELECT b FROM u
 # CREATE TABLE.
-CREATE TABLE t (a Int32, b String) ENGINE = Memory
-CREATE TABLE t (a decimal(10,2), b int, c Nullable(String), d DateTime('UTC'), e Array(Int32)) ENGINE = Memory
-CREATE TABLE t (a Int32 NULL, b Int32 NOT NULL, c Int32 DEFAULT 1 + 2, d Int32 DEFAULT -1, e Float64 DEFAULT 1e3, f String DEFAULT 'x') ENGINE = Memory
+CREATE TABLE t (a Int32, b String) ENGINE = MemoryStore
+CREATE TABLE t (a decimal(10,2), b int, c Nullable(String), d DateTime('UTC'), e Array(Int32)) ENGINE = MemoryStore
+CREATE TABLE t (a Int32 NULL, b Int32 NOT NULL, c Int32 DEFAULT 1 + 2, d Int32 DEFAULT -1, e Float64 DEFAULT 1e3, f String DEFAULT 'x') ENGINE = MemoryStore
 CREATE TABLE t (a Int32, b String, CONSTRAINT c1 CHECK (a > 0 AND a < 10)) ENGINE = MergeTree ORDER BY a
 CREATE TABLE t (a Int32) ENGINE = MergeTree() PRIMARY KEY a ORDER BY (a, b) SETTINGS index_granularity = 1024
 CREATE TABLE t (a Int32) ENGINE = MergeTree ORDER BY tuple()
 CREATE TABLE t (a Int32) ENGINE = MergeTree ORDER BY () PRIMARY KEY ()
 CREATE TABLE t (a Int32) ENGINE = MergeTree ORDER BY a SETTINGS x = true, y = -1, z = 1.5, w = 'v'
-CREATE TABLE IF NOT EXISTS db.t (a Int32) ENGINE = Memory
+CREATE TABLE IF NOT EXISTS db.t (a Int32) ENGINE = MemoryStore
 CREATE TEMPORARY TABLE t (a Int32)
 CREATE TABLE t (`a b` Int32, `from` Int32, `select` Int32, `x``y` Int32)
-CREATE TABLE t ENGINE = Memory AS SELECT 1 AS a
+CREATE TABLE t ENGINE = MemoryStore AS SELECT 1 AS a
 CREATE TABLE t ENGINE = MergeTree ORDER BY a AS SELECT a, count() AS c FROM u GROUP BY a
 CREATE TABLE t (a Int32) ENGINE = Log('x', 1)
 # CREATE VIEW.

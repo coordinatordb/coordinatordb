@@ -258,11 +258,11 @@ fn bitmap_storage_merges_aggregates_and_subcolumn() {
                     day Date,
                     users Bitmap,
                     opt Nullable(Bitmap)
-                ) ENGINE = MergeColumns ORDER BY day",
+                ) ENGINE = ColumnStore ORDER BY day",
                 "CREATE TABLE daily_mem (
                     day Date,
                     users BITMAP
-                ) ENGINE = Memory",
+                ) ENGINE = MemoryStore",
                 "INSERT INTO daily_mc VALUES
                     ('2026-12-01', bitmap_build([1, 2, 3, 10000000000]), bitmap_build([10, 20])),
                     ('2026-12-02', bitmap_build([2, 3, 4, 10000000000]), NULL)",
@@ -324,7 +324,7 @@ fn bitmap_storage_merges_aggregates_and_subcolumn() {
         exec(
             &mut db,
             &[
-                "CREATE TABLE clicks (day Int32, user_id UInt64) ENGINE = MergeColumns ORDER BY (day, user_id)",
+                "CREATE TABLE clicks (day Int32, user_id UInt64) ENGINE = ColumnStore ORDER BY (day, user_id)",
                 "INSERT INTO clicks VALUES (1, 10), (1, 20), (1, 10), (2, 20), (2, 30)",
             ],
         );
@@ -341,13 +341,11 @@ fn bitmap_storage_merges_aggregates_and_subcolumn() {
 
         // Reject PRIMARY KEY and LowCardinality on Bitmap.
         let pk_err = db
-            .execute(
-                "CREATE TABLE bad_pk (b Bitmap) ENGINE = MergeColumns PRIMARY KEY b ORDER BY b",
-            )
+            .execute("CREATE TABLE bad_pk (b Bitmap) ENGINE = ColumnStore PRIMARY KEY b ORDER BY b")
             .unwrap_err();
         assert_eq!(pk_err.error_code(), ErrorCode::IllegalTypeOfArgument);
         let lc_err = db
-            .execute("CREATE TABLE bad_lc (b LowCardinality(Bitmap)) ENGINE = Memory")
+            .execute("CREATE TABLE bad_lc (b LowCardinality(Bitmap)) ENGINE = MemoryStore")
             .unwrap_err();
         assert_eq!(lc_err.error_code(), ErrorCode::InvalidTypeDefinition);
     }
@@ -366,8 +364,8 @@ fn bitmap_mv_transactions_and_prepared_params() {
     exec(
         &mut db,
         &[
-            "CREATE TABLE raw_events (day Date, uid UInt64) ENGINE = MergeColumns ORDER BY (day, uid)",
-            "CREATE TABLE daily_rollups (day Date, users Bitmap) ENGINE = MergeColumns ORDER BY day",
+            "CREATE TABLE raw_events (day Date, uid UInt64) ENGINE = ColumnStore ORDER BY (day, uid)",
+            "CREATE TABLE daily_rollups (day Date, users Bitmap) ENGINE = ColumnStore ORDER BY day",
             "CREATE MATERIALIZED VIEW mv_daily TO daily_rollups AS
              SELECT day, bitmap_agg(uid) AS users FROM raw_events GROUP BY day",
             "INSERT INTO raw_events VALUES ('2026-12-01', 100), ('2026-12-01', 200)",

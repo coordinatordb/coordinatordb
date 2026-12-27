@@ -8,7 +8,7 @@ navigation:
 
 # Audit and Validate Writes with Triggers
 
-Triggers execute SQL automatically on `INSERT`, `UPDATE`, or `DELETE` against `MergeColumns`, `Memory`, or `TEMPORARY` tables (including `INSERT ... ON CONFLICT`, `REPLACE INTO`, and `MERGE INTO`).
+Triggers execute SQL automatically on `INSERT`, `UPDATE`, or `DELETE` against `ColumnStore`, `MemoryStore`, or `TEMPORARY` tables (including `INSERT ... ON CONFLICT`, `REPLACE INTO`, and `MERGE INTO`).
 
 - **`BEFORE ... FOR EACH ROW`**: modify incoming values (`SET NEW.col = ...`), skip rows (`RETURN NULL`), or abort the statement (`RAISE EXCEPTION`). Runs before `CHECK` constraints, `REALIZED`/`ALIAS` columns, and storage writes.
 - **`AFTER ... FOR EACH ROW`**: audit or propagate changes after rows are staged. Skipped rows do not fire `AFTER` triggers.
@@ -23,14 +23,14 @@ CREATE TABLE tickets (
     priority Int64,
     rev Int64 DEFAULT 1,
     status String DEFAULT 'open'
-) ENGINE = MergeColumns ORDER BY id;
+) ENGINE = ColumnStore ORDER BY id;
 
 CREATE TABLE ticket_audit (
     op String,
     ticket_id Int64,
     old_priority Nullable(Int64),
     new_priority Nullable(Int64)
-) ENGINE = Memory;
+) ENGINE = MemoryStore;
 
 CREATE TABLE batch_log (
     event_time DateTime,

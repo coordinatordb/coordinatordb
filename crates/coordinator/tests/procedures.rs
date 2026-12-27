@@ -154,9 +154,9 @@ fn in_out_inout_params_defaults_and_nested_call() {
 #[test]
 fn do_block_control_flow_loops_and_for_query() {
     let mut db = Connection::open_in_memory().unwrap();
-    db.execute("CREATE TABLE items(id Int64, v Int64) ENGINE = MergeColumns ORDER BY id")
+    db.execute("CREATE TABLE items(id Int64, v Int64) ENGINE = ColumnStore ORDER BY id")
         .unwrap();
-    db.execute("CREATE TABLE out_log(tag String, val Int64) ENGINE = Memory")
+    db.execute("CREATE TABLE out_log(tag String, val Int64) ENGINE = MemoryStore")
         .unwrap();
 
     // DO $$ ... $$ with DECLARE, FOR range, REVERSE, BY step, WHILE, LOOP, EXIT/CONTINUE, labeled loops, IF/ELSIF/ELSE.
@@ -265,7 +265,7 @@ fn do_block_control_flow_loops_and_for_query() {
 #[test]
 fn select_into_and_strict_semantics() {
     let mut db = Connection::open_in_memory().unwrap();
-    db.execute("CREATE TABLE accounts(id Int64, bal Int64) ENGINE = Memory")
+    db.execute("CREATE TABLE accounts(id Int64, bal Int64) ENGINE = MemoryStore")
         .unwrap();
     db.execute("INSERT INTO accounts VALUES (1, 500), (2, 200)")
         .unwrap();
@@ -308,9 +308,9 @@ fn select_into_and_strict_semantics() {
 #[test]
 fn exception_block_savepoint_rollback_and_diagnostics() {
     let mut db = Connection::open_in_memory().unwrap();
-    db.execute("CREATE TABLE uniq_t(id Int64 UNIQUE, note String) ENGINE = Memory")
+    db.execute("CREATE TABLE uniq_t(id Int64 UNIQUE, note String) ENGINE = MemoryStore")
         .unwrap();
-    db.execute("CREATE TABLE err_log(state String, code Int64, msg String) ENGINE = Memory")
+    db.execute("CREATE TABLE err_log(state String, code Int64, msg String) ENGINE = MemoryStore")
         .unwrap();
     db.execute("INSERT INTO uniq_t VALUES (1, 'initial')")
         .unwrap();
@@ -485,7 +485,7 @@ fn transactional_ddl_and_disk_persistence() {
 #[test]
 fn prepared_call_and_query_params_integration() {
     let mut db = Connection::open_in_memory().unwrap();
-    db.execute("CREATE TABLE log(k Int64, v String) ENGINE = Memory")
+    db.execute("CREATE TABLE log(k Int64, v String) ENGINE = MemoryStore")
         .unwrap();
     db.execute(
         "CREATE PROCEDURE record_item(IN k Int64, IN v String, OUT total Int64) AS BEGIN \
@@ -550,7 +550,7 @@ impl SelectAccess for ExecutePolicy {
 #[test]
 fn rbac_execute_privilege_and_invoker_rights() {
     let mut db = Connection::open_in_memory().unwrap();
-    db.execute("CREATE TABLE t(x Int64) ENGINE = Memory")
+    db.execute("CREATE TABLE t(x Int64) ENGINE = MemoryStore")
         .unwrap();
     db.execute("CREATE PROCEDURE add_row(IN v Int64) AS BEGIN INSERT INTO t VALUES (v); END")
         .unwrap();
@@ -586,9 +586,9 @@ fn rbac_execute_privilege_and_invoker_rights() {
 fn procedures_interact_cleanly_with_triggers_and_drop_database() {
     let mut db = Connection::open_in_memory().unwrap();
     db.execute("CREATE DATABASE app").unwrap();
-    db.execute("CREATE TABLE app.orders(id Int64, amt Int64) ENGINE = Memory")
+    db.execute("CREATE TABLE app.orders(id Int64, amt Int64) ENGINE = MemoryStore")
         .unwrap();
-    db.execute("CREATE TABLE app.audit(order_id Int64, amt Int64) ENGINE = Memory")
+    db.execute("CREATE TABLE app.audit(order_id Int64, amt Int64) ENGINE = MemoryStore")
         .unwrap();
     db.execute(
         "CREATE TRIGGER app_audit AFTER INSERT ON app.orders FOR EACH ROW \

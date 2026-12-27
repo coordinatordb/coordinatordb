@@ -1462,7 +1462,7 @@ You might use the -OrNull combinator to modify this behaviour.
     examples: r#"**Usage example**
 
 ```sql title=Query
-CREATE TABLE tab (city Nullable(String)) ENGINE=Memory;
+CREATE TABLE tab (city Nullable(String)) ENGINE=MemoryStore;
 INSERT INTO tab (city) VALUES (NULL), ('Amsterdam'), ('New York'), ('Tokyo'), ('Valencia'), (NULL);
 SELECT any(city), anyRespectNulls(city) FROM tab;
 ```
@@ -1527,7 +1527,7 @@ However, if the function is used with the `RESPECT NULLS` modifier, it returns t
     examples: r#"**Usage example**
 
 ```sql title=Query
-CREATE TABLE tab(city Nullable(String)) ENGINE=Memory;
+CREATE TABLE tab(city Nullable(String)) ENGINE=MemoryStore;
 INSERT INTO tab (city) VALUES ('Amsterdam'), (NULL), ('New York'), ('Tokyo'), ('Valencia'), (NULL);
 SELECT anyLast(city), anyLastRespectNulls(city) FROM tab;
 ```
@@ -1578,7 +1578,7 @@ CREATE TABLE test
     a Nullable(String),
     b Nullable(Int64)
 )
-ENGINE = Memory AS
+ENGINE = MemoryStore AS
 SELECT *
 FROM VALUES(('a', 1), ('b', 2), ('c', 2), (NULL, 3), (NULL, NULL), ('d', NULL));
 
@@ -1643,7 +1643,7 @@ CREATE TABLE test
     a Nullable(String),
     b Nullable(Int64)
 )
-ENGINE = Memory AS
+ENGINE = MemoryStore AS
 SELECT *
 FROM VALUES((NULL, 0), ('a', 1), ('b', 2), ('c', 2), (NULL, NULL), ('d', NULL));
 
@@ -3476,7 +3476,7 @@ See also: functions [`ifNull`](#ifNull) and [`coalesce`](#coalesce).
 
 ```sql title=Query
 CREATE TABLE t_null (x Int8, y Nullable(Int8))
-ENGINE=MergeColumns()
+ENGINE=ColumnStore()
 ORDER BY x;
 
 INSERT INTO t_null VALUES (1, NULL), (2, 3);
@@ -3595,7 +3595,7 @@ SELECT avg(x) FROM VALUES('x Int8', 0, 1, 2, 3, 4, 5);
 **Empty table returns NaN**
 
 ```sql title=Query
-CREATE TABLE test (t UInt8) ENGINE = Memory;
+CREATE TABLE test (t UInt8) ENGINE = MemoryStore;
 
 SELECT avg(t) FROM test;
 ```
@@ -3663,7 +3663,7 @@ FROM VALUES('x Int8, w Int8', (0, 0), (1, 0), (10, 0))
 **Empty table returns NaN**
 
 ```sql title=Query
-CREATE TABLE test (t UInt8) ENGINE = Memory;
+CREATE TABLE test (t UInt8) ENGINE = MemoryStore;
 SELECT avgWeighted(t, t) FROM test
 ```
 
@@ -3739,7 +3739,7 @@ CREATE TABLE bits
     `a` UInt8,
     `b` UInt8
 )
-ENGINE = Memory;
+ENGINE = MemoryStore;
 
 INSERT INTO bits VALUES (0, 0), (0, 1), (1, 0), (1, 1);
 
@@ -3837,7 +3837,7 @@ CREATE TABLE bits
     `a` UInt8,
     `b` UInt8
 )
-ENGINE = Memory;
+ENGINE = MemoryStore;
 
 INSERT INTO bits VALUES (0, 0), (0, 1), (1, 0), (1, 1);
 
@@ -3988,7 +3988,7 @@ CREATE TABLE bits
     `a` UInt8,
     `b` UInt8
 )
-ENGINE = Memory;
+ENGINE = MemoryStore;
 
 INSERT INTO bits VALUES (0, 0), (0, 1), (1, 0), (1, 1);
 
@@ -4219,7 +4219,7 @@ CREATE TABLE aBook
     phone Nullable(String),
     telegram Nullable(UInt32)
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 ORDER BY tuple();
 
 INSERT INTO aBook VALUES ('client 1', NULL, '123-45-67', 123), ('client 2', NULL, NULL, NULL);
@@ -4313,7 +4313,7 @@ CREATE TABLE series
     x_value Float64,
     y_value Float64
 )
-ENGINE = Memory;
+ENGINE = MemoryStore;
 INSERT INTO series(i, x_value, y_value) VALUES (1, 5.6, -4.4),(2, -9.6, 3),(3, -1.3, -4),(4, 5.3, 9.7),(5, 4.4, 0.037),(6, -8.6, -7.8),(7, 5.1, 9.3),(8, 7.9, -3.6),(9, -8.2, 0.62),(10, -3, 7.3);
 
 SELECT corr(x_value, y_value)
@@ -4447,7 +4447,7 @@ This function uses a numerically unstable algorithm. If you need [numerical stab
 
 ```sql title=Query
 DROP TABLE IF EXISTS series;
-CREATE TABLE series(i UInt32, x_value Float64, y_value Float64) ENGINE = Memory;
+CREATE TABLE series(i UInt32, x_value Float64, y_value Float64) ENGINE = MemoryStore;
 INSERT INTO series(i, x_value, y_value) VALUES (1, 5.6, -4.4),(2, -9.6, 3),(3, -1.3, -4),(4, 5.3, 9.7),(5, 4.4, 0.037),(6, -8.6, -7.8),(7, 5.1, 9.3),(8, 7.9, -3.6),(9, -8.2, 0.62),(10, -3, 7.3);
 
 SELECT covarPop(x_value, y_value)
@@ -4488,7 +4488,7 @@ It works slower but provides a lower computational error.
 
 ```sql title=Query
 DROP TABLE IF EXISTS series;
-CREATE TABLE series(i UInt32, x_value Float64, y_value Float64) ENGINE = Memory;
+CREATE TABLE series(i UInt32, x_value Float64, y_value Float64) ENGINE = MemoryStore;
 INSERT INTO series(i, x_value, y_value) VALUES (1, 5.6,-4.4),(2, -9.6,3),(3, -1.3,-4),(4, 5.3,9.7),(5, 4.4,0.037),(6, -8.6,-7.8),(7, 5.1,9.3),(8, 7.9,-3.6),(9, -8.2,0.62),(10, -3,7.3);
 
 SELECT covarSamp(x_value, y_value)
@@ -4554,7 +4554,7 @@ CREATE TABLE salaries
     `salary` UInt32,
     `position` String
 )
-Engine = Memory;
+Engine = MemoryStore;
 
 INSERT INTO salaries FORMAT sql_values
     ('Port Elizabeth Barbarians', 'Gary Chen', 195000, 'F'),
@@ -4859,7 +4859,7 @@ CREATE TABLE salaries
     `salary` UInt32,
     `position` String
 )
-Engine = Memory;
+Engine = MemoryStore;
 
 INSERT INTO salaries FORMAT sql_values
     ('Port Elizabeth Barbarians', 'Gary Chen', 195000, 'F'),
@@ -4912,7 +4912,7 @@ stored in that row of the Dynamic column (e.g., 'Int64', 'String', 'Array(Int64)
     examples: r#"**Inspecting types in Dynamic column**
 
 ```sql title=Query
-CREATE TABLE test (d Dynamic) ENGINE = Memory;
+CREATE TABLE test (d Dynamic) ENGINE = MemoryStore;
 INSERT INTO test VALUES (NULL), (42), ('Hello, World!'), ([1, 2, 3]);
 SELECT d, dynamic_type(d) FROM test;
 ```
@@ -5827,10 +5827,10 @@ Return an intersection of given arrays (Return all items of arrays, that are in 
     examples: r#"**Usage example**
 
 ```sql title=Query
--- Create table with Memory engine
+-- Create table with MemoryStore engine
 CREATE TABLE numbers (
     a Array(Int32)
-) ENGINE = Memory;
+) ENGINE = MemoryStore;
 
 -- Insert sample data
 INSERT INTO numbers VALUES
@@ -5914,7 +5914,7 @@ Argument values are selected and added to the array randomly.
 CREATE TABLE default.colors (
     id Int32,
     color String
-) ENGINE = Memory;
+) ENGINE = MemoryStore;
 
 INSERT INTO default.colors VALUES
 (1, 'red'),
@@ -6077,7 +6077,7 @@ groupUniqArray(max_size)(x)"#,
     examples: r#"**Usage example**
 
 ```sql title=Query
-CREATE TABLE t (x UInt8) ENGINE = Memory;
+CREATE TABLE t (x UInt8) ENGINE = MemoryStore;
 INSERT INTO t VALUES (1), (2), (1), (3), (2), (4);
 
 SELECT groupUniqArray(x) FROM t;
@@ -6814,7 +6814,7 @@ CREATE TABLE t_null
   x Int32,
   y Nullable(Int32)
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 ORDER BY tuple();
 
 INSERT INTO t_null VALUES (1, NULL), (2, 3);
@@ -6852,7 +6852,7 @@ CREATE TABLE t_null
   x Int32,
   y Nullable(Int32)
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 ORDER BY tuple();
 
 INSERT INTO t_null VALUES (1, NULL), (2, 3);
@@ -6887,7 +6887,7 @@ CREATE TABLE tab (
     ordinary_col UInt32,
     nullable_col Nullable(UInt32)
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 ORDER BY tuple();
 INSERT INTO tab (ordinary_col, nullable_col) VALUES (1,1), (2, 2), (3,3);
 SELECT is_nullable(ordinary_col), is_nullable(nullable_col) FROM tab;
@@ -6970,7 +6970,7 @@ CREATE TABLE t_null
   x Int32,
   y Nullable(Int32)
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 ORDER BY tuple();
 
 INSERT INTO t_null VALUES (1, NULL), (2, 0), (3, 3);
@@ -7415,7 +7415,7 @@ CREATE TABLE stock_prices
     `close`  Float32, -- closing price
     `volume` UInt32   -- trade volume
 )
-Engine = Memory;
+Engine = MemoryStore;
 
 INSERT INTO stock_prices FORMAT sql_values
     ('2024-06-03', 113.62, 115.00, 112.00, 115.00, 438392000),
@@ -7501,7 +7501,7 @@ CREATE TABLE stock_prices
     `close`  Float32, -- closing price
     `volume` UInt32   -- trade volume
 )
-Engine = Memory;
+Engine = MemoryStore;
 
 INSERT INTO stock_prices FORMAT sql_values
     ('2024-06-03', 113.62, 115.00, 112.00, 115.00, 438392000),
@@ -8271,7 +8271,7 @@ Give a map with string keys and a `LIKE` pattern, this function returns a map wi
 
 ```sql title=Query
 CREATE TABLE tab (a Map(String, String))
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 ORDER BY tuple();
 
 INSERT INTO tab SELECT map('abc', 'abc', 'def', 'def') UNION ALL SELECT map('hij', 'hij', 'klm', 'klm');
@@ -8560,7 +8560,7 @@ Aggregate function that calculates the maximum across a group of values.
     examples: r#"**Simple max example**
 
 ```sql title=Query
-CREATE TABLE employees (name String, salary UInt32) ENGINE = Memory;
+CREATE TABLE employees (name String, salary UInt32) ENGINE = MemoryStore;
 INSERT INTO employees VALUES ('Alice', 3000), ('Bob', 4000), ('Charlie', 3500);
 
 SELECT max(salary) FROM employees;
@@ -8575,7 +8575,7 @@ SELECT max(salary) FROM employees;
 **Max with GROUP BY**
 
 ```sql title=Query
-CREATE TABLE sales (department String, revenue UInt32) ENGINE = Memory;
+CREATE TABLE sales (department String, revenue UInt32) ENGINE = MemoryStore;
 INSERT INTO sales VALUES ('Engineering', 100000), ('Engineering', 120000), ('Marketing', 80000), ('Marketing', 90000);
 
 SELECT department, max(revenue) FROM sales GROUP BY department ORDER BY department;
@@ -8729,7 +8729,7 @@ Aggregate function that calculates the minimum across a group of values.
     examples: r#"**Simple min example**
 
 ```sql title=Query
-CREATE TABLE employees (name String, salary UInt32) ENGINE = Memory;
+CREATE TABLE employees (name String, salary UInt32) ENGINE = MemoryStore;
 INSERT INTO employees VALUES ('Alice', 3000), ('Bob', 4000), ('Charlie', 3500);
 
 SELECT min(salary) FROM employees;
@@ -8744,7 +8744,7 @@ SELECT min(salary) FROM employees;
 **Min with GROUP BY**
 
 ```sql title=Query
-CREATE TABLE sales (department String, revenue UInt32) ENGINE = Memory;
+CREATE TABLE sales (department String, revenue UInt32) ENGINE = MemoryStore;
 INSERT INTO sales VALUES ('Engineering', 100000), ('Engineering', 120000), ('Marketing', 80000), ('Marketing', 90000);
 
 SELECT department, min(revenue) FROM sales GROUP BY department ORDER BY department;
@@ -8773,7 +8773,7 @@ pub static DOC_MULTIIF_E3F22A85: FunctionDocumentation = FunctionDocumentation {
     examples: r#"**Example usage**
 
 ```sql title=Query
-CREATE TABLE LEFT_RIGHT (left Nullable(UInt8), right Nullable(UInt8)) ENGINE = Memory;
+CREATE TABLE LEFT_RIGHT (left Nullable(UInt8), right Nullable(UInt8)) ENGINE = MemoryStore;
 INSERT INTO LEFT_RIGHT VALUES (NULL, 4), (1, 3), (2, 2), (3, 1), (4, NULL);
 
 SELECT
@@ -8880,7 +8880,7 @@ CREATE TABLE sensor_readings
     `ts`        DateTime,
     `reading`   Float64
 )
-ENGINE = Memory;
+ENGINE = MemoryStore;
 
 INSERT INTO sensor_readings VALUES
     (1, '2024-01-01 00:00:00', 100),
@@ -9076,7 +9076,7 @@ CREATE TABLE salaries
     `salary` UInt32,
     `position` String
 )
-Engine = Memory;
+Engine = MemoryStore;
 
 INSERT INTO salaries FORMAT sql_values
     ('Port Elizabeth Barbarians', 'Gary Chen', 195000, 'F'),
@@ -9150,7 +9150,7 @@ CREATE TABLE salaries
     `salary` UInt32,
     `position` String
 )
-Engine = Memory;
+Engine = MemoryStore;
 
 INSERT INTO salaries FORMAT sql_values
     ('Port Elizabeth Barbarians', 'Gary Chen', 195000, 'F'),
@@ -9499,7 +9499,7 @@ CREATE TABLE salaries
     `salary` UInt32,
     `position` String
 )
-Engine = Memory;
+Engine = MemoryStore;
 
 INSERT INTO salaries FORMAT sql_values
     ('Port Elizabeth Barbarians', 'Gary Chen', 195000, 'F'),
@@ -9766,7 +9766,7 @@ Note that for an empty numeric sequence, `quantile` will return NaN, but its `qu
     examples: r#"**Computing quantile**
 
 ```sql title=Query
-CREATE TABLE t (val UInt32) ENGINE = Memory;
+CREATE TABLE t (val UInt32) ENGINE = MemoryStore;
 INSERT INTO t VALUES (1), (1), (2), (3);
 
 SELECT quantile(val) FROM t;
@@ -9803,7 +9803,7 @@ In this case, use the [`quantiles`](/reference/functions/aggregate-functions/qua
     examples: r#"**Computing deterministic quantile**
 
 ```sql title=Query
-CREATE TABLE t (val UInt32) ENGINE = Memory;
+CREATE TABLE t (val UInt32) ENGINE = MemoryStore;
 INSERT INTO t VALUES (1), (1), (2), (3);
 
 SELECT quantileDeterministic(val, 1) FROM t;
@@ -9878,7 +9878,7 @@ In this case, use the [quantiles](/reference/functions/aggregate-functions/quant
 CREATE TABLE t (
     n Int32,
     val Int32
-) ENGINE = Memory;
+) ENGINE = MemoryStore;
 
 -- Insert the sample data
 INSERT INTO t VALUES
@@ -9918,7 +9918,7 @@ Using `quantiles` is more efficient than calling multiple individual `quantile` 
     examples: r#"**Computing multiple quantiles efficiently**
 
 ```sql title=Query
-CREATE TABLE t (val UInt32) ENGINE = Memory;
+CREATE TABLE t (val UInt32) ENGINE = MemoryStore;
 INSERT INTO t VALUES (1), (1), (2), (3), (4), (5), (6), (7), (8), (9), (10);
 
 SELECT quantiles(0.25, 0.5, 0.75, 0.9)(val) FROM t;
@@ -10126,7 +10126,7 @@ For calculating page loading time quantiles, this function is more effective and
     examples: r#"**Computing multiple timing quantiles**
 
 ```sql title=Query
-CREATE TABLE t (response_time UInt32) ENGINE = Memory;
+CREATE TABLE t (response_time UInt32) ENGINE = MemoryStore;
 INSERT INTO t VALUES (72), (112), (126), (145), (104), (242), (313), (168), (108);
 
 SELECT quantilesTiming(0.25, 0.5, 0.75)(response_time) FROM t;
@@ -10298,7 +10298,7 @@ If no values are passed to the function (when using `quantileTimingIf`), [NaN](/
     examples: r#"**Computing timing quantile**
 
 ```sql title=Query
-CREATE TABLE t (response_time UInt32) ENGINE = Memory;
+CREATE TABLE t (response_time UInt32) ENGINE = MemoryStore;
 INSERT INTO t VALUES (72), (112), (126), (145), (104), (242), (313), (168), (108);
 
 SELECT quantileTiming(response_time) FROM t;
@@ -10349,7 +10349,7 @@ If no values are passed to the function (when using `quantileTimingIf`), [NaN](/
     examples: r#"**Computing weighted timing quantile**
 
 ```sql title=Query
-CREATE TABLE t (response_time UInt32, weight UInt32) ENGINE = Memory;
+CREATE TABLE t (response_time UInt32, weight UInt32) ENGINE = MemoryStore;
 INSERT INTO t VALUES (68, 1), (104, 2), (112, 3), (126, 2), (138, 1), (162, 1);
 
 SELECT quantileTimingWeighted(response_time, weight) FROM t;
@@ -10563,7 +10563,7 @@ CREATE TABLE salaries
     `salary` UInt32,
     `position` String
 )
-Engine = Memory;
+Engine = MemoryStore;
 
 INSERT INTO salaries FORMAT sql_values
     ('Port Elizabeth Barbarians', 'Gary Chen', 195000, 'F'),
@@ -10831,7 +10831,7 @@ CREATE TABLE salaries
     `salary` UInt32,
     `position` String
 )
-Engine = Memory;
+Engine = MemoryStore;
 
 INSERT INTO salaries FORMAT sql_values
     ('Port Elizabeth Barbarians', 'Gary Chen', 195000, 'F'),
@@ -11652,7 +11652,7 @@ CREATE TABLE employees
     name String,
     salary UInt32
 )
-ENGINE = Memory;
+ENGINE = MemoryStore;
 
 INSERT INTO employees VALUES
     (87432, 'John Smith', 45680),
@@ -11722,7 +11722,7 @@ CREATE TABLE sum_map(
         requests UInt8
     ),
     statusMapTuple Tuple(Array(Int8), Array(Int8))
-) ENGINE = Memory;
+) ENGINE = MemoryStore;
 
 INSERT INTO sum_map VALUES
     ('2000-01-01', '2000-01-01 00:00:00', [1, 2, 3], [10, 10, 10], ([1, 2, 3], [10, 10, 10])),
@@ -11787,7 +11787,7 @@ CREATE TABLE employees
     name String,
     monthly_salary UInt16 -- selected so that the sum of values produces an overflow
 )
-ENGINE = Memory;
+ENGINE = MemoryStore;
 
 INSERT INTO employees VALUES
     (1, 'John', 20000),
@@ -18395,7 +18395,7 @@ hello
 **Named tuple with table**
 
 ```sql title=Query
-CREATE TABLE example (values Tuple(name String, age UInt32)) ENGINE = Memory;
+CREATE TABLE example (values Tuple(name String, age UInt32)) ENGINE = MemoryStore;
 INSERT INTO example VALUES (('Alice', 30));
 SELECT tuple_element(values, 'name') FROM example;
 ```
@@ -18513,7 +18513,7 @@ CREATE TABLE example_table (
     id UInt32,
     category String,
     value Float64
-) ENGINE = Memory;
+) ENGINE = MemoryStore;
 
 INSERT INTO example_table VALUES
 (1, 'A', 10.5),
@@ -18701,7 +18701,7 @@ CREATE TABLE example_data
     id UInt32,
     category String
 )
-ENGINE = Memory;
+ENGINE = MemoryStore;
 
 INSERT INTO example_data VALUES
 (1, 'A'), (2, 'B'), (3, 'A'), (4, 'C'), (5, 'B'), (6, 'A');
@@ -18769,7 +18769,7 @@ CREATE TABLE example_hll
     id UInt32,
     category String
 )
-ENGINE = Memory;
+ENGINE = MemoryStore;
 
 INSERT INTO example_hll VALUES
 (1, 'A'), (2, 'B'), (3, 'A'), (4, 'C'), (5, 'B'), (6, 'A');
@@ -18818,7 +18818,7 @@ CREATE TABLE example_theta
     id UInt32,
     category String
 )
-ENGINE = Memory;
+ENGINE = MemoryStore;
 
 INSERT INTO example_theta VALUES
 (1, 'A'), (2, 'B'), (3, 'A'), (4, 'C'), (5, 'B'), (6, 'A');
@@ -18916,7 +18916,7 @@ Extracts a column with specified type from a `Variant` column."#,
     examples: r#"**Usage example**
 
 ```sql title=Query
-CREATE TABLE test (v Variant(UInt64, String, Array(UInt64))) ENGINE = Memory;
+CREATE TABLE test (v Variant(UInt64, String, Array(UInt64))) ENGINE = MemoryStore;
 INSERT INTO test VALUES (NULL), (42), ('Hello, World!'), ([1, 2, 3]);
 SELECT v, variant_element(v, 'String'), variant_element(v, 'UInt64'), variant_element(v, 'Array(UInt64)') FROM test;
 ```
@@ -18946,7 +18946,7 @@ Returns the variant type name for each row of `Variant` column. If row contains 
     examples: r#"**Usage example**
 
 ```sql title=Query
-CREATE TABLE test (v Variant(UInt64, String, Array(UInt64))) ENGINE = Memory;
+CREATE TABLE test (v Variant(UInt64, String, Array(UInt64))) ENGINE = MemoryStore;
 INSERT INTO test VALUES (NULL), (42), ('Hello, World!'), ([1, 2, 3]);
 SELECT variant_type(v) FROM test;
 ```
@@ -18999,7 +18999,7 @@ CREATE TABLE test_data
 (
     x UInt8,
 )
-ENGINE = Memory;
+ENGINE = MemoryStore;
 
 INSERT INTO test_data VALUES (3), (3), (3), (4), (4), (5), (5), (7), (11), (15);
 
@@ -19055,7 +19055,7 @@ CREATE TABLE test_data
 (
     x Float64
 )
-ENGINE = Memory;
+ENGINE = MemoryStore;
 
 INSERT INTO test_data VALUES (10.5), (12.3), (9.8), (11.2), (10.7);
 

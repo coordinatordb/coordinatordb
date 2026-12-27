@@ -18,14 +18,15 @@ SYNOPSIS
 DESCRIPTION
        Appends rows in blocks. An omitted column uses its DEFAULT expression
        or its type default. REALIZED columns are computed and stored;
-       ALIAS expressions are computed when needed. MergeColumns publishes
+       ALIAS expressions are computed when needed. ColumnStore publishes
        each block independently, so earlier blocks remain if a later block
-       fails. Memory publishes all rows at statement completion. Every input
-       format in system.data_formats streams in bounded batches through the
-       client protocol: sql_values, csv, json_lines, tsv, binary_rows and their
-       header variants, arrow_stream, arrow_file, parquet, binary_column_blocks,
-       numpy, message_pack, protobuf, and regexp. Text and binary payloads
-       may be supplied through stdin, including one-byte protocol frames.
+       fails. MemoryStore publishes all rows at statement completion. Every
+       input format in system.data_formats streams in bounded batches through
+       the client protocol: sql_values, csv, json_lines, tsv, binary_rows and
+       their header variants, arrow_stream, arrow_file, parquet,
+       binary_column_blocks, numpy, message_pack, protobuf, and regexp. Text
+       and binary payloads may be supplied through stdin, including one-byte
+       protocol frames.
 
        Statement-level SETTINGS may appear either before the source
        (VALUES/SELECT/FORMAT) or at the end of a non-FORMAT INSERT (not in

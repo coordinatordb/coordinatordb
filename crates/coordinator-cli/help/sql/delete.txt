@@ -1,5 +1,5 @@
 name: DELETE
-summary: mark rows removed from a MergeColumns table
+summary: mark rows removed from a ColumnStore table
 see-also: ALTER TABLE, KILL MUTATION, DROP
 
 SYNOPSIS
@@ -7,8 +7,8 @@ SYNOPSIS
            [SETTINGS wait_for_deletes = value]
 
 DESCRIPTION
-       Writes a delete mask through a mutation. Memory tables do not support
-       this statement; use ALTER TABLE ... DELETE WHERE instead.
+       Writes a delete mask through a mutation. MemoryStore tables do not
+       support this statement; use ALTER TABLE ... DELETE WHERE instead.
        Existing readers keep their snapshot. Background merges reclaim space.
 
 EXAMPLES

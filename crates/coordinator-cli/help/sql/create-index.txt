@@ -1,5 +1,5 @@
 name: CREATE INDEX
-summary: declare a data skipping index on MergeColumns blocks
+summary: declare a data skipping index on ColumnStore blocks
 see-also: CREATE TABLE, ALTER TABLE, DROP
 
 SYNOPSIS
@@ -7,7 +7,7 @@ SYNOPSIS
            TYPE kind [GRANULARITY N]
 
 DESCRIPTION
-       MergeColumns can skip a block when its summary proves that no row
+       ColumnStore can skip a block when its summary proves that no row
        can match a filter. GRANULARITY counts table granules per summary
        and defaults to 1. The expression must be deterministic.
 

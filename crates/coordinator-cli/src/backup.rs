@@ -940,7 +940,7 @@ mod tests {
         {
             let mut conn = coordinator::Connection::open(&src_db).unwrap();
             conn.execute(
-                "CREATE TABLE items (id UInt64, name String) ENGINE = MergeColumns ORDER BY id",
+                "CREATE TABLE items (id UInt64, name String) ENGINE = ColumnStore ORDER BY id",
             )
             .unwrap();
             conn.execute("INSERT INTO items VALUES (1, 'alpha'), (2, 'beta')")

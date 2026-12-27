@@ -22,8 +22,8 @@ fn select_rights_are_shared_by_plain_queries_views_and_permitted_fallbacks() {
     let mut db = Connection::open_in_memory().unwrap();
     run(
         &mut db,
-        "CREATE TABLE public(id UInt64 UNIQUE) ENGINE = Memory;
-         CREATE TABLE secret(id UInt64) ENGINE = Memory;
+        "CREATE TABLE public(id UInt64 UNIQUE) ENGINE = MemoryStore;
+         CREATE TABLE secret(id UInt64) ENGINE = MemoryStore;
          CREATE VIEW private_view AS SELECT * FROM secret;
          CREATE DICTIONARY secret_dictionary SOURCE public KEY (id);
          INSERT INTO public VALUES (1);
@@ -91,8 +91,8 @@ fn introspection_ctas_streaming_insert_and_mutations_enforce_access_policy() {
     let mut db = Connection::open_in_memory().unwrap();
     run(
         &mut db,
-        "CREATE TABLE public(id UInt64 UNIQUE) ENGINE = Memory;
-         CREATE TABLE secret(id UInt64) ENGINE = Memory;
+        "CREATE TABLE public(id UInt64 UNIQUE) ENGINE = MemoryStore;
+         CREATE TABLE secret(id UInt64) ENGINE = MemoryStore;
          CREATE VIEW private_view AS SELECT * FROM secret;
          CREATE DICTIONARY secret_dictionary SOURCE public KEY (id);
          INSERT INTO public VALUES (1);

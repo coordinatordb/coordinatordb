@@ -1,7 +1,7 @@
 /*!
  * End-to-end ACID transaction tests covering MVCC Snapshot Isolation, read-your-own-writes,
  * savepoints, aborted-state recovery, READ ONLY mode, First-Committer-Wins conflict detection,
- * cross-engine atomicity (`MergeColumns` + `Memory` + `AtomicCatalog`), transactional DDL,
+ * cross-engine atomicity (`ColumnStore` + `MemoryStore` + `AtomicCatalog`), transactional DDL,
  * crash recovery via `tx_commit.log`, `system.transactions`, and auto-rollback on disconnect.
  */
 
@@ -77,13 +77,13 @@ fn pairs(db: &mut Connection, sql: &str) -> Vec<(i64, String)> {
 }
 
 #[test]
-fn snapshot_isolation_and_ryow_mergecolumns_and_memory() {
+fn snapshot_isolation_and_ryow_columnstore_and_memory() {
     let dir = TempDir::new("si_ryow");
     let (mut c1, mut c2) = dir.open_pair();
 
-    c1.execute("CREATE TABLE mc(id Int64, v String) ENGINE = MergeColumns ORDER BY id")
+    c1.execute("CREATE TABLE mc(id Int64, v String) ENGINE = ColumnStore ORDER BY id")
         .unwrap();
-    c1.execute("CREATE TABLE mem(id Int64, v String) ENGINE = Memory")
+    c1.execute("CREATE TABLE mem(id Int64, v String) ENGINE = MemoryStore")
         .unwrap();
     c1.execute("INSERT INTO mc VALUES (1, 'a'), (2, 'b')")
         .unwrap();
@@ -150,9 +150,9 @@ fn snapshot_isolation_and_ryow_mergecolumns_and_memory() {
 #[test]
 fn savepoints_nested_rollback_and_aborted_recovery() {
     let mut db = Connection::open_in_memory().unwrap();
-    db.execute("CREATE TABLE mc(id Int64, v String) ENGINE = MergeColumns ORDER BY id")
+    db.execute("CREATE TABLE mc(id Int64, v String) ENGINE = ColumnStore ORDER BY id")
         .unwrap();
-    db.execute("CREATE TABLE mem(id Int64, v String) ENGINE = Memory")
+    db.execute("CREATE TABLE mem(id Int64, v String) ENGINE = MemoryStore")
         .unwrap();
 
     db.execute("BEGIN").unwrap();
@@ -227,7 +227,7 @@ fn savepoints_nested_rollback_and_aborted_recovery() {
 #[test]
 fn read_only_mode_and_forbidden_maintenance_commands() {
     let mut db = Connection::open_in_memory().unwrap();
-    db.execute("CREATE TABLE t(id Int64) ENGINE = MergeColumns ORDER BY id")
+    db.execute("CREATE TABLE t(id Int64) ENGINE = ColumnStore ORDER BY id")
         .unwrap();
     db.execute("INSERT INTO t VALUES (1)").unwrap();
 
@@ -267,11 +267,11 @@ fn read_only_mode_and_forbidden_maintenance_commands() {
 }
 
 #[test]
-fn mergecolumns_same_row_conflict_and_disjoint_rebase() {
+fn columnstore_same_row_conflict_and_disjoint_rebase() {
     let dir = TempDir::new("mc_fcw");
     let (mut c1, mut c2) = dir.open_pair();
 
-    c1.execute("CREATE TABLE t(id Int64, v String) ENGINE = MergeColumns ORDER BY id")
+    c1.execute("CREATE TABLE t(id Int64, v String) ENGINE = ColumnStore ORDER BY id")
         .unwrap();
     c1.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b')")
         .unwrap();
@@ -310,9 +310,9 @@ fn memory_conflict_and_fk_write_skew() {
     let dir = TempDir::new("mem_fcw_fk");
     let (mut c1, mut c2) = dir.open_pair();
 
-    c1.execute("CREATE TABLE parent(id UInt64 UNIQUE) ENGINE = Memory")
+    c1.execute("CREATE TABLE parent(id UInt64 UNIQUE) ENGINE = MemoryStore")
         .unwrap();
-    c1.execute("CREATE TABLE child(id UInt64, pid UInt64, FOREIGN KEY (pid) REFERENCES parent(id)) ENGINE = Memory")
+    c1.execute("CREATE TABLE child(id UInt64, pid UInt64, FOREIGN KEY (pid) REFERENCES parent(id)) ENGINE = MemoryStore")
         .unwrap();
     c1.execute("INSERT INTO parent VALUES (10), (20)").unwrap();
 
@@ -339,13 +339,13 @@ fn transactional_ddl_create_drop_rename_alter_and_ctas() {
     let dir = TempDir::new("tx_ddl");
     let (mut c1, mut c2) = dir.open_pair();
 
-    c1.execute("CREATE TABLE base(id Int64, name String) ENGINE = MergeColumns ORDER BY id")
+    c1.execute("CREATE TABLE base(id Int64, name String) ENGINE = ColumnStore ORDER BY id")
         .unwrap();
     c1.execute("INSERT INTO base VALUES (1, 'alpha')").unwrap();
 
     // Rollback of CREATE TABLE, DROP TABLE, RENAME, ALTER TABLE, CTAS, VIEW, FUNCTION, DATABASE.
     c1.execute("BEGIN").unwrap();
-    c1.execute("CREATE TABLE staged(x Int64) ENGINE = MergeColumns ORDER BY x")
+    c1.execute("CREATE TABLE staged(x Int64) ENGINE = ColumnStore ORDER BY x")
         .unwrap();
     c1.execute("INSERT INTO staged VALUES (42)").unwrap();
     assert_eq!(ints(&mut c1, "SELECT x FROM staged"), vec![42]);
@@ -356,7 +356,7 @@ fn transactional_ddl_create_drop_rename_alter_and_ctas() {
     );
     c1.execute("CREATE VIEW v_staged AS SELECT x FROM staged")
         .unwrap();
-    c1.execute("CREATE TABLE ctas_staged ENGINE = Memory AS SELECT x FROM staged")
+    c1.execute("CREATE TABLE ctas_staged ENGINE = MemoryStore AS SELECT x FROM staged")
         .unwrap();
     c1.execute("CREATE FUNCTION f_staged AS (n) -> n + 1")
         .unwrap();
@@ -402,7 +402,7 @@ fn transactional_ddl_create_drop_rename_alter_and_ctas() {
 
     // Commit of transactional DDL + DML becomes visible atomically.
     c1.execute("BEGIN").unwrap();
-    c1.execute("CREATE TABLE committed_t(id Int64) ENGINE = MergeColumns ORDER BY id")
+    c1.execute("CREATE TABLE committed_t(id Int64) ENGINE = ColumnStore ORDER BY id")
         .unwrap();
     c1.execute("INSERT INTO committed_t VALUES (100)").unwrap();
     c1.execute("RENAME TABLE base TO base_renamed").unwrap();
@@ -418,7 +418,7 @@ fn transactional_ddl_create_drop_rename_alter_and_ctas() {
 #[test]
 fn truncate_and_sorting_key_update_inside_transaction() {
     let mut db = Connection::open_in_memory().unwrap();
-    db.execute("CREATE TABLE t(id Int64, v String) ENGINE = MergeColumns ORDER BY id")
+    db.execute("CREATE TABLE t(id Int64, v String) ENGINE = ColumnStore ORDER BY id")
         .unwrap();
     db.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b')")
         .unwrap();
@@ -453,7 +453,7 @@ fn truncate_and_sorting_key_update_inside_transaction() {
 fn system_transactions_and_auto_rollback_on_drop() {
     let dir = TempDir::new("sys_tx_drop");
     let (mut c1, mut c2) = dir.open_pair();
-    c1.execute("CREATE TABLE t(id Int64) ENGINE = MergeColumns ORDER BY id")
+    c1.execute("CREATE TABLE t(id Int64) ENGINE = ColumnStore ORDER BY id")
         .unwrap();
 
     // Initially no active transactions.
@@ -493,9 +493,9 @@ fn committed_transaction_survives_database_reopen() {
     let dir = TempDir::new("reopen");
     {
         let mut db = Connection::open(&dir.0).unwrap();
-        db.execute("CREATE TABLE mc(id Int64, v String) ENGINE = MergeColumns ORDER BY id")
+        db.execute("CREATE TABLE mc(id Int64, v String) ENGINE = ColumnStore ORDER BY id")
             .unwrap();
-        db.execute("CREATE TABLE mem(id Int64, v String) ENGINE = Memory")
+        db.execute("CREATE TABLE mem(id Int64, v String) ENGINE = MemoryStore")
             .unwrap();
 
         db.execute("BEGIN").unwrap();
@@ -503,7 +503,7 @@ fn committed_transaction_survives_database_reopen() {
             .unwrap();
         db.execute("INSERT INTO mem VALUES (1, 'persisted')")
             .unwrap();
-        db.execute("CREATE TABLE created_in_tx(k Int64) ENGINE = MergeColumns ORDER BY k")
+        db.execute("CREATE TABLE created_in_tx(k Int64) ENGINE = ColumnStore ORDER BY k")
             .unwrap();
         db.execute("INSERT INTO created_in_tx VALUES (55)").unwrap();
         db.execute("COMMIT").unwrap();

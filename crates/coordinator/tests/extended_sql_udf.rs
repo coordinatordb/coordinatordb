@@ -194,7 +194,7 @@ fn sql_udtf_queries_pushdown_lateral_introspection_and_persistence() {
         let mut db = Connection::open(&dir.0).expect("open 1");
         db.execute(
             "CREATE TABLE sales (id Int64, region String, amount Int64) \
-             ENGINE = MergeColumns ORDER BY id",
+             ENGINE = ColumnStore ORDER BY id",
         )
         .unwrap();
         db.execute(
@@ -226,7 +226,7 @@ fn sql_udtf_queries_pushdown_lateral_introspection_and_persistence() {
             vec![(3, 150)]
         );
 
-        // Verify predicate pushdown and inlining into the underlying MergeColumns SortingKeyScan.
+        // Verify predicate pushdown and inlining into the underlying ColumnStore SortingKeyScan.
         let plan_lines = strings(
             &mut db,
             "EXPLAIN SELECT id FROM region_sales('US', 100) WHERE id = 4",
@@ -270,7 +270,7 @@ fn sql_udtf_queries_pushdown_lateral_introspection_and_persistence() {
         // Cross-database UDTF binds unqualified table references to its creation database.
         db.execute("CREATE DATABASE analytics").unwrap();
         db.execute("USE analytics").unwrap();
-        db.execute("CREATE TABLE orders (id Int64, total Int64) ENGINE = Memory")
+        db.execute("CREATE TABLE orders (id Int64, total Int64) ENGINE = MemoryStore")
             .unwrap();
         db.execute("INSERT INTO orders VALUES (1, 90), (2, 250)")
             .unwrap();
@@ -304,7 +304,7 @@ fn sql_udtf_queries_pushdown_lateral_introspection_and_persistence() {
         );
 
         // LATERAL UDTF join with correlated outer column arguments.
-        db.execute("CREATE TABLE quotas (region String, min_amt Int64) ENGINE = Memory")
+        db.execute("CREATE TABLE quotas (region String, min_amt Int64) ENGINE = MemoryStore")
             .unwrap();
         db.execute("INSERT INTO quotas VALUES ('US', 250), ('EU', 100)")
             .unwrap();
@@ -406,7 +406,7 @@ fn sql_udaf_clauses_nulls_windows_grouping_parallel_spill_and_persistence() {
     {
         let mut db = Connection::open(&dir.0).expect("open 1");
         db.execute(
-            "CREATE TABLE metrics (grp Int64, val Nullable(Int64), w Float64) ENGINE = Memory",
+            "CREATE TABLE metrics (grp Int64, val Nullable(Int64), w Float64) ENGINE = MemoryStore",
         )
         .unwrap();
         db.execute(
@@ -468,7 +468,7 @@ fn sql_udaf_clauses_nulls_windows_grouping_parallel_spill_and_persistence() {
         );
 
         // Empty table returns FINALIZE(INIT).
-        db.execute("CREATE TABLE empty_m (x Int64) ENGINE = Memory")
+        db.execute("CREATE TABLE empty_m (x Int64) ENGINE = MemoryStore")
             .unwrap();
         assert_eq!(ints(&mut db, "SELECT my_sum(x) FROM empty_m"), vec![0]);
 
@@ -518,8 +518,8 @@ fn sql_udaf_clauses_nulls_windows_grouping_parallel_spill_and_persistence() {
             ]
         );
 
-        // Parallel aggregation over a multi-granule MergeColumns table (exercises MERGE across workers).
-        db.execute("CREATE TABLE big_mc (k UInt64, v Int64) ENGINE = MergeColumns ORDER BY k")
+        // Parallel aggregation over a multi-granule ColumnStore table (exercises MERGE across workers).
+        db.execute("CREATE TABLE big_mc (k UInt64, v Int64) ENGINE = ColumnStore ORDER BY k")
             .unwrap();
         db.execute(
             "INSERT INTO big_mc SELECT number % 16 AS k, to_int64(number % 100) AS v FROM numbers(50000)",

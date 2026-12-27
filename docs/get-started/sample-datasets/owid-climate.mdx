@@ -33,7 +33,7 @@ navigation:
         oil_co2 Nullable(Float64),
         gas_co2 Nullable(Float64)
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     ORDER BY (country, year);
 
     CREATE TABLE owid_energy (
@@ -47,7 +47,7 @@ navigation:
         nuclear_share_elec Nullable(Float64),
         fossil_share_elec Nullable(Float64)
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     ORDER BY (country, year);
     ```
   </Step>

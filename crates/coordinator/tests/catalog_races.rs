@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use coordinator_engine::{Engine, EngineRegistry, builtin_registry};
-use coordinator_storage_mergecolumns::{MergeColumnsEngine, Observer, Point};
+use coordinator_storage_columnstore::{ColumnStoreEngine, Observer, Point};
 use coordinator_types::Value;
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -68,14 +68,12 @@ fn registry(gate: &Arc<Gate>) -> Arc<EngineRegistry> {
     let builtin = builtin_registry();
     let mut registry = EngineRegistry::new();
     registry
-        .register(Arc::new(MergeColumnsEngine::with_observer(gate.clone())))
-        .expect("MergeColumns");
+        .register(Arc::new(ColumnStoreEngine::with_observer(gate.clone())))
+        .expect("ColumnStore");
     registry
-        .register(Arc::clone(builtin.engine("Memory").unwrap()))
-        .expect("Memory");
-    registry
-        .set_default("MergeColumns")
-        .expect("default engine");
+        .register(Arc::clone(builtin.engine("MemoryStore").unwrap()))
+        .expect("MemoryStore");
+    registry.set_default("ColumnStore").expect("default engine");
     Arc::new(registry)
 }
 fn open(path: &Path, registry: &Arc<EngineRegistry>) -> Box<dyn Engine> {

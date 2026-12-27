@@ -290,7 +290,7 @@ impl InsertCursor<'_> {
 
         let mut held = Reservation::batched(rt.memory());
 
-        // Prepare key groups (one per UNIQUE constraint for Memory, or single group for SnapshotHash).
+        // Prepare key groups (one per UNIQUE constraint for MemoryStore, or single group for SnapshotHash).
         let (key_groups, key_collations_groups): (Vec<&[usize]>, Vec<&[Collation]>) =
             match &conflict.mode {
                 ConflictMode::UniqueProbe { groups, collations } => (
@@ -307,7 +307,7 @@ impl InsertCursor<'_> {
                 ),
             };
 
-        // For SnapshotHash (`MergeColumns`), build an in-memory key -> [(RowLocator, Row)] map
+        // For SnapshotHash (`ColumnStore`), build an in-memory key -> [(RowLocator, Row)] map
         // over the pinned snapshot once.
         let mut snapshot_hash: HashMap<Vec<CellKey>, Vec<(RowLocator, Row)>> = HashMap::new();
         if let ConflictMode::SnapshotHash {

@@ -1,6 +1,6 @@
 /*!
  * One query on many cores (Phase 5.3): a scan of a table whose engine splits it
- * (`MergeColumns`, `Memory`) runs on several threads, with the filters and projections
+ * (`ColumnStore`, `MemoryStore`) runs on several threads, with the filters and projections
  * over it, and an aggregation or a sort on top. Whatever `max_workers` and
  * `merge_min_rows_per_task` are, a query gives what it gives on one
  * thread: the same rows (unordered groups are compared by key, and a sort breaks ties
@@ -9,7 +9,7 @@
  *
  * The random test builds tables with many parts and blocks, rows removed from some, and
  * runs random queries at 1, 2, 4, 8, and 13 threads with morsels from one row up; an
- * observer of `MergeColumns` sees the morsels read on the query's own threads, named
+ * observer of `ColumnStore` sees the morsels read on the query's own threads, named
  * `query-<n>`. The budget tests run statements under a small `max_query_memory` and see
  * `QUERY_MEMORY_LIMIT_EXCEEDED`, and success at exactly the memory a statement needs.
  *
@@ -20,8 +20,8 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use coordinator_engine::{Engine, EngineRegistry};
-use coordinator_storage_memory::MemoryEngine;
-use coordinator_storage_mergecolumns::{MergeColumnsEngine, Observer};
+use coordinator_storage_columnstore::{ColumnStoreEngine, Observer};
+use coordinator_storage_memorystore::MemoryStoreEngine;
 use coordinator_types::{ErrorCode, Value};
 
 /** A small deterministic generator (SplitMix64). */
@@ -47,7 +47,7 @@ impl Random {
     }
 }
 
-/** The names of the threads that opened a morsel of a split `MergeColumns` scan. */
+/** The names of the threads that opened a morsel of a split `ColumnStore` scan. */
 #[derive(Default)]
 struct Threads(Mutex<BTreeSet<String>>);
 
@@ -61,17 +61,17 @@ impl Observer for Threads {
     }
 }
 
-/** An in-memory database whose `MergeColumns` engine reports to `threads`. */
+/** An in-memory database whose `ColumnStore` engine reports to `threads`. */
 fn open(threads: &Arc<Threads>) -> Box<dyn Engine> {
     let mut registry = EngineRegistry::new();
     registry
-        .register(Arc::new(MergeColumnsEngine::with_observer(
+        .register(Arc::new(ColumnStoreEngine::with_observer(
             Arc::clone(threads) as Arc<dyn Observer>,
         )))
-        .expect("one MergeColumns engine");
+        .expect("one ColumnStore engine");
     registry
-        .register(Arc::new(MemoryEngine::new()))
-        .expect("one Memory engine");
+        .register(Arc::new(MemoryStoreEngine::new()))
+        .expect("one MemoryStore engine");
     coordinator_engine::open_in_memory_with(Arc::new(registry)).expect("open in memory")
 }
 
@@ -200,7 +200,7 @@ fn round(seed: u64, threads: &Arc<Threads>) -> (usize, usize) {
         run(
             &mut db,
             &format!(
-                "CREATE TABLE {t}(k Int64, g Int64, s String, f Float64) ENGINE = MergeColumns ORDER BY k \
+                "CREATE TABLE {t}(k Int64, g Int64, s String, f Float64) ENGINE = ColumnStore ORDER BY k \
              SETTINGS index_step = {granularity}, max_merge_bytes = 1, \
              max_merge_bytes_when_busy = 1"
             ),
@@ -209,7 +209,9 @@ fn round(seed: u64, threads: &Arc<Threads>) -> (usize, usize) {
     for t in ["y", "z"] {
         run(
             &mut db,
-            &format!("CREATE TABLE {t}(k Int64, g Int64, s String, f Float64) ENGINE = Memory"),
+            &format!(
+                "CREATE TABLE {t}(k Int64, g Int64, s String, f Float64) ENGINE = MemoryStore"
+            ),
         );
     }
     for _ in 0..6 + r.below(6) {
@@ -319,15 +321,18 @@ fn many_threads_answer_as_one_does() {
     );
 }
 
-/** A database with a `MergeColumns` table `m`, a `Memory` table `y`, and an unsorted columnar table `b` of `rows` rows. */
+/** A database with a `ColumnStore` table `m`, a `MemoryStore` table `y`, and an unsorted columnar table `b` of `rows` rows. */
 fn budget_db(rows: u64) -> Box<dyn Engine> {
     let mut db = open(&Arc::new(Threads::default()));
     run(
         &mut db,
-        "CREATE TABLE m(k Int64, s String) ENGINE = MergeColumns ORDER BY k SETTINGS index_step = 64",
+        "CREATE TABLE m(k Int64, s String) ENGINE = ColumnStore ORDER BY k SETTINGS index_step = 64",
     );
     run(&mut db, "SYSTEM STOP MERGES m");
-    run(&mut db, "CREATE TABLE y(k Int64, s String) ENGINE = Memory");
+    run(
+        &mut db,
+        "CREATE TABLE y(k Int64, s String) ENGINE = MemoryStore",
+    );
     run(&mut db, "CREATE TABLE b(k Int64, s String)");
     for part in 0..4 {
         let values: Vec<String> = (0..rows / 4)
@@ -500,12 +505,12 @@ fn distinct_and_window_match_one_thread_across_morsels() {
     let mut db = open(&Arc::new(Threads::default()));
     run(
         &mut db,
-        "CREATE TABLE m(k Int64, g Int64, s String) ENGINE = MergeColumns ORDER BY k \
+        "CREATE TABLE m(k Int64, g Int64, s String) ENGINE = ColumnStore ORDER BY k \
          SETTINGS index_step = 1, max_merge_bytes = 1, max_merge_bytes_when_busy = 1",
     );
     run(
         &mut db,
-        "CREATE TABLE y(k Int64, g Int64, s String) ENGINE = Memory",
+        "CREATE TABLE y(k Int64, g Int64, s String) ENGINE = MemoryStore",
     );
     for index in 0..48 {
         let k = index % 12;
@@ -548,7 +553,7 @@ fn distinct_and_prepared_scalar_match_one_thread() {
     let mut db = open(&Arc::new(Threads::default()));
     run(
         &mut db,
-        "CREATE TABLE d(u UInt64 NULL, f Float64 NULL, s String NULL, g UInt64) ENGINE = Memory",
+        "CREATE TABLE d(u UInt64 NULL, f Float64 NULL, s String NULL, g UInt64) ENGINE = MemoryStore",
     );
     run(
         &mut db,
@@ -591,7 +596,7 @@ fn top_n_and_ordered_limit_match_one_thread() {
     let mut db = open(&Arc::new(Threads::default()));
     run(
         &mut db,
-        "CREATE TABLE s(k UInt64, v Float64, t String) ENGINE = MergeColumns ORDER BY k \
+        "CREATE TABLE s(k UInt64, v Float64, t String) ENGINE = ColumnStore ORDER BY k \
          SETTINGS max_merge_bytes = 1, max_merge_bytes_when_busy = 1",
     );
     let values = |from: u64, upto: u64| {
@@ -658,7 +663,7 @@ fn union_all_group_by_completes_with_morsels_beyond_the_worker_pool() {
     let mut db = open(&Arc::new(Threads::default()));
     run(
         &mut db,
-        "CREATE TABLE e(k UInt64, v Float64) ENGINE = MergeColumns ORDER BY k",
+        "CREATE TABLE e(k UInt64, v Float64) ENGINE = ColumnStore ORDER BY k",
     );
     let values: Vec<String> = (0..20_000u64)
         .map(|i| {
@@ -692,7 +697,7 @@ fn ordered_groups_match_independent_counts_across_blocks_and_parts() {
     let mut db = open(&Arc::new(Threads::default()));
     run(
         &mut db,
-        "CREATE TABLE ordered_runs(k UInt64, part UInt8, v Int64) ENGINE = MergeColumns ORDER BY (k, part) SETTINGS index_step = 1024, max_merge_bytes = 1, max_merge_bytes_when_busy = 1",
+        "CREATE TABLE ordered_runs(k UInt64, part UInt8, v Int64) ENGINE = ColumnStore ORDER BY (k, part) SETTINGS index_step = 1024, max_merge_bytes = 1, max_merge_bytes_when_busy = 1",
     );
     let sql = "SELECT k, count(), sum(v), min(v), max(v) FROM ordered_runs GROUP BY k HAVING count() >= 12001 ORDER BY k";
     for copies in 1..=2u64 {

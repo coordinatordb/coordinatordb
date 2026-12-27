@@ -125,10 +125,10 @@ ORDER BY object_name;
 ::: sql-output
 | object_name | engine_name | destination_database | destination_table | dependent_tables |
 | --- | --- | --- | --- | --- |
-| hourly_orders | MergeColumns |  |  | `['mv_daily_orders']` |
+| hourly_orders | ColumnStore |  |  | `['mv_daily_orders']` |
 | mv_daily_orders | MaterializedView | default | daily_orders | `[]` |
 | mv_hourly_orders | MaterializedView | default | hourly_orders | `[]` |
-| raw_orders | MergeColumns |  |  | `['mv_hourly_orders']` |
+| raw_orders | ColumnStore |  |  | `['mv_hourly_orders']` |
 :::
 
 ## Monitor Refresh Latency and Errors

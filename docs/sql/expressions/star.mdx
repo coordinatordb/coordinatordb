@@ -130,5 +130,5 @@ FROM ...
 
 - Use `EXCLUDE`, not `EXCEPT` (`SELECT * EXCEPT (...)` is not supported). Dynamic `COLUMNS('regex')` selectors are also not supported.
 - In `NATURAL JOIN` or `JOIN ... USING`, unqualified `*` outputs each shared join key once. Qualified `table.*` outputs all columns of that table.
-- Because `MergeColumns` stores each column separately, listing only the columns you need is faster than `SELECT *` on wide tables.
+- Because `ColumnStore` stores each column separately, listing only the columns you need is faster than `SELECT *` on wide tables.
 - Inside `count(*)`, `*` means "count all rows" rather than expanding columns.

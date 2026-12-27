@@ -33,7 +33,7 @@ navigation:
         length_m Nullable(UInt16),
         transceiver LowCardinality(String)
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     ORDER BY (mmsi, ts);
     ```
   </Step>

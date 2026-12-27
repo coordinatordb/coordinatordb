@@ -319,7 +319,7 @@ fn ordered(kind: Kind, rows: &[Record]) -> Vec<Record> {
 }
 
 fn create(db: &mut Connection, seed: u64, table: &str, engine: &str, kind: Kind, granularity: u64) {
-    let key = if engine == "MergeColumns" {
+    let key = if engine == "ColumnStore" {
         format!(" ORDER BY (k, j) SETTINGS index_step = {granularity}, max_merge_parts = 3")
     } else {
         String::new()
@@ -558,7 +558,7 @@ pub fn reads(engine: &str, kind: Kind, seed: u64) {
         }
     }
     execute(&mut db, seed, "OPTIMIZE TABLE m FINAL");
-    if engine == "MergeColumns" {
+    if engine == "ColumnStore" {
         assert_rows(
             &mut db,
             seed,
@@ -575,7 +575,7 @@ pub fn changes(engine: &str, kind: Kind, seed: u64, steps: u64) {
 
 /** Exercise the same independent model through on-disk snapshot and journal reopen loops. */
 pub fn persistent_reopens(kind: Kind, seed: u64, steps: u64) {
-    changes_impl("Memory", kind, seed, steps, true);
+    changes_impl("MemoryStore", kind, seed, steps, true);
 }
 
 fn changes_impl(engine: &str, kind: Kind, seed: u64, steps: u64, disk: bool) {
@@ -595,7 +595,7 @@ fn changes_impl(engine: &str, kind: Kind, seed: u64, steps: u64, disk: bool) {
     };
     create(&mut db, seed, "m", engine, kind, 1 + random.below(8));
     let (mut model, mut sequence) = (Vec::<Record>::new(), 0);
-    let sync = if engine == "MergeColumns" {
+    let sync = if engine == "ColumnStore" {
         " SETTINGS wait_for_mutations = 2"
     } else {
         ""
@@ -610,7 +610,7 @@ fn changes_impl(engine: &str, kind: Kind, seed: u64, steps: u64, disk: bool) {
                 model.extend(rows);
             }
             2 | 3 => {
-                let query = if engine == "MergeColumns" && step % 2 == 0 {
+                let query = if engine == "ColumnStore" && step % 2 == 0 {
                     format!("DELETE FROM m WHERE {condition}")
                 } else {
                     format!("ALTER TABLE m DELETE WHERE {condition}{sync}")
@@ -632,7 +632,7 @@ fn changes_impl(engine: &str, kind: Kind, seed: u64, steps: u64, disk: bool) {
             }
             5 => {
                 let key = kind.key(&mut random, true);
-                if engine == "MergeColumns" {
+                if engine == "ColumnStore" {
                     let mut found: Vec<_> = model
                         .iter()
                         .filter(|row| p.holds(kind, row))

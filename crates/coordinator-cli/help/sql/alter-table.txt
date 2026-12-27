@@ -19,10 +19,10 @@ SYNOPSIS
            DELETE WHERE predicate
 
 DESCRIPTION
-       Column changes are immediately visible. MergeColumns rewrites old
-       parts in the background; Memory applies row changes before returning.
-       Use wait_for_mutations for row changes and wait_for_alter for column
-       changes. For MergeColumns, REALIZE INDEX builds summaries on
+       Column changes are immediately visible. ColumnStore rewrites old
+       parts in the background; MemoryStore applies row changes before
+       returning. Use wait_for_mutations for row changes and wait_for_alter
+       for column changes. For ColumnStore, REALIZE INDEX builds summaries on
        existing parts, and CLEAR INDEX discards them. REALIZE TTL applies
        the current expiration rules to existing data. system.table_changes
        reports the progress of these mutations.

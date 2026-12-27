@@ -71,7 +71,7 @@
  * # Streams
  *
  * A table engine that stores a column in granules (runs of rows it can read alone)
- * splits it into streams, as `MergeColumns` does: [`streams`] names them,
+ * splits it into streams, as `ColumnStore` does: [`streams`] names them,
  * [`encode_streams`] appends one granule to each, [`read_streams`] reads one back. A
  * stream's path is its segments joined by `.`; `""` is the column's own data. Every
  * granule is position-independent: it reads alone from where each stream stood before it.

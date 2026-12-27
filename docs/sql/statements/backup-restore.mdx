@@ -8,7 +8,7 @@ navigation:
 
 # BACKUP, RESTORE, and KILL BACKUP Statements
 
-Online SQL backups copy a point-in-time snapshot of live tables, databases, or an entire server without stopping `coordinatordb serve` or blocking concurrent writes. Every backup works across `MergeColumns`, persistent `Memory`, and `VectorStore` tables and captures catalog definitions (`VIEW`, `MATERIALIZED VIEW`, `DICTIONARY`, `FUNCTION`, `SEQUENCE` counters, `TRIGGER`, and `PROCEDURE`).
+Online SQL backups copy a point-in-time snapshot of live tables, databases, or an entire server without stopping `coordinatordb serve` or blocking concurrent writes. Every backup works across `ColumnStore`, persistent `MemoryStore`, and `VectorStore` tables and captures catalog definitions (`VIEW`, `MATERIALIZED VIEW`, `DICTIONARY`, `FUNCTION`, `SEQUENCE` counters, `TRIGGER`, and `PROCEDURE`).
 
 ## Examples
 
@@ -113,7 +113,7 @@ KILL BACKUP 'job_id';
 | `max_bandwidth` | bytes/sec or size string (e.g. `'100MiB'`) | server default (`0`) | `BACKUP`, `RESTORE` | Token-bucket I/O rate limit in bytes per second (`0` = unlimited). |
 | `max_concurrency` | integer (`1..=64`) | server default (`4`) | `BACKUP`, `RESTORE` | Maximum parallel file copy workers for this job. |
 | `verify_checksums` | `0` / `1` | `1` | `BACKUP`, `RESTORE` | Compute and verify CRC32C checksums for every file. |
-| `compression` | `'none'` \| `'zstd'` | `'none'` | `BACKUP` | Compress `Memory` snapshot streams (`MergeColumns` and `VectorStore` files are copied raw with zero recompression). |
+| `compression` | `'none'` \| `'zstd'` | `'none'` | `BACKUP` | Compress `MemoryStore` snapshot streams (`ColumnStore` and `VectorStore` files are copied raw with zero recompression). |
 | `mode` | `'create'` \| `'replace'` \| `'append'` | `'create'` | `RESTORE` | Conflict policy: fail on non-empty targets (`'create'`), replace data atomically (`'replace'`), or append rows (`'append'`). |
 | `allow_non_empty_tables` | `0` / `1` | `0` | `RESTORE` | Allow `mode = 'create'` to append into an existing non-empty table with a compatible schema instead of raising `BACKUP_TABLE_NOT_EMPTY`. |
 | `structure_only` | `0` / `1` | `0` | `RESTORE` | Restore only DDL and catalog objects without loading table data. |

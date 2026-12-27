@@ -855,7 +855,7 @@ pub trait SystemContext<'c> {
 
     /**
      * The settings the engine of `table` records in every table's storage clause when the
-     * `CREATE TABLE` does not give them (`index_step = 8192` of MergeColumns), for
+     * `CREATE TABLE` does not give them (`index_step = 8192` of ColumnStore), for
      * `SHOW CREATE` and `engine_clause`.
      *
      * # Errors

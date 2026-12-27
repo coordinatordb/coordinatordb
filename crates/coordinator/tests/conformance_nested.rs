@@ -63,7 +63,7 @@ fn a_nested_column_is_declared_as_one_array_column_per_element() {
     // The text after the type is copied to each column.
     assert_eq!(
         schema_sql(&mut db, "t"),
-        "CREATE TABLE default.t (`id` UInt8, `n.a` Array(UInt8), `n.b` Array(String), `m.c` Array(UInt8), `m.d` Array(Nested(e UInt8)), CONSTRAINT check_0 CHECK (length(n.a) < 5)) ENGINE = MergeColumns ORDER BY tuple() SETTINGS index_step = 8192"
+        "CREATE TABLE default.t (`id` UInt8, `n.a` Array(UInt8), `n.b` Array(String), `m.c` Array(UInt8), `m.d` Array(Nested(e UInt8)), CONSTRAINT check_0 CHECK (length(n.a) < 5)) ENGINE = ColumnStore ORDER BY tuple() SETTINGS index_step = 8192"
     );
     assert_types(
         &mut db,
@@ -118,7 +118,7 @@ fn a_nested_type_a_select_produces_is_kept_whole() {
     );
     assert_eq!(
         schema_sql(&mut db, "t"),
-        "CREATE TABLE default.t (`q` Nested(a UInt8, b String)) ENGINE = MergeColumns ORDER BY tuple() SETTINGS index_step = 8192"
+        "CREATE TABLE default.t (`q` Nested(a UInt8, b String)) ENGINE = ColumnStore ORDER BY tuple() SETTINGS index_step = 8192"
     );
     assert_types(
         &mut db,
@@ -276,7 +276,7 @@ fn a_column_added_to_a_structure_reads_old_rows_at_its_length() {
     );
     assert_eq!(
         schema_sql(&mut db, "t"),
-        "CREATE TABLE default.t (`id` UInt8, `n.a` Array(UInt8), `n.b` Array(String), `n.c` Array(Int16), `m.x` Array(UInt8), `m.y` Array(UInt8)) ENGINE = MergeColumns ORDER BY tuple() SETTINGS index_step = 8192"
+        "CREATE TABLE default.t (`id` UInt8, `n.a` Array(UInt8), `n.b` Array(String), `n.c` Array(Int16), `m.x` Array(UInt8), `m.y` Array(UInt8)) ENGINE = ColumnStore ORDER BY tuple() SETTINGS index_step = 8192"
     );
     assert_eq!(
         texts(
@@ -312,7 +312,7 @@ fn dropping_the_structure_drops_each_of_its_columns() {
     exec(&mut db, "ALTER TABLE t DROP COLUMN n");
     assert_eq!(
         schema_sql(&mut db, "t"),
-        "CREATE TABLE default.t (`id` UInt8, `k` UInt8) ENGINE = MergeColumns ORDER BY tuple() SETTINGS index_step = 8192"
+        "CREATE TABLE default.t (`id` UInt8, `k` UInt8) ENGINE = ColumnStore ORDER BY tuple() SETTINGS index_step = 8192"
     );
     assert_eq!(
         texts(&mut db, "SELECT to_string(id), to_string(k) FROM t"),

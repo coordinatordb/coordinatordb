@@ -3,16 +3,16 @@
  * (`BACKUP`, `RESTORE`, `KILL BACKUP`, and `system.backups`).
  *
  * Covers:
- * - `MergeColumns` (sorting key, skipping indexes, projections, TTL, vector + full-text indexes,
+ * - `ColumnStore` (sorting key, skipping indexes, projections, TTL, vector + full-text indexes,
  *   lightweight deletes/updates)
- * - Persistent `Memory` (`UNIQUE` and `FOREIGN KEY` constraints, `compression = 'zstd'`)
+ * - Persistent `MemoryStore` (`UNIQUE` and `FOREIGN KEY` constraints, `compression = 'zstd'`)
  * - `VectorStore` (HNSW vector search, payload indexes, BM25 full-text search, tombstones)
  * - `BACKUP DATABASE` / `RESTORE DATABASE` (`AS` rename, `VIEW`, owned & `TO` `MATERIALIZED VIEW`,
  *   `DICTIONARY`, `SEQUENCE` & identity state, `TRIGGER` enabled/disabled state, `PROCEDURE`)
  * - `BACKUP ALL` / `RESTORE ALL` (multi-database + global scalar/aggregate/table `FUNCTION`s)
  * - `BACKUP TABLE ... PARTITION ...` / `RESTORE TABLE ... PARTITION ...`
  * - Concurrent live writes, `OPTIMIZE TABLE` merges, and `async_insert` snapshot isolation
- * - Incremental `base_backup` chains (local hardlinks, `Memory` reuse, and remote S3/R2 flat refs)
+ * - Incremental `base_backup` chains (local hardlinks, `MemoryStore` reuse, and remote S3/R2 flat refs)
  * - `SETTINGS async = 1`, `system.backups` progress & `pinned_bytes`, and `KILL BACKUP` cleanup
  * - `max_bandwidth` throttling and conflict modes (`create`, `allow_non_empty_tables`, `replace`,
  *   `append`, `structure_only`, schema mismatch)
@@ -131,7 +131,7 @@ fn wait_for_backup_terminal(
 }
 
 #[test]
-fn backup_and_restore_mergecolumns_indexes_projections_ttl_and_mutations() {
+fn backup_and_restore_columnstore_indexes_projections_ttl_and_mutations() {
     let tmp = TempDir::new("mc_full");
     let src_dir = tmp.path().join("src");
     let dst_dir = tmp.path().join("dst");
@@ -152,7 +152,7 @@ fn backup_and_restore_mergecolumns_indexes_projections_ttl_and_mutations() {
              INDEX idx_body_ft body TYPE full_text('simple'),
              INDEX idx_emb_vec emb TYPE vector_similarity('hnsw', 'cosine_distance', 3),
              PROJECTION p_by_tag (SELECT tag, count() GROUP BY tag)
-         ) ENGINE = MergeColumns
+         ) ENGINE = ColumnStore
          ORDER BY (tenant_id, id)
          TTL created_at + INTERVAL 36500 DAY DELETE;
          INSERT INTO docs VALUES
@@ -268,13 +268,13 @@ fn backup_and_restore_memory_with_unique_and_foreign_key_constraints() {
          CREATE TABLE shop.users (
              id UInt64 UNIQUE,
              email String UNIQUE
-         ) ENGINE = Memory;
+         ) ENGINE = MemoryStore;
          CREATE TABLE shop.orders (
              id UInt64 UNIQUE,
              user_id UInt64,
              total Int64,
              FOREIGN KEY (user_id) REFERENCES shop.users(id)
-         ) ENGINE = Memory;
+         ) ENGINE = MemoryStore;
          INSERT INTO shop.users VALUES (1, 'ada@example.com'), (2, 'grace@example.com');
          INSERT INTO shop.orders VALUES (100, 1, 50), (101, 2, 75);",
     )
@@ -439,25 +439,25 @@ fn backup_and_restore_database_and_all_catalog_objects() {
          CREATE TABLE app.customers (
              id UInt64 UNIQUE,
              tier String
-         ) ENGINE = Memory;
+         ) ENGINE = MemoryStore;
          INSERT INTO app.customers VALUES (1, 'gold'), (2, 'silver');
          CREATE DICTIONARY app.customer_tiers SOURCE app.customers KEY (id);
          CREATE TABLE app.orders (
              id Int64 GENERATED ALWAYS AS IDENTITY,
              customer_id UInt64,
              amount Int64
-         ) ENGINE = MergeColumns ORDER BY id;
+         ) ENGINE = ColumnStore ORDER BY id;
          CREATE FUNCTION positive_vals(min_v Int64) RETURNS TABLE (id Int64) AS $$
              SELECT id FROM app.orders WHERE amount >= min_v
          $$;
          CREATE TABLE app.mv_sink (
              id Int64,
              amount Int64
-         ) ENGINE = MergeColumns ORDER BY id;
+         ) ENGINE = ColumnStore ORDER BY id;
          CREATE MATERIALIZED VIEW app.mv_to_sink TO app.mv_sink AS
              SELECT id, amount FROM app.orders;
-         CREATE TABLE app.audit_on (amt Int64) ENGINE = MergeColumns ORDER BY amt;
-         CREATE TABLE app.audit_off (amt Int64) ENGINE = MergeColumns ORDER BY amt;
+         CREATE TABLE app.audit_on (amt Int64) ENGINE = ColumnStore ORDER BY amt;
+         CREATE TABLE app.audit_off (amt Int64) ENGINE = ColumnStore ORDER BY amt;
          CREATE TRIGGER trg_on AFTER INSERT ON app.orders FOR EACH ROW
              BEGIN INSERT INTO app.audit_on VALUES (NEW.amount); END;
          CREATE TRIGGER trg_off AFTER INSERT ON app.orders FOR EACH ROW
@@ -466,11 +466,11 @@ fn backup_and_restore_database_and_all_catalog_objects() {
          INSERT INTO app.orders (customer_id, amount) VALUES (1, 100), (2, 250);
          CREATE VIEW app.v_big_orders AS
              SELECT id, amount FROM app.orders WHERE amount >= 200;
-         CREATE MATERIALIZED VIEW app.mv_owned ENGINE = MergeColumns ORDER BY id POPULATE AS
+         CREATE MATERIALIZED VIEW app.mv_owned ENGINE = ColumnStore ORDER BY id POPULATE AS
              SELECT id, amount FROM app.orders;
          CREATE PROCEDURE app.add_order(IN cid UInt64, IN amt Int64) AS
              BEGIN INSERT INTO app.orders (customer_id, amount) VALUES (cid, amt); END;
-         CREATE TABLE analytics.metrics (k String, v Int64) ENGINE = MergeColumns ORDER BY k;
+         CREATE TABLE analytics.metrics (k String, v Int64) ENGINE = ColumnStore ORDER BY k;
          INSERT INTO analytics.metrics VALUES ('dau', 42);",
     )
     .unwrap();
@@ -608,7 +608,7 @@ fn backup_and_restore_table_partitions() {
     let mut db = open_with_backup_root(&db_dir, &bk_root);
     db.execute(
         "CREATE TABLE events (id Int64, ym Int64, label String)
-         ENGINE = MergeColumns PARTITION BY ym ORDER BY id;
+         ENGINE = ColumnStore PARTITION BY ym ORDER BY id;
          INSERT INTO events VALUES (1, 202601, 'jan-a'), (2, 202601, 'jan-b');
          INSERT INTO events VALUES (3, 202602, 'feb-a'), (4, 202602, 'feb-b');
          INSERT INTO events VALUES (5, 202603, 'mar-a');",
@@ -695,7 +695,7 @@ fn concurrent_writes_merges_and_async_insert_snapshot_isolation() {
     let mut src = Connection::open_with_config(&src_dir, cfg.clone()).unwrap();
     src.execute(
         "CREATE TABLE live_t (id UInt64, pad String CODEC(NONE))
-         ENGINE = MergeColumns ORDER BY id;",
+         ENGINE = ColumnStore ORDER BY id;",
     )
     .unwrap();
 
@@ -826,8 +826,8 @@ fn incremental_base_backup_chain_and_memory_reuse() {
     let mut src = open_with_backup_root(&src_dir, &bk_root);
     src.execute(
         "CREATE TABLE ev (id Int64, ym Int64, msg String)
-         ENGINE = MergeColumns PARTITION BY ym ORDER BY id;
-         CREATE TABLE cfg_mem (k String UNIQUE, v String) ENGINE = Memory;
+         ENGINE = ColumnStore PARTITION BY ym ORDER BY id;
+         CREATE TABLE cfg_mem (k String UNIQUE, v String) ENGINE = MemoryStore;
          INSERT INTO ev VALUES (1, 202601, 'p1-a'), (2, 202601, 'p1-b');
          INSERT INTO cfg_mem VALUES ('env', 'prod');",
     )
@@ -864,7 +864,7 @@ fn incremental_base_backup_chain_and_memory_reuse() {
     assert!(b2_reused > 0, "expected base files to be reused");
     assert!(b2_copied > 0, "expected new partition files to be copied");
 
-    // Verify hardlink storage on local filesystem and Memory snapshot reuse.
+    // Verify hardlink storage on local filesystem and MemoryStore snapshot reuse.
     let m2 =
         BackupManifest::from_json_bytes(&fs::read(b2.join(BACKUP_MANIFEST_FILE)).unwrap()).unwrap();
     let mem_entry = m2
@@ -925,7 +925,7 @@ fn async_backup_system_backups_and_kill_backup_cleanup() {
     let mut db = open_with_backup_root(&db_dir, &bk_root);
     db.execute(
         "CREATE TABLE bulk (id UInt64, pad String CODEC(NONE))
-         ENGINE = MergeColumns ORDER BY id;
+         ENGINE = ColumnStore ORDER BY id;
          INSERT INTO bulk SELECT number, repeat('Z', 4096) FROM numbers(64);
          INSERT INTO bulk SELECT number + 64, repeat('W', 4096) FROM numbers(64);",
     )
@@ -998,7 +998,7 @@ fn bandwidth_throttling_and_conflict_modes() {
     let mut db = open_with_backup_root(&db_dir, &bk_root);
     db.execute(
         "CREATE TABLE paced (id UInt64, pad String CODEC(NONE))
-         ENGINE = MergeColumns ORDER BY id;
+         ENGINE = ColumnStore ORDER BY id;
          INSERT INTO paced SELECT number, concat(to_string(number), repeat('P', 4096)) FROM numbers(64);",
     )
     .unwrap();
@@ -1087,7 +1087,7 @@ fn bandwidth_throttling_and_conflict_modes() {
 
     // 7. Schema mismatch on `append` returns `BackupSchemaMismatch`.
     db.execute(
-        "CREATE TABLE other_schema (id UInt64, score Float64) ENGINE = MergeColumns ORDER BY id",
+        "CREATE TABLE other_schema (id UInt64, score Float64) ENGINE = ColumnStore ORDER BY id",
     )
     .unwrap();
     let mismatch = db
@@ -1108,9 +1108,9 @@ fn corrupted_backup_detection_leaves_live_database_untouched() {
 
     let mut db = open_with_backup_root(&db_dir, &bk_root);
     db.execute(
-        "CREATE TABLE mc_live (id Int64, val String) ENGINE = MergeColumns ORDER BY id;
+        "CREATE TABLE mc_live (id Int64, val String) ENGINE = ColumnStore ORDER BY id;
          INSERT INTO mc_live VALUES (1, 'orig_1'), (2, 'orig_2');
-         CREATE TABLE mem_live (id Int64 UNIQUE, val String) ENGINE = Memory;
+         CREATE TABLE mem_live (id Int64 UNIQUE, val String) ENGINE = MemoryStore;
          INSERT INTO mem_live VALUES (10, 'mem_orig');",
     )
     .unwrap();
@@ -1135,7 +1135,7 @@ fn corrupted_backup_detection_leaves_live_database_untouched() {
     )
     .unwrap();
 
-    // 1. Flip a byte inside a MergeColumns data file -> BackupCorrupted; live table untouched.
+    // 1. Flip a byte inside a ColumnStore data file -> BackupCorrupted; live table untouched.
     let mc_manifest =
         BackupManifest::from_json_bytes(&fs::read(bk_mc.join(BACKUP_MANIFEST_FILE)).unwrap())
             .unwrap();
@@ -1156,7 +1156,7 @@ fn corrupted_backup_detection_leaves_live_database_untouched() {
         vec![vec![Value::UInt64(3)]]
     );
 
-    // 2. Flip a byte inside a Memory snapshot file -> BackupCorrupted; live table untouched.
+    // 2. Flip a byte inside a MemoryStore snapshot file -> BackupCorrupted; live table untouched.
     let mem_manifest =
         BackupManifest::from_json_bytes(&fs::read(bk_mem.join(BACKUP_MANIFEST_FILE)).unwrap())
             .unwrap();
@@ -1259,7 +1259,7 @@ fn object_storage_s3_r2_disk_and_secret_redaction() {
 
     src.execute(
         "CREATE TABLE metrics (id Int64, part Int64, v String)
-         ENGINE = MergeColumns PARTITION BY part ORDER BY id;
+         ENGINE = ColumnStore PARTITION BY part ORDER BY id;
          INSERT INTO metrics VALUES (1, 1, 'a'), (2, 1, 'b');",
     )
     .unwrap();
@@ -1409,9 +1409,9 @@ fn rbac_backup_restore_privileges_and_system_backups_user_isolation() {
     db.execute(
         "CREATE DATABASE app;
          CREATE DATABASE secret_db;
-         CREATE TABLE app.t (id Int64) ENGINE = MergeColumns ORDER BY id;
+         CREATE TABLE app.t (id Int64) ENGINE = ColumnStore ORDER BY id;
          INSERT INTO app.t VALUES (1), (2);
-         CREATE TABLE secret_db.t (id Int64) ENGINE = MergeColumns ORDER BY id;
+         CREATE TABLE secret_db.t (id Int64) ENGINE = ColumnStore ORDER BY id;
          INSERT INTO secret_db.t VALUES (9);",
     )
     .unwrap();
@@ -1549,19 +1549,19 @@ fn restore_after_delayed_drop_database_allocates_fresh_uuids() {
     db.execute(
         "CREATE DATABASE dr_app;
          CREATE SEQUENCE dr_app.seq1 START WITH 100 INCREMENT BY 1;
-         CREATE TABLE dr_app.users (id UInt64 UNIQUE, name String) ENGINE = Memory;
+         CREATE TABLE dr_app.users (id UInt64 UNIQUE, name String) ENGINE = MemoryStore;
          CREATE TABLE dr_app.orders (
              id UInt64 UNIQUE,
              user_id UInt64,
              amount Int64,
              FOREIGN KEY (user_id) REFERENCES dr_app.users(id)
-         ) ENGINE = Memory;
+         ) ENGINE = MemoryStore;
          CREATE TABLE dr_app.events (
              id Int64 GENERATED ALWAYS AS IDENTITY,
              amount Int64
-         ) ENGINE = MergeColumns ORDER BY id;
+         ) ENGINE = ColumnStore ORDER BY id;
          CREATE VIEW dr_app.v_events AS SELECT id, amount FROM dr_app.events;
-         CREATE MATERIALIZED VIEW dr_app.mv_events ENGINE = MergeColumns ORDER BY id POPULATE AS
+         CREATE MATERIALIZED VIEW dr_app.mv_events ENGINE = ColumnStore ORDER BY id POPULATE AS
              SELECT id, amount FROM dr_app.events;
          INSERT INTO dr_app.users VALUES (1, 'ada');
          INSERT INTO dr_app.orders VALUES (10, 1, 99);
@@ -1616,7 +1616,7 @@ fn restore_after_delayed_drop_database_allocates_fresh_uuids() {
     );
     let next_s = db.query("SELECT nextval('dr_app.seq1')").unwrap().rows[0][0].clone();
     assert_eq!(next_s, Value::Int64(101));
-    // Verify FK still rejects unknown user_id on restored Memory table.
+    // Verify FK still rejects unknown user_id on restored MemoryStore table.
     let fk_err = db
         .execute("INSERT INTO dr_app.orders VALUES (11, 999, 5)")
         .unwrap_err();

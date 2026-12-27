@@ -29,7 +29,7 @@ Reuters and market news corpus with 153,121 full-length articles (averaging 2,46
         INDEX idx_title title TYPE full_text('simple') GRANULARITY 64,
         INDEX idx_body body TYPE full_text('simple') GRANULARITY 64
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     ORDER BY title;
     ```
   </Step>

@@ -619,7 +619,7 @@ fn per_sql_database_head_and_data_files_lifecycle() {
         );
 
         db.execute(
-            "CREATE TABLE test.items (id UInt64, name String) ENGINE = MergeColumns ORDER BY id",
+            "CREATE TABLE test.items (id UInt64, name String) ENGINE = ColumnStore ORDER BY id",
         )
         .unwrap();
         assert!(

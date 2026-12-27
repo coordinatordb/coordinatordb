@@ -1,4 +1,4 @@
-/*! Parallel-reader throughput and query latency on MergeColumns and Memory. */
+/*! Parallel-reader throughput and query latency on ColumnStore and MemoryStore. */
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -81,13 +81,13 @@ fn fill(db: &mut Connection, rows: u64) {
         id += batch;
     }
     db.execute(
-        "CREATE TABLE mc(id Int64, k Int64, v String, g Int64) ENGINE = MergeColumns ORDER BY id",
+        "CREATE TABLE mc(id Int64, k Int64, v String, g Int64) ENGINE = ColumnStore ORDER BY id",
     )
     .expect("mc");
     // One part: fewer rows than `max_insert_batch_rows`.
     db.execute("INSERT INTO mc SELECT * FROM t")
         .expect("mc rows");
-    db.execute("CREATE TABLE mem(id Int64, k Int64, v String, g Int64) ENGINE = Memory")
+    db.execute("CREATE TABLE mem(id Int64, k Int64, v String, g Int64) ENGINE = MemoryStore")
         .expect("mem");
     db.execute("INSERT INTO mem SELECT * FROM t")
         .expect("mem rows");
@@ -183,7 +183,7 @@ fn grouped_memory_writes(path: &Path) {
     for table in 0..4 {
         setup
             .execute(&format!(
-                "CREATE TABLE IF NOT EXISTS g{table}(id Int64, k Int64, v String, g Int64) ENGINE = Memory"
+                "CREATE TABLE IF NOT EXISTS g{table}(id Int64, k Int64, v String, g Int64) ENGINE = MemoryStore"
             ))
             .expect("group table");
     }
@@ -218,7 +218,7 @@ fn grouped_memory_writes(path: &Path) {
     );
 }
 
-/** Measure reader latency while OPTIMIZE repeatedly replaces the Memory snapshot. */
+/** Measure reader latency while OPTIMIZE repeatedly replaces the MemoryStore snapshot. */
 fn snapshot_reader_latency(path: &Path) {
     let stop = AtomicBool::new(false);
     let compactions = AtomicU64::new(0);

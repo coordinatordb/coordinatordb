@@ -771,7 +771,7 @@ mod tests {
 
         // Context-sensitive RBAC words work safely as table, column, and alias names in DDL/DML/SELECT.
         let ddl = parse(
-            "CREATE TABLE access (user String, role String, password String, grant Int64, option Int64, access Int64) ENGINE = Memory",
+            "CREATE TABLE access (user String, role String, password String, grant Int64, option Int64, access Int64) ENGINE = MemoryStore",
         )
         .unwrap();
         assert!(matches!(ddl.statements[0], Statement::CreateTable(_)));

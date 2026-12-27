@@ -320,7 +320,7 @@ $traced = $db->withQueryId('trace-42')->withHook(new Hook(
 
 ### Streaming Batch Inserts
 
-`$db->batch()` streams rows in O(1) memory without buffering the full batch, avoiding `TOO_MANY_PARTS` on `MergeColumns` tables. `send()` returns an `InsertResult` with `rowsSent`, `batches`, `durationMs`, and `meta()`:
+`$db->batch()` streams rows in O(1) memory without buffering the full batch, avoiding `TOO_MANY_PARTS` on `ColumnStore` tables. `send()` returns an `InsertResult` with `rowsSent`, `batches`, `durationMs`, and `meta()`:
 
 ```php
 use CoordinatorDB\Types\Decimal;

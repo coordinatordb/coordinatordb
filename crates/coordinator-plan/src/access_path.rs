@@ -25,7 +25,7 @@ pub struct TableAccess {
 
 /**
  * Choose a sorting-key scan when the table declares one, otherwise a full scan.
- * Key terms prune ranges. MergeColumns also consumes safe, exact row filters.
+ * Key terms prune ranges. ColumnStore also consumes safe, exact row filters.
  *
  * # Returns
  *

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use coordinator_engine::Engine;
 use coordinator_types::Value;
 
-const ENGINES: &[&str] = &["MergeColumns ORDER BY k", "Memory"];
+const ENGINES: &[&str] = &["ColumnStore ORDER BY k", "MemoryStore"];
 
 const THREADS: i64 = 4;
 
@@ -75,7 +75,7 @@ fn insert(keys: impl Iterator<Item = i64>) -> String {
 
 fn delete(engine: &str, condition: &str) -> String {
     match engine {
-        "Memory" => format!("ALTER TABLE t DELETE WHERE {condition}"),
+        "MemoryStore" => format!("ALTER TABLE t DELETE WHERE {condition}"),
         _ => format!("DELETE FROM t WHERE {condition}"),
     }
 }
@@ -188,7 +188,7 @@ fn deletes_beside_background_merges_remove_exactly_their_rows() {
     let mut db = dir.open();
     run(
         &mut db,
-        "CREATE TABLE t(k Int64) ENGINE = MergeColumns ORDER BY k SETTINGS old_parts_retention = 0",
+        "CREATE TABLE t(k Int64) ENGINE = ColumnStore ORDER BY k SETTINGS old_parts_retention = 0",
     );
     run(&mut db, "SYSTEM STOP MERGES t");
     for part in 0..PARTS {

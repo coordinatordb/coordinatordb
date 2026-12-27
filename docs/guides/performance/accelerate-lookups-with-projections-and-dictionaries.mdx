@@ -1,6 +1,6 @@
 ---
 title: "Accelerate Lookups with Projections and Dictionaries"
-description: "Add MergeColumns projections for secondary sort orders or rollups and use in-memory CREATE DICTIONARY lookup tables for reference enrichment."
+description: "Add ColumnStore projections for secondary sort orders or rollups and use in-memory CREATE DICTIONARY lookup tables for reference enrichment."
 language: en
 navigation:
   label: "Projections & Dictionaries"
@@ -25,7 +25,7 @@ CREATE TABLE orders (
         GROUP BY country_code
     )
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 ORDER BY (created_at, id);
 
 INSERT INTO orders VALUES
@@ -84,14 +84,14 @@ ALTER TABLE orders DROP PROJECTION IF EXISTS by_country_time;
 
 ## Create an In-Memory Dictionary
 
-Back a dictionary with a persistent `Memory` table that has a `UNIQUE` constraint on `KEY (...)` and no row/byte eviction caps:
+Back a dictionary with a persistent `MemoryStore` table that has a `UNIQUE` constraint on `KEY (...)` and no row/byte eviction caps:
 
 ```sql
 CREATE TABLE countries_src (
     code String UNIQUE,
     country_name String,
     region String
-) ENGINE = Memory;
+) ENGINE = MemoryStore;
 
 INSERT INTO countries_src VALUES
     ('US', 'United States', 'North America'),
@@ -136,7 +136,7 @@ ORDER BY revenue DESC;
 | Rare exact lookup on a non-key column (`trace_id`, `email`) | Skipping index (`bloom_filter` / `minmax`) | Low disk overhead; keeps original row order. |
 | Frequent range scan or sort on a second key | Sort `PROJECTION` | Extra storage for projected columns; direct key lookup. |
 | Repeated `GROUP BY` (`count`, `sum`, `min`, `max`) | Aggregate `PROJECTION` | Small disk footprint; pre-aggregated reads. |
-| Enriching codes/IDs from a small mutable reference table | `CREATE DICTIONARY` | In-RAM storage; live consistency with `Memory` source. |
+| Enriching codes/IDs from a small mutable reference table | `CREATE DICTIONARY` | In-RAM storage; live consistency with `MemoryStore` source. |
 
 ## See Also
 

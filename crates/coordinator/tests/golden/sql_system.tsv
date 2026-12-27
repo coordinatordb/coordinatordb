@@ -1,9 +1,9 @@
-setup	CREATE TABLE m (k Int64, s String DEFAULT 'x', n Nullable(Int32)) ENGINE = Memory	
-setup	CREATE TABLE mt (k Int64, v String, w Float64) ENGINE = MergeColumns ORDER BY (k, v) PRIMARY KEY k	
+setup	CREATE TABLE m (k Int64, s String DEFAULT 'x', n Nullable(Int32)) ENGINE = MemoryStore	
+setup	CREATE TABLE mt (k Int64, v String, w Float64) ENGINE = ColumnStore ORDER BY (k, v) PRIMARY KEY k	
 setup	INSERT INTO mt VALUES (1, 'a', 0.5), (2, 'b', 1.5)	
 setup	INSERT INTO mt VALUES (3, 'c', 2.5)	
 setup	CREATE VIEW v AS SELECT k, s FROM m WHERE k > 0	
-setup	CREATE TEMPORARY TABLE tt (x UInt8) ENGINE = Memory	
+setup	CREATE TEMPORARY TABLE tt (x UInt8) ENGINE = MemoryStore	
 SHOW TABLES FROM default	String\nm\nmt\nv
 SHOW TABLES IN default LIKE 'm%'	String\nm\nmt
 SHOW TABLES FROM default NOT LIKE 'm%'	String\nv
@@ -42,12 +42,12 @@ EXISTS system.nope	UInt8\n0
 EXISTS DATABASE default	UInt8\n1
 EXISTS DATABASE system	UInt8\n1
 EXISTS DATABASE nope	UInt8\n0
-SHOW CREATE TABLE m	String\nCREATE TABLE default.m\n(\n    `k` Int64,\n    `s` String DEFAULT \'x\',\n    `n` Nullable(Int32)\n)\nENGINE = Memory
-SHOW CREATE m	String\nCREATE TABLE default.m\n(\n    `k` Int64,\n    `s` String DEFAULT \'x\',\n    `n` Nullable(Int32)\n)\nENGINE = Memory
+SHOW CREATE TABLE m	String\nCREATE TABLE default.m\n(\n    `k` Int64,\n    `s` String DEFAULT \'x\',\n    `n` Nullable(Int32)\n)\nENGINE = MemoryStore
+SHOW CREATE m	String\nCREATE TABLE default.m\n(\n    `k` Int64,\n    `s` String DEFAULT \'x\',\n    `n` Nullable(Int32)\n)\nENGINE = MemoryStore
 SHOW CREATE TABLE v	String\nCREATE VIEW default.v\n(\n    `k` Int64,\n    `s` String\n)\nAS SELECT\n    k,\n    s\nFROM default.m\nWHERE k > 0
 SHOW CREATE VIEW v	String\nCREATE VIEW default.v\n(\n    `k` Int64,\n    `s` String\n)\nAS SELECT\n    k,\n    s\nFROM default.m\nWHERE k > 0
-SHOW CREATE TEMPORARY TABLE tt	String\nCREATE TEMPORARY TABLE tt\n(\n    `x` UInt8\n)\nENGINE = Memory
-SHOW CREATE TABLE tt	String\nCREATE TEMPORARY TABLE tt\n(\n    `x` UInt8\n)\nENGINE = Memory
+SHOW CREATE TEMPORARY TABLE tt	String\nCREATE TEMPORARY TABLE tt\n(\n    `x` UInt8\n)\nENGINE = MemoryStore
+SHOW CREATE TABLE tt	String\nCREATE TEMPORARY TABLE tt\n(\n    `x` UInt8\n)\nENGINE = MemoryStore
 SHOW CREATE DATABASE default	String\nCREATE DATABASE default\nENGINE = Atomic
 SHOW CREATE DATABASE system	String\nCREATE DATABASE system\nENGINE = Atomic
 SHOW CREATE TABLE system.database_catalog	String\nCREATE TABLE system.database_catalog\n(\n    `object_name` String,\n    `engine_name` String,\n    `data_directory` String,\n    `definition_path` String,\n    `uuid` UUID,\n    `engine_clause` String,\n    `database_comment` String,\n    `is_external_database` UInt8,\n    `database_name` String ALIAS object_name\n)\nENGINE = SystemDatabases\nCOMMENT \'Lists all databases of the current server.\'
@@ -56,12 +56,12 @@ SHOW CREATE DATABASE nope	!UNKNOWN_DATABASE
 SELECT object_name, engine_name, database_comment FROM system.database_catalog WHERE object_name IN ('default', 'system') ORDER BY object_name	String	String	String\ndefault	Atomic	\nsystem	Atomic	
 SELECT database_name FROM system.database_catalog WHERE object_name = 'default'	String\ndefault
 SELECT database_name, object_name, is_session_scoped FROM system.table_catalog WHERE database_name = 'default' ORDER BY object_name	String	String	UInt8\ndefault	m	0\ndefault	mt	0\ndefault	v	0
-SELECT object_name, engine_name FROM system.table_catalog WHERE database_name = 'default' AND object_name IN ('m', 'v') ORDER BY object_name	String	String\nm	Memory\nv	View
+SELECT object_name, engine_name FROM system.table_catalog WHERE database_name = 'default' AND object_name IN ('m', 'v') ORDER BY object_name	String	String\nm	MemoryStore\nv	View
 SELECT object_name, sort_expression, primary_key_expression FROM system.table_catalog WHERE database_name = 'default' AND object_name = 'mt'	String	String	String\nmt	k, v	k
 SELECT object_name, view_query FROM system.table_catalog WHERE database_name = 'default' AND object_name = 'v'	String	String\nv	SELECT k, s FROM default.m WHERE k > 0
 SELECT object_name, row_count FROM system.table_catalog WHERE database_name = 'default' AND object_name IN ('m', 'mt') ORDER BY object_name	String	Nullable(UInt64)\nm	0\nmt	3
-SELECT create_statement FROM system.table_catalog WHERE database_name = 'default' AND table_name = 'm'	String\nCREATE TABLE default.m (`k` Int64, `s` String DEFAULT \'x\', `n` Nullable(Int32)) ENGINE = Memory
-SELECT database_name, object_name, engine_name, is_session_scoped FROM system.table_catalog WHERE is_session_scoped	String	String	String	UInt8\n	tt	Memory	1
+SELECT create_statement FROM system.table_catalog WHERE database_name = 'default' AND table_name = 'm'	String\nCREATE TABLE default.m (`k` Int64, `s` String DEFAULT \'x\', `n` Nullable(Int32)) ENGINE = MemoryStore
+SELECT database_name, object_name, engine_name, is_session_scoped FROM system.table_catalog WHERE is_session_scoped	String	String	String	UInt8\n	tt	MemoryStore	1
 SELECT object_name, engine_name FROM system.table_catalog WHERE database_name = 'system' AND object_name IN ('database_catalog', 'table_catalog', 'column_catalog', 'data_parts') ORDER BY object_name	String	String\ncolumn_catalog	SystemColumns\ndata_parts	SystemParts\ndatabase_catalog	SystemDatabases\ntable_catalog	SystemTables
 SELECT count() FROM system.table_catalog WHERE database_name = 'default' AND object_name = 'nope'	UInt64\n0
 SELECT table_name, column_name, data_type, ordinal, default_clause_kind, default_sql FROM system.column_catalog WHERE database_name = 'default' AND table_name IN ('m', 'v') ORDER BY table_name, ordinal	String	String	String	UInt64	String	String\nm	k	Int64	1		\nm	s	String	2	DEFAULT	\'x\'\nm	n	Nullable(Int32)	3		\nv	k	Int64	1		\nv	s	String	2		
@@ -75,9 +75,9 @@ SELECT t.object_name, count() FROM system.table_catalog AS t JOIN system.column_
 SELECT * FROM system.nope	!UNKNOWN_TABLE
 SELECT * FROM system.Table_catalog	!UNKNOWN_TABLE
 SELECT * FROM SYSTEM.table_catalog	!UNKNOWN_DATABASE
-setup	CREATE TABLE k0 (k Int64) ENGINE = MergeColumns ORDER BY tuple()	
-setup	CREATE TABLE k1 (k Int64, v String) ENGINE = MergeColumns ORDER BY (k)	
-setup	CREATE TABLE k2 (k Int64, v String) ENGINE = MergeColumns ORDER BY tuple(k, v)	
+setup	CREATE TABLE k0 (k Int64) ENGINE = ColumnStore ORDER BY tuple()	
+setup	CREATE TABLE k1 (k Int64, v String) ENGINE = ColumnStore ORDER BY (k)	
+setup	CREATE TABLE k2 (k Int64, v String) ENGINE = ColumnStore ORDER BY tuple(k, v)	
 SELECT object_name, sort_expression, primary_key_expression FROM system.table_catalog WHERE database_name = 'default' AND object_name IN ('k0', 'k1', 'k2') ORDER BY object_name	String	String	String\nk0		\nk1	(k)	(k)\nk2	k, v	k, v
 setup	CREATE VIEW vc (p, q) AS SELECT k, s FROM m	
 setup	CREATE VIEW ve AS SELECT k FROM m EXCEPT SELECT k FROM mt	

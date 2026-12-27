@@ -136,7 +136,7 @@ fn cross_database_joins_inserts_and_mutation_subqueries() {
     exec(&mut db, "CREATE DATABASE other");
     exec(
         &mut db,
-        "CREATE TABLE t(k Int64, v Int64) ENGINE = Memory; CREATE TABLE other.t(k Int64, v Int64) ENGINE = Memory",
+        "CREATE TABLE t(k Int64, v Int64) ENGINE = MemoryStore; CREATE TABLE other.t(k Int64, v Int64) ENGINE = MemoryStore",
     );
     exec(
         &mut db,

@@ -67,7 +67,7 @@ KEYS
 
 HISTORY
        The console stores the statements it sends and the help commands on
-       the server in the persistent MergeColumns table system.client_history
+       the server in the persistent ColumnStore table system.client_history
        (with automatic TTL cleanup configured via <client_history> in
        config.xml, 30 days by default), so Up and Down recall them in this
        and later sessions, also after the server restarts and across terminal

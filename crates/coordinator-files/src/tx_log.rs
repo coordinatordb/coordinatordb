@@ -3,7 +3,7 @@
  * MVCC snapshot visibility clock.
  *
  * A multi-engine or multi-table transaction prepares its physical artifacts in each
- * participant (`AtomicCatalog`, `MergeColumns`, `Memory`), then appends one CRC32C-checked
+ * participant (`AtomicCatalog`, `ColumnStore`, `MemoryStore`), then appends one CRC32C-checked
  * `Committed(tx_id)` record to `tx_commit.log` in the root store (`system-head.cdb`).
  * That single durable append is the transaction's atomic commit point across all engines:
  * before it, startup recovery rolls back every prepared artifact; after it, startup

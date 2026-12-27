@@ -92,7 +92,7 @@ LIMIT 2;
 
 ## 4. Constraints
 
-- `full_text` indexes require a stored `String` column on `MergeColumns`, `Memory`, or `VectorStore` tables (virtual `ALIAS` columns are not supported).
+- `full_text` indexes require a stored `String` column on `ColumnStore`, `MemoryStore`, or `VectorStore` tables (virtual `ALIAS` columns are not supported).
 - `bm25()` requires `ORDER BY bm25(column, query) DESC LIMIT N` with a constant query string or bound parameter.
 - Drop an unused index with `DROP INDEX idx_note ON support_notes;`.
 

@@ -1,6 +1,6 @@
 ---
 title: "Sample Large Tables for Fast Estimates"
-description: "Configure SAMPLE BY on MergeColumns tables and run fast, deterministic approximate queries with SAMPLE and OFFSET."
+description: "Configure SAMPLE BY on ColumnStore tables and run fast, deterministic approximate queries with SAMPLE and OFFSET."
 language: en
 navigation:
   label: "Sample Large Tables"
@@ -19,7 +19,7 @@ CREATE TABLE web_events (
     country String,
     latency_ms UInt32
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 ORDER BY (sample_key, event_id)
 SAMPLE BY sample_key;
 ```

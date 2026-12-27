@@ -136,7 +136,7 @@ fn alias_columns_are_not_writable() {
     let mut db = mem();
     exec(
         &mut db,
-        "CREATE TABLE t(a Int64, b Int64 ALIAS a + 1) ENGINE = Memory",
+        "CREATE TABLE t(a Int64, b Int64 ALIAS a + 1) ENGINE = MemoryStore",
     );
     let error = assert_exec_error(
         &mut db,
@@ -634,7 +634,7 @@ impl Drop for TempDb {
 /** Wildcards are insertable columns; explicit names retain their declared registers. */
 #[test]
 fn native_generated_columns_are_excluded_from_wildcards() {
-    for engine in ["Memory", "MergeColumns"] {
+    for engine in ["MemoryStore", "ColumnStore"] {
         let mut db = mem();
         exec(
             &mut db,
@@ -671,7 +671,7 @@ fn native_generated_columns_are_excluded_from_wildcards() {
 /** Unreferenced ALIAS expressions neither reject inserts nor affect unrelated scans. */
 #[test]
 fn aliases_evaluate_only_when_the_statement_needs_them() {
-    for engine in ["Memory", "MergeColumns"] {
+    for engine in ["MemoryStore", "ColumnStore"] {
         let mut db = mem();
         exec(
             &mut db,
@@ -698,7 +698,7 @@ fn aliases_evaluate_only_when_the_statement_needs_them() {
 /** Stored expressions and CHECKs still resolve ALIAS dependencies during insertion. */
 #[test]
 fn insert_resolves_alias_dependencies_only_for_active_fills_and_checks() {
-    for engine in ["Memory", "MergeColumns"] {
+    for engine in ["MemoryStore", "ColumnStore"] {
         let mut db = mem();
         exec(
             &mut db,

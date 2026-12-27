@@ -124,7 +124,7 @@ SETTINGS
 
 ## 6. Scale Hybrid Search Across a Cluster
 
-The exact same vector, BM25, and CTE `rrf_score()` queries run automatically across multi-shard clusters on `VectorStore`, `MergeColumns`, and `Memory` tables:
+The exact same vector, BM25, and CTE `rrf_score()` queries run automatically across multi-shard clusters on `VectorStore`, `ColumnStore`, and `MemoryStore` tables:
 
 - CoordinatorDB gathers raw candidate scores from every shard and computes **global 1-based RRF ranks** on the coordinator, so skewed shards never distort rankings.
 - Turn on `bm25_global_idf = 1` when you want exact cluster-wide BM25 IDF and average document length (at the default `0`, shards score locally with zero extra round trips).

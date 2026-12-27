@@ -5,7 +5,7 @@
  * Generations number the versions of what is published. A reader
  * [`pin`](SnapshotPins::pin)s the current generation and reads that version; a writer
  * [`publish`](SnapshotPins::publish)es the next one. What the new version replaced (the
- * files of a dropped table, the rows of a dropped `Memory` table) may still be in use by
+ * files of a dropped table, the rows of a dropped `MemoryStore` table) may still be in use by
  * readers of older generations, so the writer [`retire`](SnapshotPins::retire)s it with a
  * cleanup, and the cleanup runs once the last reader of an older generation unpins.
  *

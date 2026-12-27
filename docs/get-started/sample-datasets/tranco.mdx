@@ -27,7 +27,7 @@ navigation:
         domain String,
         tld LowCardinality(String)
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     ORDER BY rank;
     ```
   </Step>

@@ -302,7 +302,7 @@ Client-scoped `settings` inherit into `Session` and `Tx`, merge with per-request
 
 ### Streaming Batch Inserts
 
-`db.batch()` streams rows over chunked HTTP `POST` without buffering the full batch in memory, avoiding `TOO_MANY_PARTS` on `MergeColumns` tables. `send()` returns an `InsertResult` (`rowsSent`, `batches`, `endpoint`, `durationMs`, `meta()`):
+`db.batch()` streams rows over chunked HTTP `POST` without buffering the full batch in memory, avoiding `TOO_MANY_PARTS` on `ColumnStore` tables. `send()` returns an `InsertResult` (`rowsSent`, `batches`, `endpoint`, `durationMs`, `meta()`):
 
 ```ts
 import { Decimal } from "@coordinatordb/client";

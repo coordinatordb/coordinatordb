@@ -75,7 +75,7 @@ CREATE TABLE lake_orders (
     amount Float64,
     source_file String
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 PARTITION BY to_yyyymm(ts)
 ORDER BY (region, ts, order_id);
 
@@ -83,7 +83,7 @@ CREATE TABLE ingested_lake_files (
     file_path String,
     loaded_at DateTime DEFAULT now()
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 ORDER BY file_path;
 ```
 

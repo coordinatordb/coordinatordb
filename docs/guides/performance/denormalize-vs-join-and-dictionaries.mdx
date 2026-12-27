@@ -15,7 +15,7 @@ Columnar scans read only referenced columns, whereas joining large tables requir
 | Pattern | Use Case | Storage Cost | Attribute Updates |
 | --- | --- | --- | --- |
 | **Denormalized wide table** | Immutable event facts (price paid, country at purchase, plan at event time) | Low (repeating strings compress well with `LowCardinality(String)`) | Snapshot at insert time |
-| **`CREATE DICTIONARY`** | Small mutable reference tables (countries, SKUs, feature flags, tenant tiers) | In RAM (`Memory` source table) | Live (reads current MVCC snapshot) |
+| **`CREATE DICTIONARY`** | Small mutable reference tables (countries, SKUs, feature flags, tenant tiers) | In RAM (`MemoryStore` source table) | Live (reads current MVCC snapshot) |
 | **`PROJECTION`** | Same table queried by a second `ORDER BY` key or repeated `GROUP BY` | Extra sorted/aggregated copy inside each part | Automatic on insert and merge |
 | **Standard `JOIN`** | Ad-hoc queries, large-to-large joins, `ASOF JOIN` | None | Live |
 
@@ -32,7 +32,7 @@ CREATE TABLE order_events (
     plan_at_purchase LowCardinality(String),
     amount Float64
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 PARTITION BY to_yyyymm(ts)
 ORDER BY (tenant_id, ts, order_id);
 
@@ -61,14 +61,14 @@ ORDER BY revenue DESC;
 
 ## Use `CREATE DICTIONARY` for Mutable Reference Data
 
-When attribute updates (such as renamed accounts or changed tiers) must reflect immediately without rewriting historical rows, store the dimension in a persistent `Memory` table with a `UNIQUE` key and join against `dictionary('...')`:
+When attribute updates (such as renamed accounts or changed tiers) must reflect immediately without rewriting historical rows, store the dimension in a persistent `MemoryStore` table with a `UNIQUE` key and join against `dictionary('...')`:
 
 ```sql
 CREATE TABLE tenant_dim (
     tenant_id UInt32 UNIQUE,
     company_name String,
     current_tier LowCardinality(String)
-) ENGINE = Memory;
+) ENGINE = MemoryStore;
 
 INSERT INTO tenant_dim VALUES
     (1, 'Acme Corp', 'enterprise'),

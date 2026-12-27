@@ -203,8 +203,8 @@ fn views_loops_null_and_merge_execute_as_relations() {
 
     exec(
         &mut db,
-        "CREATE TABLE m1(a UInt8) ENGINE = Memory;
-         CREATE TABLE m2(a UInt16, b String) ENGINE = Memory;
+        "CREATE TABLE m1(a UInt8) ENGINE = MemoryStore;
+         CREATE TABLE m2(a UInt16, b String) ENGINE = MemoryStore;
          INSERT INTO m1 VALUES (1);
          INSERT INTO m2 VALUES (2, 'x')",
     );
@@ -218,8 +218,8 @@ fn views_loops_null_and_merge_execute_as_relations() {
     );
     exec(
         &mut db,
-        "CREATE TABLE ma1(xs Array(UInt8)) ENGINE = Memory;
-         CREATE TABLE ma2(xs Array(UInt16)) ENGINE = Memory;
+        "CREATE TABLE ma1(xs Array(UInt8)) ENGINE = MemoryStore;
+         CREATE TABLE ma2(xs Array(UInt16)) ENGINE = MemoryStore;
          INSERT INTO ma1 VALUES ([1, 2]);
          INSERT INTO ma2 VALUES ([300])",
     );
@@ -374,7 +374,7 @@ fn input_streams_text_and_partial_binary_records_without_replanning() {
     let mut db = mem();
     exec(
         &mut db,
-        "CREATE TABLE dst(a Int64, b String) ENGINE = Memory",
+        "CREATE TABLE dst(a Int64, b String) ENGINE = MemoryStore",
     );
     let prefix = "INSERT INTO dst SELECT a + 1, b FROM input('a Int64, b String')";
     db.query_batch_records_with_settings(prefix, "csv", &[], &[], false)
@@ -391,8 +391,8 @@ fn input_streams_text_and_partial_binary_records_without_replanning() {
 
     exec(
         &mut db,
-        "CREATE TABLE nested_dst(a Int64) ENGINE = Memory;
-         CREATE TABLE binary_dst(a UInt16, b String) ENGINE = Memory",
+        "CREATE TABLE nested_dst(a Int64) ENGINE = MemoryStore;
+         CREATE TABLE binary_dst(a UInt16, b String) ENGINE = MemoryStore",
     );
     let nested = "INSERT INTO nested_dst SELECT x FROM (SELECT a + 1 AS x FROM input('a Int64'))";
     db.query_batch_records_with_settings(nested, "csv", &["3".into()], &[], false)
@@ -425,8 +425,8 @@ fn input_streams_text_and_partial_binary_records_without_replanning() {
 
     exec(
         &mut db,
-        "CREATE TABLE bool_dst(b Bool) ENGINE = Memory;
-         CREATE TABLE aggregate_dst(a Int64) ENGINE = Memory",
+        "CREATE TABLE bool_dst(b Bool) ENGINE = MemoryStore;
+         CREATE TABLE aggregate_dst(a Int64) ENGINE = MemoryStore",
     );
     let error = db
         .query_batch_bytes_with_settings(

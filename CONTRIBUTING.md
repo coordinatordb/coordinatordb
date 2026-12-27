@@ -54,7 +54,7 @@ CoordinatorDB is organized as a Rust workspace under `crates/`:
 - `coordinator-plan` — logical planner, binder, and optimizer
 - `coordinator-expr` & `coordinator-functions` — expression evaluation and SQL functions
 - `coordinator-exec` — vectorized block execution engine
-- `coordinator-storage*` — storage contract, `MergeColumns`, and `Memory` engines
+- `coordinator-storage*` — storage contract, `ColumnStore`, and `MemoryStore` engines
 - `coordinator-catalog` & `coordinator-engine` — metadata catalog, DDL, transactions, and sessions
 - `coordinator-cluster` & `coordinator-replication` — multi-node clustering and per-shard replication
 - `coordinator-fileformat`, `coordinator-output`, `coordinator-arrow` — data formats and codecs

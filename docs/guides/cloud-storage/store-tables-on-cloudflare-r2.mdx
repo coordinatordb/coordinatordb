@@ -1,6 +1,6 @@
 ---
 title: "Store Tables Directly on Cloudflare R2"
-description: "Configure a Cloudflare R2 object-storage disk with a local NVMe cache, define an r2_only policy, and store MergeColumns tables on R2."
+description: "Configure a Cloudflare R2 object-storage disk with a local NVMe cache, define an r2_only policy, and store ColumnStore tables on R2."
 language: en
 navigation:
   label: "Cloudflare R2 Storage"
@@ -117,7 +117,7 @@ CREATE TABLE web_events (
     user_id UInt64,
     path String
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 PARTITION BY to_yyyymm(ts)
 ORDER BY (site, ts)
 SETTINGS storage_policy = 'r2_only';

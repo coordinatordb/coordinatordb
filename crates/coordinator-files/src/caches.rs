@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, PoisonError};
  * The in-memory state the engines keep of one database: one value of each type an
  * engine asks for, made on first use and shared by every connection of the process that
  * has the database open (see [`FileStore::caches`](crate::FileStore::caches)). A value is
- * a cache of the database's files (`MergeColumns`' marks and blocks), or the RAM-resident
- * versions of a `Memory` table backed by its durable journal. An engine keys its value by
+ * a cache of the database's files (`ColumnStore`' marks and blocks), or the RAM-resident
+ * versions of a `MemoryStore` table backed by its durable journal. An engine keys its value by
  * a type of its own, so engines never share one; the value synchronizes itself,
  * since connections may run on several threads.
  *

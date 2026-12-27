@@ -1,6 +1,6 @@
 ---
 title: "Partition Tables by Month"
-description: "Partition MergeColumns tables by month with PARTITION BY to_yyyymm(ts), use composite keys, verify pruning in EXPLAIN, and manage max_partitions_per_insert_block."
+description: "Partition ColumnStore tables by month with PARTITION BY to_yyyymm(ts), use composite keys, verify pruning in EXPLAIN, and manage max_partitions_per_insert_block."
 language: en
 navigation:
   label: "Partition Tables by Month"
@@ -19,7 +19,7 @@ CREATE TABLE events (
     user_id UInt64,
     amount Float64
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 PARTITION BY to_yyyymm(ts)
 ORDER BY (service, user_id, ts);
 
@@ -31,7 +31,7 @@ INSERT INTO events VALUES
 
 Parts from different partitions never merge together.
 
-> Only `MergeColumns` supports `PARTITION BY` (`Memory` raises `PARTITIONING_NOT_SUPPORTED_BY_ENGINE`, `1127`). The expression must be deterministic and cannot reference `ALIAS` columns.
+> Only `ColumnStore` supports `PARTITION BY` (`MemoryStore` raises `PARTITIONING_NOT_SUPPORTED_BY_ENGINE`, `1127`). The expression must be deterministic and cannot reference `ALIAS` columns.
 
 ## Inspect Partitions
 
@@ -77,7 +77,7 @@ CREATE TABLE regional_events (
     region LowCardinality(String),
     payload String
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 PARTITION BY (to_yyyymm(event_date), region)
 ORDER BY (event_date, region);
 ```
@@ -113,6 +113,6 @@ Updating a row's partition column (`ts`) moves the row to its new partition auto
 ## See Also
 
 - [Drop, Detach, and Attach Partitions](./drop-detach-and-attach-partitions.mdx)
-- [Inspect and Compact MergeColumns Data Parts](./inspect-and-compact-data-parts.mdx)
+- [Inspect and Compact ColumnStore Data Parts](./inspect-and-compact-data-parts.mdx)
 - [Partitioning Reference](../../sql/partitioning.mdx)
 - [CREATE TABLE](../../sql/statements/create-table.mdx)

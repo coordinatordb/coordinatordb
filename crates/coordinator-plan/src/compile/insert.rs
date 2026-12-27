@@ -1526,7 +1526,7 @@ mod tests {
             checks: Vec::new(),
             constraints: Default::default(),
             storage: StorageBinding {
-                engine: "Memory".into(),
+                engine: "MemoryStore".into(),
                 capabilities: Capabilities::EMPTY,
                 ..StorageBinding::default()
             },
@@ -1565,7 +1565,7 @@ mod tests {
             checks,
             constraints: Default::default(),
             storage: StorageBinding {
-                engine: "Memory".into(),
+                engine: "MemoryStore".into(),
                 capabilities: Capabilities::EMPTY,
                 ..StorageBinding::default()
             },

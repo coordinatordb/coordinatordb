@@ -1,6 +1,6 @@
 /*!
  * End-to-end SQL integration suite covering the top-10 analytical function families across
- * both `Memory` and `MergeColumns` tables:
+ * both `MemoryStore` and `ColumnStore` tables:
  *
  * 1. `regex_replace` / `regexp_replace`
  * 2. `date_trunc`
@@ -58,11 +58,11 @@ impl Drop for TempDb {
 
 /** Storage engine configurations exercised by every table-backed test. */
 const ENGINES: &[(&str, &str)] = &[
-    ("memory", "ENGINE = Memory"),
-    ("mergecolumns", "ENGINE = MergeColumns ORDER BY id"),
+    ("memory", "ENGINE = MemoryStore"),
+    ("columnstore", "ENGINE = ColumnStore ORDER BY id"),
 ];
 
-/** Run `body` once against a `Memory` table and once against a `MergeColumns` table. */
+/** Run `body` once against a `MemoryStore` table and once against a `ColumnStore` table. */
 fn for_both_engines(tag: &str, mut body: impl FnMut(&mut Connection, &str, &str)) {
     for &(label, engine_clause) in ENGINES {
         let dir = TempDb::new(&format!("{tag}_{label}"));
@@ -929,7 +929,7 @@ fn split_part_indices_delimiters_utf8_block_path_and_errors() {
         ErrorCode::ArgumentOutOfBound,
     );
 
-    // Table tests on both Memory and MergeColumns, including >256 rows for `split_part_block`.
+    // Table tests on both MemoryStore and ColumnStore, including >256 rows for `split_part_block`.
     for_both_engines("split_part", |db, _, engine| {
         exec(
             db,
@@ -1448,7 +1448,7 @@ fn json_build_object_and_array_scalars_tables_and_errors() {
         ErrorCode::InvalidArgument,
     );
 
-    // Table evaluation on both Memory and MergeColumns.
+    // Table evaluation on both MemoryStore and ColumnStore.
     for_both_engines("json_build", |db, _, engine| {
         exec(
             db,
@@ -1596,7 +1596,7 @@ fn json_set_and_json_remove_paths_types_tables_and_errors() {
         ErrorCode::WrongArgumentCount,
     );
 
-    // Dynamic path/doc evaluation on both Memory and MergeColumns tables.
+    // Dynamic path/doc evaluation on both MemoryStore and ColumnStore tables.
     for_both_engines("json_mutate", |db, _, engine| {
         exec(
             db,
@@ -1707,7 +1707,7 @@ fn table_expansion_standalone_lateral_views_and_errors() {
         ErrorCode::IncorrectData,
     );
 
-    // Correlated LATERAL on both Memory and MergeColumns tables, plus CREATE VIEW round-trip.
+    // Correlated LATERAL on both MemoryStore and ColumnStore tables, plus CREATE VIEW round-trip.
     for_both_engines("expand_lateral", |db, _, engine| {
         exec(
             db,

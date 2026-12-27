@@ -98,10 +98,10 @@ pub enum Layout {
  * ```
  * use coordinator_sql::{format_statement, parse, Layout};
  *
- * let ast = parse("create table t (a Int32 default -1) engine = Memory").unwrap();
+ * let ast = parse("create table t (a Int32 default -1) engine = MemoryStore").unwrap();
  * assert_eq!(
  *     format_statement(&ast.statements[0], Layout::OneLine).unwrap(),
- *     "CREATE TABLE t (`a` Int32 DEFAULT -1) ENGINE = Memory",
+ *     "CREATE TABLE t (`a` Int32 DEFAULT -1) ENGINE = MemoryStore",
  * );
  * let ast = parse("DROP TABLE t").unwrap();
  * assert_eq!(format_statement(&ast.statements[0], Layout::OneLine), None);

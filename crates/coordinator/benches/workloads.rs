@@ -1,4 +1,4 @@
-/*! Performance, peak-memory and restart benchmarks for MergeColumns and Memory. */
+/*! Performance, peak-memory and restart benchmarks for ColumnStore and MemoryStore. */
 
 use coordinator::{Connection, Value};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -107,7 +107,7 @@ fn peak_rss_kib() -> u64 {
  */
 fn build(db: &mut Connection, n: usize) {
     db.execute(
-        "CREATE TABLE t(id Int64, k Int64 NULL, v String NULL, g Int64 NULL) ENGINE = Memory",
+        "CREATE TABLE t(id Int64, k Int64 NULL, v String NULL, g Int64 NULL) ENGINE = MemoryStore",
     )
     .unwrap();
     let mut i = 0usize;
@@ -151,17 +151,17 @@ fn build_low_cardinality(db: &mut Connection, n: usize) {
 }
 
 /**
- * The `MergeColumns` table of [`build`]'s columns, sorted by `id`. A `{settings}` in the
+ * The `ColumnStore` table of [`build`]'s columns, sorted by `id`. A `{settings}` in the
  * text stands for the `SETTINGS` clause, empty for the defaults.
  */
-const MC_TABLE: &str = "CREATE TABLE mc(id Int64, k Int64 NULL, v String NULL, g Int64 NULL) ENGINE = MergeColumns ORDER BY id {settings}";
+const MC_TABLE: &str = "CREATE TABLE mc(id Int64, k Int64 NULL, v String NULL, g Int64 NULL) ENGINE = ColumnStore ORDER BY id {settings}";
 
 /**
- * Build a `MergeColumns` table `mc` of the `n` rows of [`build`], in batches of 1000
+ * Build a `ColumnStore` table `mc` of the `n` rows of [`build`], in batches of 1000
  * rows, each an autocommit statement and a part, merged in the background meanwhile as
  * the table's defaults ask.
  */
-fn build_merge_columns_batches(db: &mut Connection, n: usize) {
+fn build_columnstore_batches(db: &mut Connection, n: usize) {
     db.execute(&MC_TABLE.replace("{settings}", "")).unwrap();
     let mut i = 0usize;
     while i < n {
@@ -179,12 +179,12 @@ fn build_merge_columns_batches(db: &mut Connection, n: usize) {
     }
 }
 
-/** The `Memory` table of [`build`]'s columns. */
+/** The `MemoryStore` table of [`build`]'s columns. */
 const MEM_TABLE: &str =
-    "CREATE TABLE mem(id Int64, k Int64 NULL, v String NULL, g Int64 NULL) ENGINE = Memory";
+    "CREATE TABLE mem(id Int64, k Int64 NULL, v String NULL, g Int64 NULL) ENGINE = MemoryStore";
 
 /**
- * Build a `Memory` table `mem` of the `n` rows of [`build`], in batches of 1000 rows,
+ * Build a `MemoryStore` table `mem` of the `n` rows of [`build`], in batches of 1000 rows,
  * each an autocommit statement and a block.
  */
 fn build_memory_batches(db: &mut Connection, n: usize) {
@@ -211,16 +211,16 @@ type TableBuilder = fn(&mut Connection, usize);
 /** The insert shapes: the build of each table, timed as a whole. */
 const INSERTS: &[(&str, TableBuilder)] = &[
     ("mc_insert_low_cardinality", build_low_cardinality),
-    ("mc_insert_batches", build_merge_columns_batches),
+    ("mc_insert_batches", build_columnstore_batches),
     ("mem_insert_batches", build_memory_batches),
 ];
 
 /**
- * Build the `n` rows of [`build`] as the `MergeColumns` table `mc`, one part (an
+ * Build the `n` rows of [`build`] as the `ColumnStore` table `mc`, one part (an
  * `INSERT ... SELECT`, of fewer rows than `max_insert_batch_rows`), and drop the source table
  * they came from.
  */
-fn build_merge_columns(db: &mut Connection, n: usize) {
+fn build_columnstore(db: &mut Connection, n: usize) {
     build(db, n);
     db.execute(&MC_TABLE.replace("{settings}", "")).unwrap();
     db.execute("INSERT INTO mc SELECT id, k, v, g FROM t")
@@ -229,7 +229,7 @@ fn build_merge_columns(db: &mut Connection, n: usize) {
 }
 
 /**
- * Build the `n` rows of [`build`] as the `Memory` table `mem`, one block (an
+ * Build the `n` rows of [`build`] as the `MemoryStore` table `mem`, one block (an
  * `INSERT ... SELECT`), and drop the source table they came from.
  */
 fn build_memory(db: &mut Connection, n: usize) {
@@ -242,9 +242,9 @@ fn build_memory(db: &mut Connection, n: usize) {
 
 /**
  * The read shapes measured on every engine, `{t}` standing for the table: [`build`]'s
- * [`build_merge_columns`]'s `MergeColumns` table `mc` and
- * [`build_memory`]'s `Memory` table `mem`, of the same rows. Whole columns, groups, and
- * the sorting key (`id`; a `Memory` table has no sorting key, so it scans).
+ * [`build_columnstore`]'s `ColumnStore` table `mc` and
+ * [`build_memory`]'s `MemoryStore` table `mem`, of the same rows. Whole columns, groups, and
+ * the sorting key (`id`; a `MemoryStore` table has no sorting key, so it scans).
  */
 const COMPARED: &[(&str, &str)] = &[
     ("full_scan", "SELECT sum(g), count(v) FROM {t}"),
@@ -296,7 +296,7 @@ fn measure_built(build: TableBuilder, query: &str, n: usize) -> Option<(f64, usi
 }
 
 /**
- * Mutations on [`build_merge_columns`]'s table: 10% of the rows changed through a
+ * Mutations on [`build_columnstore`]'s table: 10% of the rows changed through a
  * non-key column or deleted, and a lightweight delete of a range of the key. The update
  * waits for its mutation so the measured time and peak heap cover the work itself.
  */
@@ -342,10 +342,10 @@ fn measure_built_write(build: TableBuilder, statement: &str, n: usize) -> Option
 }
 
 /**
- * Measure `INSERT INTO mc SELECT ... FROM t` of [`build`]'s `n` rows into a `MergeColumns`
+ * Measure `INSERT INTO mc SELECT ... FROM t` of [`build`]'s `n` rows into a `ColumnStore`
  * table: the source is streamed into parts of `max_insert_batch_rows` rows.
  */
-fn measure_merge_columns_insert_select(n: usize) -> Option<(f64, usize)> {
+fn measure_columnstore_insert_select(n: usize) -> Option<(f64, usize)> {
     catch_unwind(AssertUnwindSafe(|| {
         let mut db = Connection::open_in_memory().expect("open_in_memory");
         build(&mut db, n);
@@ -360,7 +360,7 @@ fn measure_merge_columns_insert_select(n: usize) -> Option<(f64, usize)> {
 }
 
 /**
- * Measure `INSERT INTO mem SELECT ... FROM t` of [`build`]'s `n` rows into a `Memory`
+ * Measure `INSERT INTO mem SELECT ... FROM t` of [`build`]'s `n` rows into a `MemoryStore`
  * table: one block, made at the end of the statement.
  */
 fn measure_memory_insert_select(n: usize) -> Option<(f64, usize)> {
@@ -387,7 +387,7 @@ fn measure_persistent_memory_insert_select(n: usize) -> Option<(f64, usize)> {
         let _ = std::fs::remove_dir_all(&path);
         let mut db = Connection::open(&path).expect("open");
         db.execute(
-            "CREATE TEMPORARY TABLE t(id Int64, k Int64 NULL, v String NULL, g Int64 NULL) ENGINE = Memory",
+            "CREATE TEMPORARY TABLE t(id Int64, k Int64 NULL, v String NULL, g Int64 NULL) ENGINE = MemoryStore",
         )
         .unwrap();
         let mut i = 0usize;
@@ -484,7 +484,7 @@ fn measure_memory_reopen(n: usize, snapshot: bool) -> Option<(f64, usize)> {
  * plans the merge of the ten, until the database (in memory, so the connection publishes
  * after a statement of its own) has one part. The heap peak counts the pool's thread too.
  */
-fn measure_merge_columns_background_merge(n: usize) -> Option<(f64, usize)> {
+fn measure_columnstore_background_merge(n: usize) -> Option<(f64, usize)> {
     catch_unwind(AssertUnwindSafe(|| {
         let mut db = Connection::open_in_memory().expect("open_in_memory");
         build(&mut db, n);
@@ -618,7 +618,7 @@ fn main() {
     }
     for (name, query) in COMPARED {
         add_row(&mut rows, &format!("mc_{name}"), move |n| {
-            measure_built(build_merge_columns, &query.replace("{t}", "mc"), n)
+            measure_built(build_columnstore, &query.replace("{t}", "mc"), n)
         });
         add_row(&mut rows, &format!("mem_{name}"), move |n| {
             measure_built(build_memory, &query.replace("{t}", "mem"), n)
@@ -627,16 +627,16 @@ fn main() {
     add_row(
         &mut rows,
         "mc_insert_select",
-        measure_merge_columns_insert_select,
+        measure_columnstore_insert_select,
     );
     add_row(
         &mut rows,
         "mc_background_merge",
-        measure_merge_columns_background_merge,
+        measure_columnstore_background_merge,
     );
     for (name, statement) in MC_WRITES {
         add_row(&mut rows, name, move |n| {
-            measure_built_write(build_merge_columns, statement, n)
+            measure_built_write(build_columnstore, statement, n)
         });
     }
     add_row(&mut rows, "mem_insert_select", measure_memory_insert_select);

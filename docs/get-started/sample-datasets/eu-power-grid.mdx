@@ -39,7 +39,7 @@ navigation:
         gb_solar_mw Nullable(Float64),
         gb_wind_mw Nullable(Float64)
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     ORDER BY ts;
     ```
   </Step>

@@ -1389,12 +1389,12 @@ pub struct ReturningPlan {
 /** How conflicting rows are located for `ON CONFLICT` / `REPLACE INTO`. */
 #[derive(Debug, Clone)]
 pub enum ConflictMode {
-    /** Probe `Memory` `UNIQUE` constraint indexes via [`StorageTable::probe_unique_key`]. */
+    /** Probe `MemoryStore` `UNIQUE` constraint indexes via [`StorageTable::probe_unique_key`]. */
     UniqueProbe {
         groups: Vec<Vec<usize>>,
         collations: Vec<Vec<Collation>>,
     },
-    /** Build a snapshot hash index over explicit conflict columns or `PRIMARY KEY` (`MergeColumns`). */
+    /** Build a snapshot hash index over explicit conflict columns or `PRIMARY KEY` (`ColumnStore`). */
     SnapshotHash {
         key_columns: Vec<usize>,
         key_types: Vec<DataType>,

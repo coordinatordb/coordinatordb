@@ -1,5 +1,5 @@
 /*!
- * End-to-end SQL integration tests for `MergeColumns` over an object storage disk (Cloudflare R2
+ * End-to-end SQL integration tests for `ColumnStore` over an object storage disk (Cloudflare R2
  * semantics over `InMemory`), covering `storage_policy`, lightweight `UPDATE`/`DELETE` (`patch`
  * and `mask` with zero-copy `hard_link`), `MOVE PARTITION TO DISK`, `system.storage_targets`,
  * `system.storage_cache`, `SYSTEM DROP FILESYSTEM CACHE`, and `SYSTEM SYNC STORAGE METADATA`.
@@ -54,7 +54,7 @@ fn query_strings(db: &mut dyn Engine, sql: &str) -> Vec<String> {
 }
 
 #[test]
-fn mergecolumns_on_r2_object_disk_supports_dml_move_partition_cache_and_system_tables() {
+fn columnstore_on_r2_object_disk_supports_dml_move_partition_cache_and_system_tables() {
     let root = temp_root("r2_e2e");
     let local_dir = root.join("local");
     let meta_dir = root.join("meta-r2");
@@ -139,10 +139,10 @@ fn mergecolumns_on_r2_object_disk_supports_dml_move_partition_cache_and_system_t
         vec!["r2_cold|ObjectStorage|R2|LocalWithRemoteSync|1"]
     );
 
-    // 2. Create a MergeColumns table directly on Cloudflare R2 (`storage_policy = 'r2_only'`).
+    // 2. Create a ColumnStore table directly on Cloudflare R2 (`storage_policy = 'r2_only'`).
     db.execute(
         "CREATE TABLE events (id UInt64, tag String, amount Int64) \
-         ENGINE = MergeColumns ORDER BY id SETTINGS storage_policy = 'r2_only'",
+         ENGINE = ColumnStore ORDER BY id SETTINGS storage_policy = 'r2_only'",
     )
     .unwrap();
     db.execute("INSERT INTO events VALUES (1, 'alpha', 100), (2, 'beta', 200), (3, 'gamma', 300)")
@@ -181,7 +181,7 @@ fn mergecolumns_on_r2_object_disk_supports_dml_move_partition_cache_and_system_t
     // 5. Hybrid hot NVMe -> cold R2 via `ALTER TABLE ... MOVE PARTITION ... TO DISK 'r2_cold'`.
     db.execute(
         "CREATE TABLE tiered (p UInt32, id UInt64, v String) \
-         ENGINE = MergeColumns PARTITION BY p ORDER BY id SETTINGS storage_policy = 'tiered_r2'",
+         ENGINE = ColumnStore PARTITION BY p ORDER BY id SETTINGS storage_policy = 'tiered_r2'",
     )
     .unwrap();
     db.execute("INSERT INTO tiered VALUES (202601, 1, 'old'), (202612, 2, 'hot')")
@@ -306,7 +306,7 @@ fn explain_analyze_reports_r2_remote_io_and_local_block_cache_hit_pct() {
         let mut db = open_db();
         db.execute(
             "CREATE TABLE r2_events (id UInt64, payload String) \
-             ENGINE = MergeColumns ORDER BY id SETTINGS storage_policy = 'r2_only'",
+             ENGINE = ColumnStore ORDER BY id SETTINGS storage_policy = 'r2_only'",
         )
         .unwrap();
         db.execute("SYSTEM STOP MERGES r2_events").unwrap();

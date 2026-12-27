@@ -50,7 +50,7 @@ Pasting multiple semicolon-separated statements runs them in order. If one fails
 
 ## Persistent Command History
 
-Interactive history is stored on the server in `system.client_history` (a `MergeColumns` table with a 180-day TTL by default), so CLI sessions and browser Playground tabs share history for the same user.
+Interactive history is stored on the server in `system.client_history` (a `ColumnStore` table with a 180-day TTL by default), so CLI sessions and browser Playground tabs share history for the same user.
 
 Inspect, flush, or clear history with regular SQL:
 

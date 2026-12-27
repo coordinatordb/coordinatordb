@@ -129,7 +129,7 @@ pub fn run(root: &Path, config: Config, include_qdrant: bool) -> Result<bool> {
                 id UInt64,
                 payload JSON,
                 vec Array(Float32)
-            ) ENGINE = Memory",
+            ) ENGINE = MemoryStore",
         )?;
         setup
             .client()

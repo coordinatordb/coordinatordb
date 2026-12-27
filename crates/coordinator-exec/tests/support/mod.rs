@@ -1,5 +1,5 @@
 #![allow(dead_code)]
-/*! Executor fixtures use real Memory tables and statement publication. */
+/*! Executor fixtures use real MemoryStore tables and statement publication. */
 
 use std::sync::Arc;
 
@@ -11,7 +11,7 @@ use coordinator_files::MemFiles;
 use coordinator_plan::QueryPlanner;
 use coordinator_sql::{Statement, parse};
 use coordinator_storage::{EngineRegistry, StorageEngine, StorageSession, StorageSet};
-use coordinator_storage_memory::MemoryEngine;
+use coordinator_storage_memorystore::MemoryStoreEngine;
 use coordinator_types::{DatabaseId, Error, Result, Row, new_uuid};
 
 /**
@@ -21,10 +21,10 @@ use coordinator_types::{DatabaseId, Error, Result, Row, new_uuid};
  * no data is substituted by a mock implementation.
  */
 pub fn database(sql: &str) -> (StorageSession, CatalogSnapshot) {
-    let memory = Arc::new(MemoryEngine::new());
+    let memory = Arc::new(MemoryStoreEngine::new());
     let mut registry = EngineRegistry::new();
     registry.register(memory.clone()).unwrap();
-    registry.set_default("Memory").unwrap();
+    registry.set_default("MemoryStore").unwrap();
     let registry = Arc::new(registry);
     let session = StorageSession::new(registry.clone(), Arc::new(MemFiles::new()));
     let planner = QueryPlanner::new();
@@ -127,7 +127,7 @@ pub fn scan(session: &mut StorageSession, catalog: &CatalogSnapshot, name: &str)
     rows
 }
 
-/** Add another real Memory table to an existing test catalog. */
+/** Add another real MemoryStore table to an existing test catalog. */
 pub fn create_table(session: &StorageSession, catalog: &mut CatalogSnapshot, sql: &str) {
     let statement = parse(sql).unwrap().statements.remove(0);
     let Statement::CreateTable(create) = statement else {

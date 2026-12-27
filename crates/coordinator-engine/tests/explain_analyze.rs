@@ -41,7 +41,7 @@ fn explain_analyze_select_formats_tree_text_json() {
     let path = unique_db_path("formats");
     let mut db = open(&path).unwrap();
     db.execute(
-        "CREATE TABLE orders (id UInt64, grp UInt64, amount Int64) ENGINE = MergeColumns ORDER BY id",
+        "CREATE TABLE orders (id UInt64, grp UInt64, amount Int64) ENGINE = ColumnStore ORDER BY id",
     )
     .unwrap();
     db.execute(
@@ -176,7 +176,7 @@ fn explain_analyze_works_inside_from_view_explain_subquery() {
 fn explain_analyze_supports_dml_and_respects_transactions_and_read_only() {
     let path = unique_db_path("dml-tx");
     let mut db = open(&path).unwrap();
-    db.execute("CREATE TABLE dml_t (id Int64, val Int64) ENGINE = MergeColumns ORDER BY id")
+    db.execute("CREATE TABLE dml_t (id Int64, val Int64) ENGINE = ColumnStore ORDER BY id")
         .unwrap();
 
     // EXPLAIN ANALYZE INSERT actually inserts rows and profiles Insert -> Values
@@ -261,9 +261,9 @@ fn explain_analyze_supports_dml_and_respects_transactions_and_read_only() {
 fn explain_analyze_ranked_limit_fast_path_and_join() {
     let path = unique_db_path("fastpath-join");
     let mut db = open(&path).unwrap();
-    db.execute("CREATE TABLE facts (id UInt64, dim_id UInt64, score Int64) ENGINE = MergeColumns ORDER BY id")
+    db.execute("CREATE TABLE facts (id UInt64, dim_id UInt64, score Int64) ENGINE = ColumnStore ORDER BY id")
         .unwrap();
-    db.execute("CREATE TABLE dims (id UInt64, label String) ENGINE = MergeColumns ORDER BY id")
+    db.execute("CREATE TABLE dims (id UInt64, label String) ENGINE = ColumnStore ORDER BY id")
         .unwrap();
     db.execute("INSERT INTO dims VALUES (1, 'a'), (2, 'b'), (3, 'c')")
         .unwrap();
@@ -315,17 +315,15 @@ fn explain_analyze_parallel_workers_cpu_io_and_runtime_filters() {
     let path = unique_db_path("parallel-rf");
     let mut db = open(&path).unwrap();
     db.execute(
-        "CREATE TABLE events (id UInt64, dim_id UInt64, payload Int64) ENGINE = MergeColumns ORDER BY id",
+        "CREATE TABLE events (id UInt64, dim_id UInt64, payload Int64) ENGINE = ColumnStore ORDER BY id",
     )
     .unwrap();
-    db.execute("CREATE TABLE small_dims (id UInt64, tag String) ENGINE = MergeColumns ORDER BY id")
+    db.execute("CREATE TABLE small_dims (id UInt64, tag String) ENGINE = ColumnStore ORDER BY id")
         .unwrap();
-    db.execute(
-        "CREATE TABLE medium_dims (id UInt64, tag String) ENGINE = MergeColumns ORDER BY id",
-    )
-    .unwrap();
+    db.execute("CREATE TABLE medium_dims (id UInt64, tag String) ENGINE = ColumnStore ORDER BY id")
+        .unwrap();
 
-    // Insert multiple parts so parallel scans spawn multiple morsels/workers and MergeColumns
+    // Insert multiple parts so parallel scans spawn multiple morsels/workers and ColumnStore
     // reports real parts/granules telemetry.
     for chunk in 0..4u64 {
         let base = chunk * 4000;
@@ -344,7 +342,7 @@ fn explain_analyze_parallel_workers_cpu_io_and_runtime_filters() {
     db.execute("SET max_workers = 4").unwrap();
     db.execute("SET merge_min_rows_per_task = 1024").unwrap();
 
-    // 1. Parallel aggregation reports worker_count > 1, CPU vs wall timing, and MergeColumns pruning/IO.
+    // 1. Parallel aggregation reports worker_count > 1, CPU vs wall timing, and ColumnStore pruning/IO.
     let par_tree = collect_explain_lines(
         db.as_mut(),
         "EXPLAIN ANALYZE SELECT dim_id % 10 AS bucket, sum(payload) FROM events WHERE id >= 4000 GROUP BY bucket",
@@ -356,7 +354,7 @@ fn explain_analyze_parallel_workers_cpu_io_and_runtime_filters() {
     );
     assert!(
         par_tree.contains("Pruning: parts") && par_tree.contains("granules"),
-        "expected MergeColumns pruning stats on parallel scan: {par_tree}"
+        "expected ColumnStore pruning stats on parallel scan: {par_tree}"
     );
 
     let par_json = collect_explain_lines(
@@ -377,7 +375,7 @@ fn explain_analyze_parallel_workers_cpu_io_and_runtime_filters() {
         par_json[0]
     );
 
-    // 2. RankedLimit fast-path reports parallel workers and MergeColumns scan metrics.
+    // 2. RankedLimit fast-path reports parallel workers and ColumnStore scan metrics.
     let ranked_tree = collect_explain_lines(
         db.as_mut(),
         "EXPLAIN ANALYZE SELECT id, payload FROM events ORDER BY payload DESC, id ASC LIMIT 10",

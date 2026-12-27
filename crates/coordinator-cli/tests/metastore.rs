@@ -275,7 +275,7 @@ fn three_node_cluster_linearizable_ddl_and_offline_catchup() {
 
     // Stop node-3 while performing DDL on the surviving 2/3 quorum.
     n3.stop();
-    n2.query_ok("CREATE TABLE events (id UInt64, msg String) ENGINE = MergeColumns ORDER BY id");
+    n2.query_ok("CREATE TABLE events (id UInt64, msg String) ENGINE = ColumnStore ORDER BY id");
     n1.query_ok("ALTER TABLE events ADD COLUMN tag String DEFAULT 'v1'");
 
     // Bring node-3 back online; Raft log replay must catch it up automatically.
@@ -326,7 +326,7 @@ fn dynamic_add_and_remove_node_without_restart() {
     let n4 = MetaNodeProcess::start(temp_directory("add4"), p4, &n4_xml);
 
     thread::sleep(Duration::from_millis(800));
-    n1.query_ok("CREATE TABLE items (id UInt64) ENGINE = MergeColumns ORDER BY id");
+    n1.query_ok("CREATE TABLE items (id UInt64) ENGINE = ColumnStore ORDER BY id");
 
     // Dynamically register node-4 without restarting nodes 1..3.
     n1.query_ok(&format!(
@@ -380,9 +380,9 @@ fn three_node_cluster_distributed_transactions_acid_and_isolation() {
 
     thread::sleep(Duration::from_millis(800));
 
-    n1.query_ok("CREATE TABLE ledger (id UInt64, amount Int64) ENGINE = MergeColumns ORDER BY id");
+    n1.query_ok("CREATE TABLE ledger (id UInt64, amount Int64) ENGINE = ColumnStore ORDER BY id");
     n1.query_ok(
-        "CREATE TABLE ledger_copy (id UInt64, amount Int64) ENGINE = MergeColumns ORDER BY id",
+        "CREATE TABLE ledger_copy (id UInt64, amount Int64) ENGINE = ColumnStore ORDER BY id",
     );
 
     // 1. Multi-shard BEGIN (lazy: only coordinator enlisted initially) -> 3 round-robin INSERTs -> Read-Your-Own-Writes + system.distributed_transactions -> COMMIT.

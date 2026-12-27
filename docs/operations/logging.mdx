@@ -101,7 +101,7 @@ Example records:
 
 ## Query Telemetry Table (`system.query_log`)
 
-For SQL-queryable performance and error history, CoordinatorDB also records every completed query into the persistent `MergeColumns` table `system.query_log` (enabled by default with a 14-day `TTL`). Unlike `<logger>` text files or `<audit_log>` (which omits SQL), `system.query_log` stores timing, outcome (`ok`, `error`, `cancelled`, `timeout`), secret-redacted SQL without `INSERT` payloads, I/O and memory metrics, `used_tables`, and non-default `query_settings`.
+For SQL-queryable performance and error history, CoordinatorDB also records every completed query into the persistent `ColumnStore` table `system.query_log` (enabled by default with a 14-day `TTL`). Unlike `<logger>` text files or `<audit_log>` (which omits SQL), `system.query_log` stores timing, outcome (`ok`, `error`, `cancelled`, `timeout`), secret-redacted SQL without `INSERT` payloads, I/O and memory metrics, `used_tables`, and non-default `query_settings`.
 
 Configure buffering, retention, slow-query filtering, and memory bounds under `<query_log>` in `config.xml`:
 

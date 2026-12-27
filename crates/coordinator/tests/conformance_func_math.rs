@@ -775,7 +775,7 @@ fn duckdb_math_functions_operators_and_aggregates() {
     );
 
     // Statistical and regression aggregates + snake_case aliases.
-    db.execute("CREATE TABLE reg (x Float64, y Float64) ENGINE = Memory")
+    db.execute("CREATE TABLE reg (x Float64, y Float64) ENGINE = MemoryStore")
         .unwrap();
     db.execute("INSERT INTO reg VALUES (1, 3), (2, 5), (3, 7), (4, 9)")
         .unwrap();

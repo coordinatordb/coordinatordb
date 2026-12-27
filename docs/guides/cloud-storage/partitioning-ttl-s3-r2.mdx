@@ -71,7 +71,7 @@ CREATE TABLE service_logs (
     message String,
     debug_trace String TTL ts + INTERVAL 7 DAY
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 PARTITION BY to_yyyymm(ts)
 ORDER BY (service, ts)
 TTL

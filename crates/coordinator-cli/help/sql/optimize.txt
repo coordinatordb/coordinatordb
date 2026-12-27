@@ -7,8 +7,8 @@ SYNOPSIS
 
 DESCRIPTION
        Merges or compacts a table through its engine. FINAL rewrites active
-       MergeColumns parts into one version, including pending mutations.
-       Memory compacts blocks containing removed rows.
+       ColumnStore parts into one version, including pending mutations.
+       MemoryStore compacts blocks containing removed rows.
        SYSTEM STOP MERGES prevents OPTIMIZE until merges are started again.
 
 EXAMPLES

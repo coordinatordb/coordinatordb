@@ -14,7 +14,7 @@ DESCRIPTION
 
        max_workers (default 0)
               The most threads one statement reads and computes with, from
-              0, the number of cores. A scan of a MergeColumns or Memory
+              0, the number of cores. A scan of a ColumnStore or MemoryStore
               table is split into morsels that up to this many threads read
               at once, with the filters and projections over the scan and an
               aggregation or a sort on top of them. A table without parallel
@@ -39,7 +39,7 @@ DESCRIPTION
               statement fails with "memory limit (for query) exceeded: would
               use N bytes, maximum: M bytes" (QUERY_MEMORY_LIMIT_EXCEEDED).
               The rows an engine holds on its own side, such as the part a
-              MergeColumns INSERT has not written yet, are not counted. A
+              ColumnStore INSERT has not written yet, are not counted. A
               thread of a statement on many threads takes its share in steps
               of up to 4 MiB while the limit leaves room, so such a statement
               may fail up to that much per thread before its rows reach the
@@ -51,10 +51,11 @@ DESCRIPTION
 
        merge_min_rows_per_task (default 163840)
               The fewest rows of one morsel, from 1; a table of no more rows is
-              read by one thread. A MergeColumns morsel is whole granules, of
-              one part or of several in a row; a Memory morsel is a run of rows,
-              of one block or of several. HNSW tasks instead own independent
-              index blocks; exact fallback ranges use this row target.
+              read by one thread. A ColumnStore morsel is whole granules, of
+              one part or of several in a row; a MemoryStore morsel is a run of
+              rows, of one block or of several. HNSW tasks instead own
+              independent index blocks; exact fallback ranges use this row
+              target.
 
        max_query_time (default 0)
               The statement execution deadline in seconds, from 0; 0 disables

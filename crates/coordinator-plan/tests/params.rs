@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 fn catalog_with_users() -> CatalogSnapshot {
     let ast = parse(
-        "CREATE TABLE users (id Int64, name String, score Nullable(Int64)) ENGINE = MergeColumns ORDER BY id",
+        "CREATE TABLE users (id Int64, name String, score Nullable(Int64)) ENGINE = ColumnStore ORDER BY id",
     )
     .unwrap();
     let Statement::CreateTable(create) = &ast.statements[0] else {

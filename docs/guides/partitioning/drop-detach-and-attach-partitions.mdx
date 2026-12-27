@@ -1,6 +1,6 @@
 ---
 title: "Drop, Detach, and Attach Partitions"
-description: "Manage MergeColumns partitions with DROP PARTITION, DETACH PARTITION, ATTACH PARTITION, ATTACH PART, and partition-scoped OPTIMIZE TABLE."
+description: "Manage ColumnStore partitions with DROP PARTITION, DETACH PARTITION, ATTACH PARTITION, ATTACH PART, and partition-scoped OPTIMIZE TABLE."
 language: en
 navigation:
   label: "Drop, Detach & Attach"
@@ -8,7 +8,7 @@ navigation:
 
 # Drop, Detach, and Attach Partitions
 
-On partitioned `MergeColumns` tables, `ALTER TABLE` partition commands operate on whole partitions at once without rewriting row delete masks, while active queries continue reading their pinned snapshot.
+On partitioned `ColumnStore` tables, `ALTER TABLE` partition commands operate on whole partitions at once without rewriting row delete masks, while active queries continue reading their pinned snapshot.
 
 ## Inspect Partition IDs
 

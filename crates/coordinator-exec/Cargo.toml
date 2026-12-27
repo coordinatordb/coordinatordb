@@ -32,7 +32,7 @@ bumpalo = "3"
 
 [dev-dependencies]
 
-coordinator-storage-memory = { path = "../coordinator-storage-memory" }
+coordinator-storage-memorystore = { path = "../coordinator-storage-memorystore" }
 
 [lints]
 workspace = true

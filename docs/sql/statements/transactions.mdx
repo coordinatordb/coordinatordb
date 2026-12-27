@@ -8,7 +8,7 @@ navigation:
 
 # Transaction Management
 
-Transactions group multiple SQL statements so that either all of them succeed together or none of them take effect. CoordinatorDB supports multi-statement ACID transactions across `MergeColumns` tables, `Memory` tables, single-node DDL (`CREATE`, `ALTER`, `DROP`), and multi-shard clusters.
+Transactions group multiple SQL statements so that either all of them succeed together or none of them take effect. CoordinatorDB supports multi-statement ACID transactions across `ColumnStore` tables, `MemoryStore` tables, single-node DDL (`CREATE`, `ALTER`, `DROP`), and multi-shard clusters.
 
 ## Syntax
 
@@ -29,7 +29,7 @@ SET TRANSACTION { READ WRITE | READ ONLY };
 ## Examples
 
 ```sql
-CREATE TABLE accounts (id UInt64, balance Int64) ENGINE = Memory;
+CREATE TABLE accounts (id UInt64, balance Int64) ENGINE = MemoryStore;
 INSERT INTO accounts VALUES (1, 500), (2, 100);
 CREATE TABLE ledger (from_id UInt64, to_id UInt64, amount Int64) ORDER BY from_id;
 CREATE TABLE events (id UInt64, msg String) ORDER BY id;

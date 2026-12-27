@@ -1,6 +1,6 @@
 ---
 title: "Schema Design for Performance"
-description: "Pick MergeColumns sorting keys, compact column types, LowCardinality, and granule sizes for fast queries."
+description: "Pick ColumnStore sorting keys, compact column types, LowCardinality, and granule sizes for fast queries."
 language: en
 navigation:
   label: "Schema"
@@ -10,7 +10,7 @@ navigation:
 
 ## 1. Design the `ORDER BY` Sorting Key Around Your Queries
 
-`MergeColumns` sorts rows inside each part by `ORDER BY` and keeps one primary-index entry per granule (`index_step = 8192` rows):
+`ColumnStore` sorts rows inside each part by `ORDER BY` and keeps one primary-index entry per granule (`index_step = 8192` rows):
 
 ```sql
 CREATE TABLE events (
@@ -19,7 +19,7 @@ CREATE TABLE events (
     ts DateTime,
     latency_ms Float32
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 ORDER BY (tenant_id, event_type, ts);
 ```
 
@@ -47,12 +47,12 @@ CREATE TABLE documents (
     id UInt64,
     body String
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 ORDER BY id
 SETTINGS index_step = 8192, max_granule_bytes = 10485760;
 ```
 
-## 4. Choose `MergeColumns` vs `Memory`
+## 4. Choose `ColumnStore` vs `MemoryStore`
 
-- Use **`MergeColumns`** (the default) for persistent analytical tables — compressed, sorted, indexed, and scales beyond RAM.
-- Use **`Memory`** for small hot tables that need `UNIQUE` or `FOREIGN KEY` constraints, or session-local `TEMPORARY` tables.
+- Use **`ColumnStore`** (the default) for persistent analytical tables — compressed, sorted, indexed, and scales beyond RAM.
+- Use **`MemoryStore`** for small hot tables that need `UNIQUE` or `FOREIGN KEY` constraints, or session-local `TEMPORARY` tables.

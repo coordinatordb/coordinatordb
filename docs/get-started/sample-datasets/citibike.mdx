@@ -35,7 +35,7 @@ navigation:
         end_lng Nullable(Float64),
         member_casual LowCardinality(String)
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     ORDER BY (member_casual, started_at);
     ```
   </Step>

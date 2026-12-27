@@ -101,7 +101,7 @@ Results stream row by row over HTTP, so large queries do not need to load the en
 
 ### Batch Inserts
 
-`PreparedStatement` batches (`INSERT INTO ... VALUES (?, ?, ?)`) are automatically grouped into multi-row `INSERT` requests of up to 5,000 rows per request, avoiding small `MergeColumns` parts:
+`PreparedStatement` batches (`INSERT INTO ... VALUES (?, ?, ?)`) are automatically grouped into multi-row `INSERT` requests of up to 5,000 rows per request, avoiding small `ColumnStore` parts:
 
 ```java
 try (PreparedStatement ps = conn.prepareStatement(

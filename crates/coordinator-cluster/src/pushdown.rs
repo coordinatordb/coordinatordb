@@ -331,7 +331,7 @@ fn format_key_prefix_bound(
     };
 
     // Format every (col_sql, lit_sql) pair; abort if any value is NULL or unformattable
-    // (MergeColumns sorting-key NULL ordering can differ from SQL three-valued comparisons).
+    // (ColumnStore sorting-key NULL ordering can differ from SQL three-valued comparisons).
     let mut terms = Vec::with_capacity(prefix.values.len());
     for (i, val) in prefix.values.iter().enumerate() {
         let col_idx = pk_cols[i];

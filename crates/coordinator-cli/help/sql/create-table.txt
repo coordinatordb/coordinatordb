@@ -11,13 +11,13 @@ SYNOPSIS
        CREATE TABLE [database.]name [ENGINE = engine] AS SELECT ...
 
 DESCRIPTION
-       Creates a table in the current database. MergeColumns is the default
-       engine and stores sorted immutable column parts. Memory keeps rows
+       Creates a table in the current database. ColumnStore is the default
+       engine and stores sorted immutable column parts. MemoryStore keeps rows
        in process memory. ORDER BY specifies sorting, without uniqueness.
        Named CONSTRAINT name CHECK expressions are checked for inserted rows.
        In the column list, INDEX name expression TYPE kind [GRANULARITY N]
-       declares a data skipping index on a MergeColumns table.
-       Temporary tables belong to this session and default to Memory.
+       declares a data skipping index on a ColumnStore table.
+       Temporary tables belong to this session and default to MemoryStore.
        Omitted columns use DEFAULT expressions or their type defaults.
        A vector_similarity index stores HNSW graphs for approximate
        nearest-neighbor search over one Float array column. Its syntax is
@@ -30,9 +30,9 @@ DESCRIPTION
 
 EXAMPLES
        CREATE TABLE users(id UInt64, name String) ORDER BY id;
-       CREATE TABLE recent(at DateTime, event String) ENGINE = Memory;
+       CREATE TABLE recent(at DateTime, event String) ENGINE = MemoryStore;
        CREATE TEMPORARY TABLE scratch(v Int64);
-       CREATE TABLE copied ENGINE = Memory AS SELECT 1 AS k;
+       CREATE TABLE copied ENGINE = MemoryStore AS SELECT 1 AS k;
        CREATE TABLE embeddings(
            id UInt64,
            content String,

@@ -1,7 +1,7 @@
 # Functions whose names the reference engine (26.8) has, checked value by value on the same SQL.
 # A `setup` line runs once, in order; `unordered` sorts the rows on both sides; every
 # other line is a query whose types and rows are the expected output.
-setup	CREATE TABLE t (i Int32, n Nullable(Int32), s String, ns Nullable(String)) ENGINE = Memory
+setup	CREATE TABLE t (i Int32, n Nullable(Int32), s String, ns Nullable(String)) ENGINE = MemoryStore
 setup	INSERT INTO t VALUES (1, 1, 'Hello', 'a'), (2, NULL, 'héllo', NULL), (-3, 3, '', 'xyz')
 # Strings: bytes, ASCII case.
 SELECT length('héllo'), OCTET_LENGTH('héllo'), upper('héllo'), lower('HÉLLO')

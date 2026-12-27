@@ -1,5 +1,5 @@
 /*!
- * Persistent system log tables backed by real `MergeColumns` tables in the `system`
+ * Persistent system log tables backed by real `ColumnStore` tables in the `system`
  * database with automatic `TTL` retention and buffered periodic flushing on the shared
  * background scheduler ([`crate::scheduler`]).
  *
@@ -51,7 +51,7 @@ pub const DEFAULT_CLIENT_HISTORY_FLUSH_BATCH_SIZE: usize = 256;
 /** Hard floor on the in-memory `system.client_history` buffer cap so repeated flush errors cannot OOM. */
 const DEFAULT_CLIENT_HISTORY_MAX_BUFFER_ROWS: usize = 16_384;
 
-/** Default `MergeColumns` TTL retention window for `system.client_history` in days (6 months). */
+/** Default `ColumnStore` TTL retention window for `system.client_history` in days (6 months). */
 pub const DEFAULT_CLIENT_HISTORY_TTL_DAYS: u32 = 180;
 
 /** Minimum allowed background flush interval in milliseconds for `client_history`. */
@@ -69,7 +69,7 @@ pub const DEFAULT_QUERY_LOG_FLUSH_BATCH_SIZE: usize = 1_024;
 /** Default hard RAM cap on buffered `system.query_log` rows before incoming entries are dropped. */
 pub const DEFAULT_QUERY_LOG_MAX_BUFFER_ROWS: usize = 16_384;
 
-/** Default `MergeColumns` TTL retention window for `system.query_log` in days. */
+/** Default `ColumnStore` TTL retention window for `system.query_log` in days. */
 pub const DEFAULT_QUERY_LOG_TTL_DAYS: u32 = 14;
 
 /** Default minimum execution duration in milliseconds for recording successful queries. */
@@ -79,7 +79,7 @@ pub const DEFAULT_QUERY_LOG_MIN_DURATION_MS: u64 = 0;
 pub const DEFAULT_QUERY_LOG_MAX_QUERY_TEXT_BYTES: usize = 65_536;
 
 /**
- * Configuration for the persistent `system.client_history` `MergeColumns` log table.
+ * Configuration for the persistent `system.client_history` `ColumnStore` log table.
  *
  * # Examples
  *
@@ -99,7 +99,7 @@ pub struct ClientHistoryConfig {
     pub flush_interval_ms: u64,
     /** Trigger an early background flush once this many entries are buffered. */
     pub flush_batch_size: usize,
-    /** `MergeColumns` TTL retention window in days (`0` disables automatic TTL deletion). */
+    /** `ColumnStore` TTL retention window in days (`0` disables automatic TTL deletion). */
     pub ttl_days: u32,
     /** Maximum number of entries recalled per user when a client connects. */
     pub max_entries_per_user: usize,
@@ -152,7 +152,7 @@ impl ClientHistoryConfig {
 }
 
 /**
- * Configuration for the persistent `system.query_log` `MergeColumns` log table.
+ * Configuration for the persistent `system.query_log` `ColumnStore` log table.
  *
  * # Examples
  *
@@ -175,7 +175,7 @@ pub struct QueryLogConfig {
     pub flush_batch_size: usize,
     /** Hard RAM bound on buffered rows; when reached, new entries are dropped instead of causing OOM. */
     pub max_buffer_rows: usize,
-    /** `MergeColumns` TTL retention window in days (`0` disables automatic TTL deletion). */
+    /** `ColumnStore` TTL retention window in days (`0` disables automatic TTL deletion). */
     pub ttl_days: u32,
     /** Skip successful (`ok`) queries faster than this threshold in ms (`0` records all). */
     pub min_duration_ms: u64,
@@ -678,7 +678,7 @@ impl SystemLogService {
 
     /**
      * Ensure enabled persistent system log tables (`system.client_history`, `system.query_log`)
-     * exist as `MergeColumns` tables with their configured `TTL` policies and start their
+     * exist as `ColumnStore` tables with their configured `TTL` policies and start their
      * periodic background flushers.
      *
      * # Errors
@@ -923,7 +923,7 @@ impl SystemLogService {
     }
 
     /**
-     * Flush buffered entries for `target` into their persistent `MergeColumns` tables using
+     * Flush buffered entries for `target` into their persistent `ColumnStore` tables using
      * an existing live catalog/file/registry set, optionally ensuring enabled tables exist
      * even when their buffers are empty.
      */
@@ -1269,7 +1269,7 @@ fn create_client_history_table_sql(ttl_days: u32) -> String {
              database_name String, \
              recorded_at DateTime, \
              command String\
-             ) ENGINE = MergeColumns ORDER BY (user_name, entry_id) \
+             ) ENGINE = ColumnStore ORDER BY (user_name, entry_id) \
              TTL recorded_at + INTERVAL {ttl_days} DAY DELETE"
         )
     } else {
@@ -1280,7 +1280,7 @@ fn create_client_history_table_sql(ttl_days: u32) -> String {
              database_name String, \
              recorded_at DateTime, \
              command String\
-             ) ENGINE = MergeColumns ORDER BY (user_name, entry_id)"
+             ) ENGINE = ColumnStore ORDER BY (user_name, entry_id)"
         )
     }
 }
@@ -1318,7 +1318,7 @@ fn create_query_log_table_sql(ttl_days: u32) -> String {
          peak_thread_count UInt64, \
          used_tables Array(String), \
          query_settings Map(LowCardinality(String), LowCardinality(String))\
-         ) ENGINE = MergeColumns ORDER BY (finished_at, query_id)"
+         ) ENGINE = ColumnStore ORDER BY (finished_at, query_id)"
     );
     if ttl_days > 0 {
         format!("{base} TTL finished_at + INTERVAL {ttl_days} DAY DELETE")
@@ -1406,7 +1406,7 @@ fn append_client_history_rows(engine: &mut SqlEngine, rows: &[HistoryRow]) -> Re
     let finish = engine.session.finish_statement();
     engine.session.end_statement();
     finish?;
-    // Schedule MergeColumns merges and TTL expiration for the newly published part.
+    // Schedule ColumnStore merges and TTL expiration for the newly published part.
     engine.plan_tables(Some(table_id));
     Ok(())
 }
@@ -1492,7 +1492,7 @@ fn append_query_log_rows(engine: &mut SqlEngine, rows: &[QueryLogEntry]) -> Resu
     let finish = engine.session.finish_statement();
     engine.session.end_statement();
     finish?;
-    // Schedule MergeColumns merges and TTL expiration for the newly published part.
+    // Schedule ColumnStore merges and TTL expiration for the newly published part.
     engine.plan_tables(Some(table_id));
     Ok(())
 }

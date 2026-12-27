@@ -58,7 +58,7 @@ navigation:
         proteins_100g Nullable(Float32),
         INDEX idx_name product_name TYPE full_text('simple', 1.2, 0.75)
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     ORDER BY (nutriscore_grade, code);
     ```
   </Step>

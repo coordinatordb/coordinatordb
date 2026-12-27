@@ -1,7 +1,7 @@
 /*!
  * Process-local replication hook installed inside `FileStore::caches()`.
  *
- * Storage engines (`MergeColumns`, `Memory`) and `SqlEngine` DDL emit committed changes
+ * Storage engines (`ColumnStore`, `MemoryStore`) and `SqlEngine` DDL emit committed changes
  * into this hook without creating circular dependencies on networking or CLI crates.
  */
 
@@ -32,7 +32,7 @@ pub trait ReplicationSink: Send + Sync {
 /**
  * Shared slot stored in [`FileStore::caches()`] for every opened server database.
  *
- * Also carries the live `replica_readonly` flag so `MergeColumns` background merges/TTL
+ * Also carries the live `replica_readonly` flag so `ColumnStore` background merges/TTL
  * and SQL write guards dynamically adapt when `SYSTEM PROMOTE REPLICA` runs.
  */
 #[derive(Default)]
@@ -81,7 +81,7 @@ impl ReplicationHookSlot {
         self.fenced_readonly.load(Ordering::Acquire)
     }
 
-    /** Whether background merges/TTL on `MergeColumns` should be paused (true on replicas). */
+    /** Whether background merges/TTL on `ColumnStore` should be paused (true on replicas). */
     pub fn pause_background_maintenance(&self) -> bool {
         self.is_replica_readonly() || self.is_fenced_readonly()
     }
@@ -117,8 +117,8 @@ impl ReplicationHookSlot {
         Ok(())
     }
 
-    /** Emit newly published `MergeColumns` parts (from insert, mutation, or merge). */
-    pub fn emit_mergecolumns_parts(
+    /** Emit newly published `ColumnStore` parts (from insert, mutation, or merge). */
+    pub fn emit_columnstore_parts(
         &self,
         table_id: u128,
         parts: Vec<PartRef>,
@@ -133,7 +133,7 @@ impl ReplicationHookSlot {
         let Some(db) = sink.resolve_table_database(table_id) else {
             return Ok(());
         };
-        let (_epoch, lsn) = sink.append_entry(ReplicationEntry::MergeColumnsParts {
+        let (_epoch, lsn) = sink.append_entry(ReplicationEntry::ColumnStoreParts {
             db,
             table_id,
             parts,
@@ -145,8 +145,8 @@ impl ReplicationHookSlot {
         Ok(())
     }
 
-    /** Emit a `MergeColumns` table truncation. */
-    pub fn emit_mergecolumns_truncate(&self, table_id: u128) -> Result<()> {
+    /** Emit a `ColumnStore` table truncation. */
+    pub fn emit_columnstore_truncate(&self, table_id: u128) -> Result<()> {
         if QueryIo::current().is_some_and(|io| io.suppress_replication()) {
             return Ok(());
         }
@@ -157,15 +157,15 @@ impl ReplicationHookSlot {
             return Ok(());
         };
         let (_epoch, lsn) =
-            sink.append_entry(ReplicationEntry::MergeColumnsTruncate { db, table_id })?;
+            sink.append_entry(ReplicationEntry::ColumnStoreTruncate { db, table_id })?;
         if let Some(io) = QueryIo::current() {
             io.note_replicated_lsn(lsn);
         }
         Ok(())
     }
 
-    /** Emit a `MergeColumns` partition drop or detach. */
-    pub fn emit_mergecolumns_drop_partition(
+    /** Emit a `ColumnStore` partition drop or detach. */
+    pub fn emit_columnstore_drop_partition(
         &self,
         table_id: u128,
         partition_id: &str,
@@ -179,7 +179,7 @@ impl ReplicationHookSlot {
         let Some(db) = sink.resolve_table_database(table_id) else {
             return Ok(());
         };
-        let (_epoch, lsn) = sink.append_entry(ReplicationEntry::MergeColumnsDropPartition {
+        let (_epoch, lsn) = sink.append_entry(ReplicationEntry::ColumnStoreDropPartition {
             db,
             table_id,
             partition_id: partition_id.to_owned(),
@@ -190,8 +190,8 @@ impl ReplicationHookSlot {
         Ok(())
     }
 
-    /** Emit one committed `Memory` table delta frame. */
-    pub fn emit_memory_frame(
+    /** Emit one committed `MemoryStore` table delta frame. */
+    pub fn emit_memorystore_frame(
         &self,
         table_id: u128,
         sequence: u64,
@@ -206,7 +206,7 @@ impl ReplicationHookSlot {
         let Some(db) = sink.resolve_table_database(table_id) else {
             return Ok(());
         };
-        let (_epoch, lsn) = sink.append_entry(ReplicationEntry::MemoryFrame {
+        let (_epoch, lsn) = sink.append_entry(ReplicationEntry::MemoryStoreFrame {
             db,
             table_id,
             sequence,
@@ -218,8 +218,8 @@ impl ReplicationHookSlot {
         Ok(())
     }
 
-    /** Emit one atomic multi-table `Memory` constraint-group commit. */
-    pub fn emit_memory_group(&self, frames: Vec<(u128, u64, Vec<u8>)>) -> Result<()> {
+    /** Emit one atomic multi-table `MemoryStore` constraint-group commit. */
+    pub fn emit_memorystore_group(&self, frames: Vec<(u128, u64, Vec<u8>)>) -> Result<()> {
         if frames.is_empty() || QueryIo::current().is_some_and(|io| io.suppress_replication()) {
             return Ok(());
         }
@@ -229,7 +229,7 @@ impl ReplicationHookSlot {
         let Some(db) = sink.resolve_table_database(frames[0].0) else {
             return Ok(());
         };
-        let (_epoch, lsn) = sink.append_entry(ReplicationEntry::MemoryGroup { db, frames })?;
+        let (_epoch, lsn) = sink.append_entry(ReplicationEntry::MemoryStoreGroup { db, frames })?;
         if let Some(io) = QueryIo::current() {
             io.note_replicated_lsn(lsn);
         }

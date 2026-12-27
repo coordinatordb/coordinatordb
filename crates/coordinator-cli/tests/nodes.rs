@@ -358,7 +358,7 @@ fn three_node_cluster_distributes_inserts_and_merges_aggregates() {
 
     node1.query_ok("CREATE DATABASE analytics");
     node1.query_ok(
-        "CREATE TABLE analytics.metrics (id UInt64, grp String, val Int64) ENGINE = MergeColumns ORDER BY id",
+        "CREATE TABLE analytics.metrics (id UInt64, grp String, val Int64) ENGINE = ColumnStore ORDER BY id",
     );
 
     let rows = [
@@ -459,7 +459,7 @@ fn full_text_bm25_search_and_limit_offset_across_three_nodes() {
            title String, \
            body String, \
            INDEX idx_body body TYPE full_text('simple') GRANULARITY 1\
-         ) ENGINE = MergeColumns ORDER BY id",
+         ) ENGINE = ColumnStore ORDER BY id",
     );
 
     let docs = [
@@ -569,7 +569,7 @@ fn update_and_delete_where_broadcast_across_nodes() {
     );
 
     node1.query_ok(
-        "CREATE TABLE items (id UInt64, tag String, score Int64) ENGINE = MergeColumns ORDER BY id",
+        "CREATE TABLE items (id UInt64, tag String, score Int64) ENGINE = ColumnStore ORDER BY id",
     );
     for (id, tag, score) in [
         (1, "hot", 10),
@@ -643,7 +643,7 @@ fn bidirectional_mesh_avoids_loops_and_skips_offline_node() {
     // Wait briefly so both health pollers see each other as alive.
     thread::sleep(Duration::from_millis(750));
 
-    node1.query_ok("CREATE TABLE events (id UInt64, v Int64) ENGINE = MergeColumns ORDER BY id");
+    node1.query_ok("CREATE TABLE events (id UInt64, v Int64) ENGINE = ColumnStore ORDER BY id");
     for i in 1..=6 {
         node1.query_ok(&format!("INSERT INTO events VALUES ({i}, {})", i * 10));
     }
@@ -699,7 +699,7 @@ fn lazy_schema_catchup_heals_node_started_after_create_table() {
 
     node1.query_ok("CREATE DATABASE shop");
     node1.query_ok(
-        "CREATE TABLE shop.orders (id UInt64, amount Int64) ENGINE = MergeColumns ORDER BY id",
+        "CREATE TABLE shop.orders (id UInt64, amount Int64) ENGINE = ColumnStore ORDER BY id",
     );
 
     // Now bring node2 online AFTER the DDL already happened.
@@ -766,7 +766,7 @@ fn http_and_streaming_insert_and_disk_threshold_enforcement() {
         http_addr,
         "POST",
         "/",
-        b"CREATE TABLE logs (id UInt64, msg String) ENGINE = MergeColumns ORDER BY id",
+        b"CREATE TABLE logs (id UInt64, msg String) ENGINE = ColumnStore ORDER BY id",
     );
     assert_eq!(status, 200);
 
@@ -784,7 +784,7 @@ fn http_and_streaming_insert_and_disk_threshold_enforcement() {
 
     // Also verify INSERT INTO ... SELECT ... copies rows across distributed tables.
     node1.query_ok(
-        "CREATE TABLE logs_copy (id UInt64, msg String) ENGINE = MergeColumns ORDER BY id",
+        "CREATE TABLE logs_copy (id UInt64, msg String) ENGINE = ColumnStore ORDER BY id",
     );
     node1.query_ok("INSERT INTO logs_copy SELECT id, msg FROM logs");
     assert_eq!(node1.query_ok("SELECT count() FROM logs_copy"), "4");
@@ -832,7 +832,7 @@ fn http_and_streaming_insert_and_disk_threshold_enforcement() {
         ),
     );
     wait_for_metastore_leader(&full_node);
-    full_node.query_ok("CREATE TABLE t (id UInt64) ENGINE = MergeColumns ORDER BY id");
+    full_node.query_ok("CREATE TABLE t (id UInt64) ENGINE = ColumnStore ORDER BY id");
     let out = full_node.query("INSERT INTO t VALUES (1)");
     assert!(
         !out.status.success(),
@@ -887,7 +887,7 @@ fn wrong_node_secret_is_rejected_with_access_denied() {
 
     // Create table via node-1's Raft metastore, then verify distributed SELECT with
     // on_node_error = fail rejects the auth failure on node-2.
-    node1.query_ok("CREATE TABLE auth_check (id UInt64) ENGINE = MergeColumns ORDER BY id");
+    node1.query_ok("CREATE TABLE auth_check (id UInt64) ENGINE = ColumnStore ORDER BY id");
     let out = node1.query("SELECT count() FROM auth_check");
     assert!(
         !out.status.success(),
@@ -998,14 +998,14 @@ fn select_falls_back_to_replica_and_on_node_error_fail_works() {
     // Create the table on node1 (broadcast to node-2 and node-3) and seed matching data on
     // node-2-r1 to simulate a replicated shard copy.
     node1.query_ok(
-        "CREATE TABLE catalog_items (id UInt64, val Int64) ENGINE = MergeColumns ORDER BY id",
+        "CREATE TABLE catalog_items (id UInt64, val Int64) ENGINE = ColumnStore ORDER BY id",
     );
     wait_for_object(&node2, "catalog_items");
     wait_for_object(&node3, "catalog_items");
     node1.query_ok("INSERT INTO catalog_items VALUES (1, 10)");
     node2.query_ok("INSERT INTO catalog_items VALUES (200, 2000)");
     node2_r1.query_ok(
-        "CREATE TABLE IF NOT EXISTS catalog_items (id UInt64, val Int64) ENGINE = MergeColumns ORDER BY id",
+        "CREATE TABLE IF NOT EXISTS catalog_items (id UInt64, val Int64) ENGINE = ColumnStore ORDER BY id",
     );
     node2_r1.query_ok("INSERT INTO catalog_items VALUES (200, 2000)");
     node3.query_ok("INSERT INTO catalog_items VALUES (300, 3000)");
@@ -1187,7 +1187,7 @@ fn wait_for_object(node: &NodeProcess, name: &str) {
 }
 
 #[test]
-fn primary_replicates_mergecolumns_ddl_inserts_updates_deletes_and_fallback_select() {
+fn primary_replicates_columnstore_ddl_inserts_updates_deletes_and_fallback_select() {
     let p1 = pick_free_port();
     let p2 = pick_free_port();
     let p3 = pick_free_port();
@@ -1236,7 +1236,7 @@ fn primary_replicates_mergecolumns_ddl_inserts_updates_deletes_and_fallback_sele
 
     // Replica must reject direct user DDL and INSERT with READ_ONLY.
     let ro_ddl =
-        node2_r1.query("CREATE TABLE should_fail (id UInt64) ENGINE = MergeColumns ORDER BY id");
+        node2_r1.query("CREATE TABLE should_fail (id UInt64) ENGINE = ColumnStore ORDER BY id");
     assert!(!ro_ddl.status.success());
     assert!(
         String::from_utf8_lossy(&ro_ddl.stderr).contains("READ_ONLY"),
@@ -1246,11 +1246,11 @@ fn primary_replicates_mergecolumns_ddl_inserts_updates_deletes_and_fallback_sele
 
     // Create table via node1 (broadcasts to node-2, which replicates automatically to node-2-r1!).
     node1.query_ok(
-        "CREATE TABLE events (id UInt64, title String, score Int64) ENGINE = MergeColumns ORDER BY id",
+        "CREATE TABLE events (id UInt64, title String, score Int64) ENGINE = ColumnStore ORDER BY id",
     );
     wait_for_object(&node2, "events");
     node1.query_ok("INSERT INTO events VALUES (1, 'from-node-1', 100)");
-    // Write directly to node-2 (MergeColumns INSERT + streaming HTTP JSONEachRow + UPDATE + DELETE + ALTER).
+    // Write directly to node-2 (ColumnStore INSERT + streaming HTTP JSONEachRow + UPDATE + DELETE + ALTER).
     node2.query_ok("INSERT INTO events VALUES (2, 'from-node-2', 200), (3, 'to-delete', 300)");
     let (status, body) = http_request(
         node2.http_addr.unwrap(),
@@ -1311,9 +1311,9 @@ fn primary_replicates_memory_engine_with_unique_and_foreign_key_cascades() {
 
     thread::sleep(Duration::from_millis(400));
 
-    primary.query_ok("CREATE TABLE parents (id UInt64 UNIQUE, name String) ENGINE = Memory");
+    primary.query_ok("CREATE TABLE parents (id UInt64 UNIQUE, name String) ENGINE = MemoryStore");
     primary.query_ok(
-        "CREATE TABLE children (cid UInt64, pid UInt64, FOREIGN KEY (pid) REFERENCES parents(id) ON DELETE CASCADE) ENGINE = Memory",
+        "CREATE TABLE children (cid UInt64, pid UInt64, FOREIGN KEY (pid) REFERENCES parents(id) ON DELETE CASCADE) ENGINE = MemoryStore",
     );
     primary.query_ok("INSERT INTO parents VALUES (1, 'alpha'), (2, 'beta')");
     primary.query_ok("INSERT INTO children VALUES (10, 1), (11, 1), (20, 2)");
@@ -1340,7 +1340,7 @@ fn fresh_replica_bootstraps_preexisting_data_online_without_stopping_primary() {
     let replica_addr = reserved.local_addr().unwrap();
     drop(reserved);
 
-    // Start primary FIRST and populate both MergeColumns and Memory tables while replica is offline.
+    // Start primary FIRST and populate both ColumnStore and MemoryStore tables while replica is offline.
     let primary = NodeProcess::start(
         temp_directory("bs_primary"),
         0,
@@ -1355,11 +1355,11 @@ fn fresh_replica_bootstraps_preexisting_data_online_without_stopping_primary() {
 
     primary.query_ok("CREATE DATABASE analytics");
     primary.query_ok(
-        "CREATE TABLE analytics.metrics (id UInt64, rnd UInt64) ENGINE = MergeColumns ORDER BY id",
+        "CREATE TABLE analytics.metrics (id UInt64, rnd UInt64) ENGINE = ColumnStore ORDER BY id",
     );
     primary
         .query_ok("INSERT INTO analytics.metrics SELECT number, random_uint64() FROM numbers(50)");
-    primary.query_ok("CREATE TABLE analytics.kv (k String, v Int64) ENGINE = Memory");
+    primary.query_ok("CREATE TABLE analytics.kv (k String, v Int64) ENGINE = MemoryStore");
     primary.query_ok("INSERT INTO analytics.kv VALUES ('a', 1), ('b', 2)");
 
     let expected_metrics = primary.query_ok("SELECT id, rnd FROM analytics.metrics ORDER BY id");
@@ -1376,7 +1376,7 @@ fn fresh_replica_bootstraps_preexisting_data_online_without_stopping_primary() {
     primary.query_ok("INSERT INTO analytics.kv VALUES ('c', 3)");
     wait_until_synced(&primary);
 
-    // Exact deterministic match including `random_uint64()` values from MergeColumns + Memory snapshot + tailing!
+    // Exact deterministic match including `random_uint64()` values from ColumnStore + MemoryStore snapshot + tailing!
     assert_eq!(
         replica.query_ok("SELECT id, rnd FROM analytics.metrics ORDER BY id"),
         expected_metrics
@@ -1410,9 +1410,8 @@ fn semi_sync_mode_guarantees_rpo_zero_and_enforces_sync_timeout() {
     thread::sleep(Duration::from_millis(500));
 
     // In semi_sync mode, every statement waits for replica ACK before returning OK!
-    primary.query_ok(
-        "CREATE TABLE ledger (id UInt64, amount Int64) ENGINE = MergeColumns ORDER BY id",
-    );
+    primary
+        .query_ok("CREATE TABLE ledger (id UInt64, amount Int64) ENGINE = ColumnStore ORDER BY id");
     primary.query_ok("INSERT INTO ledger VALUES (1, 500), (2, 750)");
 
     // Query replica IMMEDIATELY without any sleep or SYSTEM SYNC REPLICA -> must already be visible!
@@ -1449,7 +1448,7 @@ fn controlled_promotion_and_epoch_fencing_prevent_split_brain() {
     thread::sleep(Duration::from_millis(400));
 
     primary
-        .query_ok("CREATE TABLE items (id UInt64, name String) ENGINE = MergeColumns ORDER BY id");
+        .query_ok("CREATE TABLE items (id UInt64, name String) ENGINE = ColumnStore ORDER BY id");
     primary.query_ok("INSERT INTO items VALUES (1, 'before-failover')");
     wait_until_synced(&primary);
 
@@ -1505,7 +1504,7 @@ fn pause_resume_replication_and_merge_coalescing_catch_up() {
 
     thread::sleep(Duration::from_millis(400));
 
-    primary.query_ok("CREATE TABLE logs (id UInt64, v Int64) ENGINE = MergeColumns ORDER BY id");
+    primary.query_ok("CREATE TABLE logs (id UInt64, v Int64) ENGINE = ColumnStore ORDER BY id");
     primary.query_ok("INSERT INTO logs VALUES (1, 10)");
     wait_until_synced(&primary);
 
@@ -1587,7 +1586,7 @@ fn prefer_replica_reads_readonly_guard_and_restart_resume() {
 
     // Replica must reject direct DML and DDL writes with READ_ONLY.
     for bad_sql in [
-        "CREATE TABLE forbidden (x UInt64) ENGINE = MergeColumns ORDER BY x",
+        "CREATE TABLE forbidden (x UInt64) ENGINE = ColumnStore ORDER BY x",
         "CREATE DATABASE forbidden_db",
     ] {
         let out = replica.query(bad_sql);
@@ -1600,7 +1599,7 @@ fn prefer_replica_reads_readonly_guard_and_restart_resume() {
     }
 
     // Populate both coordinator (shard 1) and primary (shard 2).
-    coord.query_ok("CREATE TABLE t (id UInt64, v Int64) ENGINE = MergeColumns ORDER BY id");
+    coord.query_ok("CREATE TABLE t (id UInt64, v Int64) ENGINE = ColumnStore ORDER BY id");
     wait_for_object(&primary, "t");
     coord.query_ok("INSERT INTO t VALUES (1, 10)");
     primary.query_ok("INSERT INTO t VALUES (2, 20), (3, 30)");
@@ -1692,13 +1691,13 @@ fn distributed_joins_ctes_subqueries_having_windows_setops_views_and_ctas() {
 
     node1.query_ok("CREATE DATABASE shop");
     node1.query_ok(
-        "CREATE TABLE shop.users (id UInt64, name String, region String) ENGINE = MergeColumns ORDER BY id",
+        "CREATE TABLE shop.users (id UInt64, name String, region String) ENGINE = ColumnStore ORDER BY id",
     );
     node1.query_ok(
-        "CREATE TABLE shop.orders (order_id UInt64, user_id UInt64, amount Int64, tag String) ENGINE = MergeColumns ORDER BY (user_id, order_id)",
+        "CREATE TABLE shop.orders (order_id UInt64, user_id UInt64, amount Int64, tag String) ENGINE = ColumnStore ORDER BY (user_id, order_id)",
     );
     node1.query_ok(
-        "CREATE TABLE shop.categories (id UInt64, parent_id UInt64, label String) ENGINE = MergeColumns ORDER BY id",
+        "CREATE TABLE shop.categories (id UInt64, parent_id UInt64, label String) ENGINE = ColumnStore ORDER BY id",
     );
     for peer in [&node2, &node3] {
         wait_for_object(peer, "shop.users");
@@ -1918,7 +1917,7 @@ fn distributed_joins_ctes_subqueries_having_windows_setops_views_and_ctas() {
 
     // 10. CREATE TABLE ... AS SELECT (CTAS) over distributed JOIN + IF NOT EXISTS idempotency.
     node1.query_ok(
-        "CREATE TABLE shop.user_summary ENGINE = MergeColumns ORDER BY id AS \
+        "CREATE TABLE shop.user_summary ENGINE = ColumnStore ORDER BY id AS \
          SELECT u.id AS id, u.name AS name, sum(o.amount) AS total \
          FROM shop.users u \
          INNER JOIN shop.orders o ON u.id = o.user_id \
@@ -1930,7 +1929,7 @@ fn distributed_joins_ctes_subqueries_having_windows_setops_views_and_ctas() {
     );
     // IF NOT EXISTS on existing table must be a no-op (no duplicate rows).
     node1.query_ok(
-        "CREATE TABLE IF NOT EXISTS shop.user_summary ENGINE = MergeColumns ORDER BY id AS \
+        "CREATE TABLE IF NOT EXISTS shop.user_summary ENGINE = ColumnStore ORDER BY id AS \
          SELECT id, name, total FROM shop.user_summary",
     );
     assert_eq!(node1.query_ok("SELECT count() FROM shop.user_summary"), "4");
@@ -2014,18 +2013,18 @@ fn distributed_streaming_exceeds_single_frame_limit_and_handles_replica_fallback
     let coord = NodeProcess::start(temp_directory("dist_stream_c1"), 0, false, &coord_xml);
 
     coord.query_ok(
-        "CREATE TABLE big_payload (id UInt64, pad String) ENGINE = MergeColumns ORDER BY id",
+        "CREATE TABLE big_payload (id UInt64, pad String) ENGINE = ColumnStore ORDER BY id",
     );
-    coord.query_ok("CREATE TABLE lookup (id UInt64, tag String) ENGINE = MergeColumns ORDER BY id");
+    coord.query_ok("CREATE TABLE lookup (id UInt64, tag String) ENGINE = ColumnStore ORDER BY id");
     wait_for_object(&primary, "big_payload");
     wait_for_object(&primary, "lookup");
     // Also create tables on standalone replica if Raft DDL has not reached it yet so fallback test
     // can serve rows when primary dies.
     replica.query_ok(
-        "CREATE TABLE IF NOT EXISTS big_payload (id UInt64, pad String) ENGINE = MergeColumns ORDER BY id",
+        "CREATE TABLE IF NOT EXISTS big_payload (id UInt64, pad String) ENGINE = ColumnStore ORDER BY id",
     );
     replica.query_ok(
-        "CREATE TABLE IF NOT EXISTS lookup (id UInt64, tag String) ENGINE = MergeColumns ORDER BY id",
+        "CREATE TABLE IF NOT EXISTS lookup (id UInt64, tag String) ENGINE = ColumnStore ORDER BY id",
     );
 
     // Put 20,000 rows x 1 KiB (~20 MiB > 16 MiB MAX_FRAME!) on primary shard 2.
@@ -2147,10 +2146,10 @@ fn distributed_shuffle_join_and_group_by_match_coordinator_across_3_shards() {
 
     // Mixed key widths (Nullable(UInt32) vs Nullable(UInt64)) + NULL keys across all 3 shards.
     n1.query_ok(
-        "CREATE TABLE orders (order_id UInt64, user_id Nullable(UInt32), amount Int64) ENGINE = MergeColumns ORDER BY order_id",
+        "CREATE TABLE orders (order_id UInt64, user_id Nullable(UInt32), amount Int64) ENGINE = ColumnStore ORDER BY order_id",
     );
     n1.query_ok(
-        "CREATE TABLE users (id Nullable(UInt64), country String) ENGINE = MergeColumns ORDER BY country",
+        "CREATE TABLE users (id Nullable(UInt64), country String) ENGINE = ColumnStore ORDER BY country",
     );
     for peer in [&n2, &n3] {
         wait_for_object(peer, "orders");
@@ -2191,7 +2190,7 @@ fn distributed_shuffle_join_and_group_by_match_coordinator_across_3_shards() {
 
     // Complex GROUP BY, HAVING, COUNT(DISTINCT), DISTINCT, and DISTINCT ON via Shuffle GROUP BY.
     n1.query_ok(
-        "CREATE TABLE events (user_id Nullable(UInt64), item_id UInt64, v Int64) ENGINE = MergeColumns ORDER BY item_id",
+        "CREATE TABLE events (user_id Nullable(UInt64), item_id UInt64, v Int64) ENGINE = ColumnStore ORDER BY item_id",
     );
     wait_for_object(&n2, "events");
     wait_for_object(&n3, "events");
@@ -2240,10 +2239,10 @@ fn distributed_shuffle_join_and_group_by_match_coordinator_across_3_shards() {
 
     // Two-table set operations via ShuffleSetOpPlan (mixed integer widths + NULLs).
     n1.query_ok(
-        "CREATE TABLE set_left (id Nullable(UInt32), tag String) ENGINE = MergeColumns ORDER BY tag",
+        "CREATE TABLE set_left (id Nullable(UInt32), tag String) ENGINE = ColumnStore ORDER BY tag",
     );
     n1.query_ok(
-        "CREATE TABLE set_right (id Nullable(UInt64), tag String) ENGINE = MergeColumns ORDER BY tag",
+        "CREATE TABLE set_right (id Nullable(UInt64), tag String) ENGINE = ColumnStore ORDER BY tag",
     );
     for peer in [&n2, &n3] {
         wait_for_object(peer, "set_left");
@@ -2277,7 +2276,7 @@ fn distributed_shuffle_join_and_group_by_match_coordinator_across_3_shards() {
 
     // Streaming INSERT ... SELECT and CTAS without coordinator full-result buffering.
     n1.query_ok(
-        "CREATE TABLE events_copy (user_id Nullable(UInt64), item_id UInt64, v Int64) ENGINE = MergeColumns ORDER BY item_id",
+        "CREATE TABLE events_copy (user_id Nullable(UInt64), item_id UInt64, v Int64) ENGINE = ColumnStore ORDER BY item_id",
     );
     n1.query_ok("INSERT INTO events_copy SELECT user_id, item_id, v FROM events");
     assert_eq!(
@@ -2291,7 +2290,7 @@ fn distributed_shuffle_join_and_group_by_match_coordinator_across_3_shards() {
         n1.query_ok("SELECT count() FROM events")
     );
 
-    n1.query_ok("CREATE TABLE events_ctas ENGINE = MergeColumns ORDER BY item_id AS SELECT user_id, item_id, v FROM events");
+    n1.query_ok("CREATE TABLE events_ctas ENGINE = ColumnStore ORDER BY item_id AS SELECT user_id, item_id, v FROM events");
     assert_eq!(
         n1.query_ok("SELECT count(), sum(v) FROM events_ctas"),
         n1.query_ok("SELECT count(), sum(v) FROM events")
@@ -2345,13 +2344,13 @@ fn distributed_multi_stage_dag_complex_queries_match_coordinator_across_3_shards
     thread::sleep(Duration::from_millis(600));
 
     n1.query_ok(
-        "CREATE TABLE dag_orders (order_id UInt64, user_id UInt64, prod_id UInt64, amount Int64) ENGINE = MergeColumns ORDER BY order_id",
+        "CREATE TABLE dag_orders (order_id UInt64, user_id UInt64, prod_id UInt64, amount Int64) ENGINE = ColumnStore ORDER BY order_id",
     );
     n1.query_ok(
-        "CREATE TABLE dag_users (id UInt64, country String, tier UInt8) ENGINE = MergeColumns ORDER BY id",
+        "CREATE TABLE dag_users (id UInt64, country String, tier UInt8) ENGINE = ColumnStore ORDER BY id",
     );
     n1.query_ok(
-        "CREATE TABLE dag_products (id UInt64, category String) ENGINE = MergeColumns ORDER BY id",
+        "CREATE TABLE dag_products (id UInt64, category String) ENGINE = ColumnStore ORDER BY id",
     );
     n1.query_ok(
         "CREATE VIEW dag_order_view AS \

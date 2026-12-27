@@ -35,13 +35,13 @@ struct Family {
 
 const FAMILIES: [Family; 2] = [
     Family {
-        name: "MergeColumns",
+        name: "ColumnStore",
         rows: "m",
         accounts: "acct_mc",
         changes: Changes::ByMutation,
     },
     Family {
-        name: "Memory",
+        name: "MemoryStore",
         rows: "mem",
         accounts: "acct_mem",
         changes: Changes::ByAlter,
@@ -242,12 +242,12 @@ fn check_snapshot(family: &Family, values: &[Option<i128>]) -> Result<i128, Stri
 fn setup(dir: &Dir) -> [Box<dyn Engine>; 2] {
     let mut db = dir.open();
     let mut statements = vec![
-        "CREATE TABLE m(seq Int64, v String) ENGINE = MergeColumns ORDER BY seq SETTINGS index_step = 64".to_string(),
-        "CREATE TABLE mem(seq Int64, v String) ENGINE = Memory".to_string(),
-        "CREATE TABLE acct_mc(id Int64, balance Int64) ENGINE = MergeColumns ORDER BY id".to_string(),
-        "CREATE TABLE acct_mem(id Int64, balance Int64) ENGINE = Memory".to_string(),
+        "CREATE TABLE m(seq Int64, v String) ENGINE = ColumnStore ORDER BY seq SETTINGS index_step = 64".to_string(),
+        "CREATE TABLE mem(seq Int64, v String) ENGINE = MemoryStore".to_string(),
+        "CREATE TABLE acct_mc(id Int64, balance Int64) ENGINE = ColumnStore ORDER BY id".to_string(),
+        "CREATE TABLE acct_mem(id Int64, balance Int64) ENGINE = MemoryStore".to_string(),
         "CREATE DATABASE aux".to_string(),
-        "CREATE TABLE aux.c(n Int64) ENGINE = Memory".to_string(),
+        "CREATE TABLE aux.c(n Int64) ENGINE = MemoryStore".to_string(),
     ];
     for family in &FAMILIES {
         statements.push(format!("INSERT INTO {} VALUES (0, 'v0')", family.rows));
@@ -346,7 +346,7 @@ fn writer(which: usize, dir: &Dir, shared: &Shared, until: Instant) -> Log {
             shared.aux_rows.store(aux_row + 1, Ordering::SeqCst);
             if seq % 5 == 0 {
                 let side = shared.side.load(Ordering::SeqCst) + 1;
-                let engine = ["MergeColumns ORDER BY x", "Memory"][(side % 2) as usize];
+                let engine = ["ColumnStore ORDER BY x", "MemoryStore"][(side % 2) as usize];
                 chores.push(format!(
                     "CREATE TABLE side_{side} ENGINE = {engine} AS SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 3"
                 ));

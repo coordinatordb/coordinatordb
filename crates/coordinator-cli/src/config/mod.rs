@@ -261,9 +261,9 @@ pub struct Config {
     pub background: BackgroundConfig,
     /** `<metrics>`: connection tracking toggles. */
     pub metrics: MetricsConfig,
-    /** `<client_history>`: persistent `system.client_history` `MergeColumns` log table. */
+    /** `<client_history>`: persistent `system.client_history` `ColumnStore` log table. */
     pub client_history: coordinator::ClientHistoryConfig,
-    /** `<query_log>`: persistent `system.query_log` `MergeColumns` log table. */
+    /** `<query_log>`: persistent `system.query_log` `ColumnStore` log table. */
     pub query_log: coordinator::QueryLogConfig,
     /** `<async_insert>`: server-wide asynchronous insert buffering defaults and limits. */
     pub async_insert: coordinator::AsyncInsertConfig,

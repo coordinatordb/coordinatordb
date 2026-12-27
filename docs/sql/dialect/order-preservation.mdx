@@ -8,7 +8,7 @@ navigation:
 
 # Order Preservation
 
-A `SELECT` query without a top-level [`ORDER BY`](../query-syntax/orderby.mdx) clause has **no guaranteed row order**. Even when a `MergeColumns` table has an `ORDER BY` sorting key, queries without an explicit `ORDER BY` can return rows in different orders from run to run.
+A `SELECT` query without a top-level [`ORDER BY`](../query-syntax/orderby.mdx) clause has **no guaranteed row order**. Even when a `ColumnStore` table has an `ORDER BY` sorting key, queries without an explicit `ORDER BY` can return rows in different orders from run to run.
 
 ## Example
 
@@ -43,11 +43,11 @@ ORDER BY id;
 
 ## Why Table Sorting Does Not Guarantee Query Order
 
-A `MergeColumns` table's `ORDER BY` key sorts rows **inside each individual disk part** to speed up primary-key pruning and compression. It does not guarantee global output order because:
+A `ColumnStore` table's `ORDER BY` key sorts rows **inside each individual disk part** to speed up primary-key pruning and compression. It does not guarantee global output order because:
 
 1. Each `INSERT` creates a separate immutable part whose key ranges can overlap with other parts until background merges combine them.
 2. Scans run in parallel across multiple worker threads (`max_workers`), and threads emit blocks in whichever order they finish.
-3. `Memory` and `VectorStore` tables have no sorting key.
+3. `MemoryStore` and `VectorStore` tables have no sorting key.
 
 ## Ordering Rules Across Clauses
 

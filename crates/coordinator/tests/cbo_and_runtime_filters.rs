@@ -1,7 +1,7 @@
 /*!
  * End-to-end integration tests for Cost-Based Optimization (CBO) multi-way join
- * reordering and Runtime Bloom + Min/Max join filters across both `MergeColumns`
- * and `Memory` storage engines.
+ * reordering and Runtime Bloom + Min/Max join filters across both `ColumnStore`
+ * and `MemoryStore` storage engines.
  *
  * Covers:
  * 1. Multi-way join reordering (3-way, 4-way, and 5-way star and chain joins):
@@ -15,7 +15,7 @@
  * 2. Runtime Bloom & Min/Max filters:
  *    - `EXPLAIN` verification of `RuntimeFilter: build #...` and `RuntimeFilter: apply #...`
  *      under `enable_runtime_bloom_filters = 1` vs absence under `enable_runtime_bloom_filters = 0`.
- *    - Multi-part, multi-granule `MergeColumns` and `Memory` scans across `UInt64`, `Int64`,
+ *    - Multi-part, multi-granule `ColumnStore` and `MemoryStore` scans across `UInt64`, `Int64`,
  *      `String`, `FixedString`, `LowCardinality(String)`, `Date`, `DateTime`, `UUID`, and
  *      `Nullable(UInt64)`.
  *    - Empty build sides, NULL keys on both sides, outer/anti join preservation (`LEFT`,
@@ -28,24 +28,24 @@ use coordinator::{Connection, Value};
 /** Storage engine variant exercised by every integration scenario. */
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EngineKind {
-    Memory,
-    MergeColumns,
+    MemoryStore,
+    ColumnStore,
 }
 
 impl EngineKind {
-    const ALL: [Self; 2] = [Self::Memory, Self::MergeColumns];
+    const ALL: [Self; 2] = [Self::MemoryStore, Self::ColumnStore];
 
     /**
      * Build the `ENGINE = ...` clause for a table with sorting key `order_by`.
      *
-     * For `MergeColumns`, uses a small `index_step` and tiny merge byte caps so
+     * For `ColumnStore`, uses a small `index_step` and tiny merge byte caps so
      * multi-batch inserts retain multiple immutable parts and multiple granules per part.
      */
     fn clause(self, order_by: &str) -> String {
         match self {
-            Self::Memory => "ENGINE = Memory".to_owned(),
-            Self::MergeColumns => format!(
-                "ENGINE = MergeColumns ORDER BY ({order_by}) \
+            Self::MemoryStore => "ENGINE = MemoryStore".to_owned(),
+            Self::ColumnStore => format!(
+                "ENGINE = ColumnStore ORDER BY ({order_by}) \
                  SETTINGS index_step = 16, max_merge_bytes = 1, max_merge_bytes_when_busy = 1"
             ),
         }
@@ -118,7 +118,7 @@ fn left_deep_skeleton(tables: &[&str]) -> Vec<String> {
     out
 }
 
-/** Insert `rows` into `table` in chunks of `chunk_size` so `MergeColumns` creates multiple parts. */
+/** Insert `rows` into `table` in chunks of `chunk_size` so `ColumnStore` creates multiple parts. */
 fn insert_chunked(db: &mut Connection, table: &str, rows: &[String], chunk_size: usize) {
     for chunk in rows.chunks(chunk_size) {
         let sql = format!("INSERT INTO {table} VALUES {}", chunk.join(", "));
@@ -225,7 +225,7 @@ fn assert_runtime_filter_equivalent(
 }
 
 // ============================================================================
-// 1. Multi-Way Join Reordering (MergeColumns and Memory)
+// 1. Multi-Way Join Reordering (ColumnStore and MemoryStore)
 // ============================================================================
 
 /**
@@ -266,7 +266,7 @@ fn seed_star_schema(db: &mut Connection, engine: EngineKind) {
         );
     }
 
-    // 480 fact rows inserted across multiple chunks so MergeColumns has multiple parts/granules.
+    // 480 fact rows inserted across multiple chunks so ColumnStore has multiple parts/granules.
     let fact_rows: Vec<String> = (1u64..=480)
         .map(|i| {
             format!(
@@ -943,7 +943,7 @@ fn join_reordering_cross_cte_subquery_expressions_lc_and_collate() {
 }
 
 // ============================================================================
-// 2. Runtime Bloom & MinMax Filters (MergeColumns and Memory)
+// 2. Runtime Bloom & MinMax Filters (ColumnStore and MemoryStore)
 // ============================================================================
 
 #[test]
@@ -965,7 +965,7 @@ fn runtime_filters_explain_and_selective_join_multi_part_granules() {
             ),
         );
 
-        // Insert 512 rows in 8 separate batches so MergeColumns retains 8 immutable parts
+        // Insert 512 rows in 8 separate batches so ColumnStore retains 8 immutable parts
         // with 4 granules each (index_step = 16).
         let fact_rows: Vec<String> = (1u64..=512)
             .map(|i| format!("({i}, {}, {})", (i % 128) + 1, (i as i64) * 7))
@@ -977,7 +977,7 @@ fn runtime_filters_explain_and_selective_join_multi_part_granules() {
             "INSERT INTO rf_dim VALUES (7, 'seven'), (63, 'sixty_three'), (120, 'one_twenty')",
         );
 
-        if engine == EngineKind::MergeColumns {
+        if engine == EngineKind::ColumnStore {
             let parts = query_rows(
                 &mut db,
                 "SELECT count() FROM system.data_parts WHERE table_name = 'rf_fact' AND is_active = 1",
@@ -988,7 +988,7 @@ fn runtime_filters_explain_and_selective_join_multi_part_granules() {
             };
             assert!(
                 part_count >= 4,
-                "expected multiple active MergeColumns parts for rf_fact, got {part_count}"
+                "expected multiple active ColumnStore parts for rf_fact, got {part_count}"
             );
         }
 
@@ -1085,7 +1085,7 @@ fn runtime_filters_all_supported_key_types() {
             ),
         );
 
-        // 320 fact rows across 5 chunks (20 granules on MergeColumns) spanning 64 distinct keys.
+        // 320 fact rows across 5 chunks (20 granules on ColumnStore) spanning 64 distinct keys.
         let fact_rows: Vec<String> = (0u64..320)
             .map(|i| {
                 let k = i % 64;

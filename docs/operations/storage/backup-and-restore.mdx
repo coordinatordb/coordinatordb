@@ -10,7 +10,7 @@ navigation:
 
 CoordinatorDB supports two complementary backup workflows:
 
-- **Online SQL backups (`BACKUP`, `RESTORE`, `KILL BACKUP`)** — run live while `coordinatordb serve` is serving reads and writes, capturing point-in-time snapshots across `MergeColumns`, `Memory`, and `VectorStore` tables, full catalog metadata, incremental chains, partitions, and distributed clusters.
+- **Online SQL backups (`BACKUP`, `RESTORE`, `KILL BACKUP`)** — run live while `coordinatordb serve` is serving reads and writes, capturing point-in-time snapshots across `ColumnStore`, `MemoryStore`, and `VectorStore` tables, full catalog metadata, incremental chains, partitions, and distributed clusters.
 - **Offline physical backups (`coordinatordb backup` / `coordinatordb restore`)** — capture checkpointed `.cdb` containers and object-storage blobs while the server is stopped, with optional recovery-journal Point-in-Time Recovery (PITR).
 
 ## Online SQL Backups (Live Server)

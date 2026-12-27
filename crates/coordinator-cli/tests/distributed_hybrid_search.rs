@@ -6,7 +6,7 @@
  *
  * Spawns real `coordinatordb serve` processes wired as 3-shard clusters (and a single-node
  * reference server holding the exact union of rows) to prove strict equivalence with
- * single-node ground truth across `VectorStore` and `MergeColumns` tables.
+ * single-node ground truth across `VectorStore` and `ColumnStore` tables.
  */
 
 use std::io::{BufRead, BufReader, Write};
@@ -566,7 +566,7 @@ fn multi_shard_vector_bm25_hybrid_two_phase_explain_and_edge_cases() {
     let shard2_rows: Vec<&DocRow> = dataset.iter().filter(|r| r.shard == 2).collect();
     let all_rows: Vec<&DocRow> = dataset.iter().collect();
 
-    // Test BOTH VectorStore and MergeColumns engines against single-node ground truth.
+    // Test BOTH VectorStore and ColumnStore engines against single-node ground truth.
     let engine_specs: &[(&str, &str, f64)] = &[
         (
             "docs_vs",
@@ -597,7 +597,7 @@ fn multi_shard_vector_bm25_hybrid_two_phase_explain_and_edge_cases() {
                 INDEX idx_vec emb TYPE vector_similarity('hnsw', 'cosine_distance', 4) GRANULARITY 4, \
                 INDEX idx_vec2 emb2 TYPE vector_similarity('hnsw', 'cosine_distance', 4) GRANULARITY 4, \
                 INDEX idx_txt body TYPE full_text('simple') GRANULARITY 4 \
-            ) ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 4",
+            ) ENGINE = ColumnStore ORDER BY id SETTINGS index_step = 4",
             1e-9,
         ),
     ];
@@ -905,7 +905,7 @@ fn multi_shard_vector_bm25_hybrid_two_phase_explain_and_edge_cases() {
         emb Array(Float32), \
         INDEX idx_vec emb TYPE vector_similarity('hnsw', 'cosine_distance', 4) GRANULARITY 4, \
         INDEX idx_txt body TYPE full_text('simple') GRANULARITY 4 \
-    ) ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 4";
+    ) ENGINE = ColumnStore ORDER BY id SETTINGS index_step = 4";
     node1.query_ok(empty_shard_ddl);
     wait_for_object(&node2, "docs_sparse");
     wait_for_object(&node3, "docs_sparse");
@@ -984,7 +984,7 @@ fn distributed_search_replica_failover_term_stats_scatter_and_payload_fetch() {
         emb2 Array(Float32), \
         INDEX idx_vec emb TYPE vector_similarity('hnsw', 'cosine_distance', 4) GRANULARITY 4, \
         INDEX idx_txt body TYPE full_text('simple') GRANULARITY 4 \
-    ) ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 4";
+    ) ENGINE = ColumnStore ORDER BY id SETTINGS index_step = 4";
 
     node1.query_ok(ddl);
     wait_for_object(&node2, "failover_docs");

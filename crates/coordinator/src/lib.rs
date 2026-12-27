@@ -4,7 +4,7 @@
  * A data directory contains several named databases. Each connection starts in
  * `default`; `CREATE DATABASE` adds a database and `USE` selects one for that connection.
  * Every statement executes independently. Table definitions persist as SQL metadata;
- * MergeColumns stores column parts and Memory keeps RAM blocks with a durable journal.
+ * ColumnStore stores column parts and MemoryStore keeps RAM blocks with a durable journal.
  *
  * # Examples
  *
@@ -206,8 +206,8 @@ impl Connection {
     /**
      * Create an isolated in-memory data directory, with `default` selected.
      *
-     * MergeColumns remains the default engine and uses memory-backed files. Explicit
-     * `ENGINE = Memory` tables use the Memory engine. Nothing survives the session.
+     * ColumnStore remains the default engine and uses memory-backed files. Explicit
+     * `ENGINE = MemoryStore` tables use the MemoryStore engine. Nothing survives the session.
      *
      * # Errors
      *
@@ -262,8 +262,8 @@ impl Connection {
      * Execute a SQL program and discard any result rows.
      *
      * The program is parsed before execution. Statements run in order and earlier
-     * successful statements keep their effects if a later one fails. MergeColumns
-     * and Memory publish INSERT at statement completion. A failure discards the
+     * successful statements keep their effects if a later one fails. ColumnStore
+     * and MemoryStore publish INSERT at statement completion. A failure discards the
      * unpublished statement parts or buffer, respectively.
      *
      * # Errors

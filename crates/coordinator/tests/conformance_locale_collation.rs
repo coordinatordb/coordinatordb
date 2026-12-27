@@ -8,7 +8,7 @@
  * direction and the NULLS order.
  *
  * Every expected order and error below was read from the reference engine (26.8) on the same table
- * (`ENGINE = Memory`), except where a test says this engine differs.
+ * (`ENGINE = MemoryStore`), except where a test says this engine differs.
  */
 
 mod conformance;

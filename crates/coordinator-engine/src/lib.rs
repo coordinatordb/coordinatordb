@@ -149,10 +149,10 @@ pub struct EngineConfig {
     pub max_segment_size: u64,
     /** Optional directory for the physical PITR recovery journal; `None` disables it. */
     pub recovery_journal: Option<std::path::PathBuf>,
-    /** Configuration for the persistent `system.client_history` `MergeColumns` log table. */
+    /** Configuration for the persistent `system.client_history` `ColumnStore` log table. */
     pub client_history: ClientHistoryConfig,
     /**
-     * Configuration for the persistent `system.query_log` `MergeColumns` log table.
+     * Configuration for the persistent `system.query_log` `ColumnStore` log table.
      *
      * Defaults to disabled in embedded `EngineConfig::default()` so library callers do not
      * get unexpected background log tables on disk; server mode (`coordinatordb serve`)

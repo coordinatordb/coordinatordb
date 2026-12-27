@@ -236,8 +236,8 @@ fn expr_has_agg_or_window(ctx: &PlanCtx, expr: &Expr) -> bool {
  *
  * # Errors
  *
- * * `CONFLICT_TARGET_REQUIRED` (`1119`) - no usable `UNIQUE` constraint (on `Memory`),
- *   no explicit target for `DO UPDATE`, or empty `PRIMARY KEY` (on `MergeColumns`).
+ * * `CONFLICT_TARGET_REQUIRED` (`1119`) - no usable `UNIQUE` constraint (on `MemoryStore`),
+ *   no explicit target for `DO UPDATE`, or empty `PRIMARY KEY` (on `ColumnStore`).
  * * `UNKNOWN_COLUMN` / `DUPLICATE_COLUMN` / `MULTIPLE_ASSIGNMENTS_TO_COLUMN` / `READ_ONLY`.
  */
 #[allow(clippy::too_many_arguments)]

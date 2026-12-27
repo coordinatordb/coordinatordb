@@ -30,7 +30,7 @@ Every `INSERT` is validated and decoded synchronously on the caller's session be
 Per-statement `SETTINGS` (both pre-source and trailing forms are supported):
 
 ```sql
-CREATE TABLE events (id UInt64, category String) ENGINE = MergeColumns ORDER BY id;
+CREATE TABLE events (id UInt64, category String) ENGINE = ColumnStore ORDER BY id;
 
 -- Pre-source SETTINGS (works with VALUES and streaming FORMAT payloads)
 INSERT INTO events (id, category)
@@ -104,7 +104,7 @@ Even when `async_insert = 1`, CoordinatorDB automatically executes synchronously
 - Bulk query sources (`INSERT ... SELECT`, `CREATE TABLE ... AS SELECT`, `CREATE MATERIALIZED VIEW ... POPULATE`, `REFRESH MATERIALIZED VIEW`)
 - `ON CONFLICT`, `REPLACE INTO`, or `RETURNING`
 - Tables with any `INSERT` trigger
-- `Memory` tables declaring `UNIQUE` or `FOREIGN KEY` constraints (`Memory` tables without relational constraints still coalesce)
+- `MemoryStore` tables declaring `UNIQUE` or `FOREIGN KEY` constraints (`MemoryStore` tables without relational constraints still coalesce)
 - Internal replication replay on replica nodes
 - Single waiting (`wait_for_async_insert = 1`) batches larger than `max_queue_memory`
 
@@ -114,7 +114,7 @@ Even when `async_insert = 1`, CoordinatorDB automatically executes synchronously
 
 - **Normal `SELECT` queries do not auto-flush** the async insert queue (auto-flushing would defeat coalescing under mixed read/write workloads). Use `wait_for_async_insert = 1` when callers need immediate read-your-writes visibility, or run `SYSTEM FLUSH ASYNC INSERT QUEUE [[db.]table]` before reading fire-and-forget writes.
 - **Automatic synchronous flush barriers** drain matching pending buckets before executing `ALTER TABLE`, `DROP TABLE`, `DROP MATERIALIZED VIEW`, `TRUNCATE TABLE`, `RENAME TABLE`, `DROP DATABASE`, `OPTIMIZE TABLE`, `CREATE TRIGGER`, `UPDATE`, `DELETE`, `MERGE`, `REFRESH MATERIALIZED VIEW`, and graceful server shutdown (`SIGTERM` / `SIGINT` or `Connection` close).
-- **Partition safety**: if a coalesced `MergeColumns` flush exceeds `max_partitions_per_insert_block` (`TOO_MANY_PARTITIONS`), the flush worker automatically retries each queued entry individually so unrelated callers do not fail each other.
+- **Partition safety**: if a coalesced `ColumnStore` flush exceeds `max_partitions_per_insert_block` (`TOO_MANY_PARTITIONS`), the flush worker automatically retries each queued entry individually so unrelated callers do not fail each other.
 
 ## Cluster Behavior
 

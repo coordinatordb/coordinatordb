@@ -370,7 +370,7 @@ fn in_identifiers_resolve_columns_before_tables_in_both_spellings() {
 /** A rejected dotted-name reading must not request an unrelated, failing ALIAS. */
 #[test]
 fn name_probes_do_not_evaluate_unused_aliases() {
-    for engine in ["Memory", "MergeColumns"] {
+    for engine in ["MemoryStore", "ColumnStore"] {
         let mut db = mem();
         exec(
             &mut db,

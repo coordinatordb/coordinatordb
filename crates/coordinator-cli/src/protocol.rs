@@ -218,7 +218,7 @@ pub const REQUEST_NODE_STATUS: u8 = 10;
 pub const REQUEST_REPL_HANDSHAKE: u8 = 11;
 /** Request kind: send one replication log entry header/payload (inline or followed by chunks). */
 pub const REQUEST_REPL_ENTRY: u8 = 12;
-/** Request kind: stream one file chunk for an in-flight replicated `MergeColumns` part. */
+/** Request kind: stream one file chunk for an in-flight replicated `ColumnStore` part. */
 pub const REQUEST_REPL_CHUNK: u8 = 13;
 /** Request kind: commit a multi-chunk replicated entry after streaming its files. */
 pub const REQUEST_REPL_COMMIT: u8 = 14;
@@ -284,7 +284,7 @@ pub const REQUEST_TX_PREPARE: u8 = 45;
 pub const REQUEST_TX_COMMIT: u8 = 46;
 /** Request kind: abort an active or prepared participant transaction `gtx_id`. */
 pub const REQUEST_TX_ABORT: u8 = 47;
-/** Request kind: attach one zero-copy shared-bucket [`RemoteBlobRef`](coordinator_files::RemoteBlobRef) for a replicated `MergeColumns` part file. */
+/** Request kind: attach one zero-copy shared-bucket [`RemoteBlobRef`](coordinator_files::RemoteBlobRef) for a replicated `ColumnStore` part file. */
 pub const REQUEST_REPL_BLOB_REF: u8 = 48;
 /** Request kind: execute a shard-local online backup into `<dest>/<subpath>` (`HELLO_FLAG_LOCAL_ONLY`). */
 pub const REQUEST_BACKUP_SHARD: u8 = 49;
@@ -407,7 +407,7 @@ pub enum Request<'a> {
         has_files: bool,
         entry_bytes: &'a [u8],
     },
-    /** Stream one chunk of a replicated `MergeColumns` part file. */
+    /** Stream one chunk of a replicated `ColumnStore` part file. */
     ReplChunk {
         table_id: u128,
         part_name: &'a str,
@@ -437,7 +437,7 @@ pub enum Request<'a> {
         snapshot_lsn: u64,
         catalog_blob: &'a [u8],
     },
-    /** Stream one chunk of a bootstrap file (`kind`: 0 = MergeColumns part file, 1 = Memory snapshot). */
+    /** Stream one chunk of a bootstrap file (`kind`: 0 = ColumnStore part file, 1 = MemoryStore snapshot). */
     ReplBootstrapFile {
         kind: u8,
         table_id: u128,

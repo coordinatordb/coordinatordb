@@ -1,6 +1,6 @@
 ---
 title: "Store Long-Term Memory for AI Agents"
-description: "Store short-term and long-term agent memories in MergeColumns with vector recall, similarity/importance/recency ranking, conditional TTL expiration, and transactional consolidation."
+description: "Store short-term and long-term agent memories in ColumnStore with vector recall, similarity/importance/recency ranking, conditional TTL expiration, and transactional consolidation."
 language: en
 navigation:
   label: "Long-Term Agent Memory"
@@ -24,7 +24,7 @@ CREATE TABLE agent_memories (
     embedding Array(Float16),
     INDEX idx_emb embedding TYPE vector_similarity('hnsw', 'cosine_distance', 4)
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 ORDER BY (agent_id, user_id, created_at, memory_id)
 TTL created_at + INTERVAL 7 DAY DELETE WHERE memory_type = 'short_term';
 ```

@@ -71,7 +71,7 @@ ON join_condition
 
 ## Notes
 
-- Supported on both `Memory` and `MergeColumns` tables, inside autocommit statements and explicit MVCC transactions (`BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`).
+- Supported on both `MemoryStore` and `ColumnStore` tables, inside autocommit statements and explicit MVCC transactions (`BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`).
 - `WHEN` clauses are evaluated in written order; only the first matching clause whose optional `AND condition` evaluates to true runs for each joined candidate pair.
 - If multiple source rows attempt to `UPDATE` or `DELETE` the same target row in a single `MERGE`, CoordinatorDB rejects the statement with `INCORRECT_DATA` and leaves the target table unchanged.
 - `CHECK`, `UNIQUE`, and `FOREIGN KEY` [constraints](../constraints.mdx) are enforced on all inserted and updated rows.

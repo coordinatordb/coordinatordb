@@ -1,6 +1,6 @@
 ---
 title: "Partitioning"
-description: "Split MergeColumns tables into separate partitions with PARTITION BY so queries skip irrelevant data and old data can be dropped or moved instantly."
+description: "Split ColumnStore tables into separate partitions with PARTITION BY so queries skip irrelevant data and old data can be dropped or moved instantly."
 language: en
 navigation:
   label: "Partitioning"
@@ -19,7 +19,7 @@ CREATE TABLE events (
     user_id UInt64,
     amount Float64
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 PARTITION BY to_yyyymm(ts)
 ORDER BY (region, user_id, ts);
 ```
@@ -32,7 +32,7 @@ CREATE TABLE regional_events (
     region String,
     payload String
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 PARTITION BY (to_yyyymm(event_date), region)
 ORDER BY (event_date, region);
 ```
@@ -84,7 +84,7 @@ ORDER BY partition_id, data_part_name;
 
 ## Notes
 
-- Only `MergeColumns` tables support `PARTITION BY` (using it on `Memory` or `VectorStore` raises `PARTITIONING_NOT_SUPPORTED_BY_ENGINE`, `1127`).
+- Only `ColumnStore` tables support `PARTITION BY` (using it on `MemoryStore` or `VectorStore` raises `PARTITIONING_NOT_SUPPORTED_BY_ENGINE`, `1127`).
 - Updating a partition-key column with `UPDATE` moves the row to its new partition automatically.
 - Targeting a partition that does not exist raises `UNKNOWN_PARTITION` (`1128`).
 - `PARTITION BY` expressions must be deterministic and cannot reference `ALIAS` (virtual) columns.

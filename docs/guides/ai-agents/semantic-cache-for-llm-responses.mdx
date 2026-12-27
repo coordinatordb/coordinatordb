@@ -24,7 +24,7 @@ CREATE TABLE llm_cache (
     INDEX idx_hash prompt_hash TYPE bloom_filter GRANULARITY 1,
     INDEX idx_emb embedding TYPE vector_similarity('hnsw', 'cosine_distance', 4)
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 ORDER BY (model, created_at)
 TTL created_at + INTERVAL 24 HOUR DELETE;
 ```
@@ -106,7 +106,7 @@ CREATE TABLE llm_cache_events (
     outcome LowCardinality(String), -- 'exact_hit', 'semantic_hit', 'miss'
     saved_usd Float64
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 PARTITION BY to_yyyymm(ts)
 ORDER BY (model, ts);
 

@@ -87,7 +87,7 @@ Use a refreshable view when the query joins multiple tables or needs full recomp
 
 ```sql
 CREATE MATERIALIZED VIEW mv_top_days
-ENGINE = MergeColumns ORDER BY day
+ENGINE = ColumnStore ORDER BY day
 REFRESH EVERY 5 MINUTE
 WITH DATA
 AS

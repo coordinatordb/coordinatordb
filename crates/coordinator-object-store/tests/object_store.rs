@@ -83,7 +83,7 @@ fn filestore_contract_publish_without_sync_hard_link_and_open_after_unlink() {
     );
     let store = open_r2_mem("r2_cold", &common, Arc::clone(&mem));
 
-    // Simulate MergeColumns default `sync_on_insert = 0`: write files WITHOUT calling `sync()`,
+    // Simulate ColumnStore default `sync_on_insert = 0`: write files WITHOUT calling `sync()`,
     // then atomically publish the part via `rename_dir`.
     store.create_dir("store/000/tbl/tmp_1").unwrap();
     let f1 = store.create("store/000/tbl/tmp_1/col_a.bin").unwrap();
@@ -102,7 +102,7 @@ fn filestore_contract_publish_without_sync_hard_link_and_open_after_unlink() {
     let puts_before_link = store.backend().metrics_snapshot().put_requests;
     assert_eq!(puts_before_link, 2);
 
-    // Zero-copy hard_link (used by MergeColumns mutations & DETACH PARTITION): 0 remote PUTs.
+    // Zero-copy hard_link (used by ColumnStore mutations & DETACH PARTITION): 0 remote PUTs.
     store.create_dir("store/000/tbl/all_1_1_0_1").unwrap();
     store
         .hard_link(

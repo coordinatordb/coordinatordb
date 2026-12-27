@@ -2641,7 +2641,7 @@ impl ColumnBuffer {
 
     /**
      * The accounted bytes for these rows built as one column, using the padded layout
-     * in [`bytes`](crate::bytes). Memory table caps use this value. The model differs
+     * in [`bytes`](crate::bytes). MemoryStore table caps use this value. The model differs
      * from the buffer's actual allocation: buffers keep no padding, and
      * [`shrink_to_fit`](ColumnBuffer::shrink_to_fit) frees capacity beyond their rows.
      *

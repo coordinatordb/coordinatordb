@@ -1,5 +1,5 @@
 /*!
- * Deterministic byte accounting for Memory table caps, exposed through
+ * Deterministic byte accounting for MemoryStore table caps, exposed through
  * [`ColumnBuffer::allocated_bytes`](crate::ColumnBuffer::allocated_bytes). This models
  * a padded column layout rather than the Rust buffers' retained allocations.
  *

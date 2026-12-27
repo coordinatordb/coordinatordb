@@ -31,7 +31,7 @@ GROUP BY status;
 
 ## Step 2. Align `ORDER BY` with Frequent Filters
 
-In `MergeColumns`, the primary index follows `ORDER BY`. Place frequent equality filters first and range columns second:
+In `ColumnStore`, the primary index follows `ORDER BY`. Place frequent equality filters first and range columns second:
 
 ```sql
 CREATE TABLE events_fast (

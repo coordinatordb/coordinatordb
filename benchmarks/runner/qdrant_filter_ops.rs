@@ -139,7 +139,7 @@ pub fn run(root: &Path, config: Config, include_qdrant: bool) -> Result<bool> {
                 lon Float64,
                 lat Float64,
                 vec Array(Float32)
-            ) ENGINE = Memory",
+            ) ENGINE = MemoryStore",
         )?;
         setup
             .client()

@@ -76,7 +76,7 @@ RETURNING sku, name, qty;
 | B-200 | LED Desk Lamp | 8 |
 :::
 
-On `MergeColumns` tables, `ON CONFLICT` and `REPLACE INTO` match explicit `(col, ...)` columns or the table's `PRIMARY KEY`. On `Memory` tables, they match `UNIQUE` constraints.
+On `ColumnStore` tables, `ON CONFLICT` and `REPLACE INTO` match explicit `(col, ...)` columns or the table's `PRIMARY KEY`. On `MemoryStore` tables, they match `UNIQUE` constraints.
 
 ## `MERGE INTO`
 

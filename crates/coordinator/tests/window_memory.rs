@@ -3,7 +3,7 @@ use coordinator::{Connection, ErrorCode};
 
 fn database() -> Connection {
     let mut db = Connection::open_in_memory().unwrap();
-    db.execute("CREATE TABLE window_input(k UInt64, s String) ENGINE = Memory")
+    db.execute("CREATE TABLE window_input(k UInt64, s String) ENGINE = MemoryStore")
         .unwrap();
     let rows = (0..64)
         .map(|k| format!("({k}, '{k:032}')"))

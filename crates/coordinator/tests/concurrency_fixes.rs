@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use coordinator::ErrorCode;
 use coordinator_engine::{Engine, EngineRegistry, builtin_registry};
-use coordinator_storage_mergecolumns::{MergeColumnsEngine, Observer};
+use coordinator_storage_columnstore::{ColumnStoreEngine, Observer};
 use coordinator_types::{QueryResult, Value};
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -98,13 +98,13 @@ fn registry(gate: &Arc<Gate>) -> Arc<EngineRegistry> {
     let builtin = builtin_registry();
     let mut registry = EngineRegistry::new();
     registry
-        .register(Arc::new(MergeColumnsEngine::with_observer(
-            Arc::clone(gate) as Arc<dyn Observer>,
+        .register(Arc::new(ColumnStoreEngine::with_observer(
+            Arc::clone(gate) as Arc<dyn Observer>
         )))
-        .expect("one MergeColumns engine");
+        .expect("one ColumnStore engine");
     registry
-        .register(Arc::clone(builtin.engine("Memory").expect("built in")))
-        .expect("one Memory engine");
+        .register(Arc::clone(builtin.engine("MemoryStore").expect("built in")))
+        .expect("one MemoryStore engine");
     Arc::new(registry)
 }
 
@@ -136,9 +136,9 @@ fn seeded(dir: &Dir, registry: &Arc<EngineRegistry>) -> Box<dyn Engine> {
     run(
         &mut db,
         &[
-            "CREATE TABLE m(x Int64) ENGINE = MergeColumns ORDER BY x",
+            "CREATE TABLE m(x Int64) ENGINE = ColumnStore ORDER BY x",
             "INSERT INTO m VALUES (1)",
-            "CREATE TABLE mem(x Int64) ENGINE = Memory",
+            "CREATE TABLE mem(x Int64) ENGINE = MemoryStore",
             "INSERT INTO mem VALUES (1)",
         ],
     );
@@ -155,7 +155,7 @@ fn a_statement_takes_each_table_at_its_first_read() {
         &mut writer,
         &[
             "CREATE DATABASE other",
-            "CREATE TABLE other.t(x Int64) ENGINE = MergeColumns ORDER BY x",
+            "CREATE TABLE other.t(x Int64) ENGINE = ColumnStore ORDER BY x",
             "INSERT INTO other.t VALUES (1)",
         ],
     );
@@ -222,7 +222,7 @@ fn statements_plan_against_the_schema_another_connection_committed() {
     run(
         &mut b,
         &[
-            "CREATE TABLE w(x Int64) ENGINE = Memory",
+            "CREATE TABLE w(x Int64) ENGINE = MemoryStore",
             "INSERT INTO w VALUES (5)",
         ],
     );
@@ -255,7 +255,7 @@ fn writes_race_schema_changes_without_reading_a_stale_schema() {
             let mut n = 0u64;
             while Instant::now() < until {
                 n += 1;
-                let engine = ["MergeColumns ORDER BY x", "Memory"][(n % 2) as usize];
+                let engine = ["ColumnStore ORDER BY x", "MemoryStore"][(n % 2) as usize];
                 let mut statements = vec![format!(
                     "CREATE TABLE side_{n}(x Int64, y Int64 DEFAULT {n}) ENGINE = {engine}"
                 )];
@@ -306,7 +306,7 @@ fn ddl_and_unrelated_writes_proceed_while_an_insert_reads_its_source() {
     run(
         &mut writer,
         &[
-            "CREATE TABLE target(x Int64) ENGINE = Memory",
+            "CREATE TABLE target(x Int64) ENGINE = MemoryStore",
             "CREATE DATABASE other",
         ],
     );
@@ -318,7 +318,7 @@ fn ddl_and_unrelated_writes_proceed_while_an_insert_reads_its_source() {
         run(
             &mut writer,
             &[
-                "CREATE TABLE created(x Int64) ENGINE = Memory",
+                "CREATE TABLE created(x Int64) ENGINE = MemoryStore",
                 "INSERT INTO created VALUES (7)",
                 "CREATE TABLE other.created(x Int64)",
                 "ALTER TABLE other.created ADD COLUMN value String",

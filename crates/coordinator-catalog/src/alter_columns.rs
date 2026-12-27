@@ -426,7 +426,7 @@ fn splice(
  * # Examples
  *
  * ```ignore
- * let sql = "CREATE TABLE t(a Int64, b String) ENGINE = MergeColumns ORDER BY a";
+ * let sql = "CREATE TABLE t(a Int64, b String) ENGINE = ColumnStore ORDER BY a";
  * let ast = parse("ALTER TABLE t DROP COLUMN b, ADD COLUMN c Int64 FIRST")?;
  * let Statement::AlterTable(alter) = &ast.statements[0] else { unreachable!() };
  * let applied = apply_commands(sql, "t", &["a".to_string()], types, &alter.commands)?;
@@ -1114,7 +1114,7 @@ mod tests {
                 g Int64 ALIAS length(string), \
                 CONSTRAINT chk CHECK (length(string) > 0 AND memory > 0 AND string <> 'string'), \
                 FOREIGN KEY (pid) REFERENCES parent (id) \
-            ) ENGINE = Memory SETTINGS index_step = 8192";
+            ) ENGINE = MemoryStore SETTINGS index_step = 8192";
 
         let renamed = rename_sql(sql, "child", "string", "text_val");
         let CreateTableBody::Columns { columns, .. } = &renamed.body else {
@@ -1133,7 +1133,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .name,
-            "Memory"
+            "MemoryStore"
         );
 
         let renamed = rename_sql(sql, "child", "index_step", "step");
@@ -1196,7 +1196,7 @@ mod tests {
                 val Int64, \
                 arr Array(Int64), \
                 mapped Array(Int64) ALIAS arrayMap(val -> val + 1, arr) \
-            ) ENGINE = MergeColumns ORDER BY ts \
+            ) ENGINE = ColumnStore ORDER BY ts \
             TTL ts + INTERVAL 1 DAY DELETE WHERE val > 0";
 
         let renamed = rename_sql(sql, "t", "val", "amount");

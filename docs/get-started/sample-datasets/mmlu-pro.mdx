@@ -29,7 +29,7 @@ navigation:
         src LowCardinality(String),
         INDEX idx_q question TYPE full_text('simple') GRANULARITY 64
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     ORDER BY (category, question_id);
     ```
   </Step>

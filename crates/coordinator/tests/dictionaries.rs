@@ -17,7 +17,7 @@ fn dictionaries_read_their_registered_source_with_projection() {
     let mut db = Connection::open_in_memory().unwrap();
     run(
         &mut db,
-        "CREATE TABLE people(id UInt64 UNIQUE, name String) ENGINE = Memory;
+        "CREATE TABLE people(id UInt64 UNIQUE, name String) ENGINE = MemoryStore;
          INSERT INTO people VALUES (1, 'Ada'), (2, 'Grace');
          CREATE DICTIONARY people SOURCE people KEY (id);
          CREATE DICTIONARY IF NOT EXISTS people SOURCE people KEY (id)",
@@ -82,7 +82,7 @@ fn dictionary_definitions_and_source_identity_survive_restart_and_rename() {
         let mut db = Connection::open(&dir.0).unwrap();
         run(
             &mut db,
-            "CREATE TABLE source(id UInt64 UNIQUE, value String) ENGINE = Memory;
+            "CREATE TABLE source(id UInt64 UNIQUE, value String) ENGINE = MemoryStore;
              INSERT INTO source VALUES (7, 'seven');
              CREATE DICTIONARY d SOURCE source KEY (id);
              RENAME TABLE source TO moved",

@@ -37,7 +37,7 @@ If you need periodic full recomputation, complex multi-table joins, or zero impa
 
 ```sql
 CREATE MATERIALIZED VIEW mv_periodic
-ENGINE = MergeColumns ORDER BY category
+ENGINE = ColumnStore ORDER BY category
 REFRESH EVERY 5 MINUTE OFFSET 1 MINUTE
 WITH DATA
 AS

@@ -75,7 +75,7 @@ navigation:
         tip_amount Float32,
         total_amount Float32
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     PARTITION BY to_yyyymm(pickup_time)
     ORDER BY (pu_location_id, pickup_time);
     ```

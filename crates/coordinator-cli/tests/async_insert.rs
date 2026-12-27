@@ -307,7 +307,7 @@ fn http_async_insert_url_settings_and_status_codes() {
     let http = server.http_addr.expect("HTTP enabled");
 
     server.query_ok(
-        "CREATE TABLE http_events (id UInt64, msg String) ENGINE = MergeColumns ORDER BY id",
+        "CREATE TABLE http_events (id UInt64, msg String) ENGINE = ColumnStore ORDER BY id",
     );
 
     // 1. Streaming json_lines INSERT with URL async_insert=1&wait_for_async_insert=0.
@@ -413,7 +413,7 @@ fn native_tcp_settings_streaming_stateful_and_graceful_shutdown_flush() {
     {
         let mut server =
             ServerInstance::start(dir.clone(), pick_free_port(), false, extra_xml, false);
-        server.query_ok("CREATE TABLE persist_t (id UInt64) ENGINE = MergeColumns ORDER BY id");
+        server.query_ok("CREATE TABLE persist_t (id UInt64) ENGINE = ColumnStore ORDER BY id");
 
         // 1. Inherits <async_insert><enabled>true</enabled><wait_for_async_insert>false</wait_for_async_insert>.
         server.query_ok("INSERT INTO persist_t VALUES (1), (2)");
@@ -497,7 +497,7 @@ fn cluster_async_insert_propagates_session_settings_and_flushes_all_shards() {
     thread::sleep(Duration::from_millis(600));
 
     n1.query_ok(
-        "CREATE TABLE dist_events (id UInt64, src String) ENGINE = MergeColumns ORDER BY id",
+        "CREATE TABLE dist_events (id UInt64, src String) ENGINE = ColumnStore ORDER BY id",
     );
 
     // Session SET async_insert = 1, wait_for_async_insert = 0 propagates to remote shard on routed INSERT ... VALUES.

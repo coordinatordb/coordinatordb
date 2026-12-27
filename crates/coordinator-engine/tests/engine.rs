@@ -102,7 +102,7 @@ fn a_missing_current_name_cannot_redirect_to_a_reused_database_uuid() {
 fn a_view_rename_rejects_new_cycles_without_revalidating_missing_sources() {
     let path = unique_db_path("view-rename-cycles");
     let mut db = open(&path).unwrap();
-    db.execute("CREATE DATABASE other; CREATE TABLE base(a Int64) ENGINE=Memory; CREATE VIEW v AS SELECT a FROM base").unwrap();
+    db.execute("CREATE DATABASE other; CREATE TABLE base(a Int64) ENGINE=MemoryStore; CREATE VIEW v AS SELECT a FROM base").unwrap();
     let identity = db
         .query(
             "SELECT object_name,to_string(uuid) FROM system.table_catalog WHERE database_name='default' AND object_name='v'",
@@ -128,14 +128,14 @@ fn a_view_rename_rejects_new_cycles_without_revalidating_missing_sources() {
         ErrorCode::CircularReference
     );
     db.execute("RENAME TABLE UNRELATED TO broken").unwrap();
-    db.execute("CREATE TABLE seed(a Int64) ENGINE=Memory; CREATE VIEW first AS SELECT a FROM seed; CREATE VIEW second AS SELECT a FROM first; DROP TABLE seed SYNC").unwrap();
+    db.execute("CREATE TABLE seed(a Int64) ENGINE=MemoryStore; CREATE VIEW first AS SELECT a FROM seed; CREATE VIEW second AS SELECT a FROM first; DROP TABLE seed SYNC").unwrap();
     assert_eq!(
         db.execute("RENAME TABLE second TO seed")
             .unwrap_err()
             .error_code(),
         ErrorCode::CircularReference
     );
-    db.execute("CREATE TABLE early(a Int64) ENGINE=Memory; CREATE TABLE target(a Int64) ENGINE=Memory; CREATE VIEW multi AS SELECT early.a FROM early,target; DROP TABLE early SYNC; DROP TABLE target SYNC").unwrap();
+    db.execute("CREATE TABLE early(a Int64) ENGINE=MemoryStore; CREATE TABLE target(a Int64) ENGINE=MemoryStore; CREATE VIEW multi AS SELECT early.a FROM early,target; DROP TABLE early SYNC; DROP TABLE target SYNC").unwrap();
     assert_eq!(
         db.execute("RENAME TABLE multi TO target")
             .unwrap_err()
@@ -143,12 +143,12 @@ fn a_view_rename_rejects_new_cycles_without_revalidating_missing_sources() {
         ErrorCode::CircularReference
     );
     db.execute("CREATE VIEW cte AS WITH target AS (SELECT 1 AS a) SELECT a FROM target; RENAME TABLE cte TO target").unwrap();
-    db.execute("CREATE TABLE arrays(t Array(UInt8)) ENGINE=Memory; CREATE VIEW in_view AS SELECT 1 IN t AS has FROM arrays; RENAME TABLE in_view TO t").unwrap();
+    db.execute("CREATE TABLE arrays(t Array(UInt8)) ENGINE=MemoryStore; CREATE VIEW in_view AS SELECT 1 IN t AS has FROM arrays; RENAME TABLE in_view TO t").unwrap();
     for (source, view, expression) in [
         ("bare_source", "bare_in", "1 IN bare_source"),
         ("paren_source", "paren_in", "1 IN (paren_source)"),
     ] {
-        db.execute(&format!("CREATE TABLE {source}(a Int64) ENGINE=Memory; CREATE VIEW {view} AS SELECT {expression} AS has; DROP TABLE {source} SYNC")).unwrap();
+        db.execute(&format!("CREATE TABLE {source}(a Int64) ENGINE=MemoryStore; CREATE VIEW {view} AS SELECT {expression} AS has; DROP TABLE {source} SYNC")).unwrap();
         assert_eq!(
             db.execute(&format!("RENAME TABLE {view} TO {source}"))
                 .unwrap_err()
@@ -156,21 +156,21 @@ fn a_view_rename_rejects_new_cycles_without_revalidating_missing_sources() {
             ErrorCode::CircularReference
         );
     }
-    db.execute("CREATE TABLE in_seed(a Int64) ENGINE=Memory; CREATE VIEW in_first AS SELECT 1 IN in_seed AS has; CREATE VIEW in_second AS SELECT has FROM in_first; DROP TABLE in_seed SYNC").unwrap();
+    db.execute("CREATE TABLE in_seed(a Int64) ENGINE=MemoryStore; CREATE VIEW in_first AS SELECT 1 IN in_seed AS has; CREATE VIEW in_second AS SELECT has FROM in_first; DROP TABLE in_seed SYNC").unwrap();
     assert_eq!(
         db.execute("RENAME TABLE in_second TO in_seed")
             .unwrap_err()
             .error_code(),
         ErrorCode::CircularReference
     );
-    db.execute("CREATE TABLE unused_source(a Int64) ENGINE=Memory; CREATE VIEW unused_cte AS WITH unused AS (SELECT * FROM unused_source) SELECT 1 AS value; DROP TABLE unused_source SYNC").unwrap();
+    db.execute("CREATE TABLE unused_source(a Int64) ENGINE=MemoryStore; CREATE VIEW unused_cte AS WITH unused AS (SELECT * FROM unused_source) SELECT 1 AS value; DROP TABLE unused_source SYNC").unwrap();
     assert_eq!(
         db.execute("RENAME TABLE unused_cte TO unused_source")
             .unwrap_err()
             .error_code(),
         ErrorCode::CircularReference
     );
-    db.execute("CREATE TABLE other.base(a Int64) ENGINE=Memory; CREATE VIEW cross_db AS SELECT a FROM other.base; DROP TABLE other.base SYNC").unwrap();
+    db.execute("CREATE TABLE other.base(a Int64) ENGINE=MemoryStore; CREATE VIEW cross_db AS SELECT a FROM other.base; DROP TABLE other.base SYNC").unwrap();
     assert_eq!(
         db.execute("RENAME TABLE cross_db TO other.base")
             .unwrap_err()
@@ -459,7 +459,7 @@ fn database_defaults_use_the_insert_session_but_missing_columns_use_the_storage_
          CREATE TABLE default.old(k Int64); INSERT INTO default.old VALUES (1);
          USE other; INSERT INTO default.inserted(k) VALUES (1);
          ALTER TABLE default.old ADD COLUMN x String DEFAULT current_database();
-         CREATE TEMPORARY TABLE session_old(k Int64) ENGINE = MergeColumns;
+         CREATE TEMPORARY TABLE session_old(k Int64) ENGINE = ColumnStore;
          INSERT INTO session_old VALUES (1);
          USE default; ALTER TABLE session_old ADD COLUMN x String DEFAULT current_database();",
     )

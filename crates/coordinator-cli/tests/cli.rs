@@ -1905,7 +1905,11 @@ fn system_connections_track_streaming_inserts_and_failed_queries() {
     );
     let mut observer = server.socket();
     assert_eq!(
-        query(&mut observer, "CREATE TABLE t(x Int64) ENGINE = Memory").0,
+        query(
+            &mut observer,
+            "CREATE TABLE t(x Int64) ENGINE = MemoryStore"
+        )
+        .0,
         0
     );
     let mut inserting = server.socket();
@@ -2081,7 +2085,7 @@ fn clients_share_and_restore_the_rows_of_a_memory_table() {
     assert_eq!(
         query(
             &mut first,
-            "CREATE TABLE m(x Int64) ENGINE = Memory; INSERT INTO m VALUES (1)"
+            "CREATE TABLE m(x Int64) ENGINE = MemoryStore; INSERT INTO m VALUES (1)"
         )
         .0,
         0
@@ -2115,14 +2119,14 @@ fn clients_share_and_restore_the_rows_of_a_memory_table() {
 
 /**
  * Column ALTER and row mutations run through the client, and the committed schema and
- * values of a `MergeColumns` table survive a server restart. `Memory` applies its mutations
+ * values of a `ColumnStore` table survive a server restart. `MemoryStore` applies its mutations
  * synchronously and keeps no mutation queue.
  */
 #[test]
 fn client_mutations_and_column_alters_survive_a_server_restart() {
     let mut server = Server::new();
     let output = server.client(
-        "CREATE TABLE t(k Int64, v String) ENGINE = MergeColumns ORDER BY k;\n\
+        "CREATE TABLE t(k Int64, v String) ENGINE = ColumnStore ORDER BY k;\n\
          INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c');\n\
          ALTER TABLE t ADD COLUMN n Int64 DEFAULT k * 10;\n\
          ALTER TABLE t UPDATE v = 'u' WHERE k = 2 SETTINGS wait_for_mutations = 2;\n\
@@ -2130,7 +2134,7 @@ fn client_mutations_and_column_alters_survive_a_server_restart() {
          ALTER TABLE t RENAME COLUMN v TO label, MODIFY COLUMN n String;\n\
          SELECT k, label, n FROM t ORDER BY k;\n\
          SELECT count() AS pending FROM system.table_changes WHERE table_name = 't' AND is_complete = 0;\n\
-         CREATE TABLE m(k Int64, v String) ENGINE = Memory;\n\
+         CREATE TABLE m(k Int64, v String) ENGINE = MemoryStore;\n\
          INSERT INTO m VALUES (1, 'a'), (2, 'b');\n\
          ALTER TABLE m UPDATE v = 'u' WHERE k = 2;\n\
          ALTER TABLE m DELETE WHERE k = 1;\n\
@@ -2165,7 +2169,7 @@ fn query_settings_hold_for_one_session_and_statement_settings_for_one_statement(
     let mut second = server.socket();
     let values: Vec<String> = (0..300).map(|i| format!("({i}, 'row {i}')")).collect();
     let setup = format!(
-        "CREATE TABLE m(k Int64, s String) ENGINE = MergeColumns ORDER BY k; INSERT INTO m VALUES {}",
+        "CREATE TABLE m(k Int64, s String) ENGINE = ColumnStore ORDER BY k; INSERT INTO m VALUES {}",
         values.join(", ")
     );
     assert_eq!(query(&mut first, &setup).0, 0);
@@ -2288,7 +2292,7 @@ fn batch_keeps_a_multiline_array_in_one_statement() {
 fn streaming_csv_preserves_data_and_does_not_add_a_blank_row() {
     let server = Server::new();
     let output = server.client(
-        "CREATE TABLE t(a Int64, b String) Engine = Memory;\n\
+        "CREATE TABLE t(a Int64, b String) Engine = MemoryStore;\n\
          INSERT INTO t FORMAT csv 1,'a;b'\n\
          2,\"x\"\"y\"\"\"\n\n\
          SELECT a, b FROM t ORDER BY a;\n",
@@ -2304,7 +2308,7 @@ fn streaming_csv_preserves_data_and_does_not_add_a_blank_row() {
 fn streaming_supports_crlf_boundaries_and_appends_stdin_with_a_line_feed() {
     let server = Server::new();
     let output = server.client(
-        "CREATE TABLE t(a Int64, b String) Engine = Memory;\n\
+        "CREATE TABLE t(a Int64, b String) Engine = MemoryStore;\n\
          INSERT INTO t FORMAT csv 1,'first'\r\n\r\n\
          SELECT a, b FROM t;\n",
     );
@@ -2332,7 +2336,8 @@ fn streaming_supports_crlf_boundaries_and_appends_stdin_with_a_line_feed() {
 #[test]
 fn empty_values_payload_is_rejected() {
     let server = Server::new();
-    let output = server.client("CREATE TABLE t(a Int64) Engine = Memory; INSERT INTO t VALUES ;");
+    let output =
+        server.client("CREATE TABLE t(a Int64) Engine = MemoryStore; INSERT INTO t VALUES ;");
     assert_eq!(output.status.code(), Some(1), "{output:?}");
 }
 
@@ -2344,7 +2349,7 @@ fn streaming_insert_is_atomic_for_memory_tables() {
         .collect::<Vec<_>>();
     csv.push("1000".to_owned());
     let script = format!(
-        "CREATE TABLE t(a Int64, b String) Engine = Memory;\n\
+        "CREATE TABLE t(a Int64, b String) Engine = MemoryStore;\n\
          INSERT INTO t FORMAT csv {}\n\n",
         csv.join("\n")
     );
@@ -2752,7 +2757,7 @@ fn removed_format_names_fail_in_query_and_output_options() {
 #[test]
 fn sql_values_input_is_case_insensitive_and_values_remains_a_keyword() {
     let server = Server::new();
-    let created = server.client("CREATE TABLE sql_values_cli(id UInt8) ENGINE = Memory\n");
+    let created = server.client("CREATE TABLE sql_values_cli(id UInt8) ENGINE = MemoryStore\n");
     assert!(created.status.success(), "{created:?}");
     for name in ["sql_values", "sQl_VaLuEs"] {
         let output = server.client(&format!(
@@ -2812,7 +2817,7 @@ fn binary_blocks_output_and_insert_match_reference_through_real_clients() {
     assert!(empty.stdout.is_empty(), "{empty:?}");
 
     let created = server.client(
-        "CREATE TABLE binary_blocks_cli(id Int32, name Nullable(String)) ENGINE = Memory\n",
+        "CREATE TABLE binary_blocks_cli(id Int32, name Nullable(String)) ENGINE = MemoryStore\n",
     );
     assert!(created.status.success(), "{created:?}");
     let inserted = run(
@@ -2887,7 +2892,7 @@ fn npy_output_matches_numpy_and_binary_insert_works_through_real_clients() {
         include_bytes!("../../coordinator/tests/golden/formats/empty.npy")
     );
 
-    let created = server.client("CREATE TABLE npy_cli(id Int32) ENGINE = Memory\n");
+    let created = server.client("CREATE TABLE npy_cli(id Int32) ENGINE = MemoryStore\n");
     assert!(created.status.success(), "{created:?}");
     let inserted = run_bytes(
         BINARY.as_ref(),
@@ -3026,7 +3031,7 @@ fn native_protocol_streams_every_header_variant_one_byte_per_frame() {
         assert_eq!(
             query(
                 &mut socket,
-                "CREATE TABLE t(id Int32, name Nullable(String)) ENGINE = Memory"
+                "CREATE TABLE t(id Int32, name Nullable(String)) ENGINE = MemoryStore"
             )
             .0,
             0
@@ -4241,8 +4246,8 @@ fn playground_files_are_private_in_http_and_sql() {
 fn native_and_http_share_authenticated_identities_and_select_grants() {
     let mut server = Server::new();
     let setup = server.client(
-        "CREATE TABLE public(id UInt64 UNIQUE) ENGINE = Memory;\
-         CREATE TABLE secret(id UInt64) ENGINE = Memory;\
+        "CREATE TABLE public(id UInt64 UNIQUE) ENGINE = MemoryStore;\
+         CREATE TABLE secret(id UInt64) ENGINE = MemoryStore;\
          CREATE VIEW public_view AS SELECT * FROM public;\
          CREATE VIEW private_view AS SELECT * FROM secret;\
          INSERT INTO public VALUES (1); INSERT INTO secret VALUES (2);\
@@ -6002,7 +6007,11 @@ fn system_processes_show_live_native_insert_metadata() {
     );
     let mut observer = server.socket();
     assert_eq!(
-        query(&mut observer, "CREATE TABLE t(x Int64) ENGINE = Memory").0,
+        query(
+            &mut observer,
+            "CREATE TABLE t(x Int64) ENGINE = MemoryStore"
+        )
+        .0,
         0
     );
     let mut inserting = server.socket();
@@ -6137,7 +6146,7 @@ fn messagepack_binary_stdin_inserts_through_real_clients_case_insensitively() {
     for (index, format) in ["message_pack", "mEsSaGe_PaCk"].into_iter().enumerate() {
         let table = format!("messagepack_stdin_{index}");
         let created = server.client(&format!(
-            "CREATE TABLE {table}(id Int32, name Nullable(String)) ENGINE = Memory\n"
+            "CREATE TABLE {table}(id Int32, name Nullable(String)) ENGINE = MemoryStore\n"
         ));
         assert!(created.status.success(), "{created:?}");
         let insert = format!("INSERT INTO {table} FORMAT {format}");
@@ -6165,7 +6174,7 @@ fn native_protocol_streams_messagepack_one_byte_per_frame_case_insensitively() {
         assert_eq!(
             query(
                 &mut socket,
-                "CREATE TABLE t(id Int32, name Nullable(String)) ENGINE = Memory"
+                "CREATE TABLE t(id Int32, name Nullable(String)) ENGINE = MemoryStore"
             )
             .0,
             0
@@ -6206,7 +6215,7 @@ fn regexp_insert_through_real_client_prints_exact_tsv() {
     let server = Server::new();
     assert!(
         server
-            .client("CREATE TABLE regexp_cli(id UInt8, text String) ENGINE = Memory\n")
+            .client("CREATE TABLE regexp_cli(id UInt8, text String) ENGINE = MemoryStore\n")
             .status
             .success()
     );
@@ -6333,7 +6342,7 @@ fn protobuf_output_and_binary_insert_work_through_real_clients() {
 
     assert!(
         server
-            .client("CREATE TABLE protobuf_cli(id Int32, name String) ENGINE = Memory\n")
+            .client("CREATE TABLE protobuf_cli(id Int32, name String) ENGINE = MemoryStore\n")
             .status
             .success()
     );
@@ -6442,7 +6451,7 @@ fn arrow_output_and_binary_insert_work_through_real_clients() {
         }
 
         let created = server.client(&format!(
-            "CREATE TABLE arrow_cli_{format}(id Int32, name Nullable(String)) ENGINE = Memory\n"
+            "CREATE TABLE arrow_cli_{format}(id Int32, name Nullable(String)) ENGINE = MemoryStore\n"
         ));
         assert!(created.status.success(), "{created:?}");
         let fixture = if is_stream {
@@ -6636,7 +6645,9 @@ fn parquet_output_row_groups_and_binary_insert_work_through_real_clients() {
 
     assert!(
         server
-            .client("CREATE TABLE parquet_cli(id Int32, name Nullable(String)) ENGINE = Memory\n")
+            .client(
+                "CREATE TABLE parquet_cli(id Int32, name Nullable(String)) ENGINE = MemoryStore\n"
+            )
             .status
             .success()
     );
@@ -6935,7 +6946,7 @@ fn http_query_parameters_and_tcp_v16_prepared_statements() {
     };
     let created = post(
         "/",
-        "CREATE TABLE items (id Int64, name String) ENGINE = Memory",
+        "CREATE TABLE items (id Int64, name String) ENGINE = MemoryStore",
     );
     assert_eq!((created.status, created.text()), (200, ""));
 
@@ -8753,7 +8764,7 @@ fn live_http_and_native_tcp_rbac_without_restart() {
 
     // Seed table and delegated ops role/user via HTTP as bootstrapped admin.
     for sql in [
-        "CREATE TABLE items (id Int64, name String) ENGINE = Memory",
+        "CREATE TABLE items (id Int64, name String) ENGINE = MemoryStore",
         "INSERT INTO items VALUES (1, 'a'), (2, 'b')",
         "CREATE ROLE ops_role",
         "GRANT SELECT, ALTER ON default.* TO ops_role",

@@ -17,12 +17,12 @@ fn unique_and_foreign_key_checks_include_composite_null_rules() {
     let mut db = Connection::open_in_memory().unwrap();
     run(
         &mut db,
-        "CREATE TABLE parent(a UInt64, b UInt64, UNIQUE (a, b)) ENGINE = Memory;
+        "CREATE TABLE parent(a UInt64, b UInt64, UNIQUE (a, b)) ENGINE = MemoryStore;
          CREATE TABLE child(
              a Nullable(UInt64),
              b Nullable(UInt64),
              FOREIGN KEY (a, b) REFERENCES parent(a, b)
-         ) ENGINE = Memory;
+         ) ENGINE = MemoryStore;
          INSERT INTO parent VALUES (1, 2);
          INSERT INTO child VALUES (NULL, 99), (1, NULL), (1, 2)",
     );
@@ -45,16 +45,16 @@ fn cascades_update_and_delete_a_whole_chain() {
     let mut db = Connection::open_in_memory().unwrap();
     run(
         &mut db,
-        "CREATE TABLE p(id UInt64 UNIQUE) ENGINE = Memory;
+        "CREATE TABLE p(id UInt64 UNIQUE) ENGINE = MemoryStore;
          CREATE TABLE c(
              id UInt64 UNIQUE,
              pid UInt64,
              FOREIGN KEY (pid) REFERENCES p(id) ON UPDATE CASCADE ON DELETE CASCADE
-         ) ENGINE = Memory;
+         ) ENGINE = MemoryStore;
          CREATE TABLE g(
              cid UInt64,
              FOREIGN KEY (cid) REFERENCES c(id) ON UPDATE CASCADE ON DELETE CASCADE
-         ) ENGINE = Memory;
+         ) ENGINE = MemoryStore;
          INSERT INTO p VALUES (1);
          INSERT INTO c VALUES (10, 1);
          INSERT INTO g VALUES (10);
@@ -75,11 +75,11 @@ fn set_null_and_set_default_use_the_declared_child_values() {
     let mut db = Connection::open_in_memory().unwrap();
     run(
         &mut db,
-        "CREATE TABLE p(id UInt64 UNIQUE) ENGINE = Memory;
+        "CREATE TABLE p(id UInt64 UNIQUE) ENGINE = MemoryStore;
          CREATE TABLE c(
              pid Nullable(UInt64) DEFAULT 7,
              FOREIGN KEY (pid) REFERENCES p(id) ON UPDATE SET NULL ON DELETE SET DEFAULT
-         ) ENGINE = Memory;
+         ) ENGINE = MemoryStore;
          INSERT INTO p VALUES (1), (7);
          INSERT INTO c VALUES (1);
          ALTER TABLE p UPDATE id = 2 WHERE id = 1",
@@ -120,8 +120,8 @@ fn constraints_and_group_commits_survive_reopening() {
         let mut db = Connection::open(&dir.0).unwrap();
         run(
             &mut db,
-            "CREATE TABLE p(id UInt64 UNIQUE, label String) ENGINE = Memory;
-             CREATE TABLE c(pid UInt64, FOREIGN KEY (pid) REFERENCES p(id)) ENGINE = Memory;
+            "CREATE TABLE p(id UInt64 UNIQUE, label String) ENGINE = MemoryStore;
+             CREATE TABLE c(pid UInt64, FOREIGN KEY (pid) REFERENCES p(id)) ENGINE = MemoryStore;
              INSERT INTO p VALUES (1, 'one');
              INSERT INTO c VALUES (1)",
         );
@@ -145,11 +145,11 @@ fn constraints_and_group_commits_survive_reopening() {
 fn unsupported_engines_and_caps_refuse_constraints() {
     let mut db = Connection::open_in_memory().unwrap();
     let error = db
-        .query("CREATE TABLE p(id UInt64 UNIQUE) ENGINE = MergeColumns ORDER BY id")
+        .query("CREATE TABLE p(id UInt64 UNIQUE) ENGINE = ColumnStore ORDER BY id")
         .unwrap_err();
     assert_eq!(error.error_code(), ErrorCode::UnsupportedFeature);
     let error = db
-        .query("CREATE TABLE p(id UInt64 UNIQUE) ENGINE = Memory SETTINGS max_rows = 10")
+        .query("CREATE TABLE p(id UInt64 UNIQUE) ENGINE = MemoryStore SETTINGS max_rows = 10")
         .unwrap_err();
     assert_eq!(error.error_code(), ErrorCode::UnsupportedFeature);
 }
@@ -160,11 +160,11 @@ fn unqualified_foreign_key_resolves_parent_in_child_database() {
     run(
         &mut db,
         "CREATE DATABASE app;
-         CREATE TABLE app.parent(id UInt64 UNIQUE) ENGINE = Memory;
+         CREATE TABLE app.parent(id UInt64 UNIQUE) ENGINE = MemoryStore;
          CREATE TABLE app.child(
              pid UInt64,
              FOREIGN KEY (pid) REFERENCES parent(id)
-         ) ENGINE = Memory;
+         ) ENGINE = MemoryStore;
          INSERT INTO app.parent VALUES (1);
          INSERT INTO app.child VALUES (1)",
     );
@@ -177,14 +177,14 @@ fn alter_table_revalidates_constraints_and_preserves_renamed_parent() {
     let mut db = Connection::open_in_memory().unwrap();
     run(
         &mut db,
-        "CREATE TABLE p(id UInt64 UNIQUE) ENGINE = Memory;
+        "CREATE TABLE p(id UInt64 UNIQUE) ENGINE = MemoryStore;
          CREATE TABLE c(
              id UInt64,
              pid UInt64 DEFAULT 1,
              x UInt64,
              FOREIGN KEY (pid) REFERENCES p(id) ON DELETE SET DEFAULT
-         ) ENGINE = Memory;
-         CREATE TABLE u(k UInt64 UNIQUE, x UInt64) ENGINE = Memory",
+         ) ENGINE = MemoryStore;
+         CREATE TABLE u(k UInt64 UNIQUE, x UInt64) ENGINE = MemoryStore",
     );
 
     let error = db
@@ -221,12 +221,12 @@ fn multi_row_on_update_cascade_and_optimize_keep_child_references_consistent() {
     let mut db = Connection::open_in_memory().unwrap();
     run(
         &mut db,
-        "CREATE TABLE p(id UInt64 UNIQUE) ENGINE = Memory;
+        "CREATE TABLE p(id UInt64 UNIQUE) ENGINE = MemoryStore;
          CREATE TABLE c(
              label String,
              pid UInt64,
              FOREIGN KEY (pid) REFERENCES p(id) ON UPDATE CASCADE ON DELETE CASCADE
-         ) ENGINE = Memory;
+         ) ENGINE = MemoryStore;
          INSERT INTO p VALUES (1), (2);
          INSERT INTO c VALUES ('first', 1), ('second', 2);
          ALTER TABLE p UPDATE id = id + 1 WHERE 1 = 1",
@@ -274,12 +274,12 @@ fn durable_constrained_tables_survive_optimize_interleaved_compaction_and_reopen
         let mut db = Connection::open(&dir.0).unwrap();
         run(
             &mut db,
-            "CREATE TABLE p(id UInt64 UNIQUE) ENGINE = Memory;
+            "CREATE TABLE p(id UInt64 UNIQUE) ENGINE = MemoryStore;
              CREATE TABLE c(
                  label String,
                  pid UInt64,
                  FOREIGN KEY (pid) REFERENCES p(id) ON UPDATE CASCADE ON DELETE CASCADE
-             ) ENGINE = Memory;
+             ) ENGINE = MemoryStore;
              INSERT INTO p VALUES (1), (2), (3), (4);
              INSERT INTO c VALUES ('one', 1), ('two', 2), ('three', 3), ('four', 4)",
         );

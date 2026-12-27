@@ -939,7 +939,7 @@ pub enum AlterCommand {
         to: String,
         /** `IF EXISTS`: no such column does nothing. */
         if_exists: bool,
-        /** Whether `COLUMN` was written, which a table of `MergeColumns` or `Memory` requires. */
+        /** Whether `COLUMN` was written, which a table of `ColumnStore` or `MemoryStore` requires. */
         keyword: bool,
     },
     /** `ADD [COLUMN] [IF NOT EXISTS] column-def [FIRST | AFTER name]`. */
@@ -950,7 +950,7 @@ pub enum AlterCommand {
         if_not_exists: bool,
         /** Where it goes; the end of the columns when `None`. */
         position: Option<ColumnPosition>,
-        /** Whether `COLUMN` was written, which a table of `MergeColumns` or `Memory` requires. */
+        /** Whether `COLUMN` was written, which a table of `ColumnStore` or `MemoryStore` requires. */
         keyword: bool,
     },
     /** `DROP [COLUMN] [IF EXISTS] name`. */
@@ -959,7 +959,7 @@ pub enum AlterCommand {
         name: String,
         /** `IF EXISTS`: no such column does nothing. */
         if_exists: bool,
-        /** Whether `COLUMN` was written, which a table of `MergeColumns` or `Memory` requires. */
+        /** Whether `COLUMN` was written, which a table of `ColumnStore` or `MemoryStore` requires. */
         keyword: bool,
     },
     /** `MODIFY COLUMN [IF EXISTS] column-def [FIRST | AFTER name]`. */

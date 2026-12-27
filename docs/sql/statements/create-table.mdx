@@ -8,7 +8,7 @@ navigation:
 
 # CREATE TABLE Statement
 
-The `CREATE TABLE` statement creates a new table. Persistent tables use the `MergeColumns` engine by default; `TEMPORARY` tables live for the current session and use the `Memory` engine by default.
+The `CREATE TABLE` statement creates a new table. Persistent tables use the `ColumnStore` engine by default; `TEMPORARY` tables live for the current session and use the `MemoryStore` engine by default.
 
 ## Examples
 
@@ -34,13 +34,13 @@ CREATE TABLE orders (
 ) ORDER BY id;
 ```
 
-Create a `Memory` table with `UNIQUE` and `FOREIGN KEY` constraints (see [Constraints](../constraints.mdx)):
+Create a `MemoryStore` table with `UNIQUE` and `FOREIGN KEY` constraints (see [Constraints](../constraints.mdx)):
 
 ```sql
 CREATE TABLE users (
     id UInt64 UNIQUE,
     name String
-) ENGINE = Memory;
+) ENGINE = MemoryStore;
 ```
 
 Create a session-local temporary table (always write the full word `TEMPORARY`, not `TEMP`):
@@ -68,7 +68,7 @@ CREATE [TEMPORARY] TABLE [IF NOT EXISTS] [database.]table_name (
     column_def | table_constraint | index_def | projection_def
     [, ...]
 )
-[ENGINE [=] MergeColumns | Memory | VectorStore]
+[ENGINE [=] ColumnStore | MemoryStore | VectorStore]
 [PARTITION BY partition_expr]
 [PRIMARY KEY key_expr]
 [ORDER BY key_expr]
@@ -77,7 +77,7 @@ CREATE [TEMPORARY] TABLE [IF NOT EXISTS] [database.]table_name (
 [SETTINGS setting_name = literal [, ...]];
 ```
 
-`MergeColumns` tables also support physical `PARTITION BY`, sort or aggregate `PROJECTION` definitions (`PROJECTION name (SELECT ...)`), column `CODEC(...)` pipelines, and table/column `TTL` rules (`DELETE [WHERE ...]`, `GROUP BY ... SET ...`, `TO DISK '...'`, `TO VOLUME '...'`, `RECOMPRESS CODEC(...)`). See [Partitioning](../partitioning.mdx) and [Table Engines, TTL, Projections, and Codecs](../table-engines.mdx) for details.
+`ColumnStore` tables also support physical `PARTITION BY`, sort or aggregate `PROJECTION` definitions (`PROJECTION name (SELECT ...)`), column `CODEC(...)` pipelines, and table/column `TTL` rules (`DELETE [WHERE ...]`, `GROUP BY ... SET ...`, `TO DISK '...'`, `TO VOLUME '...'`, `RECOMPRESS CODEC(...)`). See [Partitioning](../partitioning.mdx) and [Table Engines, TTL, Projections, and Codecs](../table-engines.mdx) for details.
 
 ## Column Options
 
@@ -89,7 +89,7 @@ CREATE [TEMPORARY] TABLE [IF NOT EXISTS] [database.]table_name (
 | `REALIZED expr` | Computed and stored on write; omitted from `SELECT *`. |
 | `ALIAS expr` | Computed on read; takes no disk space and is omitted from `SELECT *`. |
 | `COLLATE 'locale'` | Attaches a language collation to a string column (see [Collations](../expressions/collations.mdx)). |
-| `CODEC(...)` | Custom compression pipeline for `MergeColumns` columns: optional transforms (`Delta`, `DoubleDelta`, `Gorilla`, `T64`), dense structural codecs (`DICT`, `FSST`, `DICT, FSST`, `RLE`, `BITPACK`, `ALP`), and outer compressors (`NONE`, `LZ4`, `ZSTD(level)`, `ZSTD_DICT(level)`). Supports `String`, `Nullable(...)`, numeric, and composite types. |
+| `CODEC(...)` | Custom compression pipeline for `ColumnStore` columns: optional transforms (`Delta`, `DoubleDelta`, `Gorilla`, `T64`), dense structural codecs (`DICT`, `FSST`, `DICT, FSST`, `RLE`, `BITPACK`, `ALP`), and outer compressors (`NONE`, `LZ4`, `ZSTD(level)`, `ZSTD_DICT(level)`). Supports `String`, `Nullable(...)`, numeric, and composite types. |
 | `TTL expr` | Resets expired column values to the column's type default. |
 
 ## See Also

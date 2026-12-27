@@ -1,6 +1,6 @@
 ---
 title: "CREATE INDEX Statement"
-description: "Add a data skipping, full-text, or vector similarity index to a MergeColumns table."
+description: "Add a data skipping, full-text, or vector similarity index to a ColumnStore table."
 language: en
 navigation:
   label: "CREATE INDEX"
@@ -71,8 +71,8 @@ CREATE INDEX [IF NOT EXISTS] index_name
 - `CREATE INDEX` applies to new inserts automatically. To index existing rows, run `ALTER TABLE table_name REALIZE INDEX index_name SETTINGS wait_for_mutations = 2;` (see [`ALTER TABLE`](./alter-table.mdx)).
 - `GRANULARITY` defaults to `1` (`100_000_000` for `vector_similarity`).
 - Indexes can also be declared inline in [`CREATE TABLE`](./create-table.mdx) or added with `ALTER TABLE ... ADD INDEX`.
-- Supported on `MergeColumns` and `VectorStore` tables.
-- `CREATE UNIQUE INDEX` is not supported — use a `UNIQUE` constraint on a `Memory` table instead (see [Constraints](../constraints.mdx)).
+- Supported on `ColumnStore` and `VectorStore` tables.
+- `CREATE UNIQUE INDEX` is not supported — use a `UNIQUE` constraint on a `MemoryStore` table instead (see [Constraints](../constraints.mdx)).
 - Remove an index with [`DROP INDEX`](./drop.mdx).
 
 ## See Also

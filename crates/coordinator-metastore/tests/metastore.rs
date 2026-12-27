@@ -195,7 +195,7 @@ async fn metastore_three_node_election_and_leader_failover() {
     let v1 = services[0]
         .propose_ddl(
             "default".into(),
-            "CREATE TABLE t1 (id UInt64) ENGINE = MergeColumns ORDER BY id".into(),
+            "CREATE TABLE t1 (id UInt64) ENGINE = ColumnStore ORDER BY id".into(),
             DdlObjectKind::Table,
             "t1".into(),
             DdlOp::CreateOrReplace,
@@ -230,7 +230,7 @@ async fn metastore_three_node_election_and_leader_failover() {
     let v2 = survivor
         .propose_ddl(
             "default".into(),
-            "CREATE TABLE t2 (id UInt64) ENGINE = MergeColumns ORDER BY id".into(),
+            "CREATE TABLE t2 (id UInt64) ENGINE = ColumnStore ORDER BY id".into(),
             DdlObjectKind::Table,
             "t2".into(),
             DdlOp::CreateOrReplace,
@@ -372,7 +372,7 @@ async fn metastore_quorum_loss_reports_no_quorum() {
     let err = services[0]
         .propose_ddl(
             "default".into(),
-            "CREATE TABLE blocked (id UInt64) ENGINE = Memory".into(),
+            "CREATE TABLE blocked (id UInt64) ENGINE = MemoryStore".into(),
             DdlObjectKind::Table,
             "blocked".into(),
             DdlOp::CreateOrReplace,
@@ -500,7 +500,7 @@ async fn metastore_snapshot_catches_up_lagging_node_after_wal_purge() {
         let ver = writer
             .propose_ddl(
                 "default".into(),
-                format!("CREATE TABLE snap_t_{i} (id UInt64) ENGINE = Memory"),
+                format!("CREATE TABLE snap_t_{i} (id UInt64) ENGINE = MemoryStore"),
                 DdlObjectKind::Table,
                 format!("snap_t_{i}"),
                 DdlOp::CreateOrReplace,

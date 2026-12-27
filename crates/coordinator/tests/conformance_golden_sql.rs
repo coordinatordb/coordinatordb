@@ -581,10 +581,10 @@ fn setting_translation_only_changes_setting_positions() {
 
 #[test]
 fn metadata_translation_preserves_the_result_container() {
-    let want = "String\\nMergeColumns SETTINGS index_granularity = 8192, max_rows_to_keep = 4";
+    let want = "String\\nColumnStore SETTINGS index_granularity = 8192, max_rows_to_keep = 4";
     assert_eq!(
         engine_expected("SHOW CREATE TABLE t", want),
-        "String\\nMergeColumns SETTINGS index_step = 8192, max_rows = 4"
+        "String\\nColumnStore SETTINGS index_step = 8192, max_rows = 4"
     );
     assert_eq!(engine_expected("SELECT 'x'", want), want);
     assert_eq!(
@@ -593,7 +593,7 @@ fn metadata_translation_preserves_the_result_container() {
     );
     assert_eq!(
         engine_expected("SELECT create_statement FROM system.table_catalog", want),
-        "String\\nMergeColumns SETTINGS index_step = 8192, max_rows = 4"
+        "String\\nColumnStore SETTINGS index_step = 8192, max_rows = 4"
     );
     assert_eq!(
         engine_expected(

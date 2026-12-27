@@ -72,7 +72,7 @@ impl TestCatalog {
 
     fn add_table(&mut self, db: usize, name: &str, columns: &[(&str, &str)], parts: bool) {
         let storage = StorageBinding {
-            engine: if parts { "MergeColumns" } else { "Memory" }.into(),
+            engine: if parts { "ColumnStore" } else { "MemoryStore" }.into(),
             table_id: 100 + db as u128 * 100 + self.tables[db].len() as u128,
             own_files: parts,
             ..StorageBinding::default()
@@ -844,7 +844,7 @@ fn a_temporary_table_shows_what_reference_shows() {
     let cell = |column: &str| rows[0][position("table_catalog", column)].clone();
     assert_eq!(
         text(&cell("create_statement")),
-        "CREATE TEMPORARY TABLE tmp (`q` UInt32) ENGINE = Memory"
+        "CREATE TEMPORARY TABLE tmp (`q` UInt32) ENGINE = MemoryStore"
     );
     assert_eq!(cell("row_count"), Value::UInt64(10));
     assert_eq!(cell("part_count"), Value::Null);

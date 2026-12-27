@@ -99,7 +99,7 @@ Query live error counts since server start with `SELECT * FROM system.errors;` (
 | `1075` | `INVALID_ENGINE_ARGUMENTS` | Invalid arguments passed to `ENGINE = name(...)`. |
 | `1078` | `TEXT_INDEX_NOT_SUPPORTED_BY_ENGINE` | Search/skipping index requested on an engine that does not support it. |
 | `1079` | `UPDATE_DELETE_NOT_SUPPORTED_BY_ENGINE` | `DELETE` or `UPDATE` targeted an engine that does not support it. |
-| `1085` | `SORTING_KEY_NOT_SUPPORTED_BY_ENGINE` | `ORDER BY` or `PRIMARY KEY` used on an engine without sorting keys (such as `Memory`). |
+| `1085` | `SORTING_KEY_NOT_SUPPORTED_BY_ENGINE` | `ORDER BY` or `PRIMARY KEY` used on an engine without sorting keys (such as `MemoryStore`). |
 | `1086` | `COLUMN_TYPE_NOT_SUPPORTED_BY_ENGINE` | Column type is not supported by the chosen table engine. |
 | `1088` | `SORTING_KEY_ELEMENT_NOT_A_STORED_COLUMN` | `ORDER BY`/`PRIMARY KEY` references an expression, constant, or `ALIAS` column. |
 | `1089` | `DUPLICATE_SORTING_KEY_COLUMN` | Same column repeated in `ORDER BY` or `PRIMARY KEY`. |
@@ -140,7 +140,7 @@ Query live error counts since server start with `SELECT * FROM system.errors;` (
 | `1124` | `NO_DATA_FOUND` | `SELECT ... INTO STRICT` returned zero rows. |
 | `1125` | `TOO_MANY_ROWS` | `SELECT ... INTO STRICT` returned more than one row. |
 | `1126` | `TOO_MANY_PARTITIONS` | One `INSERT` touched more partitions than `max_partitions_per_insert_block`. |
-| `1127` | `PARTITIONING_NOT_SUPPORTED_BY_ENGINE` | `PARTITION BY` or partition DDL used on a non-partitionable engine (`Memory`). |
+| `1127` | `PARTITIONING_NOT_SUPPORTED_BY_ENGINE` | `PARTITION BY` or partition DDL used on a non-partitionable engine (`MemoryStore`). |
 | `1128` | `UNKNOWN_PARTITION` | `ATTACH` or `MOVE` referenced a nonexistent partition or detached part. |
 | `1129` | `UNKNOWN_NODE` | Cluster command referenced an unknown node or shard ID. |
 | `1130` | `NODE_ALREADY_EXISTS` | `SYSTEM ADD NODE` targeted a node ID already registered in the metastore. |
@@ -182,8 +182,8 @@ Query live error counts since server start with `SELECT * FROM system.errors;` (
 | ---: | --- | --- |
 | `4000` | `CONSTRAINT_VIOLATION` | Fallback constraint violation when no specific code applies. |
 | `4004` | `CHECK_VIOLATION` | Inserted or updated row evaluated a `CHECK` expression to false. |
-| `4005` | `UNIQUE_VIOLATION` | Write duplicated a `UNIQUE` key on a `Memory` table. |
-| `4006` | `FOREIGN_KEY_VIOLATION` | Write broke a `FOREIGN KEY` parent/child relationship on a `Memory` table. |
+| `4005` | `UNIQUE_VIOLATION` | Write duplicated a `UNIQUE` key on a `MemoryStore` table. |
+| `4006` | `FOREIGN_KEY_VIOLATION` | Write broke a `FOREIGN KEY` parent/child relationship on a `MemoryStore` table. |
 
 ## Server, Protocol, Auth, and Consensus Errors (`5000`–`5999`)
 

@@ -1705,7 +1705,7 @@ impl AsyncInsertService {
     }
 }
 
-/** Schedule MergeColumns/MV background maintenance after a successful flush commit. */
+/** Schedule ColumnStore/MV background maintenance after a successful flush commit. */
 fn schedule_post_flush_maintenance(engine: &mut SqlEngine, table_id: u128) {
     engine.session.pin_snapshot();
     engine.refresh_snapshot();
@@ -1980,7 +1980,7 @@ mod tests {
         let mut engine = SqlEngine::open_in_memory().unwrap();
         engine
             .run_program(
-                "CREATE TABLE mem_leak_t (id UInt64, s String) ENGINE = MergeColumns ORDER BY id",
+                "CREATE TABLE mem_leak_t (id UInt64, s String) ENGINE = ColumnStore ORDER BY id",
             )
             .unwrap();
         let service = Arc::clone(engine.async_inserts.as_ref().expect("service installed"));
@@ -2039,7 +2039,7 @@ mod tests {
         // 3. Failed flush (TooManyParts) also releases 100% of tracked bytes.
         engine
             .run_program(
-                "CREATE TABLE fail_t (id UInt64, s String) ENGINE = MergeColumns ORDER BY id \
+                "CREATE TABLE fail_t (id UInt64, s String) ENGINE = ColumnStore ORDER BY id \
                  SETTINGS part_limit = 1",
             )
             .unwrap();

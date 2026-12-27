@@ -1,6 +1,6 @@
 ---
 title: "Enforce Data Quality with Constraints and Sequences"
-description: "Validate rows with CHECK, UNIQUE, and FOREIGN KEY constraints, compare MergeColumns and Memory support, and generate IDs with sequences and IDENTITY."
+description: "Validate rows with CHECK, UNIQUE, and FOREIGN KEY constraints, compare ColumnStore and MemoryStore support, and generate IDs with sequences and IDENTITY."
 language: en
 navigation:
   label: "Constraints & Sequences"
@@ -10,14 +10,14 @@ navigation:
 
 ## Engine Constraint Support
 
-| Feature | `MergeColumns` | `Memory` | Notes |
+| Feature | `ColumnStore` | `MemoryStore` | Notes |
 | --- | --- | --- | --- |
 | `NOT NULL` / `NULL` | Yes | Yes | Columns are non-nullable by default; use `NULL` or `Nullable(T)` to allow `NULL`. |
 | `CHECK` | Yes | Yes | Table-level `[CONSTRAINT name] CHECK expr`; enforced on `INSERT`, `UPDATE`, `MERGE INTO`, and `ON CONFLICT DO UPDATE`. |
 | `UNIQUE` | No | Yes | Rejects duplicates with `UNIQUE_VIOLATION` (`4005`). |
-| `FOREIGN KEY` | No | Yes | References a `UNIQUE` key in another `Memory` table (`4006`). |
+| `FOREIGN KEY` | No | Yes | References a `UNIQUE` key in another `MemoryStore` table (`4006`). |
 
-> `PRIMARY KEY` on `MergeColumns` defines the sorting key and primary index; it does not enforce uniqueness. Use `ENGINE = Memory` for `UNIQUE` and `FOREIGN KEY` constraints.
+> `PRIMARY KEY` on `ColumnStore` defines the sorting key and primary index; it does not enforce uniqueness. Use `ENGINE = MemoryStore` for `UNIQUE` and `FOREIGN KEY` constraints.
 
 ## `CHECK` Constraints
 
@@ -42,14 +42,14 @@ CoordinatorDB::Exception [code=4004 name=CHECK_VIOLATION]: Check constraint is v
 
 `CHECK` constraints are enforced on `INSERT`, `UPDATE`, `MERGE INTO`, and `INSERT ... ON CONFLICT DO UPDATE`.
 
-## `UNIQUE` and `FOREIGN KEY` on `Memory` Tables
+## `UNIQUE` and `FOREIGN KEY` on `MemoryStore` Tables
 
 ```sql
 CREATE TABLE customers (
     id Int64 UNIQUE,
     email String UNIQUE,
     name String
-) ENGINE = Memory;
+) ENGINE = MemoryStore;
 
 CREATE TABLE tickets (
     id Int64 UNIQUE,
@@ -58,7 +58,7 @@ CREATE TABLE tickets (
     CONSTRAINT fk_ticket_customer
         FOREIGN KEY (customer_id) REFERENCES customers (id)
         ON DELETE CASCADE
-) ENGINE = Memory;
+) ENGINE = MemoryStore;
 
 INSERT INTO customers VALUES (1, 'ada@example.com', 'Ada');
 INSERT INTO tickets VALUES (101, 1, 'Need invoice copy');

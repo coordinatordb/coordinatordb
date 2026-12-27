@@ -32,7 +32,7 @@ navigation:
         text String,
         INDEX idx_text text TYPE full_text('simple') GRANULARITY 64
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     ORDER BY (lang, role, tree_id, message_id);
     ```
   </Step>

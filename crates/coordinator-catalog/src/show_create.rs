@@ -30,7 +30,7 @@ impl TableText {
     /**
      * The text of table `def` of database `database` (`None` for a temporary table).
      * `recorded` are the settings the table's engine records in every table's storage
-     * clause when the statement does not give them (MergeColumns records
+     * clause when the statement does not give them (ColumnStore records
      * `index_step`); they are appended to the clause's own settings.
      *
      * # Errors
@@ -110,7 +110,7 @@ impl TableText {
     }
 
     /**
-     * The storage clause without `ENGINE = ` (`engine_clause`): `MergeColumns ORDER BY a
+     * The storage clause without `ENGINE = ` (`engine_clause`): `ColumnStore ORDER BY a
      * SETTINGS index_step = 8192`; empty for a table without an engine name.
      */
     pub fn engine_full(&self) -> String {

@@ -15,7 +15,7 @@ CoordinatorDB uses a strongly typed analytical SQL dialect. See also [Keywords a
 | Topic | CoordinatorDB Behavior |
 | --- | --- |
 | Nullable columns | Columns are **non-nullable by default**. Declare `NULL` or `Nullable(T)` to allow `NULL` values. |
-| Default engine | Persistent tables use `MergeColumns`; `CREATE TEMPORARY TABLE` defaults to `Memory`. |
+| Default engine | Persistent tables use `ColumnStore`; `CREATE TEMPORARY TABLE` defaults to `MemoryStore`. |
 | Temporary tables | Requires the full keyword `TEMPORARY` (`CREATE TEMP TABLE` is not supported). |
 | `UNION` | Always write `UNION ALL` or `UNION DISTINCT` — bare `UNION` is a syntax error. |
 | `UPDATE` and `DELETE` | Both require a `WHERE` clause (use `WHERE true` to match all rows, or `TRUNCATE TABLE` to empty a table). |

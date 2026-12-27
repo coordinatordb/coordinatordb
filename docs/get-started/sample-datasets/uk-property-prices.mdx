@@ -36,7 +36,7 @@ navigation:
         district LowCardinality(String),
         county LowCardinality(String)
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     PARTITION BY to_yyyymm(transfer_date)
     ORDER BY (county, town, transfer_date);
     ```

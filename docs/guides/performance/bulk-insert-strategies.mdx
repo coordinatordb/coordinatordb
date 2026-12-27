@@ -1,6 +1,6 @@
 ---
 title: "Choose an Insert Strategy for High Throughput"
-description: "Optimize MergeColumns ingestion by batching inserts, using async_insert, choosing columnar formats, sorting inputs, and deferring secondary indexes during backfills."
+description: "Optimize ColumnStore ingestion by batching inserts, using async_insert, choosing columnar formats, sorting inputs, and deferring secondary indexes during backfills."
 language: en
 navigation:
   label: "Bulk Insert Strategies"
@@ -8,7 +8,7 @@ navigation:
 
 # Choose an Insert Strategy for High Throughput
 
-Each `INSERT` into a `MergeColumns` table sorts rows by `ORDER BY`, compresses columns, builds index marks, and writes at least one immutable data part. Large batches maximize throughput; frequent single-row `INSERT`s cause merge backlog and `TOO_MANY_PARTS` (`1091`) errors.
+Each `INSERT` into a `ColumnStore` table sorts rows by `ORDER BY`, compresses columns, builds index marks, and writes at least one immutable data part. Large batches maximize throughput; frequent single-row `INSERT`s cause merge backlog and `TOO_MANY_PARTS` (`1091`) errors.
 
 ## Batch Inserts (10,000–1,000,000 Rows)
 
@@ -116,6 +116,6 @@ ALTER TABLE logs REALIZE PROJECTION by_service SETTINGS wait_for_mutations = 2;
 
 - [Asynchronous Inserts](../../operations/async-inserts.mdx)
 - [Import Performance](../../operations/performance/import.mdx)
-- [Inspect and Compact MergeColumns Data Parts](../partitioning/inspect-and-compact-data-parts.mdx)
+- [Inspect and Compact ColumnStore Data Parts](../partitioning/inspect-and-compact-data-parts.mdx)
 - [Resolve TOO_MANY_PARTITIONS on Bulk INSERT](../../resources/support-center/data-import/handle-too-many-partitions-per-insert.mdx)
 - [Avoid Common Anti-Patterns](./avoid-common-antipatterns.mdx)

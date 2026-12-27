@@ -691,7 +691,7 @@ fn build_index(
         if !valid_column || !valid_type {
             return Err(Error::new(
                 ErrorCode::InvalidDefinition,
-                "vector_similarity requires one stored Array(Float16), Array(Float32), Array(Float64), or Array(BFloat16) column of a MergeColumns table",
+                "vector_similarity requires one stored Array(Float16), Array(Float32), Array(Float64), or Array(BFloat16) column of a ColumnStore table",
             ));
         }
     }
@@ -708,7 +708,7 @@ fn build_index(
         if !valid_column || inputs.data_type != coordinator_types::DataType::String {
             return Err(Error::new(
                 ErrorCode::InvalidDefinition,
-                "full_text requires one stored String column of a MergeColumns table",
+                "full_text requires one stored String column of a ColumnStore table",
             ));
         }
     }

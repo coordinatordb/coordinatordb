@@ -19,10 +19,10 @@ navigation:
 
 ```sql
 CREATE TABLE events (id Int64, category String, amount Int64)
-ENGINE = MergeColumns ORDER BY id;
+ENGINE = ColumnStore ORDER BY id;
 
 CREATE TABLE high_value_events (id Int64, category String, doubled Int64)
-ENGINE = MergeColumns ORDER BY id;
+ENGINE = ColumnStore ORDER BY id;
 
 CREATE MATERIALIZED VIEW mv_high_value
 TO high_value_events
@@ -48,7 +48,7 @@ When `TO target` is omitted, CoordinatorDB creates a hidden backing table (`.inn
 
 ```sql
 CREATE MATERIALIZED VIEW mv_summary
-ENGINE = MergeColumns ORDER BY category
+ENGINE = ColumnStore ORDER BY category
 POPULATE
 AS
 SELECT category, sum(amount) AS total_amount
@@ -60,7 +60,7 @@ GROUP BY category;
 
 ```sql
 CREATE MATERIALIZED VIEW mv_totals
-ENGINE = MergeColumns ORDER BY category
+ENGINE = ColumnStore ORDER BY category
 WITH DATA
 AS
 SELECT category, count() AS cnt, sum(amount) AS total
@@ -78,7 +78,7 @@ Periodic background refresh:
 
 ```sql
 CREATE MATERIALIZED VIEW mv_periodic
-ENGINE = MergeColumns ORDER BY category
+ENGINE = ColumnStore ORDER BY category
 REFRESH EVERY 5 MINUTE OFFSET 1 MINUTE
 WITH DATA
 AS
@@ -97,7 +97,7 @@ Use `APPEND` on a scheduled view to append each refresh's output instead of repl
 
 ```sql
 CREATE MATERIALIZED VIEW mv_snapshots
-ENGINE = MergeColumns ORDER BY category
+ENGINE = ColumnStore ORDER BY category
 REFRESH AFTER 10 MINUTE APPEND
 AS
 SELECT category, count() AS cnt FROM events GROUP BY category;

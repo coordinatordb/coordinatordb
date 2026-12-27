@@ -30,7 +30,7 @@ Single-day market snapshot from [Binance Public Data](https://data.binance.visio
         trade_time DateTime CODEC(DoubleDelta, LZ4),
         is_buyer_maker Bool
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     ORDER BY (trade_time, trade_id);
 
     CREATE TABLE btc_futures_trades (
@@ -40,7 +40,7 @@ Single-day market snapshot from [Binance Public Data](https://data.binance.visio
         trade_time DateTime CODEC(DoubleDelta, LZ4),
         is_buyer_maker Bool
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     ORDER BY (trade_time, agg_trade_id);
 
     CREATE TABLE btc_mark_price (
@@ -50,7 +50,7 @@ Single-day market snapshot from [Binance Public Data](https://data.binance.visio
         low Float64,
         close Float64
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     ORDER BY open_time;
     ```
   </Step>

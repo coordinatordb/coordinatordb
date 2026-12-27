@@ -19,7 +19,7 @@ fn array_map_captures_outer_columns_and_shadows_them_with_parameters() {
     let mut db = mem();
     exec(
         &mut db,
-        "CREATE TABLE t(x Int64, a Array(Int64)) ENGINE = Memory",
+        "CREATE TABLE t(x Int64, a Array(Int64)) ENGINE = MemoryStore",
     );
     exec(&mut db, "INSERT INTO t VALUES (10, [1, 2]), (20, [3])");
     assert_rows(
@@ -109,7 +109,7 @@ fn constant_nested_and_skipped_higher_order_calls_work_over_tables_and_windows()
     let mut db = mem();
     exec(
         &mut db,
-        "CREATE TABLE t(id Int64) ENGINE = Memory;
+        "CREATE TABLE t(id Int64) ENGINE = MemoryStore;
          INSERT INTO t VALUES (1), (2)",
     );
     // Constant higher-order call over a table with outer columns must fold without

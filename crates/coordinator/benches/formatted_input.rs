@@ -108,7 +108,7 @@ fn main() {
             rows,
             None,
         );
-        for (engine, suffix) in [("Memory", "mem"), ("MergeColumns", "mc")] {
+        for (engine, suffix) in [("MemoryStore", "mem"), ("ColumnStore", "mc")] {
             measure(
                 &mut db,
                 &format!("insert_{name}_{suffix}"),
@@ -172,7 +172,7 @@ fn main() {
             rows,
             None,
         );
-        for (engine, suffix) in [("Memory", "mem"), ("MergeColumns", "mc")] {
+        for (engine, suffix) in [("MemoryStore", "mem"), ("ColumnStore", "mc")] {
             measure(
                 &mut db,
                 &format!("insert_{name}_{suffix}"),
@@ -195,7 +195,7 @@ fn main() {
             None,
             "array Array(Int64)",
         );
-        for (engine, suffix) in [("Memory", "mem"), ("MergeColumns", "mc")] {
+        for (engine, suffix) in [("MemoryStore", "mem"), ("ColumnStore", "mc")] {
             measure_with_schema(
                 &mut db,
                 &format!("insert_{name}_{suffix}"),
@@ -229,7 +229,7 @@ fn main() {
             rows,
             None,
         );
-        for (engine, suffix) in [("Memory", "mem"), ("MergeColumns", "mc")] {
+        for (engine, suffix) in [("MemoryStore", "mem"), ("ColumnStore", "mc")] {
             measure(
                 &mut db,
                 &format!("insert_{name}_{suffix}"),
@@ -258,7 +258,7 @@ fn main() {
             None,
             "id Int64, score Float64, s String",
         );
-        for (engine, suffix) in [("Memory", "mem"), ("MergeColumns", "mc")] {
+        for (engine, suffix) in [("MemoryStore", "mem"), ("ColumnStore", "mc")] {
             measure_with_schema(
                 &mut db,
                 &format!("insert_{name}_{suffix}"),

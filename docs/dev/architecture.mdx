@@ -1,6 +1,6 @@
 ---
 title: "Architecture"
-description: "Inside CoordinatorDB: single-binary standalone and clustered server, async runtime, columnar block execution, MergeColumns/Memory/VectorStore engines, Raft metastore, and container storage."
+description: "Inside CoordinatorDB: single-binary standalone and clustered server, async runtime, columnar block execution, ColumnStore/MemoryStore/VectorStore engines, Raft metastore, and container storage."
 language: en
 navigation:
   label: "Architecture"
@@ -19,24 +19,24 @@ The server handles all TCP/TLS connections, HTTP and Playground requests, cluste
 1. **Ingress**: clients connect over native TCP (`:24700`, stateful sessions, optional TLS), loopback HTTP (`:24702/`, stateless by default with optional `session_id` sessions), or the browser Playground (`:24702/play`).
 2. **Authentication & RBAC**: requests authenticate against the live SQL RBAC store (`access/access.bin`, `Argon2id`) and check per-object or global role privileges.
 3. **Parsing & Static Binding**: SQL is parsed into an AST and statically type-checked before execution starts. Incompatible types fail at bind time.
-4. **Planning & Pruning**: the planner pushes filters down to `MergeColumns` primary keys, <Tooltip headline="PREWHERE" tip="A MergeColumns optimization that evaluates selective filter columns first and reads the remaining columns only for matching granules.">`PREWHERE`</Tooltip>, data skipping indexes (`minmax`, `set`, `bloom_filter`, `full_text`, `vector_similarity`), and table projections.
+4. **Planning & Pruning**: the planner pushes filters down to `ColumnStore` primary keys, <Tooltip headline="PREWHERE" tip="A ColumnStore optimization that evaluates selective filter columns first and reads the remaining columns only for matching granules.">`PREWHERE`</Tooltip>, data skipping indexes (`minmax`, `set`, `bloom_filter`, `full_text`, `vector_similarity`), and table projections.
 5. **Columnar Execution**: operators process typed <Tooltip headline="Column block" tip="A bounded batch of rows stored as typed column arrays so operators avoid row-by-row boxing.">column blocks</Tooltip> in parallel across `max_workers` threads. Every allocation is tracked against `max_query_memory` and `<limits><max_server_memory>`, with optional disk spilling for large `ORDER BY` and `GROUP BY` operations. In multi-node clusters, complex queries (joins, CTEs, views, subqueries, aggregations, and window pipelines) split into parallel shard stages linked by compressed columnar exchanges and stream back to the client without buffering full results.
 
 ## Storage Engines
 
 | Engine | Storage Model | Best For | Key Features |
 | --- | --- | --- | --- |
-| `MergeColumns` *(default)* | Immutable sorted columnar parts on disk | Analytical workloads, logs, time series, full-text and vector search | Sparse primary index (8,192-row <Tooltip headline="Granule" tip="The smallest block of consecutive rows in a MergeColumns part that a scan can read or skip as a unit.">granules</Tooltip>), skipping indexes, projections, compression codecs, TTL, background merges |
-| `Memory` | In-RAM column blocks + durable journal | Small lookup tables, dictionaries, relational entities | `UNIQUE` and `FOREIGN KEY` constraints, in-RAM `full_text` and `vector_similarity` indexes, fast updates |
+| `ColumnStore` *(default)* | Immutable sorted columnar parts on disk | Analytical workloads, logs, time series, full-text and vector search | Sparse primary index (8,192-row <Tooltip headline="Granule" tip="The smallest block of consecutive rows in a ColumnStore part that a scan can read or skip as a unit.">granules</Tooltip>), skipping indexes, projections, compression codecs, TTL, background merges |
+| `MemoryStore` | In-RAM column blocks + durable journal | Small lookup tables, dictionaries, relational entities | `UNIQUE` and `FOREIGN KEY` constraints, in-RAM `full_text` and `vector_similarity` indexes, fast updates |
 | `VectorStore` | Row-addressable disk segments + on-disk Layer-0 HNSW graph | Filtered ANN vector search, BM25 full-text, hybrid RRF retrieval | Quantized vectors (`SQ8`/`BQ`/`F32`), ACORN 2-hop filtered HNSW, automatic Roaring/range payload indexes, disk Tantivy BM25 |
-| `TEMPORARY` (`Memory`) | Session-local RAM only | Staging inside a session | Dropped automatically when the session closes |
+| `TEMPORARY` (`MemoryStore`) | Session-local RAM only | Staging inside a session | Dropped automatically when the session closes |
 
 ## Container Storage and Crash Safety
 
 Each SQL database is stored in container files managed by `ContainerStore` (see [Files on Disk](../operations/storage/files.mdx)):
 
 - **`<db>-head.cdb`**: alternating A/B CRC32C-checksummed <Tooltip headline="Superblock" tip="A fixed-size root metadata header recording active container extents and WAL checkpoint positions for atomic crash recovery.">superblocks</Tooltip>, checkpoint index, embedded <Tooltip headline="WAL (Write-Ahead Log)" tip="An append-only crash-recovery log that records container mutations before committing a new superblock.">WAL</Tooltip>, and SQL definitions (`metadata/`). `system-head.cdb` also holds the exclusive OS <Tooltip headline="flock" tip="An operating-system advisory file lock preventing two CoordinatorDB processes from opening the same data directory at once.">`flock`</Tooltip> preventing two processes from opening the same data directory.
-- **`<db>-data-N.cdb`**: lazily created rolling table data segments (default `1 GiB` each) holding `MergeColumns` parts and `Memory` snapshots keyed by immutable table UUID.
+- **`<db>-data-N.cdb`**: lazily created rolling table data segments (default `1 GiB` each) holding `ColumnStore` parts and `MemoryStore` snapshots keyed by immutable table UUID.
 
 Every statement (or explicit `BEGIN ... COMMIT` transaction) pins a consistent MVCC snapshot so readers never block writers and writers never block readers (see [Concurrency](../operations/configuration/concurrency.mdx)).
 

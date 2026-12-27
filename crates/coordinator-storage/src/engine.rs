@@ -111,13 +111,13 @@ pub trait StorageEngine: Send + Sync + 'static {
     /**
      * The settings every table of the engine shows in its storage clause when its
      * `CREATE TABLE` does not give them, with their values: `SHOW CREATE` and
-     * `system.table_catalog.engine_clause` append them, as `MergeColumns` records
+     * `system.table_catalog.engine_clause` append them, as `ColumnStore` records
      * `index_step` in each table's definition. None by default.
      *
      * # Examples
      *
      * ```ignore
-     * // MergeColumns: [Setting { name: "index_step", value: 8192 }]
+     * // ColumnStore: [Setting { name: "index_step", value: 8192 }]
      * let shown = engine.recorded_settings();
      * ```
      */
@@ -215,7 +215,7 @@ pub trait StorageEngine: Send + Sync + 'static {
 
     /**
      * Global lock-acquisition priority during multi-engine transactional `COMMIT`
-     * (lower runs first; e.g. `Memory` = 10, `MergeColumns` = 20).
+     * (lower runs first; e.g. `MemoryStore` = 10, `ColumnStore` = 20).
      */
     fn tx_lock_order(&self) -> u8 {
         50

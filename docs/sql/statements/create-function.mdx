@@ -30,7 +30,7 @@ DROP TEMPORARY FUNCTION price_with_tax;
 
 ```sql
 CREATE TABLE sales (id Int64, region String, amount Int64)
-ENGINE = MergeColumns ORDER BY id;
+ENGINE = ColumnStore ORDER BY id;
 
 CREATE FUNCTION region_sales(r String, min_amt Int64)
 RETURNS TABLE (id Int64, amount Int64)
@@ -40,7 +40,7 @@ AS $$
   WHERE region = r AND amount >= min_amt
 $$;
 
--- Outer filters push down directly into the underlying MergeColumns scan.
+-- Outer filters push down directly into the underlying ColumnStore scan.
 SELECT id, amount FROM region_sales('US', 100) WHERE id = 4;
 
 -- Correlated LATERAL invocation.

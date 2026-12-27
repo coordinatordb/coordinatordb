@@ -129,7 +129,7 @@ fn a_query_deadline_stops_long_execution_and_resets_for_the_next_statement() {
 #[test]
 fn parallel_spills_preserve_groups_and_top_k_ties() {
     let mut db = Connection::open_in_memory().unwrap();
-    db.execute("CREATE TABLE events(id UInt64, k UInt64) ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 8").unwrap();
+    db.execute("CREATE TABLE events(id UInt64, k UInt64) ENGINE = ColumnStore ORDER BY id SETTINGS index_step = 8").unwrap();
     let values = (0..512)
         .map(|i| format!("({i},{})", if i % 4 == 0 { i % 71 } else { 1 }))
         .collect::<Vec<_>>()
@@ -164,7 +164,7 @@ fn parallel_spills_preserve_groups_and_top_k_ties() {
 fn unsigned_groups_return_each_evaluated_key_once() {
     let mut db = Connection::open_in_memory().unwrap();
     db.execute(
-        "CREATE TABLE keys(id UInt64, k UInt64) ENGINE = MergeColumns ORDER BY id; \
+        "CREATE TABLE keys(id UInt64, k UInt64) ENGINE = ColumnStore ORDER BY id; \
          INSERT INTO keys SELECT number, (number * 11) % 17 FROM numbers(10000)",
     )
     .unwrap();

@@ -1,7 +1,7 @@
 /*!
  * Native disk-backed Tantivy BM25 index over [`FileStore`] (`FileStoreDirectory`).
  *
- * Unlike the `RamDirectory`-blob approach in `Memory`/`MergeColumns`, each segment stores its
+ * Unlike the `RamDirectory`-blob approach in `MemoryStore`/`ColumnStore`, each segment stores its
  * Tantivy index files directly in `seg_dir/tidx_<id>/` and serves positioned `read_at` slices
  * on demand via [`StoreFile`], keeping heap RSS minimal and cold opens instant. Metadata
  * filter bitmaps and tombstones are applied inline inside a custom Tantivy [`Collector`].

@@ -859,7 +859,7 @@ impl AtomicCatalog {
     /**
      * Stage `CREATE TABLE` privately in `overlay`. Returns `(def, created)`.
      *
-     * For engines with `own_files = true` (`MergeColumns`), the private UUID directory
+     * For engines with `own_files = true` (`ColumnStore`), the private UUID directory
      * `store/<3hex>/<uuid>` is created immediately (invisible to other sessions and
      * automatically cleaned up on rollback or crash via `remove_orphans`).
      */

@@ -175,7 +175,7 @@ fn nested_udfs_capturing_lambdas_aggregates_and_cross_database_scope() {
 
     exec(
         &mut db,
-        "CREATE TABLE items(id Int64, grp Int64, x Int64, title String, arr Array(Int64)) ENGINE = Memory",
+        "CREATE TABLE items(id Int64, grp Int64, x Int64, title String, arr Array(Int64)) ENGINE = MemoryStore",
     );
     exec(
         &mut db,

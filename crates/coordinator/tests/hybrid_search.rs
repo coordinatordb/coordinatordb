@@ -27,7 +27,7 @@ fn database() -> Box<dyn Engine> {
     run(
         &mut db,
         &[
-            "CREATE TABLE documents(id UInt64, category String, content String, embedding Array(Float32), INDEX content_search content TYPE full_text('simple') GRANULARITY 1, INDEX embedding_search embedding TYPE vector_similarity('hnsw', 'cosine_distance', 2) GRANULARITY 1) ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 1",
+            "CREATE TABLE documents(id UInt64, category String, content String, embedding Array(Float32), INDEX content_search content TYPE full_text('simple') GRANULARITY 1, INDEX embedding_search embedding TYPE vector_similarity('hnsw', 'cosine_distance', 2) GRANULARITY 1) ENGINE = ColumnStore ORDER BY id SETTINGS index_step = 1",
             "INSERT INTO documents VALUES (1, 'engineering', 'Columnar columnar database search', [1, 0]), (2, 'engineering', 'Columnar analytics', [-0.5, -0.5]), (3, 'marketing', 'Vector database guide', [0, 1])",
             "INSERT INTO documents VALUES (4, 'engineering', 'Unrelated document', [-1, 0])",
         ],
@@ -76,7 +76,7 @@ fn create_index_and_realize_cover_existing_rows() {
     run(
         &mut db,
         &[
-            "CREATE TABLE existing(id UInt64, content String) ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 1",
+            "CREATE TABLE existing(id UInt64, content String) ENGINE = ColumnStore ORDER BY id SETTINGS index_step = 1",
             "INSERT INTO existing VALUES (1, 'first document'), (2, 'second document')",
             "CREATE INDEX existing_content ON existing(content) TYPE full_text('simple') GRANULARITY 1",
             "ALTER TABLE existing REALIZE INDEX existing_content",
@@ -155,7 +155,7 @@ fn realize_full_text_index_after_lightweight_delete_keeps_physical_rows() {
     run(
         &mut db,
         &[
-            "CREATE TABLE docs(id UInt64, content String) ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 2",
+            "CREATE TABLE docs(id UInt64, content String) ENGINE = ColumnStore ORDER BY id SETTINGS index_step = 2",
             "INSERT INTO docs VALUES (1, 'deleted alpha'), (2, 'kept beta'), (3, 'kept rust database')",
             "DELETE FROM docs WHERE id = 1",
             "CREATE INDEX docs_content ON docs(content) TYPE full_text('simple') GRANULARITY 1",

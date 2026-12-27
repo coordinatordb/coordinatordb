@@ -33,7 +33,7 @@ navigation:
         laundry_wh Float32,
         hvac_wh Float32
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     ORDER BY (reading_date, reading_time);
     ```
   </Step>

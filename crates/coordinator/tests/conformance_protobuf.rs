@@ -244,7 +244,7 @@ fn native_insert_streams_one_byte_messages_and_applies_table_defaults() {
     );
     let mut db = files.open();
 
-    for engine in ["Memory", "MergeColumns"] {
+    for engine in ["MemoryStore", "ColumnStore"] {
         let table = format!("auto_{engine}");
         exec(
             &mut db,
@@ -275,7 +275,7 @@ fn native_insert_streams_one_byte_messages_and_applies_table_defaults() {
 
     exec(
         &mut db,
-        "CREATE TABLE external_dst(id Int32, name String DEFAULT 'table', note Nullable(String) DEFAULT 'default') ENGINE = Memory",
+        "CREATE TABLE external_dst(id Int32, name String DEFAULT 'table', note Nullable(String) DEFAULT 'default') ENGINE = MemoryStore",
     );
     db.query_batch_bytes_with_settings(
         "INSERT INTO external_dst",
@@ -307,7 +307,7 @@ fn native_insert_streams_one_byte_messages_and_applies_table_defaults() {
 
     exec(
         &mut db,
-        "CREATE TABLE direct_dst(id Int32, name String DEFAULT 'table', note Nullable(String) DEFAULT 'default') ENGINE = Memory",
+        "CREATE TABLE direct_dst(id Int32, name String DEFAULT 'table', note Nullable(String) DEFAULT 'default') ENGINE = MemoryStore",
     );
     let literal = hex(fixture.bytes());
     exec(
@@ -327,7 +327,7 @@ fn native_insert_streams_one_byte_messages_and_applies_table_defaults() {
 
     exec(
         &mut db,
-        "CREATE TABLE computed_dst(id Int32, note Nullable(String) DEFAULT 'default') ENGINE = Memory",
+        "CREATE TABLE computed_dst(id Int32, note Nullable(String) DEFAULT 'default') ENGINE = MemoryStore",
     );
     exec(
         &mut db,
@@ -343,7 +343,7 @@ fn native_insert_streams_one_byte_messages_and_applies_table_defaults() {
 
     exec(
         &mut db,
-        "CREATE TABLE row_default_dst(id Int32, name String DEFAULT 'table', note Nullable(String) DEFAULT name) ENGINE = Memory",
+        "CREATE TABLE row_default_dst(id Int32, name String DEFAULT 'table', note Nullable(String) DEFAULT name) ENGINE = MemoryStore",
     );
     db.query_batch_bytes_with_settings(
         "INSERT INTO row_default_dst",

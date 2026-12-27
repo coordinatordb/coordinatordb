@@ -29,7 +29,7 @@ CREATE TABLE llm_traces (
     INDEX idx_trace trace_id TYPE bloom_filter GRANULARITY 1,
     INDEX idx_err error_message TYPE full_text('simple', 1.2, 0.75)
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 PARTITION BY to_yyyymm(ts)
 ORDER BY (tenant_id, model, ts)
 TTL ts + INTERVAL 90 DAY DELETE;
@@ -44,7 +44,7 @@ CREATE TABLE llm_daily_costs (
     completion_tokens UInt64,
     cost_usd Float64
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 PARTITION BY to_yyyymm(day)
 ORDER BY (tenant_id, model, day);
 

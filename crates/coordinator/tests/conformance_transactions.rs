@@ -124,7 +124,10 @@ fn a_failed_insert_leaves_no_row() {
 #[test]
 fn a_failed_memory_mutation_changes_no_row() {
     let mut db = mem();
-    exec(&mut db, "CREATE TABLE u(a Int64,  b Int64) ENGINE = Memory");
+    exec(
+        &mut db,
+        "CREATE TABLE u(a Int64,  b Int64) ENGINE = MemoryStore",
+    );
     exec(&mut db, "INSERT INTO u VALUES (5, 0), (15, 0)");
     assert_exec_error(
         &mut db,
@@ -153,12 +156,12 @@ fn a_failed_create_table_as_select_leaves_no_table() {
     let mut db = seeded_t();
     assert_exec_error(
         &mut db,
-        "CREATE TABLE c ENGINE = MergeColumns ORDER BY a AS SELECT a, 1 % (a - 2) AS b FROM t",
+        "CREATE TABLE c ENGINE = ColumnStore ORDER BY a AS SELECT a, 1 % (a - 2) AS b FROM t",
         ErrorCode::IllegalDivision,
     );
     assert_exec_error(
         &mut db,
-        "CREATE TABLE d ENGINE = Memory AS SELECT a, 1 % (a - 2) AS b FROM t",
+        "CREATE TABLE d ENGINE = MemoryStore AS SELECT a, 1 % (a - 2) AS b FROM t",
         ErrorCode::IllegalDivision,
     );
     assert_scalar(
@@ -169,7 +172,7 @@ fn a_failed_create_table_as_select_leaves_no_table() {
 
     exec(
         &mut db,
-        "CREATE TABLE c(a Int64) ENGINE = Memory; CREATE TABLE d(a Int64) ENGINE = Memory",
+        "CREATE TABLE c(a Int64) ENGINE = MemoryStore; CREATE TABLE d(a Int64) ENGINE = MemoryStore",
     );
 }
 
@@ -224,11 +227,11 @@ fn a_reader_sees_whole_statements(clause: &str) {
 }
 
 #[test]
-fn a_reader_sees_whole_statements_of_a_merge_columns_table() {
-    a_reader_sees_whole_statements("ENGINE = MergeColumns ORDER BY a");
+fn a_reader_sees_whole_statements_of_a_columnstore_table() {
+    a_reader_sees_whole_statements("ENGINE = ColumnStore ORDER BY a");
 }
 
 #[test]
 fn a_reader_sees_whole_statements_of_a_memory_table() {
-    a_reader_sees_whole_statements("ENGINE = Memory");
+    a_reader_sees_whole_statements("ENGINE = MemoryStore");
 }

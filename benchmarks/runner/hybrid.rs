@@ -164,7 +164,7 @@ pub fn run(root: &Path, config: Config, include_qdrant: bool) -> Result<bool> {
     let coordinator_engine = if include_qdrant {
         "VectorStore"
     } else {
-        "MergeColumns"
+        "ColumnStore"
     };
     let temporary = tempfile::tempdir()?;
     crate::cleanup::temporary_directory(temporary.path().to_path_buf());
@@ -297,7 +297,7 @@ fn prepare(coordinator: &Coordinator, rows: u64, use_vectorstore: bool) -> Resul
     let storage_clause = if use_vectorstore {
         "ENGINE = VectorStore"
     } else {
-        "ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 8192"
+        "ENGINE = ColumnStore ORDER BY id SETTINGS index_step = 8192"
     };
     coordinator.client().sql("DROP TABLE IF EXISTS documents")?;
     coordinator.client().sql(&format!(

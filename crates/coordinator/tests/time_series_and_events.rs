@@ -6,7 +6,7 @@
  * - Gap filling & interpolation: `ORDER BY ... WITH FILL [FROM ...] [TO ...] [STEP ...]
  *   [STALENESS ...] [INTERPOLATE (...)]` including `LOCF`, partitioned prefixes, nested
  *   multi-column fill, streaming `LIMIT`, prepared bind parameters, `EXPLAIN`, transactions,
- *   `Memory` & `MergeColumns` engines, `system.sql_functions` metadata, and error codes.
+ *   `MemoryStore` & `ColumnStore` engines, `system.sql_functions` metadata, and error codes.
  */
 
 use std::path::PathBuf;
@@ -269,7 +269,7 @@ fn retention_basic_null_conditions_and_combinators() {
     let mut db = dir.open();
 
     db.query(
-        "CREATE TABLE cohort (uid Int64, day Nullable(Int64)) ENGINE = MergeColumns ORDER BY uid",
+        "CREATE TABLE cohort (uid Int64, day Nullable(Int64)) ENGINE = ColumnStore ORDER BY uid",
     )
     .unwrap();
     db.query(
@@ -340,7 +340,7 @@ fn window_funnel_modes_ordering_and_combinators() {
     let mut db = dir.open();
 
     db.query(
-        "CREATE TABLE funnel_ev (uid Int64, ts Int64, ev String) ENGINE = MergeColumns ORDER BY uid",
+        "CREATE TABLE funnel_ev (uid Int64, ts Int64, ev String) ENGINE = ColumnStore ORDER BY uid",
     )
     .unwrap();
     // Insert intentionally out-of-order timestamps per user.
@@ -452,7 +452,7 @@ fn sequence_match_count_and_next_node() {
     let dir = TempDir::new("sequence");
     let mut db = dir.open();
 
-    db.query("CREATE TABLE seq_ev (uid Int64, ts Int64, ev String) ENGINE = Memory")
+    db.query("CREATE TABLE seq_ev (uid Int64, ts Int64, ev String) ENGINE = MemoryStore")
         .unwrap();
     db.query(
         "INSERT INTO seq_ev VALUES \
@@ -607,7 +607,7 @@ fn with_fill_numeric_asc_desc_and_empty_range() {
     let dir = TempDir::new("with_fill_num");
     let mut db = dir.open();
 
-    db.query("CREATE TABLE series (x Int64, v Int64) ENGINE = MergeColumns ORDER BY x")
+    db.query("CREATE TABLE series (x Int64, v Int64) ENGINE = ColumnStore ORDER BY x")
         .unwrap();
     db.query("INSERT INTO series VALUES (2, 20), (5, 50)")
         .unwrap();
@@ -699,7 +699,7 @@ fn with_fill_datetime_staleness_interpolate_and_locf() {
     let mut db = dir.open();
 
     db.query(
-        "CREATE TABLE sensors (sensor String, ts DateTime, temp Nullable(Int64)) ENGINE = Memory",
+        "CREATE TABLE sensors (sensor String, ts DateTime, temp Nullable(Int64)) ENGINE = MemoryStore",
     )
     .unwrap();
     db.query(
@@ -849,7 +849,7 @@ fn with_fill_nested_prepared_tx_errors_and_catalog() {
     let dir = TempDir::new("with_fill_misc");
     let mut db = dir.open();
 
-    db.query("CREATE TABLE grid (d Int64, h Int64, v Int64) ENGINE = MergeColumns ORDER BY (d, h)")
+    db.query("CREATE TABLE grid (d Int64, h Int64, v Int64) ENGINE = ColumnStore ORDER BY (d, h)")
         .unwrap();
 
     // MVCC transaction read-your-own-writes with WITH FILL.

@@ -81,7 +81,7 @@ WHERE database_name = 'default' AND object_name = 'orders';
 ::: sql-output
 | object_name | engine_name | sort_expression | partition_expression |
 | --- | --- | --- | --- |
-| orders | MergeColumns | customer, id | |
+| orders | ColumnStore | customer, id | |
 :::
 
 ## Check Table Existence (`EXISTS TABLE`)

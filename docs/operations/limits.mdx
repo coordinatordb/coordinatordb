@@ -49,7 +49,7 @@ navigation:
 | Native TCP frame size | `16 MiB` | `<native><max_message_size>` |
 | Temporary input spool (stdin/HTTP Parquet) | `1 GiB` | `max_input_temp_file_bytes` |
 | Container data segment size (`<db>-data-N.cdb`) | `1 GiB` | `<storage><max_segment_size>` |
-| `MergeColumns` active parts per table | `3,000` | `part_limit` |
-| `MergeColumns` rows per granule | `8,192` | `index_step` |
-| `MergeColumns` rows per inserted part | `1,048,449` | `max_insert_batch_rows` |
+| `ColumnStore` active parts per table | `3,000` | `part_limit` |
+| `ColumnStore` rows per granule | `8,192` | `index_step` |
+| `ColumnStore` rows per inserted part | `1,048,449` | `max_insert_batch_rows` |
 | Indexed vector ANN query `LIMIT` | `100` | `max_limit_for_vector_search_queries` |

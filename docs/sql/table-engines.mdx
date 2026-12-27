@@ -1,6 +1,6 @@
 ---
 title: "Table Engines, TTL, Projections, and Codecs"
-description: "Choose between MergeColumns, Memory, and VectorStore tables, tune table settings, set TTL rules, add projections, and compress columns."
+description: "Choose between ColumnStore, MemoryStore, and VectorStore tables, tune table settings, set TTL rules, add projections, and compress columns."
 language: en
 navigation:
   label: "Table Engines"
@@ -10,13 +10,13 @@ navigation:
 
 CoordinatorDB provides three table engines:
 
-- **`MergeColumns`** *(default for persistent tables)* — sorted, compressed columnar parts on disk for analytical queries, search, and large datasets.
-- **`Memory`** *(default for `TEMPORARY` tables)* — column blocks in RAM (with durable `memory.bin` for persistent tables), supporting `UNIQUE` and `FOREIGN KEY` constraints.
+- **`ColumnStore`** *(default for persistent tables)* — sorted, compressed columnar parts on disk for analytical queries, search, and large datasets.
+- **`MemoryStore`** *(default for `TEMPORARY` tables)* — column blocks in RAM (with durable `memory.bin` for persistent tables), supporting `UNIQUE` and `FOREIGN KEY` constraints.
 - **`VectorStore`** — disk-backed, low-RSS search engine for vector ANN (`vector_similarity`), BM25 full-text (`full_text`), filtered multi-tenant search, and hybrid RRF retrieval. Keeps exact vectors, payloads, and Layer-0 HNSW graphs on disk (`pread`) with automatic Roaring/range payload indexes.
 
 ## Choosing an Engine
 
-| Feature | `MergeColumns` (default) | `Memory` | `VectorStore` |
+| Feature | `ColumnStore` (default) | `MemoryStore` | `VectorStore` |
 | --- | --- | --- | --- |
 | Storage layout | Sorted compressed parts on disk | RAM + `memory.bin` (RAM-only for `TEMPORARY`) | Row-addressable disk segments + on-disk Layer-0 graph + quantized RAM codes |
 | `ORDER BY` / `PRIMARY KEY` | Yes (sparse index, default 8,192 rows/granule) | No | No |
@@ -25,12 +25,12 @@ CoordinatorDB provides three table engines:
 | Inline filtered ANN / BM25 pushdown | No | No | Yes (SIMD bitmap prefilter + ACORN 2-hop traversal) |
 | `PROJECTION`, `TTL`, column `CODEC(...)` | Yes | TTL (`DELETE` and column expiry only; not with `UNIQUE`/`FOREIGN KEY`) | No |
 | `UNIQUE` and `FOREIGN KEY` constraints | No | Yes (when row/byte caps and TTL are off) | No |
-| Dictionary source (`CREATE DICTIONARY`) | No | Yes (persistent `Memory` table with `UNIQUE`) | No |
+| Dictionary source (`CREATE DICTIONARY`) | No | Yes (persistent `MemoryStore` table with `UNIQUE`) | No |
 | Multi-disk `storage_policy` | Yes | No | No |
 
 ## Expiring or Moving Old Data (`TTL`)
 
-`MergeColumns` tables can delete, aggregate, recompress, or move expired data during background merges (or immediately via `ALTER TABLE ... REALIZE TTL`):
+`ColumnStore` tables can delete, aggregate, recompress, or move expired data during background merges (or immediately via `ALTER TABLE ... REALIZE TTL`):
 
 <CodeCallout title="ttl-lifecycle.sql">
 ```sql
@@ -70,7 +70,7 @@ Supported rules:
 
 ## Projections
 
-A projection stores an extra physical layout inside each `MergeColumns` part so CoordinatorDB can answer a second sort order or a common `GROUP BY` without scanning the whole table:
+A projection stores an extra physical layout inside each `ColumnStore` part so CoordinatorDB can answer a second sort order or a common `GROUP BY` without scanning the whole table:
 
 ```sql
 CREATE TABLE orders (
@@ -90,18 +90,18 @@ You can add, backfill, or remove projections later with `ALTER TABLE ... ADD PRO
 
 ## Column Compression Codecs (`CODEC(...)`)
 
-`MergeColumns` compresses every column automatically out of the box—you do not have to declare a `CODEC(...)` to get strong compression and fast scans. When you know your data's shape (for example, structured URLs, financial prices, or cold JSON archives), you can also attach an explicit `CODEC(...)` to any column type—including `String`, `Nullable(String)`, numeric/temporal types, and composites (`Array`, `Map`, `Tuple`, `Variant`).
+`ColumnStore` compresses every column automatically out of the box—you do not have to declare a `CODEC(...)` to get strong compression and fast scans. When you know your data's shape (for example, structured URLs, financial prices, or cold JSON archives), you can also attach an explicit `CODEC(...)` to any column type—including `String`, `Nullable(String)`, numeric/temporal types, and composites (`Array`, `Map`, `Tuple`, `Variant`).
 
 ### Automatic Zero-Config Encodings
 
-When a column has no explicit `CODEC(...)`, `MergeColumns` writes blocks with `LZ4` as the baseline and automatically switches to a lighter, denser representation whenever it shrinks the block:
+When a column has no explicit `CODEC(...)`, `ColumnStore` writes blocks with `LZ4` as the baseline and automatically switches to a lighter, denser representation whenever it shrinks the block:
 
 - **Strings (`String`, `Nullable(String)`, and string leaves in composites)**: cut strictly on whole-string boundaries and automatically packed using whichever is smallest among block-local **Dictionary** (`Dict`, up to 4,096 distinct values per block), **FSST** (Fast Static Symbol Table), split `[lengths][bytes]`, or `LZ4`.
 - **Integers, dates, timestamps, booleans, enums, `IPv4`, and `Decimal32`/`Decimal64`**: detects seekable arithmetic/modular progressions, **Run-Length Encoding (`RLE`)**, and FastLanes SIMD **BitPacking** (Frame-of-Reference or Delta).
 - **Floating-point (`Float32`, `Float64`)**: detects seekable decimal progressions, **`RLE`**, and lossless, bit-exact **ALP / ALP-RD** (preserving every IEEE-754 bit pattern including `-0.0`, `±Inf`, subnormals, and `NaN` payloads).
 - **Null maps (`Nullable(T)`)**: automatically **`RLE`**-encoded (collapsing all-non-null or all-null blocks to 21 bytes), even when an explicit non-`NONE` outer codec is configured.
 
-During reads and `PREWHERE` filtering, `MergeColumns` operates directly on these encoded blocks without full decompression—evaluating predicates on `RLE` runs and unique `Dict` keys, pre-filtering `FSST` strings by length with O(1) selective row decoding, bypassing constant `RLE` null maps, and keeping dictionary columns compact in memory.
+During reads and `PREWHERE` filtering, `ColumnStore` operates directly on these encoded blocks without full decompression—evaluating predicates on `RLE` runs and unique `Dict` keys, pre-filtering `FSST` strings by length with O(1) selective row decoding, bypassing constant `RLE` null maps, and keeping dictionary columns compact in memory.
 
 ### Explicit `CODEC(...)` Pipelines
 
@@ -127,7 +127,7 @@ CODEC([Transform, ...] [StructuralCodec] [, OuterCompressor])
   - `NONE` — no outer entropy compression. Pair with `FSST`, `DICT`, `BITPACK`, or `ALP` for maximum scan speed, or use standalone on random hashes/UUIDs.
   - `LZ4` — fast block compression (default when `CODEC(...)` is omitted).
   - `ZSTD` or `ZSTD(level)` — high-ratio block compression, level `-5` to `22` (default `3`).
-  - `ZSTD_DICT` or `ZSTD_DICT(level)` — per-stream trained ZSTD dictionary compression, level `-5` to `22` (default `3`). While writing a part, `MergeColumns` samples up to 2 MiB of initial raw blocks, trains a 4–64 KiB dictionary (when at least 16 KiB of data is written), persists it in a CRC32C-verified `.zdict` file alongside the column stream, and caches it in `PartCache`. Tiny parts automatically fall back to plain `ZSTD(level)`.
+  - `ZSTD_DICT` or `ZSTD_DICT(level)` — per-stream trained ZSTD dictionary compression, level `-5` to `22` (default `3`). While writing a part, `ColumnStore` samples up to 2 MiB of initial raw blocks, trains a 4–64 KiB dictionary (when at least 16 KiB of data is written), persists it in a CRC32C-verified `.zdict` file alongside the column stream, and caches it in `PartCache`. Tiny parts automatically fall back to plain `ZSTD(level)`.
 
 | Codec | Supported Types | Best For |
 | --- | --- | --- |
@@ -210,7 +210,7 @@ TTL
 
 You can inspect active part codecs and per-column compression ratios at any time in `system.data_parts` (`default_codec`) and `system.column_catalog` (`compressed_bytes` vs `uncompressed_bytes`).
 
-## `MergeColumns` Table Settings
+## `ColumnStore` Table Settings
 
 Set these in `CREATE TABLE ... SETTINGS k = v` or update them with `ALTER TABLE ... MODIFY SETTING k = v` (all except `index_step` take effect immediately):
 
@@ -237,9 +237,9 @@ Set these in `CREATE TABLE ... SETTINGS k = v` or update them with `ALTER TABLE 
 | `merge_recompress_delay` | `>= 0` | `14400` (4 h) | Minimum seconds between recompression-only TTL rewrites. |
 | `storage_policy` | non-empty string | `'default'` | Storage policy from `config.xml` choosing the volume for new parts. |
 
-## `Memory` Table Settings
+## `MemoryStore` Table Settings
 
-`Memory` tables support four optional eviction caps (`0` = no limit). Setting `min_*` requires a matching `max_* >= min_*`, and eviction caps cannot be combined with `UNIQUE` or `FOREIGN KEY` constraints:
+`MemoryStore` tables support four optional eviction caps (`0` = no limit). Setting `min_*` requires a matching `max_* >= min_*`, and eviction caps cannot be combined with `UNIQUE` or `FOREIGN KEY` constraints:
 
 | Setting | Range | Default | What It Controls |
 | --- | --- | --- | --- |

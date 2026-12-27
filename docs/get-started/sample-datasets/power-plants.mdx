@@ -35,7 +35,7 @@ The [World Resources Institute Global Power Plant Database](https://datasets.wri
         commissioning_year Nullable(UInt16),
         owner String
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     ORDER BY (country_code, primary_fuel, capacity_mw);
     ```
   </Step>

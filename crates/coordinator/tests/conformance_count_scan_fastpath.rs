@@ -33,7 +33,7 @@ fn create(kind: Kind) -> Connection {
     let ddl = match kind {
         Kind::Unsorted => "CREATE TABLE t(id Int64 NULL,   pad String NULL)",
         Kind::Sorted => "CREATE TABLE t(id Int64 PRIMARY KEY,   pad String NULL)",
-        Kind::Memory => "CREATE TABLE t(id Int64,   pad String NULL) ENGINE = Memory",
+        Kind::Memory => "CREATE TABLE t(id Int64,   pad String NULL) ENGINE = MemoryStore",
     };
     db.execute("SET wait_for_mutations = 2").unwrap();
     db.execute(ddl).unwrap();

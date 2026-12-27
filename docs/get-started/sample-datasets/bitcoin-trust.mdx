@@ -27,7 +27,7 @@ navigation:
         rating Int8,
         rated_at DateTime
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     ORDER BY (network, rater_id, rated_id);
     ```
   </Step>

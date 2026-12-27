@@ -8,7 +8,7 @@ navigation:
 
 # System Tables and Metadata
 
-CoordinatorDB exposes live metadata and server state through 30 read-only virtual tables plus two persistent `MergeColumns` log tables (`system.client_history` and `system.query_log`) in the `system` database.
+CoordinatorDB exposes live metadata and server state through 30 read-only virtual tables plus two persistent `ColumnStore` log tables (`system.client_history` and `system.query_log`) in the `system` database.
 
 ## Examples
 
@@ -27,7 +27,7 @@ LIMIT 5;
 | --- | --- |
 | async_inserts | SystemAsyncInserts |
 | client_connections | SystemConnections |
-| client_history | MergeColumns |
+| client_history | ColumnStore |
 | column_catalog | SystemColumns |
 | data_formats | SystemFormats |
 :::
@@ -93,7 +93,7 @@ LIMIT 4;
 
 | Table | Purpose |
 | --- | --- |
-| `system.data_parts` | Active and inactive `MergeColumns` disk parts, row counts, byte sizes, and marks. |
+| `system.data_parts` | Active and inactive `ColumnStore` disk parts, row counts, byte sizes, and marks. |
 | `system.table_changes` | Pending, running, finished, and failed `ALTER TABLE` mutations. |
 | `system.storage_cache` | Local block cache and remote S3 / Cloudflare R2 I/O counters (`hits`, `misses`, `evictions`, `remote_get_*`, `remote_put_*`). |
 | `system.storage_connections` | Named external S3 / R2 connections from `<connections>` in `config.xml` (secrets are never exposed). |
@@ -110,8 +110,8 @@ LIMIT 4;
 | `system.transactions` | Open local explicit transactions, access modes, and savepoints. |
 | `system.distributed_transactions` | Active cluster-wide 2PC transactions, coordinators, participants, states, and savepoints. |
 | `system.client_connections` | Active native TCP and HTTP connections (scoped to current user without `SYSTEM` or `ADMIN` privilege). |
-| `system.client_history` | Persistent interactive CLI command history (writable `MergeColumns` table). |
-| `system.query_log` | Persistent completed-query telemetry (`status`, duration, errors, I/O counters, peak memory/threads, `used_tables`, `query_settings`) stored as a `MergeColumns` table with `TTL`. |
+| `system.client_history` | Persistent interactive CLI command history (writable `ColumnStore` table). |
+| `system.query_log` | Persistent completed-query telemetry (`status`, duration, errors, I/O counters, peak memory/threads, `used_tables`, `query_settings`) stored as a `ColumnStore` table with `TTL`. |
 | `system.errors` | Error counters and last messages since server start (`system_events_show_zero_values = 1` includes zeros). |
 | `system.nodes` | Cluster nodes, shards, replicas, disk usage, epoch, metastore role, catalog version, and health. |
 | `system.metastore` | Embedded Raft metastore state: node/leader IDs, role, term, log/commit indexes, catalog/topology versions, and `quorum_healthy`. |
@@ -131,6 +131,6 @@ Without `ADMIN`, `ACCESS`, or `SYSTEM` privilege, the four RBAC tables above aut
 ## Notes
 
 - Both `system` and every `system.*` table name are **lowercase and case-sensitive** (`system.table_catalog`, not `SYSTEM.TABLE_CATALOG`).
-- All virtual system tables are read-only; `system.client_history` and `system.query_log` are persistent `MergeColumns` log tables that support `TRUNCATE`, `DROP`, `OPTIMIZE`, `ALTER TABLE ... MODIFY TTL`, and `SYSTEM FLUSH LOGS`.
+- All virtual system tables are read-only; `system.client_history` and `system.query_log` are persistent `ColumnStore` log tables that support `TRUNCATE`, `DROP`, `OPTIMIZE`, `ALTER TABLE ... MODIFY TTL`, and `SYSTEM FLUSH LOGS`.
 - Filter by `database_name` and `table_name` (or `object_name`) when querying catalog or part tables so CoordinatorDB only inspects matching tables.
 - For quick schema checks, you can also use [`SHOW`](../statements/show.mdx) and [`DESCRIBE`](../statements/describe.mdx).

@@ -38,7 +38,7 @@ US motor vehicle accidents (January 2016–December 2021) with GPS coordinates, 
         weather LowCardinality(String),
         description String
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     PARTITION BY to_yyyymm(start_time)
     ORDER BY (state, severity, start_time);
     ```

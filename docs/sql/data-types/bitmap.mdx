@@ -28,7 +28,7 @@ navigation:
 CREATE TABLE daily_users (
     day Date,
     users Bitmap
-) ENGINE = MergeColumns ORDER BY day;
+) ENGINE = ColumnStore ORDER BY day;
 
 INSERT INTO daily_users VALUES
     ('2026-12-01', bitmap_build([1, 2, 3, 1000000000000])),
@@ -55,12 +55,12 @@ JOIN daily_users d2
 CREATE TABLE raw_events (
     day Date,
     user_id UInt64
-) ENGINE = MergeColumns ORDER BY (day, user_id);
+) ENGINE = ColumnStore ORDER BY (day, user_id);
 
 CREATE TABLE daily_rollups (
     day Date,
     users Bitmap
-) ENGINE = MergeColumns ORDER BY day;
+) ENGINE = ColumnStore ORDER BY day;
 
 CREATE MATERIALIZED VIEW mv_daily_users TO daily_rollups AS
 SELECT day, bitmap_agg(user_id) AS users

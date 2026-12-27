@@ -402,11 +402,11 @@ pub(crate) fn replace_column_in_create(
  * # Examples
  *
  * ```ignore
- * let sql = "CREATE TABLE t(a Int64) ENGINE = Memory SETTINGS max_rows = 10";
+ * let sql = "CREATE TABLE t(a Int64) ENGINE = MemoryStore SETTINGS max_rows = 10";
  * let changes = parse_settings("max_rows = 20, min_rows = 5");
  * assert_eq!(
  *     modify_settings_in_create(sql, &changes)?,
- *     "CREATE TABLE t(a Int64) ENGINE = Memory SETTINGS max_rows = 20, min_rows = 5",
+ *     "CREATE TABLE t(a Int64) ENGINE = MemoryStore SETTINGS max_rows = 20, min_rows = 5",
  * );
  * ```
  */
@@ -1006,10 +1006,10 @@ mod tests {
 
     #[test]
     fn modify_settings_replaces_in_place_and_appends() {
-        let sql = "CREATE TABLE t(a Int64) ENGINE = Memory SETTINGS max_rows = 10, min_rows=2";
+        let sql = "CREATE TABLE t(a Int64) ENGINE = MemoryStore SETTINGS max_rows = 10, min_rows=2";
         assert_eq!(
             modify_settings_in_create(sql, &changes("min_rows = 5, max_bytes = 4096")).unwrap(),
-            "CREATE TABLE t(a Int64) ENGINE = Memory SETTINGS max_rows = 10, min_rows=5, max_bytes = 4096",
+            "CREATE TABLE t(a Int64) ENGINE = MemoryStore SETTINGS max_rows = 10, min_rows=5, max_bytes = 4096",
         );
         // A signed value is replaced with its sign; a name given twice takes its last value.
         let sql = "CREATE TABLE t(a Int64) SETTINGS x = -1, y = 'a'";
@@ -1027,11 +1027,11 @@ mod tests {
 
     #[test]
     fn modify_settings_adds_the_list_and_keeps_the_rest() {
-        let sql = "CREATE TABLE t(a Int64, b String) ENGINE = MergeColumns ORDER BY (a, b)";
+        let sql = "CREATE TABLE t(a Int64, b String) ENGINE = ColumnStore ORDER BY (a, b)";
         assert_eq!(
             modify_settings_in_create(sql, &changes("index_step = 64, \"odd name\" = true"))
                 .unwrap(),
-            "CREATE TABLE t(a Int64, b String) ENGINE = MergeColumns ORDER BY (a, b) SETTINGS index_step = 64, \"odd name\" = true",
+            "CREATE TABLE t(a Int64, b String) ENGINE = ColumnStore ORDER BY (a, b) SETTINGS index_step = 64, \"odd name\" = true",
         );
         assert_eq!(
             modify_settings_in_create("CREATE TABLE t(a Int64);", &changes("x = 1")).unwrap(),

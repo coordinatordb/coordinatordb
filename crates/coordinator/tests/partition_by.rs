@@ -1,4 +1,4 @@
-/*! Physical `PARTITION BY` storage, pruning, DDL lifecycle, transactions, and persistence for `MergeColumns`. */
+/*! Physical `PARTITION BY` storage, pruning, DDL lifecycle, transactions, and persistence for `ColumnStore`. */
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -91,7 +91,7 @@ fn partition_by_ddl_show_create_system_tables_and_reopen() {
         run(
             &mut db,
             "CREATE TABLE events(ts Date, region String, id UInt64, payload String) \
-             ENGINE = MergeColumns \
+             ENGINE = ColumnStore \
              PARTITION BY (to_yyyymm(ts), region) \
              ORDER BY (id, ts)",
         );
@@ -173,11 +173,11 @@ fn partition_by_ddl_show_create_system_tables_and_reopen() {
 fn partition_by_validation_and_alter_column_guards() {
     let mut db = coordinator_engine::open_in_memory().unwrap();
 
-    // Memory engine refuses PARTITION BY.
+    // MemoryStore engine refuses PARTITION BY.
     assert_eq!(
         failure(
             &mut db,
-            "CREATE TABLE m(id Int64) ENGINE = Memory PARTITION BY id",
+            "CREATE TABLE m(id Int64) ENGINE = MemoryStore PARTITION BY id",
         ),
         ErrorCode::PartitioningNotSupportedByEngine
     );
@@ -186,7 +186,7 @@ fn partition_by_validation_and_alter_column_guards() {
     assert_eq!(
         failure(
             &mut db,
-            "CREATE TABLE bad_nd(id Int64) ENGINE = MergeColumns PARTITION BY random_uint32() ORDER BY id",
+            "CREATE TABLE bad_nd(id Int64) ENGINE = ColumnStore PARTITION BY random_uint32() ORDER BY id",
         ),
         ErrorCode::InvalidDefinition
     );
@@ -195,7 +195,7 @@ fn partition_by_validation_and_alter_column_guards() {
     assert_eq!(
         failure(
             &mut db,
-            "CREATE TABLE bad_col(id Int64) ENGINE = MergeColumns PARTITION BY missing ORDER BY id",
+            "CREATE TABLE bad_col(id Int64) ENGINE = ColumnStore PARTITION BY missing ORDER BY id",
         ),
         ErrorCode::UnknownColumn
     );
@@ -203,7 +203,7 @@ fn partition_by_validation_and_alter_column_guards() {
     run(
         &mut db,
         "CREATE TABLE p(ym UInt32, id UInt64, note String) \
-         ENGINE = MergeColumns PARTITION BY ym ORDER BY id",
+         ENGINE = ColumnStore PARTITION BY ym ORDER BY id",
     );
 
     // Dropping or changing the type of a PARTITION BY column is forbidden,
@@ -243,7 +243,7 @@ fn multi_partition_insert_limits_and_per_partition_part_limit() {
     run(
         &mut db,
         "CREATE TABLE logs(p Int64, k Int64) \
-         ENGINE = MergeColumns PARTITION BY p ORDER BY k \
+         ENGINE = ColumnStore PARTITION BY p ORDER BY k \
          SETTINGS max_partitions_per_insert_block = 2, part_limit = 2",
     );
     run(&mut db, "SYSTEM STOP MERGES logs");
@@ -295,7 +295,7 @@ fn partition_pruning_queries_and_explain() {
     run(
         &mut db,
         "CREATE TABLE metrics(ts Date, tenant String, id UInt64, v Int64) \
-         ENGINE = MergeColumns \
+         ENGINE = ColumnStore \
          PARTITION BY to_yyyymm(ts) \
          ORDER BY id",
     );
@@ -369,7 +369,7 @@ fn partition_ddl_drop_detach_attach_and_optimize_partition() {
         run(
             &mut db,
             "CREATE TABLE t(p UInt32, id UInt64, val String) \
-             ENGINE = MergeColumns PARTITION BY p ORDER BY id",
+             ENGINE = ColumnStore PARTITION BY p ORDER BY id",
         );
         run(&mut db, "SYSTEM STOP MERGES t");
         run(
@@ -469,7 +469,7 @@ fn partition_ddl_drop_detach_attach_and_optimize_partition() {
         run(
             &mut db,
             "CREATE TABLE named_drop(p String, id UInt64) \
-             ENGINE = MergeColumns PARTITION BY p ORDER BY id",
+             ENGINE = ColumnStore PARTITION BY p ORDER BY id",
         );
         run(
             &mut db,
@@ -507,7 +507,7 @@ fn move_partition_between_configured_disks() {
     run(
         &mut db,
         "CREATE TABLE tiered(p UInt32, id UInt64) \
-         ENGINE = MergeColumns PARTITION BY p ORDER BY id",
+         ENGINE = ColumnStore PARTITION BY p ORDER BY id",
     );
     run(
         &mut db,
@@ -541,7 +541,7 @@ fn update_across_partitions_transactions_and_non_ascii_partition_ids() {
     run(
         &mut db,
         "CREATE TABLE items(bucket Nullable(String), id UInt64, v Int64) \
-         ENGINE = MergeColumns PARTITION BY bucket ORDER BY id",
+         ENGINE = ColumnStore PARTITION BY bucket ORDER BY id",
     );
 
     // Covers NULL partition, ASCII partition, and long/non-ASCII hash-fallback partition.

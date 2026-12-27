@@ -19,7 +19,7 @@ CREATE TABLE product_history (
     valid_to Date32,
     is_current Bool
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 ORDER BY (sku, valid_from);
 
 -- Initial snapshot on June 1

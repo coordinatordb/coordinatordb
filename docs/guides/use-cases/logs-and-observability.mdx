@@ -25,7 +25,7 @@ CREATE TABLE service_logs (
     INDEX idx_trace trace_id TYPE bloom_filter GRANULARITY 1,
     INDEX idx_msg message TYPE full_text('simple', 1.2, 0.75)
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 PARTITION BY to_yyyymm(ts)
 ORDER BY (service, level, ts)
 TTL

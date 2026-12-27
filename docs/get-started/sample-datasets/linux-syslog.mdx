@@ -29,7 +29,7 @@ navigation:
         message String,
         INDEX idx_msg message TYPE full_text('simple') GRANULARITY 64
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     ORDER BY (service, month, day, log_time);
     ```
   </Step>

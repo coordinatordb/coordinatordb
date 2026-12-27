@@ -87,7 +87,7 @@ fn seed_scores(db: &mut Connection, engine: &str) {
 
 #[test]
 fn qualify_filters_post_window_rows_and_supports_prepared_and_aggregates() {
-    for engine in ["Memory", "MergeColumns ORDER BY (name, ord)"] {
+    for engine in ["MemoryStore", "ColumnStore ORDER BY (name, ord)"] {
         let dir = TempDir::new("qualify");
         let mut db = dir.open();
         seed_scores(&mut db, engine);
@@ -163,7 +163,7 @@ fn qualify_filters_post_window_rows_and_supports_prepared_and_aggregates() {
 
 #[test]
 fn distinct_on_deduplicates_groups_with_order_by_prefix_and_nulls() {
-    for engine in ["Memory", "MergeColumns ORDER BY (name, ord)"] {
+    for engine in ["MemoryStore", "ColumnStore ORDER BY (name, ord)"] {
         let dir = TempDir::new("distinct_on");
         let mut db = dir.open();
         seed_scores(&mut db, engine);
@@ -225,7 +225,7 @@ fn distinct_on_deduplicates_groups_with_order_by_prefix_and_nulls() {
 
 #[test]
 fn limit_by_sorted_unsorted_offset_and_memory_guard() {
-    for engine in ["Memory", "MergeColumns ORDER BY (name, ord)"] {
+    for engine in ["MemoryStore", "ColumnStore ORDER BY (name, ord)"] {
         let dir = TempDir::new("limit_by");
         let mut db = dir.open();
         seed_scores(&mut db, engine);
@@ -298,7 +298,7 @@ fn limit_by_sorted_unsorted_offset_and_memory_guard() {
 
 #[test]
 fn fetch_and_limit_with_ties_including_hidden_keys_and_spill() {
-    for engine in ["Memory", "MergeColumns ORDER BY (name, ord)"] {
+    for engine in ["MemoryStore", "ColumnStore ORDER BY (name, ord)"] {
         let dir = TempDir::new("with_ties");
         let mut db = dir.open();
         seed_scores(&mut db, engine);
@@ -363,7 +363,7 @@ fn fetch_and_limit_with_ties_including_hidden_keys_and_spill() {
     // Spill-to-disk parity with many tied rows across blocks.
     let dir = TempDir::new("with_ties_spill");
     let mut db = dir.open();
-    db.execute("CREATE TABLE big_ties (k Int64, payload String) ENGINE = Memory")
+    db.execute("CREATE TABLE big_ties (k Int64, payload String) ENGINE = MemoryStore")
         .unwrap();
     db.execute(
         "INSERT INTO big_ties \
@@ -387,7 +387,7 @@ fn fetch_and_limit_with_ties_including_hidden_keys_and_spill() {
 
 #[test]
 fn star_exclude_and_replace_projections_joins_and_errors() {
-    for engine in ["Memory", "MergeColumns ORDER BY (name, ord)"] {
+    for engine in ["MemoryStore", "ColumnStore ORDER BY (name, ord)"] {
         let dir = TempDir::new("star_mods");
         let mut db = dir.open();
         seed_scores(&mut db, engine);
@@ -402,7 +402,7 @@ fn star_exclude_and_replace_projections_joins_and_errors() {
         assert_eq!(res.rows, vec![vec![s("a"), s("a1"), Value::Int64(60)]]);
 
         // Qualified t.* EXCLUDE/REPLACE inside a JOIN and derived table.
-        db.execute("CREATE TABLE labels (grp String, label String) ENGINE = Memory")
+        db.execute("CREATE TABLE labels (grp String, label String) ENGINE = MemoryStore")
             .unwrap();
         db.execute("INSERT INTO labels VALUES ('a', 'Alpha'), ('b', 'Beta')")
             .unwrap();
@@ -466,7 +466,7 @@ fn star_exclude_and_replace_projections_joins_and_errors() {
 
 #[test]
 fn pivot_and_unpivot_end_to_end_and_roundtrip() {
-    for engine in ["Memory", "MergeColumns ORDER BY region"] {
+    for engine in ["MemoryStore", "ColumnStore ORDER BY region"] {
         let dir = TempDir::new("pivot_unpivot");
         let mut db = dir.open();
         db.execute(&format!(
@@ -525,8 +525,10 @@ fn pivot_and_unpivot_end_to_end_and_roundtrip() {
         assert!(!multi_piv.rows.is_empty());
 
         // UNPIVOT EXCLUDE NULLS (default) vs INCLUDE NULLS + type coercion (Int32 + Int64 -> Int64).
-        db.execute("CREATE TABLE wide (id Int64, q1 Int32 NULL, q2 Int64 NULL) ENGINE = Memory")
-            .unwrap();
+        db.execute(
+            "CREATE TABLE wide (id Int64, q1 Int32 NULL, q2 Int64 NULL) ENGINE = MemoryStore",
+        )
+        .unwrap();
         db.execute("INSERT INTO wide VALUES (1, 10, NULL), (2, 20, 30)")
             .unwrap();
 
@@ -563,7 +565,7 @@ fn pivot_and_unpivot_end_to_end_and_roundtrip() {
 
         // Multi-column tuple UNPIVOT.
         db.execute(
-            "CREATE TABLE pairs (id Int64, a1 Int64 NULL, b1 Int64 NULL, a2 Int64 NULL, b2 Int64 NULL) ENGINE = Memory",
+            "CREATE TABLE pairs (id Int64, a1 Int64 NULL, b1 Int64 NULL, a2 Int64 NULL, b2 Int64 NULL) ENGINE = MemoryStore",
         )
         .unwrap();
         db.execute("INSERT INTO pairs VALUES (1, 10, 100, NULL, NULL), (2, 20, NULL, 30, 300)")
@@ -643,7 +645,7 @@ fn sample_by_catalog_granule_pruning_offsets_and_persistence() {
         let mut db = dir.open();
         db.execute(
             "CREATE TABLE events (id UInt32, payload String) \
-             ENGINE = MergeColumns ORDER BY id SAMPLE BY id",
+             ENGINE = ColumnStore ORDER BY id SAMPLE BY id",
         )
         .unwrap();
 
@@ -689,7 +691,7 @@ fn sample_by_catalog_granule_pruning_offsets_and_persistence() {
         // while RENAME COLUMN rewrites the SAMPLE BY expression cleanly.
         db.execute(
             "CREATE TABLE sample_only_dep (k UInt64, s UInt32) \
-             ENGINE = MergeColumns ORDER BY k SAMPLE BY s",
+             ENGINE = ColumnStore ORDER BY k SAMPLE BY s",
         )
         .unwrap();
         let drop_err = db
@@ -749,7 +751,7 @@ fn sample_by_catalog_granule_pruning_offsets_and_persistence() {
         // Hash expression `SAMPLE BY cityhash64(id)`.
         db.execute(
             "CREATE TABLE hashed (id UInt64, v Int64) \
-             ENGINE = MergeColumns ORDER BY id SAMPLE BY cityhash64(id)",
+             ENGINE = ColumnStore ORDER BY id SAMPLE BY cityhash64(id)",
         )
         .unwrap();
         db.execute("INSERT INTO hashed SELECT number, to_int64(number) FROM numbers(500)")
@@ -768,7 +770,7 @@ fn sample_by_catalog_granule_pruning_offsets_and_persistence() {
         // Validation errors.
         assert_eq!(
             db.execute(
-                "CREATE TABLE bad_sample (s String) ENGINE = MergeColumns ORDER BY s SAMPLE BY s"
+                "CREATE TABLE bad_sample (s String) ENGINE = ColumnStore ORDER BY s SAMPLE BY s"
             )
             .unwrap_err()
             .error_code(),

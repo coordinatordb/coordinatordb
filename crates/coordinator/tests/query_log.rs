@@ -117,7 +117,7 @@ fn query_log_schema_ttl_and_core_columns() {
 
     let ddl = rows_pipe(&mut db, "SHOW CREATE TABLE system.query_log");
     assert_eq!(ddl.len(), 1);
-    assert!(ddl[0].contains("ENGINE = MergeColumns"), "{}", ddl[0]);
+    assert!(ddl[0].contains("ENGINE = ColumnStore"), "{}", ddl[0]);
     assert!(
         ddl[0].contains("ORDER BY (finished_at, query_id)"),
         "{}",

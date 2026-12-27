@@ -71,7 +71,7 @@ Example output:
 - **Reshape on ingest**: use `INSERT INTO t SELECT ... FROM input(...) FORMAT csv_with_column_names` to filter or cast columns without a staging table.
 - **Compression**: `.csv.gz` and `.csv.zst` decompress automatically in `file()`, `url()`, `s3()`, and `r2()`.
 - **TTY redirection**: CSV output writes raw bytes inside quoted strings (`terminal_friendly = 0`), so redirect CLI exports to a file (`> out.csv`) or pipe.
-- **Repeated analytics**: load frequently queried CSV datasets into a `MergeColumns` table or convert to [Parquet](../parquet/parquet.mdx).
+- **Repeated analytics**: load frequently queried CSV datasets into a `ColumnStore` table or convert to [Parquet](../parquet/parquet.mdx).
 
 ## Related
 

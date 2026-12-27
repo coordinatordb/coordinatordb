@@ -779,7 +779,7 @@ impl<'e> ParallelCursor<'e> {
     /**
      * After inlining uncorrelated scalar subqueries into `segment`, push storage-safe
      * leading `Step::Filter` conjuncts into `SortingKeyScan` `PREWHERE` when the target
-     * engine enforces `PREWHERE` exactly (MergeColumns).
+     * engine enforces `PREWHERE` exactly (ColumnStore).
      *
      * Returns `(combined_prewhere, residual_filter)` if at least one conjunct was pushed;
      * callers must only update `segment.steps[0]` after `morsels()` accepts the scan.

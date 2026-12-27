@@ -10,7 +10,7 @@ navigation:
 
 ## 1. Single-Row `INSERT`s
 
-- **Problem**: running `INSERT INTO events VALUES (...)` per row or per request writes a new immutable `MergeColumns` part each time, causing scan overhead, merge backlog, and `TOO_MANY_PARTS` (`1091`).
+- **Problem**: running `INSERT INTO events VALUES (...)` per row or per request writes a new immutable `ColumnStore` part each time, causing scan overhead, merge backlog, and `TOO_MANY_PARTS` (`1091`).
 - **Fix**: buffer **10,000 to 1,000,000 rows** per `INSERT` (or flush every few seconds), use `parquet`, `arrow_stream`, or `json_lines` batches, or enable `async_insert = 1`.
 
 ## 2. Unnecessary `Nullable(T)` Columns
@@ -29,11 +29,11 @@ CREATE TABLE metrics_fast (
 
 ## 3. Frequent Single-Row `UPDATE` / `DELETE` Mutations
 
-- **Problem**: `MergeColumns` parts are immutable; frequent point mutations accumulate delete masks and background rewrites.
+- **Problem**: `ColumnStore` parts are immutable; frequent point mutations accumulate delete masks and background rewrites.
 - **Fix**:
   - Keep event tables append-only and expire old rows with `TTL`.
   - Batch periodic upserts into one `MERGE INTO` statement.
-  - Store small, frequently updated state tables on `ENGINE = Memory`.
+  - Store small, frequently updated state tables on `ENGINE = MemoryStore`.
 
 ## 4. Scheduled `OPTIMIZE TABLE ... FINAL`
 

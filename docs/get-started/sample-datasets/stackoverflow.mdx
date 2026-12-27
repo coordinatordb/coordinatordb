@@ -48,7 +48,7 @@ navigation:
         tags Array(String),
         INDEX idx_title title TYPE full_text('simple', 1.2, 0.75)
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     ORDER BY (post_type_id, id);
     ```
   </Step>

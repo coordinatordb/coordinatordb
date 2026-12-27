@@ -77,5 +77,5 @@ SET col1 = { expr1 | DEFAULT } [, col2 = { expr2 | DEFAULT }, ...]
 - All `SET` expressions are evaluated against the pre-update row, so column swaps (`SET a = b, b = a`) work deterministically.
 - `CHECK`, `UNIQUE`, and `FOREIGN KEY` [constraints](../constraints.mdx) are enforced on updated rows; any violation rolls back the entire statement atomically.
 - Generated columns (`REALIZED`, `ALIAS`) cannot be assigned directly (`REALIZED` columns are recomputed automatically when their inputs change), and views cannot be updated.
-- On `MergeColumns` tables, updating non-key columns writes sparse column patches; updating a sorting-key column is supported via atomic delete + append. On `Memory` tables, rows are updated in place with full MVCC transaction and savepoint support.
+- On `ColumnStore` tables, updating non-key columns writes sparse column patches; updating a sorting-key column is supported via atomic delete + append. On `MemoryStore` tables, rows are updated in place with full MVCC transaction and savepoint support.
 - Cross-shard `UPDATE` with `FROM`, `WITH`, alias, or `RETURNING` on distributed tables is rejected with `UNSUPPORTED_FEATURE`.

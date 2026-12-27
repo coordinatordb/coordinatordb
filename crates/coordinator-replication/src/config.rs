@@ -118,7 +118,7 @@ pub struct ReplicationConfig {
     pub max_log_bytes: u64,
     /** Maximum age in seconds of old log segments eligible for GC (`0` = size-based only). */
     pub log_retention_sec: u64,
-    /** Soft byte budget for pinning recently replaced MergeColumns parts for catching-up replicas. */
+    /** Soft byte budget for pinning recently replaced ColumnStore parts for catching-up replicas. */
     pub pin_max_bytes: u64,
     /** Bandwidth ceiling in bytes/sec during online snapshot bootstrap (`0` = unlimited). */
     pub max_bootstrap_bytes_per_sec: u64,

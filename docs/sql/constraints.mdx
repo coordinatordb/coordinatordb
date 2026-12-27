@@ -8,14 +8,14 @@ navigation:
 
 # Constraints
 
-| Constraint | `MergeColumns` | `Memory` | `VectorStore` | Purpose |
+| Constraint | `ColumnStore` | `MemoryStore` | `VectorStore` | Purpose |
 | --- | --- | --- | --- | --- |
 | `NOT NULL` / `NULL` | Yes | Yes | Yes | Controls whether a column can store `NULL`. |
 | `CHECK` | Yes | Yes | Yes | Rejects inserted or updated rows that fail a condition. |
 | `UNIQUE` | No | Yes | No | Prevents duplicate values. |
-| `FOREIGN KEY` | No | Yes | No | Requires a matching `UNIQUE` key in another `Memory` table. |
+| `FOREIGN KEY` | No | Yes | No | Requires a matching `UNIQUE` key in another `MemoryStore` table. |
 
-> `PRIMARY KEY` on a `MergeColumns` table only sets the sorting order for index pruning — it does **not** enforce uniqueness. Use `UNIQUE` on a `Memory` table to prevent duplicate rows.
+> `PRIMARY KEY` on a `ColumnStore` table only sets the sorting order for index pruning — it does **not** enforce uniqueness. Use `UNIQUE` on a `MemoryStore` table to prevent duplicate rows.
 
 ## Check Constraint
 
@@ -53,13 +53,13 @@ If you insert `NULL` into a non-nullable column, CoordinatorDB stores the column
 
 ## Unique Constraint
 
-A `UNIQUE` constraint prevents duplicate values in a `Memory` table:
+A `UNIQUE` constraint prevents duplicate values in a `MemoryStore` table:
 
 ```sql
 CREATE TABLE users (
     id UInt64 UNIQUE,
     name String
-) ENGINE = Memory;
+) ENGINE = MemoryStore;
 
 INSERT INTO users VALUES (1, 'Alice');
 INSERT INTO users VALUES (1, 'Bob');
@@ -76,7 +76,7 @@ CREATE TABLE memberships (
     team_id UInt64,
     user_id UInt64,
     CONSTRAINT uq_member UNIQUE (team_id, user_id)
-) ENGINE = Memory;
+) ENGINE = MemoryStore;
 
 INSERT INTO memberships VALUES (1, 10), (1, 20);
 INSERT INTO memberships VALUES (1, 10);
@@ -90,7 +90,7 @@ In a `Nullable` unique column, `NULL` values are treated as distinct, so multipl
 
 ## Foreign Keys
 
-A `FOREIGN KEY` links a column (or set of columns) in one `Memory` table to a `UNIQUE` constraint in another `Memory` table:
+A `FOREIGN KEY` links a column (or set of columns) in one `MemoryStore` table to a `UNIQUE` constraint in another `MemoryStore` table:
 
 ```sql
 CREATE TABLE orders (
@@ -99,7 +99,7 @@ CREATE TABLE orders (
     CONSTRAINT fk_user
         FOREIGN KEY (user_id) REFERENCES users (id)
         ON DELETE CASCADE
-) ENGINE = Memory;
+) ENGINE = MemoryStore;
 
 INSERT INTO orders VALUES (101, 1);
 INSERT INTO orders VALUES (102, 999);

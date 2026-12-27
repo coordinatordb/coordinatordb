@@ -352,7 +352,7 @@ traced = db.with_query_id("trace-42").with_hook(
 
 ### Streaming Batch Inserts
 
-`db.batch()` streams rows in O(1) memory without buffering the full batch, avoiding `TOO_MANY_PARTS` on `MergeColumns` tables. `send()` returns an `InsertResult` with `rows_sent`, `bytes_sent`, `batches`, `duration_ms`, and `meta`:
+`db.batch()` streams rows in O(1) memory without buffering the full batch, avoiding `TOO_MANY_PARTS` on `ColumnStore` tables. `send()` returns an `InsertResult` with `rows_sent`, `bytes_sent`, `batches`, `duration_ms`, and `meta`:
 
 ```python
 from decimal import Decimal

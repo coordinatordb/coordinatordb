@@ -1,5 +1,5 @@
 /*!
- * Mutations of a `MergeColumns` table where a golden file cannot reach: the statements that wait
+ * Mutations of a `ColumnStore` table where a golden file cannot reach: the statements that wait
  * and those that do not, another connection's `KILL MUTATION`, the order `RENAME COLUMN` keeps, a
  * restart with mutations unfinished, and the files a mutation leaves. What a mutation does to
  * rows and parts is checked against the engine by `golden/sql_mutations` and `golden/sql_alter`.
@@ -148,7 +148,7 @@ fn stopped_table(db: &mut Box<dyn Engine>) {
     run(
         db,
         &[
-            "CREATE TABLE t(k Int64, v String) ENGINE = MergeColumns ORDER BY k",
+            "CREATE TABLE t(k Int64, v String) ENGINE = ColumnStore ORDER BY k",
             "SYSTEM STOP MERGES t",
             "INSERT INTO t VALUES (1, 'a'), (2, 'b')",
             "INSERT INTO t VALUES (3, 'c')",
@@ -239,7 +239,7 @@ fn every_sync_setting_waits_as_it_says() {
         run(
             &mut db,
             &[
-                "CREATE TABLE t(k Int64, v String, x Int64) ENGINE = MergeColumns ORDER BY k",
+                "CREATE TABLE t(k Int64, v String, x Int64) ENGINE = ColumnStore ORDER BY k",
                 "SYSTEM STOP MERGES t",
                 "INSERT INTO t VALUES (1, 'a', 1)",
             ],
@@ -391,7 +391,7 @@ fn a_failed_mutation_holds_the_later_ones_until_it_is_killed() {
     run(
         &mut db,
         &[
-            "CREATE TABLE t(k Int64, v String) ENGINE = MergeColumns ORDER BY k",
+            "CREATE TABLE t(k Int64, v String) ENGINE = ColumnStore ORDER BY k",
             "INSERT INTO t VALUES (1, 'a'), (2, 'b')",
         ],
     );
@@ -491,7 +491,7 @@ fn a_rename_behind_a_failed_mutation_changes_nothing() {
     run(
         &mut db,
         &[
-            "CREATE TABLE t(k Int64, v String, x Int64) ENGINE = MergeColumns ORDER BY k",
+            "CREATE TABLE t(k Int64, v String, x Int64) ENGINE = ColumnStore ORDER BY k",
             "INSERT INTO t VALUES (1, 'a', 2)",
         ],
     );
@@ -564,7 +564,7 @@ fn column_commands_keep_the_stored_spelling_of_resolved_names() {
     run(
         &mut db,
         &[
-            "CREATE TABLE t(k Int64, v UInt8, dropped Int64) ENGINE = MergeColumns ORDER BY k",
+            "CREATE TABLE t(k Int64, v UInt8, dropped Int64) ENGINE = ColumnStore ORDER BY k",
             "SYSTEM STOP MERGES t",
             "INSERT INTO t VALUES (1, 7, 9)",
             "ALTER TABLE t MODIFY COLUMN V UInt16, DROP COLUMN DROPPED, ADD COLUMN dropped Int64 DEFAULT 4 SETTINGS wait_for_alter = 0",
@@ -596,7 +596,7 @@ fn column_commands_keep_the_stored_spelling_of_resolved_names() {
 
 #[test]
 fn a_rename_to_the_same_name_keeps_the_column() {
-    for engine in ["MergeColumns ORDER BY k", "Memory"] {
+    for engine in ["ColumnStore ORDER BY k", "MemoryStore"] {
         let dir = Dir::new();
         let mut db = dir.open();
         run(
@@ -692,7 +692,7 @@ fn a_mutation_file_keeps_escaped_commands_and_the_session_database() {
         &[
             "CREATE DATABASE tasks",
             "USE tasks",
-            "CREATE TABLE t(k Int64, v String) ENGINE = MergeColumns ORDER BY k",
+            "CREATE TABLE t(k Int64, v String) ENGINE = ColumnStore ORDER BY k",
             "INSERT INTO t VALUES (1, 'a')",
             "ALTER TABLE t UPDATE v = 'it''s' WHERE k = 1, DELETE WHERE v = 'q' SETTINGS wait_for_mutations = 2",
             "DELETE FROM t WHERE k = 2",
@@ -722,7 +722,7 @@ fn only_so_many_finished_mutations_are_kept() {
     run(
         &mut db,
         &[
-            "CREATE TABLE t(k Int64, v String) ENGINE = MergeColumns ORDER BY k SETTINGS mutation_history_size = 2",
+            "CREATE TABLE t(k Int64, v String) ENGINE = ColumnStore ORDER BY k SETTINGS mutation_history_size = 2",
             "INSERT INTO t VALUES (1, 'a')",
         ],
     );
@@ -754,7 +754,7 @@ fn a_generated_column_follows_what_it_reads() {
     run(
         &mut db,
         &[
-            "CREATE TABLE d(k Int64, a Int64, f Int64 REALIZED (a * 2), g Int64 DEFAULT a + 1, l Int64 ALIAS (a + 1)) ENGINE = MergeColumns ORDER BY k",
+            "CREATE TABLE d(k Int64, a Int64, f Int64 REALIZED (a * 2), g Int64 DEFAULT a + 1, l Int64 ALIAS (a + 1)) ENGINE = ColumnStore ORDER BY k",
             "INSERT INTO d (k, a) VALUES (1, 10), (2, 11)",
             "ALTER TABLE d UPDATE a = 20 WHERE k = 1 SETTINGS wait_for_mutations = 2",
         ],
@@ -808,7 +808,7 @@ fn a_mutation_cannot_change_a_materialized_sorting_keys_dependencies() {
             &mut db,
             &[
                 &format!(
-                    "CREATE TABLE {table}(a Int64, n Int64, {columns}) ENGINE = MergeColumns ORDER BY k"
+                    "CREATE TABLE {table}(a Int64, n Int64, {columns}) ENGINE = ColumnStore ORDER BY k"
                 ),
                 &format!("INSERT INTO {table}(a, n) VALUES (1, 7), (2, 9)"),
             ],
@@ -858,7 +858,7 @@ fn show_create_table_gives_the_definition_after_every_change() {
     run(
         &mut db,
         &[
-            "CREATE TABLE t(k Int64, v String, w Int64) ENGINE = MergeColumns ORDER BY k",
+            "CREATE TABLE t(k Int64, v String, w Int64) ENGINE = ColumnStore ORDER BY k",
             "ALTER TABLE t ADD COLUMN a Int64 DEFAULT k + 1 AFTER k, ADD COLUMN b String FIRST",
             "ALTER TABLE t RENAME COLUMN w TO w2, MODIFY COLUMN v Int64 DEFAULT 3",
             "ALTER TABLE t DROP COLUMN b",
@@ -867,7 +867,7 @@ fn show_create_table_gives_the_definition_after_every_change() {
     let shown = rows(&mut db, "SHOW CREATE TABLE t").join("");
     assert_eq!(
         shown,
-        "CREATE TABLE default.t\n(\n    `k` Int64,\n    `a` Int64 DEFAULT k + 1,\n    `v` Int64 DEFAULT 3,\n    `w2` Int64\n)\nENGINE = MergeColumns\nORDER BY k\nSETTINGS index_step = 8192"
+        "CREATE TABLE default.t\n(\n    `k` Int64,\n    `a` Int64 DEFAULT k + 1,\n    `v` Int64 DEFAULT 3,\n    `w2` Int64\n)\nENGINE = ColumnStore\nORDER BY k\nSETTINGS index_step = 8192"
     );
     drop(db);
     let mut db = dir.open();
@@ -904,7 +904,7 @@ fn lightweight_update_patches_reads_restarts_and_merges() {
     run(
         &mut db,
         &[
-            "CREATE TABLE t(k Int64, v String, n Int64) ENGINE = MergeColumns ORDER BY k",
+            "CREATE TABLE t(k Int64, v String, n Int64) ENGINE = ColumnStore ORDER BY k",
             "INSERT INTO t VALUES (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)",
             "UPDATE t SET v = 'x', n = n + 1 WHERE k = 2",
         ],
@@ -948,7 +948,7 @@ fn lightweight_update_survives_heavy_and_column_mutations() {
     run(
         &mut db,
         &[
-            "CREATE TABLE t(k Int64, v String) ENGINE = MergeColumns ORDER BY k",
+            "CREATE TABLE t(k Int64, v String) ENGINE = ColumnStore ORDER BY k",
             "INSERT INTO t VALUES (1, 'a'), (2, 'b')",
             "UPDATE t SET v = 'patch' WHERE k = 1",
             "ALTER TABLE t UPDATE v = 'heavy' WHERE k = 2 SETTINGS wait_for_mutations = 2",
@@ -988,7 +988,7 @@ fn lightweight_update_materializes_a_column_missing_from_an_old_part() {
     run(
         &mut db,
         &[
-            "CREATE TABLE t(k Int64) ENGINE = MergeColumns ORDER BY k",
+            "CREATE TABLE t(k Int64) ENGINE = ColumnStore ORDER BY k",
             "INSERT INTO t VALUES (1), (2)",
         ],
     );
@@ -1010,7 +1010,7 @@ fn lightweight_update_rewrites_column_after_killed_modify_mutation() {
     run(
         &mut db,
         &[
-            "CREATE TABLE t(k Int64, v Int32) ENGINE = MergeColumns ORDER BY k",
+            "CREATE TABLE t(k Int64, v Int32) ENGINE = ColumnStore ORDER BY k",
             "INSERT INTO t VALUES (1, 10), (2, 20)",
             "SYSTEM STOP MERGES t",
             "ALTER TABLE t MODIFY COLUMN v Int64 SETTINGS wait_for_alter = 0",
@@ -1033,7 +1033,7 @@ fn modify_column_type_on_ttl_expired_column_succeeds() {
         &mut db,
         &[
             "CREATE TABLE t(k Int64, ts DateTime, s String TTL ts + INTERVAL 1 DAY) \
-             ENGINE = MergeColumns ORDER BY k",
+             ENGINE = ColumnStore ORDER BY k",
             "INSERT INTO t VALUES (1, '2020-01-01 00:00:00', 'abc'), \
              (2, '2020-01-01 00:00:00', 'def')",
             "ALTER TABLE t REALIZE TTL SETTINGS wait_for_mutations = 2",
@@ -1054,12 +1054,12 @@ fn memory_supports_lightweight_update_and_delete_across_restarts_and_constraints
         run(
             &mut db,
             &[
-                "CREATE TABLE parents(id Int64, label String, UNIQUE (id)) ENGINE = Memory",
+                "CREATE TABLE parents(id Int64, label String, UNIQUE (id)) ENGINE = MemoryStore",
                 "CREATE TABLE children(\
                     id Int64, \
                     parent_id Int64, \
                     FOREIGN KEY (parent_id) REFERENCES parents(id) ON DELETE CASCADE ON UPDATE CASCADE\
-                ) ENGINE = Memory",
+                ) ENGINE = MemoryStore",
                 "INSERT INTO parents VALUES (1, 'one'), (2, 'two'), (3, 'three')",
                 "INSERT INTO children VALUES (10, 1), (20, 2)",
                 "UPDATE parents SET id = 11, label = 'eleven' WHERE id = 1",
@@ -1093,10 +1093,10 @@ fn memory_supports_lightweight_update_and_delete_across_restarts_and_constraints
 
 #[test]
 fn truncate_preserves_the_table_and_its_future_inserts() {
-    for engine in ["MergeColumns", "Memory"] {
+    for engine in ["ColumnStore", "MemoryStore"] {
         let dir = Dir::new();
         let mut db = dir.open();
-        let key = if engine == "MergeColumns" {
+        let key = if engine == "ColumnStore" {
             " ORDER BY k"
         } else {
             ""

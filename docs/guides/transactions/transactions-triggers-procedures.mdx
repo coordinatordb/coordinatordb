@@ -10,7 +10,7 @@ navigation:
 
 ## Schema Setup
 
-Use `Memory` for tables requiring `UNIQUE` constraints and `MergeColumns` for append-heavy audit logs:
+Use `MemoryStore` for tables requiring `UNIQUE` constraints and `ColumnStore` for append-heavy audit logs:
 
 ```sql
 CREATE TABLE accounts (
@@ -18,7 +18,7 @@ CREATE TABLE accounts (
     owner String,
     balance Int64,
     CONSTRAINT non_negative CHECK balance >= 0
-) ENGINE = Memory;
+) ENGINE = MemoryStore;
 
 CREATE TABLE audit_log (
     op String,

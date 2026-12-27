@@ -380,12 +380,12 @@ error_codes! {
     AlterSettingsNotSupportedByEngine = 1092, "ALTER_SETTINGS_NOT_SUPPORTED_BY_ENGINE";
     /**
      * `ALTER TABLE ... MODIFY SETTING` changes a setting the table's engine fixes when the
-     * table is created (`index_step` of `MergeColumns`).
+     * table is created (`index_step` of `ColumnStore`).
      */
     ReadonlySetting = 1093, "READONLY_SETTING";
     /**
      * The settings of a storage clause contradict each other: a lower bound above its upper
-     * bound (`min_rows` above `max_rows` of `Memory`).
+     * bound (`min_rows` above `max_rows` of `MemoryStore`).
      */
     SettingConstraintViolation = 1094, "SETTING_CONSTRAINT_VIOLATION";
     /**
@@ -413,7 +413,7 @@ error_codes! {
     MultipleAssignmentsToColumn = 1099, "MULTIPLE_ASSIGNMENTS_TO_COLUMN";
     /**
      * `ALTER TABLE ... DROP/RENAME/MODIFY COLUMN` names a column the table lacks, or a
-     * mutation of a `Memory` table assigns a column a block does not hold.
+     * mutation of a `MemoryStore` table assigns a column a block does not hold.
      */
     NotFoundColumnInBlock = 1100, "NOT_FOUND_COLUMN_IN_BLOCK";
     /** An aggregate query references a column outside its grouping keys or aggregates. */

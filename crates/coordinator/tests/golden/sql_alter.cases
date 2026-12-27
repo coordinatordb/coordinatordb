@@ -1,8 +1,8 @@
-# ALTER TABLE ... ADD|DROP|RENAME|MODIFY COLUMN of MergeTree and Memory tables, checked against
+# ALTER TABLE ... ADD|DROP|RENAME|MODIFY COLUMN of MergeTree and MemoryStore tables, checked against
 # the reference engine (26.8). Statements wait
 # for their mutations. The errors whose
 # the engine name stands for several causes here are in tests/error_codes.rs.
-setup	CREATE TABLE t (a Int64, b String, c Int64 DEFAULT a + 1) ENGINE = MergeTree ORDER BY a	=>	setup	CREATE TABLE t (a Int64, b String, c Int64 DEFAULT a + 1) ENGINE = MergeColumns ORDER BY a
+setup	CREATE TABLE t (a Int64, b String, c Int64 DEFAULT a + 1) ENGINE = MergeTree ORDER BY a	=>	setup	CREATE TABLE t (a Int64, b String, c Int64 DEFAULT a + 1) ENGINE = ColumnStore ORDER BY a
 setup	INSERT INTO t (a, b) VALUES (1, 'x'), (2, 'y'), (3, 'z')
 setup	INSERT INTO t (a, b) VALUES (4, 'p')
 setup	ALTER TABLE t RENAME COLUMN b TO b
@@ -61,7 +61,7 @@ setup	OPTIMIZE TABLE t FINAL
 SELECT * FROM t ORDER BY a
 SELECT name, rows FROM system.parts WHERE table = 't' AND active ORDER BY name	=>	SELECT data_part_name, row_count FROM system.data_parts WHERE table_name = 't' AND is_active ORDER BY data_part_name
 # A DEFAULT no part holds is computed for a read, for a mutation and by a merge, which stores it.
-setup	CREATE TABLE fl (a Int64, s String) ENGINE = MergeTree ORDER BY a	=>	setup	CREATE TABLE fl (a Int64, s String) ENGINE = MergeColumns ORDER BY a
+setup	CREATE TABLE fl (a Int64, s String) ENGINE = MergeTree ORDER BY a	=>	setup	CREATE TABLE fl (a Int64, s String) ENGINE = ColumnStore ORDER BY a
 setup	INSERT INTO fl VALUES (1, 'x'), (2, 'y')
 setup	ALTER TABLE fl ADD COLUMN d Int64 DEFAULT a * 10
 setup	ALTER TABLE fl DELETE WHERE d = 20 SETTINGS mutations_sync = 2
@@ -76,7 +76,7 @@ SELECT name, default_kind, default_expression FROM system.columns WHERE table = 
 setup	ALTER TABLE fl ADD COLUMN x2 Int64, DROP COLUMN zz
 SELECT name FROM system.columns WHERE table = 'fl' ORDER BY position	=>	SELECT column_name FROM system.column_catalog WHERE table_name = 'fl' ORDER BY ordinal
 # The key is what ORDER BY sorts by.
-setup	CREATE TABLE k (a Int64, b Int64, n Int64) ENGINE = MergeTree ORDER BY a	=>	setup	CREATE TABLE k (a Int64, b Int64, n Int64) ENGINE = MergeColumns ORDER BY a
+setup	CREATE TABLE k (a Int64, b Int64, n Int64) ENGINE = MergeTree ORDER BY a	=>	setup	CREATE TABLE k (a Int64, b Int64, n Int64) ENGINE = ColumnStore ORDER BY a
 setup	INSERT INTO k VALUES (1, 2, 3)
 setup	ALTER TABLE k DROP COLUMN a
 setup	ALTER TABLE k RENAME COLUMN a TO z
@@ -87,7 +87,7 @@ setup	ALTER TABLE k MODIFY COLUMN x Int64 AFTER n
 SELECT * FROM k
 SELECT name, is_in_sorting_key FROM system.columns WHERE table = 'k' ORDER BY position	=>	SELECT column_name, used_in_sort_key FROM system.column_catalog WHERE table_name = 'k' ORDER BY ordinal
 # A value that does not convert fails the statement and keeps the table waiting.
-setup	CREATE TABLE u (a Int64, b String) ENGINE = MergeTree ORDER BY a	=>	setup	CREATE TABLE u (a Int64, b String) ENGINE = MergeColumns ORDER BY a
+setup	CREATE TABLE u (a Int64, b String) ENGINE = MergeTree ORDER BY a	=>	setup	CREATE TABLE u (a Int64, b String) ENGINE = ColumnStore ORDER BY a
 setup	INSERT INTO u VALUES (1, 'x')
 setup	ALTER TABLE u MODIFY COLUMN b UInt8
 SELECT mutation_id, command, is_done, latest_fail_error_code_name FROM system.mutations WHERE table = 'u'	=>	SELECT mutation_id, change_command, is_complete, last_error_name FROM system.table_changes WHERE table_name = 'u'
@@ -96,7 +96,7 @@ KILL MUTATION WHERE table = 'u' AND is_done = 0	=>	KILL MUTATION WHERE table_nam
 SELECT count() FROM system.mutations WHERE table = 'u'	=>	SELECT count() FROM system.table_changes WHERE table_name = 'u'
 SELECT mutation_id FROM system.mutations WHERE table = 'u'	=>	SELECT mutation_id FROM system.table_changes WHERE table_name = 'u'
 # Memory: the definition changes, and a block keeps the columns it was made with.
-setup	CREATE TABLE m (a Int64, b String, c Int64 DEFAULT a + 1, s String) ENGINE = Memory
+setup	CREATE TABLE m (a Int64, b String, c Int64 DEFAULT a + 1, s String) ENGINE = MemoryStore
 setup	INSERT INTO m (a, b, s) VALUES (1, 'x', '7'), (2, 'y', '8')
 setup	ALTER TABLE m RENAME COLUMN b TO b
 setup	ALTER TABLE m MODIFY COLUMN c String

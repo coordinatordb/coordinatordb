@@ -104,7 +104,7 @@ fn projection_generations_survive_schema_changes_and_reopen() {
         let mut db = tmp.open();
         exec(
             &mut db,
-            "CREATE TABLE t (id UInt64, k UInt32, v Int32, PROJECTION k (SELECT * ORDER BY k)) ENGINE = MergeColumns ORDER BY id",
+            "CREATE TABLE t (id UInt64, k UInt32, v Int32, PROJECTION k (SELECT * ORDER BY k)) ENGINE = ColumnStore ORDER BY id",
         );
         exec(&mut db, "INSERT INTO t VALUES (1, 2, -3), (2, 2, 5)");
         exec(
@@ -156,7 +156,7 @@ fn aggregate_projection_merges_covered_and_uncovered_parts() {
     let mut db = tmp.open();
     exec(
         &mut db,
-        "CREATE TABLE t (id UInt64, k UInt8, tag UInt8, v Int32, n Nullable(Int8)) ENGINE = MergeColumns ORDER BY id",
+        "CREATE TABLE t (id UInt64, k UInt8, tag UInt8, v Int32, n Nullable(Int8)) ENGINE = ColumnStore ORDER BY id",
     );
     exec(&mut db, "INSERT INTO t VALUES (9000, 0, 2, -11, 3)");
     exec(
@@ -203,7 +203,7 @@ fn ordered_projection_uses_addresses_for_ranges_and_bounded_sorts() {
     let mut db = tmp.open();
     exec(
         &mut db,
-        "CREATE TABLE t (id UInt64, score UInt64) ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 256",
+        "CREATE TABLE t (id UInt64, score UInt64) ENGINE = ColumnStore ORDER BY id SETTINGS index_step = 256",
     );
     exec(&mut db, "INSERT INTO t VALUES (50000, 65536), (50001, 1)");
     exec(

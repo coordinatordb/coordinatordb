@@ -42,13 +42,13 @@ const REPL_LOG: Logger = Logger::new("Replication");
 const STREAM_CHUNK_BYTES: usize = 512 * 1024;
 /** Hard ceiling on peer-advertised frame sizes (256 MiB) to prevent 4 GiB OOM DoS. */
 const MAX_PEER_FRAME_CAP: usize = 256 * 1024 * 1024;
-/** Hard upper bound on a single Memory table bootstrap snapshot image (2 GiB). */
+/** Hard upper bound on a single MemoryStore table bootstrap snapshot image (2 GiB). */
 const MAX_BOOTSTRAP_MEMORY_BYTES: usize = 2 * 1024 * 1024 * 1024;
-/** Maximum initial pre-allocation for an incoming Memory bootstrap buffer (4 MiB). */
+/** Maximum initial pre-allocation for an incoming MemoryStore bootstrap buffer (4 MiB). */
 const MAX_BOOTSTRAP_MEMORY_PREALLOC: usize = 4 * 1024 * 1024;
-const BOOTSTRAP_KIND_MERGECOLUMNS: u8 = 0;
-const BOOTSTRAP_KIND_MEMORY: u8 = 1;
-const BOOTSTRAP_KIND_MERGECOLUMNS_BLOB_REF: u8 = 2;
+const BOOTSTRAP_KIND_COLUMNSTORE: u8 = 0;
+const BOOTSTRAP_KIND_MEMORYSTORE: u8 = 1;
+const BOOTSTRAP_KIND_COLUMNSTORE_BLOB_REF: u8 = 2;
 
 #[derive(Debug, Default, Clone)]
 struct ReplicaReceiverMetrics {
@@ -694,7 +694,7 @@ impl ReplicationService {
                     None => {
                         let pair = self
                             .context
-                            .mergecolumns_stage_part_dir(table_id, part_name)?;
+                            .columnstore_stage_part_dir(table_id, part_name)?;
                         in_flight.staged_dirs.insert(key, pair.clone());
                         pair
                     }
@@ -734,7 +734,7 @@ impl ReplicationService {
                     None => {
                         let pair = self
                             .context
-                            .mergecolumns_stage_part_dir(table_id, part_name)?;
+                            .columnstore_stage_part_dir(table_id, part_name)?;
                         in_flight.staged_dirs.insert(key, pair.clone());
                         pair
                     }
@@ -793,7 +793,7 @@ impl ReplicationService {
                     ));
                 }
                 if lsn > current.applied_lsn {
-                    if let ReplicationEntry::MergeColumnsParts {
+                    if let ReplicationEntry::ColumnStoreParts {
                         table_id, parts, ..
                     } = &in_flight.entry
                     {
@@ -931,7 +931,7 @@ impl ReplicationService {
                     ));
                 }
                 match kind {
-                    BOOTSTRAP_KIND_MERGECOLUMNS => {
+                    BOOTSTRAP_KIND_COLUMNSTORE => {
                         bs.hasher.update(data);
                         bs.bytes = bs.bytes.saturating_add(data.len() as u64);
                         let key = (table_id, part_name.to_owned());
@@ -940,7 +940,7 @@ impl ReplicationService {
                             None => {
                                 let pair = self
                                     .context
-                                    .mergecolumns_stage_part_dir(table_id, part_name)?;
+                                    .columnstore_stage_part_dir(table_id, part_name)?;
                                 bs.staged_parts.insert(key.clone(), pair.clone());
                                 pair
                             }
@@ -965,7 +965,7 @@ impl ReplicationService {
                         }
                         Ok(vec![STATUS_OK])
                     }
-                    BOOTSTRAP_KIND_MERGECOLUMNS_BLOB_REF => {
+                    BOOTSTRAP_KIND_COLUMNSTORE_BLOB_REF => {
                         validate_replicated_rel_path(rel_path)?;
                         let parsed = decode_remote_blob_ref(data).ok_or_else(|| {
                             Error::new(
@@ -979,7 +979,7 @@ impl ReplicationService {
                             None => {
                                 let pair = self
                                     .context
-                                    .mergecolumns_stage_part_dir(table_id, part_name)?;
+                                    .columnstore_stage_part_dir(table_id, part_name)?;
                                 bs.staged_parts.insert(key.clone(), pair.clone());
                                 pair
                             }
@@ -1005,7 +1005,7 @@ impl ReplicationService {
                         }
                         Ok(vec![STATUS_OK, 1])
                     }
-                    BOOTSTRAP_KIND_MEMORY => {
+                    BOOTSTRAP_KIND_MEMORYSTORE => {
                         let offset_usize = usize::try_from(offset).map_err(|_| {
                             Error::new(
                                 ErrorCode::ProtocolError,
@@ -1103,7 +1103,7 @@ impl ReplicationService {
                         "bootstrap snapshot SHA-256 mismatch",
                     ));
                 }
-                // Only publish staged parts and Memory snapshots AFTER the full stream SHA-256
+                // Only publish staged parts and MemoryStore snapshots AFTER the full stream SHA-256
                 // has been verified so corrupted snapshots are never exposed on the replica.
                 let ready_parts = std::mem::take(&mut bs.ready_parts);
                 let mut iter = ready_parts.into_iter();
@@ -1123,7 +1123,7 @@ impl ReplicationService {
                 }
                 let ready_memory = std::mem::take(&mut bs.ready_memory);
                 for (table_id, bytes) in ready_memory {
-                    if let Err(err) = self.context.import_memory_snapshot(table_id, &bytes) {
+                    if let Err(err) = self.context.import_memorystore_snapshot(table_id, &bytes) {
                         cleanup_bootstrap_dirs(self.context.files().as_ref(), &bs);
                         return Err(err);
                     }
@@ -1144,38 +1144,38 @@ impl ReplicationService {
     fn apply_inline_entry(&self, entry: &ReplicationEntry) -> Result<(), Error> {
         match entry {
             ReplicationEntry::Ddl { db, sql } => self.context.apply_replicated_ddl(db, sql),
-            ReplicationEntry::MergeColumnsParts { parts, .. } => {
+            ReplicationEntry::ColumnStoreParts { parts, .. } => {
                 if parts.is_empty() {
                     Ok(())
                 } else {
                     Err(Error::new(
                         ErrorCode::ProtocolError,
-                        "non-empty MergeColumnsParts sent without file chunks",
+                        "non-empty ColumnStoreParts sent without file chunks",
                     ))
                 }
             }
-            ReplicationEntry::MergeColumnsTruncate { table_id, .. } => {
+            ReplicationEntry::ColumnStoreTruncate { table_id, .. } => {
                 self.context.apply_replicated_truncate(*table_id)
             }
-            ReplicationEntry::MergeColumnsDropPartition {
+            ReplicationEntry::ColumnStoreDropPartition {
                 table_id,
                 partition_id,
                 ..
             } => self
                 .context
-                .mergecolumns_drop_partition(*table_id, partition_id),
-            ReplicationEntry::MemoryFrame {
+                .columnstore_drop_partition(*table_id, partition_id),
+            ReplicationEntry::MemoryStoreFrame {
                 table_id,
                 sequence,
                 frame_bytes,
                 ..
             } => self
                 .context
-                .apply_replicated_memory_frame(*table_id, *sequence, frame_bytes)
+                .apply_replicated_memorystore_frame(*table_id, *sequence, frame_bytes)
                 .map(|_| ()),
-            ReplicationEntry::MemoryGroup { frames, .. } => self
+            ReplicationEntry::MemoryStoreGroup { frames, .. } => self
                 .context
-                .apply_replicated_memory_group(frames)
+                .apply_replicated_memorystore_group(frames)
                 .map(|_| ()),
             ReplicationEntry::SequenceAdvance {
                 db,
@@ -1308,7 +1308,7 @@ impl ReplicationService {
                 // `applied_lsn = 0` and every subsequent reconnect before a new write would
                 // trigger a redundant full re-bootstrap loop.
                 log.append(
-                    ReplicationEntry::MergeColumnsParts {
+                    ReplicationEntry::ColumnStoreParts {
                         db: String::new(),
                         table_id: 0,
                         parts: Vec::new(),
@@ -1380,7 +1380,7 @@ impl ReplicationService {
         ack_durable: bool,
     ) -> Result<(u64, u64, u64), Error> {
         match &rec.entry {
-            ReplicationEntry::MergeColumnsParts {
+            ReplicationEntry::ColumnStoreParts {
                 db,
                 table_id,
                 parts,
@@ -1393,12 +1393,12 @@ impl ReplicationService {
                 let mut seen_names: HashSet<String> = HashSet::new();
 
                 for part in parts {
-                    if let Ok(files) = self.context.mergecolumns_part_files(*table_id, &part.name) {
+                    if let Ok(files) = self.context.columnstore_part_files(*table_id, &part.name) {
                         if seen_names.insert(part.name.clone()) {
                             resolved_parts.push(part.clone());
                             resolved_files.push((part.name.clone(), files));
                         }
-                    } else if let Some(covering) = self.context.mergecolumns_find_covering_part(
+                    } else if let Some(covering) = self.context.columnstore_find_covering_part(
                         *table_id,
                         &part.partition_id,
                         part.min_block,
@@ -1408,7 +1408,7 @@ impl ReplicationService {
                         if seen_names.insert(covering.name.clone())
                             && let Ok(files) = self
                                 .context
-                                .mergecolumns_part_files(*table_id, &covering.name)
+                                .columnstore_part_files(*table_id, &covering.name)
                         {
                             resolved_parts.push(covering.clone());
                             resolved_files.push((covering.name, files));
@@ -1416,7 +1416,7 @@ impl ReplicationService {
                     }
                 }
 
-                let effective_entry = ReplicationEntry::MergeColumnsParts {
+                let effective_entry = ReplicationEntry::ColumnStoreParts {
                     db: db.clone(),
                     table_id: *table_id,
                     parts: resolved_parts,
@@ -1439,7 +1439,7 @@ impl ReplicationService {
                     for (rel_path, total_len) in files {
                         let full = self
                             .context
-                            .mergecolumns_part_file_path(*table_id, part_name, rel_path)?;
+                            .columnstore_part_file_path(*table_id, part_name, rel_path)?;
                         // Zero-copy shared-bucket fast path: send only the compact RemoteBlobRef
                         // (~80 bytes) when both primary and replica share the same S3/R2 bucket.
                         if let Some(blob_ref) = self.context.files().remote_blob_ref(&full)? {
@@ -1481,7 +1481,7 @@ impl ReplicationService {
         }
     }
 
-    /** Stream a consistent live snapshot (catalog + MergeColumns parts + Memory images) to a replica. */
+    /** Stream a consistent live snapshot (catalog + ColumnStore parts + MemoryStore images) to a replica. */
     fn run_online_bootstrap(
         &self,
         conn: &mut ReplClientConn,
@@ -1503,11 +1503,11 @@ impl ReplicationService {
         for table in &catalog.tables {
             match self.context.bootstrap_mode_for_engine(&table.engine_name) {
                 ReplicationBootstrapMode::PartFiles => {
-                    let parts = self.context.mergecolumns_active_parts(table.table_id)?;
+                    let parts = self.context.columnstore_active_parts(table.table_id)?;
                     for part in parts {
                         let Ok(files) = self
                             .context
-                            .mergecolumns_part_files(table.table_id, &part.name)
+                            .columnstore_part_files(table.table_id, &part.name)
                         else {
                             continue;
                         };
@@ -1517,7 +1517,7 @@ impl ReplicationService {
                         let last_file_idx = files.len() - 1;
                         for (file_idx, (rel_path, total_len)) in files.iter().enumerate() {
                             let is_last_file = file_idx == last_file_idx;
-                            let full = self.context.mergecolumns_part_file_path(
+                            let full = self.context.columnstore_part_file_path(
                                 table.table_id,
                                 &part.name,
                                 rel_path,
@@ -1541,7 +1541,7 @@ impl ReplicationService {
                             let file = self.context.files().open_read(&full)?;
                             if *total_len == 0 {
                                 conn.bootstrap_file(
-                                    BOOTSTRAP_KIND_MERGECOLUMNS,
+                                    BOOTSTRAP_KIND_COLUMNSTORE,
                                     table.table_id,
                                     &part.name,
                                     rel_path,
@@ -1560,7 +1560,7 @@ impl ReplicationService {
                                 let is_last_chunk = offset + to_read as u64 >= *total_len;
                                 hasher.update(slice);
                                 conn.bootstrap_file(
-                                    BOOTSTRAP_KIND_MERGECOLUMNS,
+                                    BOOTSTRAP_KIND_COLUMNSTORE,
                                     table.table_id,
                                     &part.name,
                                     rel_path,
@@ -1577,7 +1577,7 @@ impl ReplicationService {
                     }
                 }
                 ReplicationBootstrapMode::Snapshot => {
-                    let snap_bytes = self.context.export_memory_snapshot(table.table_id)?;
+                    let snap_bytes = self.context.export_memorystore_snapshot(table.table_id)?;
                     let total_len = snap_bytes.len() as u64;
                     let mut offset = 0usize;
                     while offset < snap_bytes.len() {
@@ -1586,7 +1586,7 @@ impl ReplicationService {
                         let is_last = end >= snap_bytes.len();
                         hasher.update(slice);
                         conn.bootstrap_file(
-                            BOOTSTRAP_KIND_MEMORY,
+                            BOOTSTRAP_KIND_MEMORYSTORE,
                             table.table_id,
                             "",
                             "memory.bin",
@@ -2280,7 +2280,7 @@ impl ReplClientConn {
     ) -> Result<bool, Error> {
         write_repl_bootstrap_file(
             &mut self.stream,
-            BOOTSTRAP_KIND_MERGECOLUMNS_BLOB_REF,
+            BOOTSTRAP_KIND_COLUMNSTORE_BLOB_REF,
             table_id,
             part_name,
             rel_path,

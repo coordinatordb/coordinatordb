@@ -8,7 +8,7 @@ navigation:
 
 # Use MVCC Transactions and Savepoints
 
-CoordinatorDB executes transactions under **MVCC Snapshot Isolation** across `MergeColumns`, `Memory`, single-node DDL, and multi-shard clusters:
+CoordinatorDB executes transactions under **MVCC Snapshot Isolation** across `ColumnStore`, `MemoryStore`, single-node DDL, and multi-shard clusters:
 
 - Readers do not block writers, and writers do not block readers.
 - Uncommitted writes are visible only inside the same transaction until `COMMIT`.
@@ -22,7 +22,7 @@ CREATE TABLE invoices (
     customer String,
     status String,
     amount Int64
-) ENGINE = Memory;
+) ENGINE = MemoryStore;
 
 CREATE TABLE ledger_entries (
     invoice_id UInt64,

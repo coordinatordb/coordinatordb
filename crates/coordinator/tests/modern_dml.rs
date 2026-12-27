@@ -1,14 +1,14 @@
 /*!
- * End-to-end integration tests for Phase 5 (Modern DML) across both `Memory` and `MergeColumns`:
+ * End-to-end integration tests for Phase 5 (Modern DML) across both `MemoryStore` and `ColumnStore`:
  * - `INSERT ... DEFAULT VALUES`, defaults, identity/sequences, generated columns
  * - `RETURNING` on `INSERT`, `UPDATE`, `DELETE`, `MERGE` (expressions, aliases, `*`, `t.*`,
  *   `* EXCLUDE/REPLACE`, `ALIAS` columns, `QueryStream`)
  * - `allow_unfiltered_mutations` safety guard (`0` rejects unfiltered `UPDATE`/`DELETE`, `1` allows)
  * - `UPDATE [[AS] alias] SET ... [FROM ...] [WHERE ...] [RETURNING ...]` (joins, self-joins,
- *   `WITH` CTE, `SET col = DEFAULT`, column swap, key updates on `MergeColumns`, `CHECK` enforcement)
+ *   `WITH` CTE, `SET col = DEFAULT`, column swap, key updates on `ColumnStore`, `CHECK` enforcement)
  * - `DELETE FROM ... [[AS] alias] [USING ...] [WHERE ...] [RETURNING ...]` (joins, `WITH`, dedup)
  * - `INSERT ... ON CONFLICT [(cols)] DO NOTHING | DO UPDATE SET ... [WHERE ...]` and `REPLACE INTO`
- *   (`Memory` `UNIQUE`, `MergeColumns` `PRIMARY KEY` and explicit target, `ConflictTargetRequired`,
+ *   (`MemoryStore` `UNIQUE`, `ColumnStore` `PRIMARY KEY` and explicit target, `ConflictTargetRequired`,
  *   intra-batch duplicates, `excluded.*`, `CHECK` on `DO UPDATE`)
  * - `MERGE INTO ... USING ... ON ... WHEN [NOT] MATCHED [BY TARGET|SOURCE] [AND ...] THEN ...`
  *   (`UPDATE`, `DELETE`, `INSERT`, `DO NOTHING`, `CHECK`, `RETURNING`, duplicate-target-row refusal)
@@ -80,8 +80,8 @@ fn expect_err(db: &mut Connection, sql: &str, expected: ErrorCode) {
 #[test]
 fn insert_default_values_and_returning_both_engines() {
     for (label, engine_clause) in [
-        ("mem", "ENGINE = Memory"),
-        ("mc", "ENGINE = MergeColumns ORDER BY id"),
+        ("mem", "ENGINE = MemoryStore"),
+        ("mc", "ENGINE = ColumnStore ORDER BY id"),
     ] {
         let dir = TempDir::new(&format!("default_vals_{label}"));
         let mut db = dir.open();
@@ -148,8 +148,8 @@ fn insert_default_values_and_returning_both_engines() {
 #[test]
 fn allow_unfiltered_mutations_guard_both_engines() {
     for (label, engine_clause) in [
-        ("mem", "ENGINE = Memory"),
-        ("mc", "ENGINE = MergeColumns ORDER BY id"),
+        ("mem", "ENGINE = MemoryStore"),
+        ("mc", "ENGINE = ColumnStore ORDER BY id"),
     ] {
         let dir = TempDir::new(&format!("unfiltered_{label}"));
         let mut db = dir.open();
@@ -191,8 +191,8 @@ fn allow_unfiltered_mutations_guard_both_engines() {
 #[test]
 fn update_from_cte_self_join_default_swap_key_and_check_both_engines() {
     for (label, engine_clause) in [
-        ("mem", "ENGINE = Memory"),
-        ("mc", "ENGINE = MergeColumns ORDER BY id"),
+        ("mem", "ENGINE = MemoryStore"),
+        ("mc", "ENGINE = ColumnStore ORDER BY id"),
     ] {
         let dir = TempDir::new(&format!("upd_{label}"));
         let mut db = dir.open();
@@ -276,7 +276,7 @@ fn update_from_cte_self_join_default_swap_key_and_check_both_engines() {
             ]
         );
 
-        // Sorting-key update works on both Memory and MergeColumns (atomic delete + append).
+        // Sorting-key update works on both MemoryStore and ColumnStore (atomic delete + append).
         let moved = db
             .query("UPDATE accounts SET id = 100 WHERE id = 3 RETURNING id, a, b")
             .unwrap();
@@ -298,8 +298,8 @@ fn update_from_cte_self_join_default_swap_key_and_check_both_engines() {
 #[test]
 fn delete_using_with_alias_dedup_and_returning_both_engines() {
     for (label, engine_clause) in [
-        ("mem", "ENGINE = Memory"),
-        ("mc", "ENGINE = MergeColumns ORDER BY id"),
+        ("mem", "ENGINE = MemoryStore"),
+        ("mc", "ENGINE = ColumnStore ORDER BY id"),
     ] {
         let dir = TempDir::new(&format!("del_{label}"));
         let mut db = dir.open();
@@ -308,9 +308,9 @@ fn delete_using_with_alias_dedup_and_returning_both_engines() {
             &format!("CREATE TABLE orders (id Int64, status String) {engine_clause}"),
         );
         let cancelled_engine = if label == "mem" {
-            "ENGINE = Memory"
+            "ENGINE = MemoryStore"
         } else {
-            "ENGINE = MergeColumns ORDER BY order_id"
+            "ENGINE = ColumnStore ORDER BY order_id"
         };
         exec(
             &mut db,
@@ -363,7 +363,7 @@ fn on_conflict_and_replace_memory() {
     let mut db = dir.open();
     exec(
         &mut db,
-        "CREATE TABLE kv (k Int64 UNIQUE, v Int64, note String DEFAULT 'd', CHECK (v >= 0)) ENGINE = Memory",
+        "CREATE TABLE kv (k Int64 UNIQUE, v Int64, note String DEFAULT 'd', CHECK (v >= 0)) ENGINE = MemoryStore",
     );
     exec(
         &mut db,
@@ -427,7 +427,7 @@ fn on_conflict_and_replace_memory() {
     );
     exec(
         &mut db,
-        "CREATE TABLE no_uniq (k Int64, v Int64) ENGINE = Memory",
+        "CREATE TABLE no_uniq (k Int64, v Int64) ENGINE = MemoryStore",
     );
     expect_err(
         &mut db,
@@ -442,13 +442,13 @@ fn on_conflict_and_replace_memory() {
 }
 
 #[test]
-fn on_conflict_and_replace_mergecolumns() {
+fn on_conflict_and_replace_columnstore() {
     let dir = TempDir::new("upsert_mc");
     let mut db = dir.open();
     exec(
         &mut db,
         "CREATE TABLE kv (k Int64, v Int64, tag String DEFAULT 'def', CHECK (v >= 0)) \
-         ENGINE = MergeColumns PRIMARY KEY (k) ORDER BY (k)",
+         ENGINE = ColumnStore PRIMARY KEY (k) ORDER BY (k)",
     );
     exec(&mut db, "INSERT INTO kv VALUES (1, 10, 'a'), (2, 20, 'b')");
 
@@ -493,7 +493,7 @@ fn on_conflict_and_replace_mergecolumns() {
     // Empty PRIMARY KEY (`ORDER BY tuple()`) requires explicit ON CONFLICT (cols).
     exec(
         &mut db,
-        "CREATE TABLE unordered_mc (k Int64, v Int64) ENGINE = MergeColumns ORDER BY tuple()",
+        "CREATE TABLE unordered_mc (k Int64, v Int64) ENGINE = ColumnStore ORDER BY tuple()",
     );
     expect_err(
         &mut db,
@@ -518,8 +518,8 @@ fn on_conflict_and_replace_mergecolumns() {
 #[test]
 fn merge_into_all_clauses_returning_and_duplicate_refusal_both_engines() {
     for (label, engine_clause) in [
-        ("mem", "ENGINE = Memory"),
-        ("mc", "ENGINE = MergeColumns ORDER BY id"),
+        ("mem", "ENGINE = MemoryStore"),
+        ("mc", "ENGINE = ColumnStore ORDER BY id"),
     ] {
         let dir = TempDir::new(&format!("merge_{label}"));
         let mut db = dir.open();
@@ -608,11 +608,11 @@ fn modern_dml_mvcc_transactions_savepoints_and_prepared_both_engines() {
     for (label, ddl) in [
         (
             "mem",
-            "CREATE TABLE items (id Int64 UNIQUE, v Int64) ENGINE = Memory",
+            "CREATE TABLE items (id Int64 UNIQUE, v Int64) ENGINE = MemoryStore",
         ),
         (
             "mc",
-            "CREATE TABLE items (id Int64, v Int64) ENGINE = MergeColumns PRIMARY KEY (id) ORDER BY (id)",
+            "CREATE TABLE items (id Int64, v Int64) ENGINE = ColumnStore PRIMARY KEY (id) ORDER BY (id)",
         ),
     ] {
         let dir = TempDir::new(&format!("tx_prep_{label}"));
@@ -712,7 +712,7 @@ fn returning_streams_through_query_stream() {
     let mut db = dir.open();
     exec(
         &mut db,
-        "CREATE TABLE t (id Int64, v String) ENGINE = Memory",
+        "CREATE TABLE t (id Int64, v String) ENGINE = MemoryStore",
     );
 
     let mut stream = db
@@ -732,8 +732,8 @@ fn returning_streams_through_query_stream() {
 #[test]
 fn update_and_delete_with_correlated_subqueries_both_engines() {
     for (label, engine_clause) in [
-        ("mem", "ENGINE = Memory"),
-        ("mc", "ENGINE = MergeColumns ORDER BY id"),
+        ("mem", "ENGINE = MemoryStore"),
+        ("mc", "ENGINE = ColumnStore ORDER BY id"),
     ] {
         let dir = TempDir::new(&format!("corr_subq_{label}"));
         let mut db = dir.open();
@@ -742,7 +742,7 @@ fn update_and_delete_with_correlated_subqueries_both_engines() {
             &format!("CREATE TABLE items (id Int64, score Int64) {engine_clause}"),
         );
         let logs_engine = if label == "mc" {
-            "ENGINE = MergeColumns ORDER BY item_id"
+            "ENGINE = ColumnStore ORDER BY item_id"
         } else {
             engine_clause
         };

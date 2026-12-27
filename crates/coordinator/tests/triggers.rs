@@ -59,7 +59,7 @@ fn strings(res: &QueryResult) -> Vec<String> {
 
 #[test]
 fn before_insert_modify_new_skip_row_check_and_generated_both_engines() {
-    for engine in ["Memory", "MergeColumns ORDER BY id"] {
+    for engine in ["MemoryStore", "ColumnStore ORDER BY id"] {
         let mut db = Connection::open_in_memory().expect("open");
         exec(
             &mut db,
@@ -75,7 +75,7 @@ fn before_insert_modify_new_skip_row_check_and_generated_both_engines() {
         );
         exec(
             &mut db,
-            "CREATE TABLE audit (item_id Int64, item_name String, item_price Int64) ENGINE = Memory",
+            "CREATE TABLE audit (item_id Int64, item_name String, item_price Int64) ENGINE = MemoryStore",
         );
 
         // Trigger A (runs first alphabetically): normalize price & trim name; skip negative price rows.
@@ -169,7 +169,7 @@ fn before_insert_modify_new_skip_row_check_and_generated_both_engines() {
 
 #[test]
 fn after_insert_counter_read_your_own_writes_and_statement_triggers() {
-    for engine in ["Memory", "MergeColumns ORDER BY id"] {
+    for engine in ["MemoryStore", "ColumnStore ORDER BY id"] {
         let mut db = Connection::open_in_memory().expect("open");
         exec(
             &mut db,
@@ -177,11 +177,11 @@ fn after_insert_counter_read_your_own_writes_and_statement_triggers() {
         );
         exec(
             &mut db,
-            "CREATE TABLE counters (grp String, cnt Int64) ENGINE = Memory",
+            "CREATE TABLE counters (grp String, cnt Int64) ENGINE = MemoryStore",
         );
         exec(
             &mut db,
-            "CREATE TABLE stmt_log (phase String) ENGINE = Memory",
+            "CREATE TABLE stmt_log (phase String) ENGINE = MemoryStore",
         );
         exec(&mut db, "INSERT INTO counters VALUES ('a', 0), ('b', 0)");
 
@@ -244,7 +244,7 @@ fn after_insert_counter_read_your_own_writes_and_statement_triggers() {
 
 #[test]
 fn update_of_columns_before_modify_unlisted_column_and_multi_event_trigger() {
-    for engine in ["Memory", "MergeColumns ORDER BY id"] {
+    for engine in ["MemoryStore", "ColumnStore ORDER BY id"] {
         let mut db = Connection::open_in_memory().expect("open");
         exec(
             &mut db,
@@ -259,14 +259,14 @@ fn update_of_columns_before_modify_unlisted_column_and_multi_event_trigger() {
         );
         exec(
             &mut db,
-            "CREATE TABLE history (op String, pid Int64, old_price Nullable(Int64), new_price Nullable(Int64)) ENGINE = Memory",
+            "CREATE TABLE history (op String, pid Int64, old_price Nullable(Int64), new_price Nullable(Int64)) ENGINE = MemoryStore",
         );
         exec(
             &mut db,
             "INSERT INTO products VALUES (1, 100, 'pen', 1), (2, 200, 'book', 1)",
         );
 
-        // UPDATE OF price modifies unlisted column `rev` via SET NEW.rev (verifies MergeColumns patch set!).
+        // UPDATE OF price modifies unlisted column `rev` via SET NEW.rev (verifies ColumnStore patch set!).
         exec(
             &mut db,
             "CREATE TRIGGER bump_rev_on_price
@@ -367,11 +367,11 @@ fn before_delete_skip_and_raise_exception_atomicity() {
     let mut db = Connection::open_in_memory().expect("open");
     exec(
         &mut db,
-        "CREATE TABLE docs (id Int64, locked UInt8) ENGINE = Memory",
+        "CREATE TABLE docs (id Int64, locked UInt8) ENGINE = MemoryStore",
     );
     exec(
         &mut db,
-        "CREATE TABLE del_log (doc_id Int64) ENGINE = Memory",
+        "CREATE TABLE del_log (doc_id Int64) ENGINE = MemoryStore",
     );
     exec(&mut db, "INSERT INTO docs VALUES (1, 0), (2, 1), (3, 0)");
 
@@ -424,11 +424,11 @@ fn on_conflict_replace_and_merge_triggers() {
     let mut db = Connection::open_in_memory().expect("open");
     exec(
         &mut db,
-        "CREATE TABLE kv (k Int64 UNIQUE, v Int64) ENGINE = Memory",
+        "CREATE TABLE kv (k Int64 UNIQUE, v Int64) ENGINE = MemoryStore",
     );
     exec(
         &mut db,
-        "CREATE TABLE ops (op String, k Int64, v Int64) ENGINE = Memory",
+        "CREATE TABLE ops (op String, k Int64, v Int64) ENGINE = MemoryStore",
     );
 
     exec(
@@ -457,7 +457,7 @@ fn on_conflict_replace_and_merge_triggers() {
     // MERGE INTO fires UPDATE, DELETE, and INSERT triggers.
     exec(
         &mut db,
-        "CREATE TABLE src (k Int64, v Int64, act String) ENGINE = Memory",
+        "CREATE TABLE src (k Int64, v Int64, act String) ENGINE = MemoryStore",
     );
     exec(
         &mut db,
@@ -498,7 +498,10 @@ fn on_conflict_replace_and_merge_triggers() {
 #[test]
 fn bounded_and_unbounded_trigger_recursion() {
     let mut db = Connection::open_in_memory().expect("open");
-    exec(&mut db, "CREATE TABLE chain (depth Int64) ENGINE = Memory");
+    exec(
+        &mut db,
+        "CREATE TABLE chain (depth Int64) ENGINE = MemoryStore",
+    );
     // Bounded self-recursion terminates cleanly at depth 3.
     exec(
         &mut db,
@@ -539,11 +542,11 @@ fn enable_disable_drop_show_exists_system_triggers_persistence_and_lifecycle() {
         let mut db = Connection::open(&dir).expect("open");
         exec(
             &mut db,
-            "CREATE TABLE orders (id Int64, amount Int64) ENGINE = MergeColumns ORDER BY id",
+            "CREATE TABLE orders (id Int64, amount Int64) ENGINE = ColumnStore ORDER BY id",
         );
         exec(
             &mut db,
-            "CREATE TABLE log (id Int64, tag String) ENGINE = Memory",
+            "CREATE TABLE log (id Int64, tag String) ENGINE = MemoryStore",
         );
         exec(
             &mut db,
@@ -670,8 +673,8 @@ fn transactional_ddl_savepoint_temp_table_and_bootstrap_export() {
     let dir = unique_dir("tx_bootstrap");
     {
         let mut db = Connection::open(&dir).expect("open");
-        exec(&mut db, "CREATE TABLE base (id Int64) ENGINE = Memory");
-        exec(&mut db, "CREATE TABLE log (id Int64) ENGINE = Memory");
+        exec(&mut db, "CREATE TABLE base (id Int64) ENGINE = MemoryStore");
+        exec(&mut db, "CREATE TABLE log (id Int64) ENGINE = MemoryStore");
 
         // Transactional CREATE TRIGGER + SAVEPOINT + ROLLBACK TO SAVEPOINT + COMMIT.
         exec(&mut db, "BEGIN");
@@ -784,7 +787,7 @@ fn invalid_trigger_definitions_are_rejected() {
     let mut db = Connection::open_in_memory().expect("open");
     exec(
         &mut db,
-        "CREATE TABLE t (id Int64, v Int64) ENGINE = Memory",
+        "CREATE TABLE t (id Int64, v Int64) ENGINE = MemoryStore",
     );
     exec(&mut db, "CREATE VIEW v AS SELECT id FROM t");
 

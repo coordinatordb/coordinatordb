@@ -21,7 +21,7 @@ CREATE TABLE product_events (
     amount Float64 DEFAULT 0.0,
     props JSON
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 PARTITION BY to_yyyymm(ts)
 ORDER BY (tenant_id, event_type, ts);
 ```
@@ -40,7 +40,7 @@ CREATE TABLE tenant_daily_stats (
     active_users AggregateFunction(uniq, UInt64),
     revenue Float64
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 PARTITION BY to_yyyymm(day)
 ORDER BY (tenant_id, day);
 

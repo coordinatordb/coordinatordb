@@ -33,7 +33,7 @@ Global commercial aviation network from [OpenFlights](https://openflights.org/da
         lat Float64,
         lon Float64
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     ORDER BY iata;
 
     CREATE TABLE of_routes (
@@ -42,7 +42,7 @@ Global commercial aviation network from [OpenFlights](https://openflights.org/da
         dst LowCardinality(String),
         stops UInt8
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     ORDER BY (src, dst);
     ```
   </Step>

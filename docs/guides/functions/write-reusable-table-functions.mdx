@@ -55,7 +55,7 @@ Unqualified table names inside a UDTF bind to the database active at creation ti
 
 ## Predicate and Column Pushdown
 
-CoordinatorDB inlines SQL table functions into the query plan rather than materializing an intermediate result, pushing outer `WHERE` filters and column pruning directly into the `MergeColumns` scan:
+CoordinatorDB inlines SQL table functions into the query plan rather than materializing an intermediate result, pushing outer `WHERE` filters and column pruning directly into the `ColumnStore` scan:
 
 ```sql
 SELECT id, total
@@ -83,7 +83,7 @@ Pass column values from another table into a table function with `JOIN LATERAL`:
 CREATE TABLE region_targets (
     region String,
     min_total Float64
-) ENGINE = Memory;
+) ENGINE = MemoryStore;
 
 INSERT INTO region_targets VALUES
     ('US', 250.0),

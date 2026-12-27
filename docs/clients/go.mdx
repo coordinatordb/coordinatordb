@@ -333,7 +333,7 @@ _, err := asyncWriter.Insert(ctx, "events", eventsSlice, coordinatordb.WithInser
 
 ### Streaming Batch Inserts
 
-`cdb.Batch()` streams rows over an `io.Pipe` without buffering the full batch in memory, avoiding `TOO_MANY_PARTS` on `MergeColumns` tables. `Send()` returns an `*InsertResult` (`RowsSent`, `Batches`, `Duration`, `Meta()`):
+`cdb.Batch()` streams rows over an `io.Pipe` without buffering the full batch in memory, avoiding `TOO_MANY_PARTS` on `ColumnStore` tables. `Send()` returns an `*InsertResult` (`RowsSent`, `Batches`, `Duration`, `Meta()`):
 
 ```go
 batch, err := cdb.Batch(ctx, "events",

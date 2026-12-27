@@ -34,7 +34,7 @@ navigation:
         place String,
         event_type LowCardinality(String)
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     ORDER BY (event_type, event_time, event_id);
     ```
   </Step>

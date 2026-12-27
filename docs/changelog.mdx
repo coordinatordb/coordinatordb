@@ -15,6 +15,17 @@ navigation:
 
 All notable changes to CoordinatorDB are documented on this page. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See [Installation](./get-started/installation.mdx) to download or update `coordinatordb`.
 
+<Update label="December 27, 2026" description="v0.1.42" tags={["Storage", "SQL"]}>
+  ## Unified `*Store` Table Engine Names (`ColumnStore` and `MemoryStore`)
+
+  ### Changed
+
+  - **Unified `*Store` table engine names (see [Table Engines](./sql/table-engines.mdx)):**
+    - Renamed the built-in table engines to match `VectorStore` across SQL DDL, `system.table_catalog`, `SHOW CREATE TABLE`, CLI help, and documentation (without legacy aliases):
+      - `MergeColumns` → `ColumnStore` (default engine for persistent tables)
+      - `Memory` → `MemoryStore` (default engine for `TEMPORARY` tables)
+</Update>
+
 <Update label="December 27, 2026" description="v0.1.41" tags={["SQL", "Search", "Cluster", "CLI", "Operations"]}>
   ## Core SQL Functions, Distributed Hybrid Search, and CLI `-h`/`-p` Flags
 

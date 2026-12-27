@@ -73,7 +73,7 @@ fn strings(db: &mut Connection, sql: &str) -> Vec<String> {
 #[test]
 fn temporary_views_lifecycle_replace_shadowing_and_tx_rollback() {
     let mut db = Connection::open_in_memory().expect("open");
-    db.execute("CREATE TABLE base (id Int64, v Int64) ENGINE = Memory")
+    db.execute("CREATE TABLE base (id Int64, v Int64) ENGINE = MemoryStore")
         .unwrap();
     db.execute("INSERT INTO base VALUES (1, 10), (2, 20)")
         .unwrap();
@@ -122,7 +122,7 @@ fn temporary_views_lifecycle_replace_shadowing_and_tx_rollback() {
 #[test]
 fn create_or_replace_persistent_view_and_cycle_detection() {
     let mut db = Connection::open_in_memory().expect("open");
-    db.execute("CREATE TABLE t (a Int64) ENGINE = Memory")
+    db.execute("CREATE TABLE t (a Int64) ENGINE = MemoryStore")
         .unwrap();
     db.execute("INSERT INTO t VALUES (1), (2), (3)").unwrap();
     db.execute("CREATE VIEW v1 AS SELECT a FROM t").unwrap();
@@ -151,18 +151,16 @@ fn create_or_replace_persistent_view_and_cycle_detection() {
 }
 
 #[test]
-fn incremental_mv_with_to_target_memory_and_mergecolumns() {
+fn incremental_mv_with_to_target_memory_and_columnstore() {
     let mut db = Connection::open_in_memory().expect("open");
-    db.execute("CREATE TABLE events (id Int64, kind String, amount Int64) ENGINE = Memory")
+    db.execute("CREATE TABLE events (id Int64, kind String, amount Int64) ENGINE = MemoryStore")
         .unwrap();
-    db.execute("CREATE TABLE dim (kind String, mult Int64) ENGINE = Memory")
+    db.execute("CREATE TABLE dim (kind String, mult Int64) ENGINE = MemoryStore")
         .unwrap();
     db.execute("INSERT INTO dim VALUES ('sale', 2), ('bonus', 5)")
         .unwrap();
-    db.execute(
-        "CREATE TABLE enriched (id Int64, weighted Int64) ENGINE = MergeColumns ORDER BY id",
-    )
-    .unwrap();
+    db.execute("CREATE TABLE enriched (id Int64, weighted Int64) ENGINE = ColumnStore ORDER BY id")
+        .unwrap();
 
     db.execute(
         "CREATE MATERIALIZED VIEW mv_enrich TO enriched AS \
@@ -181,7 +179,7 @@ fn incremental_mv_with_to_target_memory_and_mergecolumns() {
     );
 
     // Zero-row INSERT must NOT trigger spurious rows (even on aggregate MVs).
-    db.execute("CREATE TABLE counts (n UInt64) ENGINE = Memory")
+    db.execute("CREATE TABLE counts (n UInt64) ENGINE = MemoryStore")
         .unwrap();
     db.execute("CREATE MATERIALIZED VIEW mv_cnt TO counts AS SELECT count() AS n FROM events")
         .unwrap();
@@ -199,7 +197,7 @@ fn incremental_mv_with_to_target_memory_and_mergecolumns() {
     );
 
     // MERGE INTO source triggers incremental MVs for inserted rows.
-    db.execute("CREATE TABLE incoming (id Int64, kind String, amount Int64) ENGINE = Memory")
+    db.execute("CREATE TABLE incoming (id Int64, kind String, amount Int64) ENGINE = MemoryStore")
         .unwrap();
     db.execute("INSERT INTO incoming VALUES (5, 'bonus', 3)")
         .unwrap();
@@ -236,13 +234,13 @@ fn incremental_mv_with_to_target_memory_and_mergecolumns() {
 #[test]
 fn incremental_mv_owned_inner_table_populate_and_introspection() {
     let mut db = Connection::open_in_memory().expect("open");
-    db.execute("CREATE TABLE raw (k Int64, v Int64) ENGINE = MergeColumns ORDER BY k")
+    db.execute("CREATE TABLE raw (k Int64, v Int64) ENGINE = ColumnStore ORDER BY k")
         .unwrap();
     db.execute("INSERT INTO raw VALUES (1, 10), (2, 20)")
         .unwrap();
 
     db.execute(
-        "CREATE MATERIALIZED VIEW mv_doubled ENGINE = MergeColumns ORDER BY k POPULATE AS \
+        "CREATE MATERIALIZED VIEW mv_doubled ENGINE = ColumnStore ORDER BY k POPULATE AS \
          SELECT k, v * 2 AS v2 FROM raw",
     )
     .unwrap();
@@ -325,13 +323,13 @@ fn incremental_mv_owned_inner_table_populate_and_introspection() {
 #[test]
 fn incremental_mv_chaining_and_cycle_rejection() {
     let mut db = Connection::open_in_memory().expect("open");
-    db.execute("CREATE TABLE s0 (x Int64) ENGINE = Memory")
+    db.execute("CREATE TABLE s0 (x Int64) ENGINE = MemoryStore")
         .unwrap();
-    db.execute("CREATE MATERIALIZED VIEW mv1 ENGINE = Memory AS SELECT x + 1 AS x FROM s0")
+    db.execute("CREATE MATERIALIZED VIEW mv1 ENGINE = MemoryStore AS SELECT x + 1 AS x FROM s0")
         .unwrap();
-    db.execute("CREATE MATERIALIZED VIEW mv2 ENGINE = Memory AS SELECT x * 10 AS x FROM mv1")
+    db.execute("CREATE MATERIALIZED VIEW mv2 ENGINE = MemoryStore AS SELECT x * 10 AS x FROM mv1")
         .unwrap();
-    db.execute("CREATE MATERIALIZED VIEW mv3 ENGINE = Memory AS SELECT x + 5 AS x FROM mv2")
+    db.execute("CREATE MATERIALIZED VIEW mv3 ENGINE = MemoryStore AS SELECT x + 5 AS x FROM mv2")
         .unwrap();
 
     db.execute("INSERT INTO s0 VALUES (1), (2)").unwrap();
@@ -346,9 +344,9 @@ fn incremental_mv_chaining_and_cycle_rejection() {
     assert_eq!(err.error_code(), ErrorCode::MaterializedViewCycle);
 
     // Transitive cycle: a -> b -> a -> MaterializedViewCycle (1120).
-    db.execute("CREATE TABLE a (x Int64) ENGINE = Memory")
+    db.execute("CREATE TABLE a (x Int64) ENGINE = MemoryStore")
         .unwrap();
-    db.execute("CREATE TABLE b (x Int64) ENGINE = Memory")
+    db.execute("CREATE TABLE b (x Int64) ENGINE = MemoryStore")
         .unwrap();
     db.execute("CREATE MATERIALIZED VIEW mv_ab TO b AS SELECT x FROM a")
         .unwrap();
@@ -361,14 +359,14 @@ fn incremental_mv_chaining_and_cycle_rejection() {
 #[test]
 fn refreshable_mv_with_data_no_data_concurrent_replace_and_append() {
     let mut db = Connection::open_in_memory().expect("open");
-    db.execute("CREATE TABLE orders (k Int64, v Int64) ENGINE = Memory")
+    db.execute("CREATE TABLE orders (k Int64, v Int64) ENGINE = MemoryStore")
         .unwrap();
     db.execute("INSERT INTO orders VALUES (1, 10), (1, 20), (2, 5)")
         .unwrap();
 
     // WITH NO DATA leaves MV empty and non-incremental.
     db.execute(
-        "CREATE MATERIALIZED VIEW mv_summary ENGINE = Memory WITH NO DATA AS \
+        "CREATE MATERIALIZED VIEW mv_summary ENGINE = MemoryStore WITH NO DATA AS \
          SELECT k, sum(v) AS total FROM orders GROUP BY k",
     )
     .unwrap();
@@ -401,7 +399,7 @@ fn refreshable_mv_with_data_no_data_concurrent_replace_and_append() {
     assert_eq!(ints(&mut db, "SELECT count() FROM mv_summary"), vec![0]);
 
     // TO target in REPLACE mode refreshes atomically, and APPEND mode appends.
-    db.execute("CREATE TABLE log_target (k Int64, total Int64) ENGINE = Memory")
+    db.execute("CREATE TABLE log_target (k Int64, total Int64) ENGINE = MemoryStore")
         .unwrap();
     db.execute(
         "CREATE MATERIALIZED VIEW mv_append TO log_target \
@@ -417,12 +415,12 @@ fn refreshable_mv_with_data_no_data_concurrent_replace_and_append() {
 #[test]
 fn scheduled_mv_periodic_refresh_pause_resume_and_system_table() {
     let mut db = Connection::open_in_memory().expect("open");
-    db.execute("CREATE TABLE ticks (id Int64) ENGINE = Memory")
+    db.execute("CREATE TABLE ticks (id Int64) ENGINE = MemoryStore")
         .unwrap();
     db.execute("INSERT INTO ticks VALUES (1), (2)").unwrap();
 
     db.execute(
-        "CREATE MATERIALIZED VIEW mv_periodic ENGINE = Memory \
+        "CREATE MATERIALIZED VIEW mv_periodic ENGINE = MemoryStore \
          REFRESH EVERY 1 SECOND AS SELECT count() AS n FROM ticks",
     )
     .unwrap();
@@ -478,10 +476,12 @@ fn scheduled_mv_periodic_refresh_pause_resume_and_system_table() {
 #[test]
 fn mv_transactions_savepoints_and_mv_constraint_rollback() {
     let mut db = Connection::open_in_memory().expect("open");
-    db.execute("CREATE TABLE src (id Int64, v Int64) ENGINE = Memory")
+    db.execute("CREATE TABLE src (id Int64, v Int64) ENGINE = MemoryStore")
         .unwrap();
-    db.execute("CREATE TABLE dst (id Int64, v Int64, CONSTRAINT pos CHECK v > 0) ENGINE = Memory")
-        .unwrap();
+    db.execute(
+        "CREATE TABLE dst (id Int64, v Int64, CONSTRAINT pos CHECK v > 0) ENGINE = MemoryStore",
+    )
+    .unwrap();
     db.execute("CREATE MATERIALIZED VIEW mv_pos TO dst AS SELECT id, v FROM src")
         .unwrap();
 
@@ -511,8 +511,10 @@ fn mv_transactions_savepoints_and_mv_constraint_rollback() {
 
     // Transactional CREATE MATERIALIZED VIEW + ROLLBACK leaves no MV or inner table behind.
     db.execute("BEGIN").unwrap();
-    db.execute("CREATE MATERIALIZED VIEW mv_tx ENGINE = Memory POPULATE AS SELECT id, v FROM src")
-        .unwrap();
+    db.execute(
+        "CREATE MATERIALIZED VIEW mv_tx ENGINE = MemoryStore POPULATE AS SELECT id, v FROM src",
+    )
+    .unwrap();
     assert_eq!(ints(&mut db, "SELECT count() FROM mv_tx"), vec![1]);
     db.execute("ROLLBACK").unwrap();
     assert_eq!(ints(&mut db, "EXISTS MATERIALIZED VIEW mv_tx"), vec![0]);
@@ -523,16 +525,16 @@ fn mv_persistence_restart_recovery_and_or_replace() {
     let dir = temp_dir("restart");
     {
         let mut db = Connection::open(&dir).expect("open 1");
-        db.execute("CREATE TABLE src (k Int64, v Int64) ENGINE = MergeColumns ORDER BY k")
+        db.execute("CREATE TABLE src (k Int64, v Int64) ENGINE = ColumnStore ORDER BY k")
             .unwrap();
         db.execute("INSERT INTO src VALUES (1, 10)").unwrap();
         db.execute(
-            "CREATE MATERIALIZED VIEW mv_inc ENGINE = MergeColumns ORDER BY k POPULATE AS \
+            "CREATE MATERIALIZED VIEW mv_inc ENGINE = ColumnStore ORDER BY k POPULATE AS \
              SELECT k, v * 2 AS v2 FROM src",
         )
         .unwrap();
         db.execute(
-            "CREATE MATERIALIZED VIEW mv_ref ENGINE = MergeColumns ORDER BY k WITH DATA AS \
+            "CREATE MATERIALIZED VIEW mv_ref ENGINE = ColumnStore ORDER BY k WITH DATA AS \
              SELECT k, sum(v) AS s FROM src GROUP BY k",
         )
         .unwrap();
@@ -567,7 +569,7 @@ fn mv_persistence_restart_recovery_and_or_replace() {
 
         // CREATE OR REPLACE MATERIALIZED VIEW updates definition cleanly.
         db.execute(
-            "CREATE OR REPLACE MATERIALIZED VIEW mv_inc ENGINE = MergeColumns ORDER BY k POPULATE AS \
+            "CREATE OR REPLACE MATERIALIZED VIEW mv_inc ENGINE = ColumnStore ORDER BY k POPULATE AS \
              SELECT k, v * 3 AS v3 FROM src",
         )
         .unwrap();
@@ -588,9 +590,11 @@ fn mv_persistence_restart_recovery_and_or_replace() {
 #[test]
 fn mv_audit_edge_cases_show_create_temp_reject_and_merge_alias() {
     let mut db = Connection::open_in_memory().expect("open");
-    db.execute("CREATE TABLE src (id Int64, v Int64, doubled Int64 ALIAS (v * 2)) ENGINE = Memory")
-        .unwrap();
-    db.execute("CREATE TABLE dst (id Int64, d Int64) ENGINE = Memory")
+    db.execute(
+        "CREATE TABLE src (id Int64, v Int64, doubled Int64 ALIAS (v * 2)) ENGINE = MemoryStore",
+    )
+    .unwrap();
+    db.execute("CREATE TABLE dst (id Int64, d Int64) ENGINE = MemoryStore")
         .unwrap();
     db.execute("CREATE MATERIALIZED VIEW mv_alias TO dst AS SELECT id, doubled FROM src")
         .unwrap();
@@ -610,7 +614,7 @@ fn mv_audit_edge_cases_show_create_temp_reject_and_merge_alias() {
     );
 
     // MERGE INSERT into `src` must compute ALIAS columns before feeding incremental MVs.
-    db.execute("CREATE TABLE incoming (id Int64, v Int64) ENGINE = Memory")
+    db.execute("CREATE TABLE incoming (id Int64, v Int64) ENGINE = MemoryStore")
         .unwrap();
     db.execute("INSERT INTO incoming VALUES (1, 7), (2, 11)")
         .unwrap();
@@ -628,7 +632,7 @@ fn mv_audit_edge_cases_show_create_temp_reject_and_merge_alias() {
     db.execute("CREATE TEMPORARY TABLE only_tmp (id Int64)")
         .unwrap();
     let err = db
-        .execute("CREATE MATERIALIZED VIEW mv_bad ENGINE = Memory AS SELECT id FROM only_tmp")
+        .execute("CREATE MATERIALIZED VIEW mv_bad ENGINE = MemoryStore AS SELECT id FROM only_tmp")
         .unwrap_err();
     assert_eq!(err.error_code(), ErrorCode::UnknownTable);
 

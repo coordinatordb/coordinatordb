@@ -1,5 +1,5 @@
 /*!
- * Background maintenance: merges of `MergeColumns` parts and compactions of `Memory` blocks
+ * Background maintenance: merges of `ColumnStore` parts and compactions of `MemoryStore` blocks
  * are planned after a statement, run on the process's maintenance pool, and publish their
  * result themselves, without a call of the user and without a connection.
  *
@@ -23,8 +23,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use coordinator_engine::{Engine, EngineRegistry};
-use coordinator_storage_memory::MemoryEngine;
-use coordinator_storage_mergecolumns::{MergeColumnsEngine, Observer, Point, Work};
+use coordinator_storage_columnstore::{ColumnStoreEngine, Observer, Point, Work};
+use coordinator_storage_memorystore::MemoryStoreEngine;
 use coordinator_types::{ErrorCode, Value};
 
 /** How long a test waits for the pool before it fails. */
@@ -194,17 +194,17 @@ impl Observer for Watch {
     }
 }
 
-/** The built-in engines, with `watch` on `MergeColumns`. */
+/** The built-in engines, with `watch` on `ColumnStore`. */
 fn registry(watch: &Arc<Watch>) -> Arc<EngineRegistry> {
     let mut registry = EngineRegistry::new();
     registry
-        .register(Arc::new(MergeColumnsEngine::with_observer(
+        .register(Arc::new(ColumnStoreEngine::with_observer(
             Arc::clone(watch) as Arc<dyn Observer>,
         )))
-        .expect("one MergeColumns engine");
+        .expect("one ColumnStore engine");
     registry
-        .register(Arc::new(MemoryEngine::new()))
-        .expect("one Memory engine");
+        .register(Arc::new(MemoryStoreEngine::new()))
+        .expect("one MemoryStore engine");
     Arc::new(registry)
 }
 
@@ -284,7 +284,7 @@ fn table_dir(db: &mut Box<dyn Engine>, path: &Path, name: &str) -> test_paths::S
 
 /** `t(k, v)` sorted by `k`, and five one-row parts: the least the background selection merges. */
 const FIVE_PARTS: &[&str] = &[
-    "CREATE TABLE t(k Int64,  v String) ENGINE = MergeColumns ORDER BY k SETTINGS index_step = 1",
+    "CREATE TABLE t(k Int64,  v String) ENGINE = ColumnStore ORDER BY k SETTINGS index_step = 1",
     "INSERT INTO t VALUES (5, 'e')",
     "INSERT INTO t VALUES (1, 'a')",
     "INSERT INTO t VALUES (4, 'd')",
@@ -295,7 +295,7 @@ const FIVE_PARTS: &[&str] = &[
 const FIVE_ROWS: &[&str] = &["1|a", "2|b", "3|c", "4|d", "5|e"];
 
 /** The `t` of [`FIVE_PARTS`], whose replaced parts go as soon as no reader holds them. */
-const NO_LIFETIME: &str = "CREATE TABLE t(k Int64,  v String) ENGINE = MergeColumns ORDER BY k SETTINGS index_step = 1, old_parts_retention = 0";
+const NO_LIFETIME: &str = "CREATE TABLE t(k Int64,  v String) ENGINE = ColumnStore ORDER BY k SETTINGS index_step = 1, old_parts_retention = 0";
 
 #[test]
 fn parts_merge_in_the_background_without_a_statement() {
@@ -474,7 +474,7 @@ fn a_stream_of_mutations_lets_a_merge_through() {
     run(
         &mut db,
         &[
-            "CREATE TABLE t(k Int64,  v String) ENGINE = MergeColumns ORDER BY k \
+            "CREATE TABLE t(k Int64,  v String) ENGINE = ColumnStore ORDER BY k \
                     SETTINGS index_step = 1, max_merge_bytes = 1, max_merge_bytes_when_busy = 1",
         ],
     );
@@ -740,18 +740,18 @@ fn stopped_merges_plan_nothing_and_refuse_optimize() {
         &mut db,
         &[
             "SYSTEM STOP MERGES",
-            "CREATE TABLE u(k Int64) ENGINE = MergeColumns ORDER BY k",
+            "CREATE TABLE u(k Int64) ENGINE = ColumnStore ORDER BY k",
         ],
     );
     assert_eq!(
         db.execute("OPTIMIZE TABLE u").unwrap_err().error_code(),
         ErrorCode::MergesStopped
     );
-    // A Memory table has no merges to stop.
+    // A MemoryStore table has no merges to stop.
     run(
         &mut db,
         &[
-            "CREATE TEMPORARY TABLE tu(k Int64) ENGINE = Memory",
+            "CREATE TEMPORARY TABLE tu(k Int64) ENGINE = MemoryStore",
             "OPTIMIZE TABLE tu",
         ],
     );
@@ -785,7 +785,7 @@ fn system_parts_reads_beside_the_removal_of_parts() {
     run(
         &mut db,
         &[
-            "CREATE TABLE t(k Int64) ENGINE = MergeColumns ORDER BY k SETTINGS old_parts_retention = 0",
+            "CREATE TABLE t(k Int64) ENGINE = ColumnStore ORDER BY k SETTINGS old_parts_retention = 0",
             "INSERT INTO t VALUES (1)",
         ],
     );

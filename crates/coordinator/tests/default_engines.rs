@@ -2,7 +2,7 @@
 use coordinator::{Connection, ErrorCode, Value};
 
 #[test]
-fn tables_default_to_mergecolumns_and_temporary_tables_to_memory() {
+fn tables_default_to_columnstore_and_temporary_tables_to_memorystore() {
     let mut db = Connection::open_in_memory().unwrap();
     db.execute(
         "CREATE TABLE t(k Int64 PRIMARY KEY, v String); CREATE TEMPORARY TABLE scratch(x Int64)",
@@ -27,8 +27,8 @@ fn tables_default_to_mergecolumns_and_temporary_tables_to_memory() {
     assert_eq!(
         result.rows,
         vec![
-            vec![Value::string("scratch"), Value::string("Memory")],
-            vec![Value::string("t"), Value::string("MergeColumns")],
+            vec![Value::string("scratch"), Value::string("MemoryStore")],
+            vec![Value::string("t"), Value::string("ColumnStore")],
         ]
     );
 }
@@ -53,7 +53,7 @@ fn primary_key_columns_merge_and_computed_columns_use_native_syntax() {
         ]
     );
     assert_eq!(
-        db.execute("CREATE TABLE m(k Int64 PRIMARY KEY) ENGINE = Memory")
+        db.execute("CREATE TABLE m(k Int64 PRIMARY KEY) ENGINE = MemoryStore")
             .unwrap_err()
             .error_code(),
         ErrorCode::SortingKeyNotSupportedByEngine
@@ -62,7 +62,7 @@ fn primary_key_columns_merge_and_computed_columns_use_native_syntax() {
 
 #[test]
 fn alias_writes_and_nullable_checks_keep_their_exact_codes() {
-    for engine in ["MergeColumns", "Memory"] {
+    for engine in ["ColumnStore", "MemoryStore"] {
         let mut db = Connection::open_in_memory().unwrap();
         db.execute(&format!("CREATE TABLE t(k Nullable(Int64), a Int64 ALIAS 1, CONSTRAINT positive CHECK k > 0) ENGINE = {engine}")).unwrap();
         assert_eq!(

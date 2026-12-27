@@ -1,6 +1,6 @@
 ---
 title: "Design Fast Sorting Keys and Column Codecs"
-description: "Design MergeColumns ORDER BY and PRIMARY KEY clauses, size column types with LowCardinality, apply column CODEC pipelines, and inspect compression in system.column_catalog."
+description: "Design ColumnStore ORDER BY and PRIMARY KEY clauses, size column types with LowCardinality, apply column CODEC pipelines, and inspect compression in system.column_catalog."
 language: en
 navigation:
   label: "Sorting Keys & Codecs"
@@ -10,7 +10,7 @@ navigation:
 
 ## Order Columns in `ORDER BY` and `PRIMARY KEY`
 
-Each `MergeColumns` part sorts rows by `ORDER BY` and stores one primary-index mark per granule (`index_step = 8192` rows by default).
+Each `ColumnStore` part sorts rows by `ORDER BY` and stores one primary-index mark per granule (`index_step = 8192` rows by default).
 
 1. Place frequent equality filters (`=`, `IN`) first, ordered from lower to higher cardinality (`tenant_id`, then `service`).
 2. Place time or range filters (`ts >= ... AND ts < ...`) last.
@@ -27,7 +27,7 @@ CREATE TABLE api_requests (
     request_id FixedString(36) CODEC(NONE),
     path String
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 PRIMARY KEY (tenant_id, service, day)
 ORDER BY (tenant_id, service, day, ts);
 ```
@@ -43,7 +43,7 @@ Specifying `PRIMARY KEY (tenant_id, service, day)` as a prefix of `ORDER BY` shr
 
 ## Add `CODEC(...)` to Columns
 
-Even without an explicit `CODEC(...)`, `MergeColumns` automatically packs blocks using `RLE`, block-local `Dict`, `FSST`, FastLanes `BitPacking`, or lossless `ALP`/`ALP-RD` whenever they beat default `LZ4`. You can also attach an explicit `CODEC(...)` to any column type—including `String`, `Nullable(String)`, and fixed-width columns:
+Even without an explicit `CODEC(...)`, `ColumnStore` automatically packs blocks using `RLE`, block-local `Dict`, `FSST`, FastLanes `BitPacking`, or lossless `ALP`/`ALP-RD` whenever they beat default `LZ4`. You can also attach an explicit `CODEC(...)` to any column type—including `String`, `Nullable(String)`, and fixed-width columns:
 
 | Column Pattern | Recommended `CODEC(...)` | Effect |
 | --- | --- | --- |

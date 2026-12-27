@@ -1,6 +1,6 @@
 ---
 title: "Auto-Expire, Roll Up, and Recompress Data with TTL"
-description: "Configure MergeColumns lifecycle rules with column TTL, conditional DELETE, GROUP BY rollups, RECOMPRESS codecs, and REALIZE TTL."
+description: "Configure ColumnStore lifecycle rules with column TTL, conditional DELETE, GROUP BY rollups, RECOMPRESS codecs, and REALIZE TTL."
 language: en
 navigation:
   label: "Expire & Roll Up with TTL"
@@ -20,7 +20,7 @@ CREATE TABLE app_logs (
     message String,
     debug_payload String TTL ts + INTERVAL 7 DAY
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 PARTITION BY to_yyyymm(ts)
 ORDER BY (service, level, ts)
 TTL
@@ -47,7 +47,7 @@ CREATE TABLE host_metrics (
     cpu_max Float64,
     samples UInt64
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 PARTITION BY to_yyyymm(day)
 ORDER BY (host, day, ts)
 TTL

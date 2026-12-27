@@ -106,7 +106,7 @@ CREATE TABLE clicks (
     user_id UInt64,
     cost Float64
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 PARTITION BY to_yyyymm(ts)
 ORDER BY (campaign, ts)
 SETTINGS storage_policy = 's3_only';

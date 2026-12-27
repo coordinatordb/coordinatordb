@@ -6,8 +6,10 @@ use std::sync::Arc;
 #[test]
 fn prepare_execute_deallocate_select_insert_update_delete() {
     let mut db = Connection::open_in_memory().unwrap();
-    db.execute("CREATE TABLE items (id Int64, name String, price Nullable(Int64)) ENGINE = Memory")
-        .unwrap();
+    db.execute(
+        "CREATE TABLE items (id Int64, name String, price Nullable(Int64)) ENGINE = MemoryStore",
+    )
+    .unwrap();
 
     // Prepared INSERT with positional `$1` and `?`.
     db.execute("PREPARE ins_item (Int64, String, Nullable(Int64)) AS INSERT INTO items VALUES ($1, $2, $3)")
@@ -57,7 +59,7 @@ fn prepare_execute_deallocate_select_insert_update_delete() {
 #[test]
 fn sql_injection_is_impossible_with_bind_parameters() {
     let mut db = Connection::open_in_memory().unwrap();
-    db.execute("CREATE TABLE users (id Int64, name String) ENGINE = Memory")
+    db.execute("CREATE TABLE users (id Int64, name String) ENGINE = MemoryStore")
         .unwrap();
     db.execute("INSERT INTO users VALUES (1, 'alice'), (2, 'bob')")
         .unwrap();
@@ -92,7 +94,7 @@ fn sql_injection_is_impossible_with_bind_parameters() {
 #[test]
 fn transparent_recompilation_after_catalog_change() {
     let mut db = Connection::open_in_memory().unwrap();
-    db.execute("CREATE TABLE t (id Int64) ENGINE = Memory")
+    db.execute("CREATE TABLE t (id Int64) ENGINE = MemoryStore")
         .unwrap();
     db.execute("INSERT INTO t VALUES (1)").unwrap();
 
@@ -120,7 +122,7 @@ fn transparent_recompilation_after_catalog_change() {
 #[test]
 fn rust_connection_api_named_typed_and_streaming() {
     let mut db = Connection::open_in_memory().unwrap();
-    db.execute("CREATE TABLE events (id Int64, tag String) ENGINE = MergeColumns ORDER BY id")
+    db.execute("CREATE TABLE events (id Int64, tag String) ENGINE = ColumnStore ORDER BY id")
         .unwrap();
     db.execute("INSERT INTO events VALUES (1, 'a'), (2, 'b'), (3, 'c')")
         .unwrap();
@@ -189,7 +191,7 @@ fn rust_connection_api_named_typed_and_streaming() {
 #[test]
 fn prepared_statements_respect_transactions_and_session_reset() {
     let mut db = Connection::open_in_memory().unwrap();
-    db.execute("CREATE TABLE log (id Int64) ENGINE = Memory")
+    db.execute("CREATE TABLE log (id Int64) ENGINE = MemoryStore")
         .unwrap();
     db.execute("PREPARE add_row (Int64) AS INSERT INTO log VALUES ($1)")
         .unwrap();

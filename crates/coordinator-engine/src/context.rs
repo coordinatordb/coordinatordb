@@ -1116,7 +1116,7 @@ impl ServerContext {
     }
 
     /** Stage a new temporary directory for an incoming replicated part. */
-    pub fn mergecolumns_stage_part_dir(
+    pub fn columnstore_stage_part_dir(
         &self,
         table_id: u128,
         part_name: &str,
@@ -1162,7 +1162,7 @@ impl ServerContext {
     }
 
     /** Apply a single replicated delta frame. */
-    pub fn apply_replicated_memory_frame(
+    pub fn apply_replicated_memorystore_frame(
         &self,
         table_id: u128,
         sequence: u64,
@@ -1178,7 +1178,10 @@ impl ServerContext {
     }
 
     /** Apply an atomic multi-table replicated frame-group commit. */
-    pub fn apply_replicated_memory_group(&self, frames: &[(u128, u64, Vec<u8>)]) -> Result<bool> {
+    pub fn apply_replicated_memorystore_group(
+        &self,
+        frames: &[(u128, u64, Vec<u8>)],
+    ) -> Result<bool> {
         let io = Arc::new(QueryIo::default());
         io.set_suppress_replication(true);
         let _scope = io.enter();
@@ -1189,7 +1192,7 @@ impl ServerContext {
     }
 
     /** Export a self-contained snapshot blob for Online Bootstrap. */
-    pub fn export_memory_snapshot(&self, table_id: u128) -> Result<Vec<u8>> {
+    pub fn export_memorystore_snapshot(&self, table_id: u128) -> Result<Vec<u8>> {
         self.shared
             .registry
             .engine_with_bootstrap_mode(ReplicationBootstrapMode::Snapshot)?
@@ -1197,7 +1200,7 @@ impl ServerContext {
     }
 
     /** Load a bootstrapped snapshot blob onto this replica. */
-    pub fn import_memory_snapshot(&self, table_id: u128, snapshot_bytes: &[u8]) -> Result<()> {
+    pub fn import_memorystore_snapshot(&self, table_id: u128, snapshot_bytes: &[u8]) -> Result<()> {
         let Some(def) = self.table_def_by_uuid(table_id) else {
             return Err(Error::new(
                 ErrorCode::UnknownTable,
@@ -1214,7 +1217,7 @@ impl ServerContext {
     }
 
     /** List `(relative_path, byte_len)` for all files inside a replicated part. */
-    pub fn mergecolumns_part_files(
+    pub fn columnstore_part_files(
         &self,
         table_id: u128,
         part_name: &str,
@@ -1226,7 +1229,7 @@ impl ServerContext {
     }
 
     /** Full virtual path for one file inside a replicated part. */
-    pub fn mergecolumns_part_file_path(
+    pub fn columnstore_part_file_path(
         &self,
         table_id: u128,
         part_name: &str,
@@ -1245,7 +1248,7 @@ impl ServerContext {
     }
 
     /** Find the active part covering `[min_block, max_block]` within `partition_id` (Merge Coalescing). */
-    pub fn mergecolumns_find_covering_part(
+    pub fn columnstore_find_covering_part(
         &self,
         table_id: u128,
         partition_id: &str,
@@ -1265,7 +1268,7 @@ impl ServerContext {
     }
 
     /** Apply a replicated `DROP PARTITION` (or `DETACH PARTITION`) to `table_id`. */
-    pub fn mergecolumns_drop_partition(&self, table_id: u128, partition_id: &str) -> Result<()> {
+    pub fn columnstore_drop_partition(&self, table_id: u128, partition_id: &str) -> Result<()> {
         self.shared
             .registry
             .engine_with_bootstrap_mode(ReplicationBootstrapMode::PartFiles)?
@@ -1273,7 +1276,7 @@ impl ServerContext {
     }
 
     /** Snapshot all currently active parts of `table_id`. */
-    pub fn mergecolumns_active_parts(&self, table_id: u128) -> Result<Vec<PartRef>> {
+    pub fn columnstore_active_parts(&self, table_id: u128) -> Result<Vec<PartRef>> {
         self.shared
             .registry
             .engine_with_bootstrap_mode(ReplicationBootstrapMode::PartFiles)?

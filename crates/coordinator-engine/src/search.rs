@@ -535,7 +535,7 @@ mod tests {
                 id UInt64,
                 body String,
                 INDEX body_ft body TYPE full_text('simple') GRANULARITY 1
-            ) ENGINE = MergeColumns ORDER BY id;
+            ) ENGINE = ColumnStore ORDER BY id;
             INSERT INTO docs VALUES
                 (1, 'rust columnar database engine'),
                 (2, 'rust vector search engine'),

@@ -1,14 +1,14 @@
 ---
-title: "Inspect and Compact MergeColumns Data Parts"
-description: "Inspect MergeColumns parts in system.data_parts, prevent TOO_MANY_PARTS by batching inserts, tune merge settings, and run OPTIMIZE TABLE."
+title: "Inspect and Compact ColumnStore Data Parts"
+description: "Inspect ColumnStore parts in system.data_parts, prevent TOO_MANY_PARTS by batching inserts, tune merge settings, and run OPTIMIZE TABLE."
 language: en
 navigation:
   label: "Inspect & Compact Parts"
 ---
 
-# Inspect and Compact MergeColumns Data Parts
+# Inspect and Compact ColumnStore Data Parts
 
-Each `INSERT` into a `MergeColumns` table writes one or more immutable, sorted **data parts**. Background merges combine small parts into larger ones to keep scan overhead low.
+Each `INSERT` into a `ColumnStore` table writes one or more immutable, sorted **data parts**. Background merges combine small parts into larger ones to keep scan overhead low.
 
 ## Inspect Parts in `system.data_parts`
 

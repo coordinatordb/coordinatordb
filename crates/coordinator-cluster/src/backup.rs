@@ -3413,15 +3413,15 @@ mod tests {
                     database: "src".to_owned(),
                     name: "orders".to_owned(),
                     uuid: "11111111-1111-1111-1111-111111111111".to_owned(),
-                    engine: "MergeColumns".to_owned(),
-                    create_sql: "CREATE TABLE IF NOT EXISTS src.orders(id Int64) ENGINE = MergeColumns ORDER BY id".to_owned(),
+                    engine: "ColumnStore".to_owned(),
+                    create_sql: "CREATE TABLE IF NOT EXISTS src.orders(id Int64) ENGINE = ColumnStore ORDER BY id".to_owned(),
                 },
                 CatalogTableDto {
                     database: "src".to_owned(),
                     name: ".inner_id.22222222-2222-2222-2222-222222222222".to_owned(),
                     uuid: "22222222-2222-2222-2222-222222222222".to_owned(),
-                    engine: "MergeColumns".to_owned(),
-                    create_sql: "CREATE TABLE IF NOT EXISTS src.`.inner_id.22222222-2222-2222-2222-222222222222`(id Int64) ENGINE = MergeColumns ORDER BY id".to_owned(),
+                    engine: "ColumnStore".to_owned(),
+                    create_sql: "CREATE TABLE IF NOT EXISTS src.`.inner_id.22222222-2222-2222-2222-222222222222`(id Int64) ENGINE = ColumnStore ORDER BY id".to_owned(),
                 },
             ],
             views: vec![
@@ -3441,7 +3441,7 @@ mod tests {
                 name: "mv_owned".to_owned(),
                 owns_inner_table: true,
                 inner_table_uuid: Some("22222222-2222-2222-2222-222222222222".to_owned()),
-                create_sql: "CREATE MATERIALIZED VIEW IF NOT EXISTS src.mv_owned ENGINE = MergeColumns ORDER BY id AS SELECT id FROM src.a_summary".to_owned(),
+                create_sql: "CREATE MATERIALIZED VIEW IF NOT EXISTS src.mv_owned ENGINE = ColumnStore ORDER BY id AS SELECT id FROM src.a_summary".to_owned(),
             }],
             dictionaries: Vec::new(),
             triggers: vec![CatalogTriggerDto {

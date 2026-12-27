@@ -43,7 +43,7 @@ Use `CREATE OR REPLACE MATERIALIZED VIEW` with the full target clause (`REFRESH 
 
 ```sql
 CREATE OR REPLACE MATERIALIZED VIEW mv_snapshots
-ENGINE = MergeColumns ORDER BY category
+ENGINE = ColumnStore ORDER BY category
 REFRESH AFTER 15 MINUTE APPEND
 AS
 SELECT category, count() AS cnt

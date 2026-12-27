@@ -75,6 +75,6 @@ SYSTEM PROMOTE REPLICA;
 | `<allow_stale_fallback>` | `true` | Allow reading a lagging replica when the primary is unreachable. |
 | `<max_log_bytes>` | `2147483648` (2 GiB) | Maximum retained replication log bytes on the primary. |
 | `<log_retention_sec>` | `86400` (24 h) | Maximum retention age in seconds for old log segments (`0` = size-based only). |
-| `<pin_max_bytes>` | `536870912` (512 MiB) | Soft byte budget for pinning recently replaced `MergeColumns` parts for catching-up replicas. |
+| `<pin_max_bytes>` | `536870912` (512 MiB) | Soft byte budget for pinning recently replaced `ColumnStore` parts for catching-up replicas. |
 | `<max_bootstrap_bytes_per_sec>` | `104857600` (100 MiB/s) | Bandwidth ceiling (bytes/sec) during snapshot bootstrap (`0` = unlimited). |
 | `<max_inflight_entries>` | `16` | Maximum unacknowledged log entries in flight per replica stream (`>= 1`). |

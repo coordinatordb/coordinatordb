@@ -1,6 +1,6 @@
 ---
 title: "Build a RAG Knowledge Base with Hybrid Search"
-description: "Store document chunks, JSON metadata, BM25 full-text indexes, and Float16 HNSW embeddings in one MergeColumns table with filtered Reciprocal Rank Fusion and atomic re-indexing."
+description: "Store document chunks, JSON metadata, BM25 full-text indexes, and Float16 HNSW embeddings in one ColumnStore table with filtered Reciprocal Rank Fusion and atomic re-indexing."
 language: en
 navigation:
   label: "RAG Knowledge Base"
@@ -25,7 +25,7 @@ CREATE TABLE rag_chunks (
     INDEX idx_content content TYPE full_text('simple', 1.2, 0.75),
     INDEX idx_emb embedding TYPE vector_similarity('hnsw', 'cosine_distance', 4)
 )
-ENGINE = MergeColumns
+ENGINE = ColumnStore
 ORDER BY (tenant_id, doc_id, chunk_id)
 SETTINGS max_granule_bytes = 10485760;
 ```

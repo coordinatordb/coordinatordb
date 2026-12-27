@@ -23,7 +23,7 @@ CoordinatorDB selects one of four execution modes per query:
 
 ## Distributed Vector, Full-Text, and Hybrid Search
 
-Distributed search works across `VectorStore`, `MergeColumns`, and `Memory` tables using standard SQL — you write the exact same `ORDER BY cosine_distance(...) LIMIT K`, `ORDER BY bm25(...) DESC LIMIT K`, or CTE `rrf_score(...)` query that you run on a single node.
+Distributed search works across `VectorStore`, `ColumnStore`, and `MemoryStore` tables using standard SQL — you write the exact same `ORDER BY cosine_distance(...) LIMIT K`, `ORDER BY bm25(...) DESC LIMIT K`, or CTE `rrf_score(...)` query that you run on a single node.
 
 - **Exact global RRF ranking**: for multi-branch hybrid queries (for example, BM25 + dense vector, or multi-vector + BM25), shards return raw candidate scores rather than local `row_number()` ranks. The coordinator merges each branch globally across all shards, assigns true global 1-based ranks, and sums `rrf_score(rank, k)` so a weak top match on a small shard never outranks stronger matches on larger shards.
 - **Cluster-wide BM25 IDF (`bm25_global_idf`)**: by default (`0`), each shard scores `bm25()` using its local corpus statistics with zero extra network round trips. When terms are skewed across shards and you want scores identical to a single-node table, set `bm25_global_idf = 1`. CoordinatorDB first collects lightweight `(total_docs, total_field_tokens, df)` term counts across shards (with replica failover) and injects the merged global statistics into every shard before Phase 1 scoring.

@@ -1,4 +1,4 @@
-/*! Engine conformance against MergeColumns, including independent expected rows and Memory tables. */
+/*! Engine conformance against ColumnStore, including independent expected rows and MemoryStore tables. */
 
 mod engine_conformance {
     pub mod broken;
@@ -23,18 +23,18 @@ use coordinator_types::{DataType, QueryResult, Row, Value};
 
 use engine_conformance::broken::{Broken, Fault};
 
-fn merge_columns() -> Arc<dyn StorageEngine> {
+fn column_store() -> Arc<dyn StorageEngine> {
     Arc::clone(
         builtin_registry()
-            .engine("MergeColumns")
-            .expect("MergeColumns is built in"),
+            .engine("ColumnStore")
+            .expect("ColumnStore is built in"),
     )
 }
 
 fn memory() -> Arc<dyn StorageEngine> {
     Arc::clone(
         builtin_registry()
-            .engine("Memory")
+            .engine("MemoryStore")
             .expect("Memory is built in"),
     )
 }
@@ -50,7 +50,7 @@ fn vector_store() -> Arc<dyn StorageEngine> {
 fn engines() -> Vec<Arc<dyn StorageEngine>> {
     vec![
         Arc::new(engine_conformance::testlog::TestLog),
-        merge_columns(),
+        column_store(),
         memory(),
         vector_store(),
     ]
@@ -62,7 +62,7 @@ fn broken_engines() -> Vec<Arc<dyn StorageEngine>> {
             Arc::new(engine_conformance::testlog::TestLog),
             Fault::IgnoresRollback,
         )),
-        Arc::new(Broken::new(merge_columns(), Fault::LosesRow)),
+        Arc::new(Broken::new(column_store(), Fault::LosesRow)),
         Arc::new(Broken::new(memory(), Fault::LosesRow)),
         Arc::new(Broken::new(vector_store(), Fault::LosesRow)),
     ]
@@ -553,7 +553,7 @@ fn cases() -> Vec<Case> {
             BASIC,
             vec![
                 sql("CREATE TABLE t(a Int64, b String)"),
-                sql("CREATE TABLE r(a Int64, name String) ENGINE = Memory"),
+                sql("CREATE TABLE r(a Int64, name String) ENGINE = MemoryStore"),
                 sql("INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, 'z')"),
                 sql("INSERT INTO r VALUES (1, 'one'), (3, 'three'), (4, 'four')"),
                 rows(
@@ -666,7 +666,7 @@ fn cases() -> Vec<Case> {
                 sql("INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, 'z')"),
                 sql("CREATE TABLE c AS SELECT a * 2 AS d, b FROM t WHERE a > 1"),
                 rows("SELECT d, b FROM c ORDER BY d", &["4|y", "6|z"]),
-                sql("CREATE TABLE bt ENGINE = Memory AS SELECT * FROM c"),
+                sql("CREATE TABLE bt ENGINE = MemoryStore AS SELECT * FROM c"),
                 sql("CREATE TABLE back AS SELECT * FROM bt"),
                 sql("SELECT * FROM back ORDER BY d"),
                 fails(
@@ -1267,7 +1267,7 @@ fn engines_that_split_scans_pass_the_suite_on_many_threads() {
         .collect();
     assert!(
         splitting.len() >= 2,
-        "MergeColumns and Memory split their scans"
+        "ColumnStore and MemoryStore split their scans"
     );
     for engine in splitting {
         let (ran, failed) = run_suite(&engine, Some(PARALLEL));

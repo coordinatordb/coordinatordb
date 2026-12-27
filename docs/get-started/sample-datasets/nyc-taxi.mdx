@@ -29,7 +29,7 @@ navigation:
         shape_area Float64,
         wkt String
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     ORDER BY location_id;
 
     CREATE TABLE nyc_taxi_trips (
@@ -44,7 +44,7 @@ navigation:
         tip_amount Float32,
         total_amount Float32
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     PARTITION BY to_yyyymm(pickup_time)
     ORDER BY (pu_location_id, pickup_time);
     ```

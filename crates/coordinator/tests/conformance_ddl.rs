@@ -218,7 +218,7 @@ fn probe_system_columns_values() {
         &mut db,
         "SHOW CREATE TABLE t",
         text(
-            "CREATE TABLE default.t\n(\n    `a` Nullable(Int64),\n    `b` Nullable(String)\n)\nENGINE = MergeColumns\nORDER BY tuple()\nSETTINGS index_step = 8192",
+            "CREATE TABLE default.t\n(\n    `a` Nullable(Int64),\n    `b` Nullable(String)\n)\nENGINE = ColumnStore\nORDER BY tuple()\nSETTINGS index_step = 8192",
         ),
     );
 }

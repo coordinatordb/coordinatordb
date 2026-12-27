@@ -2,7 +2,7 @@
  * Integration tests for asynchronous insert buffering (`async_insert`):
  * coalescing & part reduction, cross-format/column-order merging, fire-and-forget vs
  * synchronous waiting & error propagation, flush triggers (size/busy/stale/memory pressure),
- * backpressure/timeouts/cancellation, storage engines (`MergeColumns`, `Memory`, `VectorStore`),
+ * backpressure/timeouts/cancellation, storage engines (`ColumnStore`, `MemoryStore`, `VectorStore`),
  * incremental materialized views, prepared statements, bypass rules (MVCC tx, `TEMPORARY`,
  * `INSERT ... SELECT`, `ON CONFLICT`, `REPLACE INTO`, `RETURNING`, `BEFORE`/`AFTER` triggers),
  * DDL/DML/shutdown flush barriers, RBAC, and `system.async_inserts` introspection.
@@ -118,9 +118,7 @@ fn async_insert_coalesces_concurrent_writers_and_reduces_parts() {
     let dir = TempDir::new("coalesce_concurrent");
     let mut owner = Connection::open(dir.path()).unwrap();
     owner
-        .execute(
-            "CREATE TABLE events (id UInt64, payload String) ENGINE = MergeColumns ORDER BY id",
-        )
+        .execute("CREATE TABLE events (id UInt64, payload String) ENGINE = ColumnStore ORDER BY id")
         .unwrap();
     owner.execute("SYSTEM STOP MERGES events").unwrap();
 
@@ -172,7 +170,7 @@ fn async_insert_coalesces_concurrent_format_writers_and_reduces_parts() {
     let mut owner = Connection::open(dir.path()).unwrap();
     owner
         .execute(
-            "CREATE TABLE fmt_events (id UInt64, payload String) ENGINE = MergeColumns ORDER BY id",
+            "CREATE TABLE fmt_events (id UInt64, payload String) ENGINE = ColumnStore ORDER BY id",
         )
         .unwrap();
     owner.execute("SYSTEM STOP MERGES fmt_events").unwrap();
@@ -232,7 +230,7 @@ fn async_insert_coalesces_concurrent_format_writers_and_reduces_parts() {
 fn async_insert_coalesces_cross_format_and_column_order() {
     let dir = TempDir::new("cross_format");
     let mut db = Connection::open(dir.path()).unwrap();
-    db.execute("CREATE TABLE mixed (a UInt64, b String) ENGINE = MergeColumns ORDER BY a")
+    db.execute("CREATE TABLE mixed (a UInt64, b String) ENGINE = ColumnStore ORDER BY a")
         .unwrap();
     db.execute(
         "SET async_insert = 1, wait_for_async_insert = 0, async_insert_busy_timeout_ms = 60000, async_insert_max_data_size = 10485760",
@@ -282,7 +280,7 @@ fn async_insert_fire_and_forget_validates_synchronously_and_enforces_rbac() {
     let dir = TempDir::new("fire_and_forget_validate");
     let mut db = Connection::open(dir.path()).unwrap();
     db.execute(
-        "CREATE TABLE validated (id UInt64, score Int64, CONSTRAINT score_nonneg CHECK (score >= 0)) ENGINE = MergeColumns ORDER BY id",
+        "CREATE TABLE validated (id UInt64, score Int64, CONSTRAINT score_nonneg CHECK (score >= 0)) ENGINE = ColumnStore ORDER BY id",
     )
     .unwrap();
     db.execute(
@@ -345,7 +343,7 @@ fn async_insert_wait_propagates_flush_errors_and_records_failed_bucket() {
     let dir = TempDir::new("flush_error_propagation");
     let mut db = Connection::open(dir.path()).unwrap();
     db.execute(
-        "CREATE TABLE mc_limit (id UInt64, v String) ENGINE = MergeColumns ORDER BY id SETTINGS part_limit = 1",
+        "CREATE TABLE mc_limit (id UInt64, v String) ENGINE = ColumnStore ORDER BY id SETTINGS part_limit = 1",
     )
     .unwrap();
     db.execute("SYSTEM STOP MERGES mc_limit").unwrap();
@@ -385,11 +383,11 @@ fn async_insert_wait_propagates_flush_errors_and_records_failed_bucket() {
 fn async_insert_flush_triggers_size_busy_and_stale() {
     let dir = TempDir::new("triggers");
     let mut db = Connection::open(dir.path()).unwrap();
-    db.execute("CREATE TABLE t_size (id UInt64, s String) ENGINE = MergeColumns ORDER BY id")
+    db.execute("CREATE TABLE t_size (id UInt64, s String) ENGINE = ColumnStore ORDER BY id")
         .unwrap();
-    db.execute("CREATE TABLE t_busy (id UInt64) ENGINE = MergeColumns ORDER BY id")
+    db.execute("CREATE TABLE t_busy (id UInt64) ENGINE = ColumnStore ORDER BY id")
         .unwrap();
-    db.execute("CREATE TABLE t_stale (id UInt64) ENGINE = MergeColumns ORDER BY id")
+    db.execute("CREATE TABLE t_stale (id UInt64) ENGINE = ColumnStore ORDER BY id")
         .unwrap();
 
     // 1. MaxDataSize trigger flushes immediately despite huge busy_timeout_ms.
@@ -474,10 +472,8 @@ fn async_insert_queue_full_and_timeout() {
         ..EngineConfig::default()
     };
     let mut db = Connection::open_with_config(dir.path(), cfg).unwrap();
-    db.execute(
-        "CREATE TABLE bounded (id UInt64, payload String) ENGINE = MergeColumns ORDER BY id",
-    )
-    .unwrap();
+    db.execute("CREATE TABLE bounded (id UInt64, payload String) ENGINE = ColumnStore ORDER BY id")
+        .unwrap();
 
     // 1. Oversized fire-and-forget payload exceeds max_queue_memory -> AsyncInsertQueueFull (6008).
     let err = db
@@ -511,10 +507,10 @@ fn async_insert_queue_full_and_timeout() {
     };
     let mut db_sat = Connection::open_with_config(dir_sat.path(), sat_cfg).unwrap();
     db_sat
-        .execute("CREATE TABLE sat_a (id UInt64, s String) ENGINE = MergeColumns ORDER BY id")
+        .execute("CREATE TABLE sat_a (id UInt64, s String) ENGINE = ColumnStore ORDER BY id")
         .unwrap();
     db_sat
-        .execute("CREATE TABLE sat_b (id UInt64, s String) ENGINE = MergeColumns ORDER BY id")
+        .execute("CREATE TABLE sat_b (id UInt64, s String) ENGINE = ColumnStore ORDER BY id")
         .unwrap();
     // Fill sat_a with one block (~1024 bytes) under 1536 bytes, then submit to sat_b to exceed 1536 bytes total.
     db_sat
@@ -540,7 +536,7 @@ fn async_insert_queue_full_and_timeout() {
     let dir_timeout = TempDir::new("timeout_case");
     let mut db_to = Connection::open(dir_timeout.path()).unwrap();
     db_to
-        .execute("CREATE TABLE slow_bucket (id UInt64) ENGINE = MergeColumns ORDER BY id")
+        .execute("CREATE TABLE slow_bucket (id UInt64) ENGINE = ColumnStore ORDER BY id")
         .unwrap();
     let err = db_to
         .execute(
@@ -587,10 +583,10 @@ fn async_insert_storage_engines_mvs_and_prepared_statements() {
     let dir = TempDir::new("engines_mvs_prepared");
     let mut db = Connection::open(dir.path()).unwrap();
 
-    // 1. MergeColumns TooManyPartitions fallback: combined inserts touch 5 partitions (> 3 limit)
+    // 1. ColumnStore TooManyPartitions fallback: combined inserts touch 5 partitions (> 3 limit)
     //    and succeed individually via per-entry isolation.
     db.execute(
-        "CREATE TABLE part_t (p UInt64, id UInt64) ENGINE = MergeColumns PARTITION BY p ORDER BY id SETTINGS max_partitions_per_insert_block = 3",
+        "CREATE TABLE part_t (p UInt64, id UInt64) ENGINE = ColumnStore PARTITION BY p ORDER BY id SETTINGS max_partitions_per_insert_block = 3",
     )
     .unwrap();
     db.execute(
@@ -608,7 +604,7 @@ fn async_insert_storage_engines_mvs_and_prepared_statements() {
     // Mixed bucket isolation: one valid 1-partition writer and one invalid 4-partition writer
     // coalesced into the same bucket; valid writer succeeds while invalid writer receives TooManyPartitions.
     db.execute(
-        "CREATE TABLE part_mix (p UInt64, id UInt64) ENGINE = MergeColumns PARTITION BY p ORDER BY id SETTINGS max_partitions_per_insert_block = 3",
+        "CREATE TABLE part_mix (p UInt64, id UInt64) ENGINE = ColumnStore PARTITION BY p ORDER BY id SETTINGS max_partitions_per_insert_block = 3",
     )
     .unwrap();
     let ctx = Arc::new(db.server_context().unwrap());
@@ -641,8 +637,8 @@ fn async_insert_storage_engines_mvs_and_prepared_statements() {
     assert_eq!(bad_err.error_code(), ErrorCode::TooManyPartitions);
     assert_eq!(scalar_u64(&mut db, "SELECT count() FROM part_mix"), 1);
 
-    // 2. Memory engine without constraints coalesces; with UNIQUE or FOREIGN KEY bypasses safely.
-    db.execute("CREATE TABLE mem_plain (id UInt64) ENGINE = Memory")
+    // 2. MemoryStore engine without constraints coalesces; with UNIQUE or FOREIGN KEY bypasses safely.
+    db.execute("CREATE TABLE mem_plain (id UInt64) ENGINE = MemoryStore")
         .unwrap();
     db.execute("INSERT INTO mem_plain VALUES (1)").unwrap();
     db.execute("INSERT INTO mem_plain VALUES (2)").unwrap();
@@ -650,7 +646,7 @@ fn async_insert_storage_engines_mvs_and_prepared_statements() {
         .unwrap();
     assert_eq!(scalar_u64(&mut db, "SELECT count() FROM mem_plain"), 2);
 
-    db.execute("CREATE TABLE mem_uniq (id UInt64, UNIQUE (id)) ENGINE = Memory")
+    db.execute("CREATE TABLE mem_uniq (id UInt64, UNIQUE (id)) ENGINE = MemoryStore")
         .unwrap();
     db.execute("INSERT INTO mem_uniq VALUES (1)").unwrap();
     let err = db.execute("INSERT INTO mem_uniq VALUES (1)").unwrap_err();
@@ -659,7 +655,7 @@ fn async_insert_storage_engines_mvs_and_prepared_statements() {
     assert_eq!(scalar_u64(&mut db, "SELECT count() FROM mem_uniq"), 2);
 
     db.execute(
-        "CREATE TABLE mem_fk (pid UInt64, FOREIGN KEY (pid) REFERENCES mem_uniq(id)) ENGINE = Memory",
+        "CREATE TABLE mem_fk (pid UInt64, FOREIGN KEY (pid) REFERENCES mem_uniq(id)) ENGINE = MemoryStore",
     )
     .unwrap();
     db.execute("INSERT INTO mem_fk VALUES (1)").unwrap();
@@ -681,9 +677,9 @@ fn async_insert_storage_engines_mvs_and_prepared_statements() {
     assert_eq!(scalar_u64(&mut db, "SELECT count() FROM vec_t"), 2);
 
     // 4. Incremental Materialized View receives coalesced rows atomically.
-    db.execute("CREATE TABLE src_mv (id UInt64, v Int64) ENGINE = MergeColumns ORDER BY id")
+    db.execute("CREATE TABLE src_mv (id UInt64, v Int64) ENGINE = ColumnStore ORDER BY id")
         .unwrap();
-    db.execute("CREATE TABLE dst_mv (id UInt64, doubled Int64) ENGINE = MergeColumns ORDER BY id")
+    db.execute("CREATE TABLE dst_mv (id UInt64, doubled Int64) ENGINE = ColumnStore ORDER BY id")
         .unwrap();
     db.execute(
         "CREATE MATERIALIZED VIEW mv_inc TO dst_mv AS SELECT id, v * 2 AS doubled FROM src_mv",
@@ -704,7 +700,7 @@ fn async_insert_storage_engines_mvs_and_prepared_statements() {
     );
 
     // 5. Prepared statements (both parameterized and cached parameterless) with async_insert = 1.
-    db.execute("CREATE TABLE prep_t (id UInt64, tag String) ENGINE = MergeColumns ORDER BY id")
+    db.execute("CREATE TABLE prep_t (id UInt64, tag String) ENGINE = ColumnStore ORDER BY id")
         .unwrap();
     db.execute("PREPARE ins_prep (UInt64, String) AS INSERT INTO prep_t VALUES ($1, $2)")
         .unwrap();
@@ -723,10 +719,10 @@ fn async_insert_bypass_rules() {
     let dir = TempDir::new("bypass_rules");
     let mut db = Connection::open(dir.path()).unwrap();
     db.execute(
-        "CREATE TABLE target (id UInt64, v Int64) ENGINE = MergeColumns PRIMARY KEY (id) ORDER BY id",
+        "CREATE TABLE target (id UInt64, v Int64) ENGINE = ColumnStore PRIMARY KEY (id) ORDER BY id",
     )
     .unwrap();
-    db.execute("CREATE TABLE audit (msg String) ENGINE = MergeColumns ORDER BY msg")
+    db.execute("CREATE TABLE audit (msg String) ENGINE = ColumnStore ORDER BY msg")
         .unwrap();
     db.execute(
         "SET async_insert = 1, wait_for_async_insert = 0, async_insert_busy_timeout_ms = 60000",
@@ -817,7 +813,7 @@ fn async_insert_ddl_dml_flush_barriers_and_shutdown() {
 
         // ALTER TABLE ADD / MODIFY / DROP COLUMN and UPDATE / DELETE barriers observe buffered rows.
         db.execute(
-            "CREATE TABLE t_change (id UInt64, val Int32, extra String DEFAULT 'x') ENGINE = MergeColumns ORDER BY id",
+            "CREATE TABLE t_change (id UInt64, val Int32, extra String DEFAULT 'x') ENGINE = ColumnStore ORDER BY id",
         )
         .unwrap();
         db.execute("INSERT INTO t_change VALUES (1, 10, 'a'), (2, 20, 'b')")
@@ -851,7 +847,7 @@ fn async_insert_ddl_dml_flush_barriers_and_shutdown() {
         );
 
         // TRUNCATE barrier prevents buffered rows from resurrecting after truncate.
-        db.execute("CREATE TABLE t_trunc (id UInt64) ENGINE = MergeColumns ORDER BY id")
+        db.execute("CREATE TABLE t_trunc (id UInt64) ENGINE = ColumnStore ORDER BY id")
             .unwrap();
         db.execute("INSERT INTO t_trunc VALUES (1), (2)").unwrap();
         db.execute("TRUNCATE TABLE t_trunc").unwrap();
@@ -860,21 +856,21 @@ fn async_insert_ddl_dml_flush_barriers_and_shutdown() {
         assert_eq!(scalar_u64(&mut db, "SELECT count() FROM t_trunc"), 0);
 
         // RENAME TABLE barrier preserves buffered rows under the new name.
-        db.execute("CREATE TABLE t_old (id UInt64) ENGINE = MergeColumns ORDER BY id")
+        db.execute("CREATE TABLE t_old (id UInt64) ENGINE = ColumnStore ORDER BY id")
             .unwrap();
         db.execute("INSERT INTO t_old VALUES (42)").unwrap();
         db.execute("RENAME TABLE t_old TO t_new").unwrap();
         assert_eq!(scalar_u64(&mut db, "SELECT count() FROM t_new"), 1);
 
         // OPTIMIZE TABLE FINAL barrier merges buffered rows.
-        db.execute("CREATE TABLE t_opt (id UInt64) ENGINE = MergeColumns ORDER BY id")
+        db.execute("CREATE TABLE t_opt (id UInt64) ENGINE = ColumnStore ORDER BY id")
             .unwrap();
         db.execute("INSERT INTO t_opt VALUES (1)").unwrap();
         db.execute("OPTIMIZE TABLE t_opt FINAL").unwrap();
         assert_eq!(scalar_u64(&mut db, "SELECT count() FROM t_opt"), 1);
 
         // UPDATE / DELETE / MERGE barriers observe buffered rows.
-        db.execute("CREATE TABLE t_dml (id UInt64, v Int64) ENGINE = MergeColumns ORDER BY id")
+        db.execute("CREATE TABLE t_dml (id UInt64, v Int64) ENGINE = ColumnStore ORDER BY id")
             .unwrap();
         db.execute("INSERT INTO t_dml VALUES (1, 10), (2, 20)")
             .unwrap();
@@ -888,7 +884,7 @@ fn async_insert_ddl_dml_flush_barriers_and_shutdown() {
         );
 
         db.execute(
-            "CREATE TABLE t_merge_src (id UInt64, v Int64) ENGINE = MergeColumns ORDER BY id",
+            "CREATE TABLE t_merge_src (id UInt64, v Int64) ENGINE = ColumnStore ORDER BY id",
         )
         .unwrap();
         db.execute("INSERT INTO t_merge_src VALUES (1, 555)")
@@ -910,19 +906,19 @@ fn async_insert_ddl_dml_flush_barriers_and_shutdown() {
         );
 
         // DROP TABLE and DROP DATABASE barriers drain cleanly without error.
-        db.execute("CREATE TABLE t_drop (id UInt64) ENGINE = MergeColumns ORDER BY id")
+        db.execute("CREATE TABLE t_drop (id UInt64) ENGINE = ColumnStore ORDER BY id")
             .unwrap();
         db.execute("INSERT INTO t_drop VALUES (9)").unwrap();
         db.execute("DROP TABLE t_drop").unwrap();
 
         db.execute("CREATE DATABASE tmp_drop_db").unwrap();
-        db.execute("CREATE TABLE tmp_drop_db.t (id UInt64) ENGINE = MergeColumns ORDER BY id")
+        db.execute("CREATE TABLE tmp_drop_db.t (id UInt64) ENGINE = ColumnStore ORDER BY id")
             .unwrap();
         db.execute("INSERT INTO tmp_drop_db.t VALUES (1)").unwrap();
         db.execute("DROP DATABASE tmp_drop_db").unwrap();
 
         // Pending fire-and-forget rows flushed durably on Connection drop (shutdown).
-        db.execute("CREATE TABLE t_shutdown (id UInt64) ENGINE = MergeColumns ORDER BY id")
+        db.execute("CREATE TABLE t_shutdown (id UInt64) ENGINE = ColumnStore ORDER BY id")
             .unwrap();
         for i in 1..=5u64 {
             db.execute(&format!("INSERT INTO t_shutdown VALUES ({i})"))
@@ -942,7 +938,7 @@ fn async_insert_ddl_dml_flush_barriers_and_shutdown() {
 fn async_insert_system_table_introspection() {
     let dir = TempDir::new("system_table");
     let mut db = Connection::open(dir.path()).unwrap();
-    db.execute("CREATE TABLE metrics (id UInt64, note String) ENGINE = MergeColumns ORDER BY id")
+    db.execute("CREATE TABLE metrics (id UInt64, note String) ENGINE = ColumnStore ORDER BY id")
         .unwrap();
 
     // system.async_inserts is read-only.

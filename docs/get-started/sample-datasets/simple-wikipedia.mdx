@@ -40,7 +40,7 @@ navigation:
         INDEX idx_title title TYPE full_text('simple', 1.2, 0.75),
         INDEX idx_body body TYPE full_text('simple', 1.2, 0.75)
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     ORDER BY id;
     ```
   </Step>

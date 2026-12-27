@@ -104,7 +104,7 @@ const TYPES: &[&str] = &[
     "Array(UInt8)",
 ];
 
-const ENGINES: &[&str] = &["Memory", "MergeColumns"];
+const ENGINES: &[&str] = &["MemoryStore", "ColumnStore"];
 
 fn sql_name(database: &str, name: &str) -> String {
     match database {
@@ -120,7 +120,7 @@ fn step(db: &mut Connection, model: &mut Model, rng: &mut Rng, next: &mut usize)
     match rng.below(10) {
         0..=3 => {
             let engine = if database.is_empty() {
-                "Memory"
+                "MemoryStore"
             } else {
                 ENGINES[rng.below(ENGINES.len())]
             };
@@ -136,7 +136,7 @@ fn step(db: &mut Connection, model: &mut Model, rng: &mut Rng, next: &mut usize)
                 .collect::<Vec<_>>()
                 .join(", ");
             let clause = match engine {
-                "MergeColumns" => " ENGINE = MergeColumns ORDER BY c0".to_string(),
+                "ColumnStore" => " ENGINE = ColumnStore ORDER BY c0".to_string(),
                 other => format!(" ENGINE = {other}"),
             };
             let sql = match database.as_str() {
@@ -228,7 +228,7 @@ fn step(db: &mut Connection, model: &mut Model, rng: &mut Rng, next: &mut usize)
                 )],
             );
             let object = model.get_mut(&key).expect("picked");
-            if object.engine == "MergeColumns" {
+            if object.engine == "ColumnStore" {
                 object.parts.push(count as u64);
             }
         }
@@ -378,12 +378,12 @@ fn rows_follow_random_ddl_over_every_database() {
 }
 
 #[test]
-fn a_merge_columns_table_shows_its_text_and_sizes() {
+fn a_columnstore_table_shows_its_text_and_sizes() {
     let mut db = Connection::open_in_memory().expect("open");
     run(
         &mut db,
         &[
-            "CREATE TABLE mt(k Int64, v String DEFAULT 'x', w Nullable(Float64)) ENGINE = MergeColumns \
+            "CREATE TABLE mt(k Int64, v String DEFAULT 'x', w Nullable(Float64)) ENGINE = ColumnStore \
          ORDER BY (k, v) PRIMARY KEY k SETTINGS part_limit = 10",
             "SYSTEM STOP MERGES mt",
             "INSERT INTO mt(k, w) VALUES (1, 0.5), (2, NULL), (3, 1.5)",
@@ -395,7 +395,7 @@ fn a_merge_columns_table_shows_its_text_and_sizes() {
         rows(&mut db, "SHOW CREATE TABLE mt"),
         [
             "CREATE TABLE default.mt\\n(\\n    `k` Int64,\\n    `v` String DEFAULT \\'x\\',\\n    `w` Nullable(Float64)\\n)\\n\
-         ENGINE = MergeColumns\\nPRIMARY KEY k\\nORDER BY (k, v)\\nSETTINGS part_limit = 10, index_step = 8192"
+         ENGINE = ColumnStore\\nPRIMARY KEY k\\nORDER BY (k, v)\\nSETTINGS part_limit = 10, index_step = 8192"
         ]
     );
     assert_eq!(
@@ -404,7 +404,7 @@ fn a_merge_columns_table_shows_its_text_and_sizes() {
             "SELECT engine_clause, sort_expression, primary_key_expression FROM system.table_catalog WHERE table_name = 'mt'"
         ),
         [
-            "MergeColumns PRIMARY KEY k ORDER BY (k, v) SETTINGS part_limit = 10, index_step = 8192|k, v|k"
+            "ColumnStore PRIMARY KEY k ORDER BY (k, v) SETTINGS part_limit = 10, index_step = 8192|k, v|k"
         ]
     );
     assert_eq!(
@@ -451,7 +451,7 @@ fn a_merge_columns_table_shows_its_text_and_sizes() {
     run(
         &mut db,
         &[
-            "CREATE TABLE b(a Int64) ENGINE = Memory",
+            "CREATE TABLE b(a Int64) ENGINE = MemoryStore",
             "INSERT INTO b VALUES (1)",
         ],
     );
@@ -475,7 +475,7 @@ fn uncompressed_sizes_and_on_read_counts_come_from_parts() {
     run(
         &mut db,
         &[
-            "CREATE TABLE mt(k UInt64, v UInt64) ENGINE = MergeColumns ORDER BY k SETTINGS index_step = 1",
+            "CREATE TABLE mt(k UInt64, v UInt64) ENGINE = ColumnStore ORDER BY k SETTINGS index_step = 1",
             "SYSTEM STOP MERGES mt",
             "INSERT INTO mt SELECT number, number FROM numbers(10)",
         ],
@@ -560,7 +560,7 @@ fn keys_show_as_written() {
         run(
             &mut db,
             &[&format!(
-                "CREATE TABLE t{n}(k Int64, v Int64) ENGINE = MergeColumns {written}"
+                "CREATE TABLE t{n}(k Int64, v Int64) ENGINE = ColumnStore {written}"
             )],
         );
         assert_eq!(
@@ -571,7 +571,7 @@ fn keys_show_as_written() {
                 )
             ),
             [format!(
-                "MergeColumns {shown} SETTINGS index_step = 8192|{keys}"
+                "ColumnStore {shown} SETTINGS index_step = 8192|{keys}"
             )],
             "{written}"
         );
@@ -580,7 +580,7 @@ fn keys_show_as_written() {
             .replace(" PRIMARY", "\\nPRIMARY")
             .replace(" ORDER", "\\nORDER");
         assert!(
-            create[0].contains(&format!("ENGINE = MergeColumns\\n{clause}\\nSETTINGS")),
+            create[0].contains(&format!("ENGINE = ColumnStore\\n{clause}\\nSETTINGS")),
             "{written}: {create:?}"
         );
     }
@@ -593,7 +593,7 @@ fn a_replaced_part_counts_only_where_reference_counts_it() {
     run(
         &mut db,
         &[
-            "CREATE TABLE mt(k Int64) ENGINE = MergeColumns ORDER BY k SETTINGS index_step = 1",
+            "CREATE TABLE mt(k Int64) ENGINE = ColumnStore ORDER BY k SETTINGS index_step = 1",
             "SYSTEM STOP MERGES mt",
             "INSERT INTO mt VALUES (1), (2)",
             "INSERT INTO mt VALUES (3)",
@@ -651,7 +651,7 @@ fn parts_stay_whole_while_background_merges_run() {
     let mut db = Connection::open(&dir.0).expect("open on disk");
     run(
         &mut db,
-        &["CREATE TABLE t(k Int64) ENGINE = MergeColumns ORDER BY k SETTINGS index_step = 1"],
+        &["CREATE TABLE t(k Int64) ENGINE = ColumnStore ORDER BY k SETTINGS index_step = 1"],
     );
     for k in 0..ROWS {
         run(&mut db, &[&format!("INSERT INTO t VALUES ({k})")]);
@@ -742,7 +742,7 @@ fn paths_name_the_directories_on_disk() {
         &mut db,
         &[
             "CREATE DATABASE aux",
-            "CREATE TABLE aux.t(k Int64) ENGINE = MergeColumns ORDER BY k",
+            "CREATE TABLE aux.t(k Int64) ENGINE = ColumnStore ORDER BY k",
             "INSERT INTO aux.t VALUES (1)",
             "CREATE TEMPORARY TABLE tt(k Int64)",
         ],
@@ -796,7 +796,7 @@ fn system_catalog_matches_its_sql_contract() {
     run(
         &mut db,
         &[
-            "CREATE TABLE example (k UInt64) ENGINE = MergeColumns ORDER BY k",
+            "CREATE TABLE example (k UInt64) ENGINE = ColumnStore ORDER BY k",
             "INSERT INTO example VALUES (1)",
         ],
     );
@@ -1077,7 +1077,7 @@ fn embedded_async_inserts_have_expected_schema() {
 }
 
 #[test]
-fn client_history_is_a_mergecolumns_log_table_with_ttl_and_flush() {
+fn client_history_is_a_columnstore_log_table_with_ttl_and_flush() {
     let mut db = Connection::open_in_memory().expect("open");
     db.ensure_system_logs().expect("ensure system logs");
 
@@ -1126,7 +1126,7 @@ fn client_history_is_a_mergecolumns_log_table_with_ttl_and_flush() {
     let definition = rows(&mut db, "SHOW CREATE TABLE system.client_history");
     assert_eq!(definition.len(), 1);
     assert!(
-        definition[0].contains("ENGINE = MergeColumns"),
+        definition[0].contains("ENGINE = ColumnStore"),
         "{definition:?}"
     );
     assert!(
@@ -1138,7 +1138,7 @@ fn client_history_is_a_mergecolumns_log_table_with_ttl_and_flush() {
         "{definition:?}"
     );
 
-    // Because `system.client_history` is a real MergeColumns table, standard maintenance works.
+    // Because `system.client_history` is a real ColumnStore table, standard maintenance works.
     db.execute("ALTER TABLE system.client_history MODIFY TTL recorded_at + INTERVAL 7 DAY DELETE")
         .expect("modify ttl");
     assert!(
@@ -1245,7 +1245,7 @@ fn processes_hold_streaming_insert_progress_until_finish() {
     let (finish_tx, finish_rx) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
         let mut db = Connection::open_in_memory().expect("worker open");
-        db.execute("CREATE TABLE t(x Int64) ENGINE = Memory")
+        db.execute("CREATE TABLE t(x Int64) ENGINE = MemoryStore")
             .expect("create");
         db.query_batch_with_settings("INSERT INTO t VALUES (1), (2), (3)", &[], false)
             .expect("batch");
@@ -1336,7 +1336,7 @@ fn processes_count_total_rows_once_when_parallel_scan_falls_back() {
         "SELECT sum(x) FROM t SETTINGS max_workers = 4, merge_min_rows_per_task = 1000000000";
     let mut worker = Connection::open_in_memory().expect("worker open");
     worker
-        .execute("CREATE TABLE t(x UInt64) ENGINE = Memory")
+        .execute("CREATE TABLE t(x UInt64) ENGINE = MemoryStore")
         .expect("create");
     worker
         .execute("INSERT INTO t SELECT number FROM numbers(10000)")

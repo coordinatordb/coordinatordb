@@ -112,14 +112,14 @@ impl Database for Coordinator {
         }
         self.client.sql(
             "CREATE TABLE users(id UInt64, name String, region String) \
-             ENGINE = MergeColumns ORDER BY id",
+             ENGINE = ColumnStore ORDER BY id",
         )?;
         self.client.sql(
             "CREATE TABLE events(id UInt64, ts DateTime, user_id UInt64, event_type String, value Float64) \
-             ENGINE = MergeColumns ORDER BY id",
+             ENGINE = ColumnStore ORDER BY id",
         )?;
         self.client.sql(&format!(
-            "CREATE TABLE wide_events({WIDE_EVENT_COLUMNS}) ENGINE = MergeColumns ORDER BY id"
+            "CREATE TABLE wide_events({WIDE_EVENT_COLUMNS}) ENGINE = ColumnStore ORDER BY id"
         ))?;
         self.client
             .sql("CREATE VIEW events_view AS SELECT id, user_id, value FROM events")?;

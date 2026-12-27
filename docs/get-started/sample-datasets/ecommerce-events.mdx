@@ -38,7 +38,7 @@ navigation:
         user_id UInt64,
         user_session String
     )
-    ENGINE = MergeColumns
+    ENGINE = ColumnStore
     PARTITION BY to_yyyymm(event_time)
     ORDER BY (user_id, event_time);
     ```

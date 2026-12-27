@@ -2247,7 +2247,7 @@ mod tests {
         ));
         assert!(matches!(
             classify(
-                "CREATE TABLE docs (id UInt64, body String) ENGINE = MergeColumns ORDER BY id",
+                "CREATE TABLE docs (id UInt64, body String) ENGINE = ColumnStore ORDER BY id",
                 "analytics",
                 ""
             )

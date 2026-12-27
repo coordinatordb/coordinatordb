@@ -10,7 +10,7 @@ navigation:
 
 ## 1. Measure Disk Footprint
 
-Depending on `ORDER BY` key and column codecs, `MergeColumns` typically compresses analytical tables **4x–15x** (numeric telemetry/timestamps can exceed **20x**; random UUIDs or encrypted payloads compress around **1x**).
+Depending on `ORDER BY` key and column codecs, `ColumnStore` typically compresses analytical tables **4x–15x** (numeric telemetry/timestamps can exceed **20x**; random UUIDs or encrypted payloads compress around **1x**).
 
 Load a representative sample (for example, 1,000,000 rows) into the target schema and measure bytes per row via `system.data_parts`:
 
@@ -56,7 +56,7 @@ Guidelines:
 1. **Leave 20%–30% RAM for the OS page cache** to cache compressed `.cdb` blocks.
 2. **Set positive spill thresholds** (`<max_sort_memory>`, `<max_group_by_memory>`) and point `TMPDIR` to NVMe so large sorts/aggregations spill to disk instead of failing with `QUERY_MEMORY_LIMIT_EXCEEDED` (`6001`).
 3. **Keep `<uncompressed_cache_size>` at `0`** for analytical scans; set `512M`–`4G` only for high-QPS point lookups hitting repeated granules.
-4. **Budget RAM for `ENGINE = Memory` tables and `CREATE DICTIONARY` sources**, which reside in memory.
+4. **Budget RAM for `ENGINE = MemoryStore` tables and `CREATE DICTIONARY` sources**, which reside in memory.
 
 ## 3. Size CPU Cores and Thread Pools
 

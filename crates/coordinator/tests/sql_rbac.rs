@@ -177,9 +177,9 @@ fn roles_hierarchy_set_role_current_roles_and_privileges() {
     let mut db = Connection::open_in_memory().unwrap();
     db.execute(
         "CREATE DATABASE analytics;
-         CREATE TABLE analytics.events (id Int64 UNIQUE, name String) ENGINE = Memory;
+         CREATE TABLE analytics.events (id Int64 UNIQUE, name String) ENGINE = MemoryStore;
          INSERT INTO analytics.events VALUES (1, 'one'), (2, 'two');
-         CREATE TABLE analytics.secret (id Int64) ENGINE = Memory;
+         CREATE TABLE analytics.secret (id Int64) ENGINE = MemoryStore;
          CREATE DICTIONARY analytics.d_events SOURCE analytics.events KEY (id);
          CREATE PROCEDURE analytics.p_ping() AS BEGIN SELECT 1; END;
          CREATE USER admin WITH PASSWORD 'pw' ADMIN;",
@@ -311,7 +311,7 @@ fn roles_hierarchy_set_role_current_roles_and_privileges() {
 fn grant_option_admin_option_and_no_privilege_escalation() {
     let mut db = Connection::open_in_memory().unwrap();
     db.execute(
-        "CREATE TABLE items (id Int64) ENGINE = Memory;
+        "CREATE TABLE items (id Int64) ENGINE = MemoryStore;
          CREATE USER admin WITH PASSWORD 'pw' ADMIN;",
     )
     .unwrap();
@@ -377,7 +377,7 @@ fn grant_option_admin_option_and_no_privilege_escalation() {
 fn show_statements_and_system_rbac_tables_visibility() {
     let mut db = Connection::open_in_memory().unwrap();
     db.execute(
-        "CREATE TABLE t (id Int64) ENGINE = Memory;
+        "CREATE TABLE t (id Int64) ENGINE = MemoryStore;
          CREATE USER admin WITH PASSWORD 'admin-secret' ADMIN;",
     )
     .unwrap();
@@ -578,7 +578,7 @@ fn persistence_across_reopen_and_query_log_redaction() {
             .unwrap();
         db.set_user("root_admin");
         db.execute(
-            "CREATE TABLE items (id Int64) ENGINE = Memory;
+            "CREATE TABLE items (id Int64) ENGINE = MemoryStore;
              INSERT INTO items VALUES (10), (20);
              CREATE ROLE sql_reader;
              GRANT SELECT ON default.items TO sql_reader;
@@ -673,11 +673,11 @@ fn multi_hop_role_hierarchy_all_privileges_rename_and_drop_cleanup() {
     let mut db = Connection::open_in_memory().unwrap();
     db.execute(
         "CREATE DATABASE sales;
-         CREATE TABLE sales.orders (id Int64) ENGINE = Memory;
+         CREATE TABLE sales.orders (id Int64) ENGINE = MemoryStore;
          INSERT INTO sales.orders VALUES (1), (2);
-         CREATE TABLE sales.invoices (id Int64) ENGINE = Memory;
+         CREATE TABLE sales.invoices (id Int64) ENGINE = MemoryStore;
          INSERT INTO sales.invoices VALUES (10);
-         CREATE TABLE default.misc (id Int64) ENGINE = Memory;
+         CREATE TABLE default.misc (id Int64) ENGINE = MemoryStore;
          CREATE USER admin WITH PASSWORD 'admin-pw' ADMIN;",
     )
     .unwrap();
@@ -844,8 +844,8 @@ fn grant_option_delegates_narrower_target_but_blocks_widening() {
     let mut db = Connection::open_in_memory().unwrap();
     db.execute(
         "CREATE DATABASE bi;
-         CREATE TABLE bi.metrics (id Int64) ENGINE = Memory;
-         CREATE TABLE default.other (id Int64) ENGINE = Memory;
+         CREATE TABLE bi.metrics (id Int64) ENGINE = MemoryStore;
+         CREATE TABLE default.other (id Int64) ENGINE = MemoryStore;
          CREATE USER admin WITH PASSWORD 'admin-pw' ADMIN;",
     )
     .unwrap();
@@ -894,7 +894,7 @@ fn nested_call_enforces_procedure_namespace() {
     let mut db = Connection::open_in_memory().unwrap();
     db.execute(
         "CREATE DATABASE proc_db;
-         CREATE TABLE proc_db.log (v Int64) ENGINE = Memory;
+         CREATE TABLE proc_db.log (v Int64) ENGINE = MemoryStore;
          CREATE PROCEDURE proc_db.inner_proc(IN x Int64) AS BEGIN
              INSERT INTO proc_db.log VALUES (x);
          END;
@@ -941,7 +941,7 @@ fn nested_call_enforces_procedure_namespace() {
 fn batched_insert_enforces_account_disabled_and_dropped_user() {
     let mut db = Connection::open_in_memory().unwrap();
     db.execute(
-        "CREATE TABLE default.events (id Int64) ENGINE = Memory;
+        "CREATE TABLE default.events (id Int64) ENGINE = MemoryStore;
          CREATE USER admin WITH PASSWORD 'admin-pw' ADMIN;",
     )
     .unwrap();

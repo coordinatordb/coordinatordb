@@ -195,8 +195,8 @@ pub struct RowAddress {
  * Opaque physical identifier of one row within a scan's pinned table snapshot.
  *
  * Storage engines pack their native container and physical row offset into `(container, row)`:
- * - `Memory`: `(block_id, row_in_block)`
- * - `MergeColumns`: `(part_index_in_snapshot, physical_row_in_part)`
+ * - `MemoryStore`: `(block_id, row_in_block)`
+ * - `ColumnStore`: `(part_index_in_snapshot, physical_row_in_part)`
  *
  * A `RowLocator` is valid only against the exact [`StorageTable`] snapshot that emitted it
  * during the same statement.
@@ -233,7 +233,7 @@ impl RowLocator {
 /**
  * One row-addressed update staged against a pinned table snapshot.
  *
- * Engines that support sparse column patches (`MergeColumns`) update only `updated_columns`
+ * Engines that support sparse column patches (`ColumnStore`) update only `updated_columns`
  * when no sorting-key or unstored column is touched, and fall back to atomic delete + append
  * using `new_row` otherwise.
  */
@@ -1112,7 +1112,7 @@ pub trait StorageTable: Send {
      * Probe the statement's pinned snapshot for an existing live row whose values in `columns`
      * match `key` (SQL equality; NULLs never conflict).
      *
-     * Engines maintaining a `UNIQUE` index (`Memory`) answer in O(1). Engines without an
+     * Engines maintaining a `UNIQUE` index (`MemoryStore`) answer in O(1). Engines without an
      * exact key index return `Ok(None)` so the executor builds a snapshot hash index instead.
      *
      * # Returns

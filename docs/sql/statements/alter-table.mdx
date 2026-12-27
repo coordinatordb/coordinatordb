@@ -40,7 +40,7 @@ ALTER TABLE items
     DROP COLUMN IF EXISTS in_stock;
 ```
 
-Add, build, clear, or drop an index on a `MergeColumns` table:
+Add, build, clear, or drop an index on a `ColumnStore` table:
 
 ```sql
 ALTER TABLE items ADD INDEX IF NOT EXISTS idx_price price TYPE minmax;
@@ -49,7 +49,7 @@ ALTER TABLE items CLEAR INDEX IF EXISTS idx_price;
 ALTER TABLE items DROP INDEX IF EXISTS idx_price;
 ```
 
-Add, backfill, or drop a projection on a `MergeColumns` table:
+Add, backfill, or drop a projection on a `ColumnStore` table:
 
 ```sql
 ALTER TABLE items ADD PROJECTION IF NOT EXISTS by_price (SELECT * ORDER BY price, id);
@@ -66,7 +66,7 @@ ALTER TABLE items REMOVE TTL;
 ALTER TABLE items MODIFY COLUMN IF EXISTS notes REMOVE TTL;
 ```
 
-Manage partitions on a partitioned `MergeColumns` table (see [Partitioning](../partitioning.mdx)):
+Manage partitions on a partitioned `ColumnStore` table (see [Partitioning](../partitioning.mdx)):
 
 ```sql
 ALTER TABLE events DROP PARTITION 202601;
@@ -101,8 +101,8 @@ ALTER TABLE [database.]table_name
 | `MODIFY COLUMN [IF EXISTS] name type [...]` | Changes a column's type, default, codec, or position. |
 | `MODIFY COLUMN [IF EXISTS] name REMOVE TTL` | Removes a column-level TTL expression. |
 | `ADD / REALIZE / CLEAR / DROP INDEX` | Manages data skipping, full-text, and vector indexes (`CLEAR INDEX` drops built index data while keeping the definition). |
-| `ADD / REALIZE / DROP PROJECTION` | Manages sort or aggregate projections (`MergeColumns` only). |
-| `DROP / DETACH / ATTACH / MOVE PARTITION` and `ATTACH PART` | Drops, detaches, re-attaches, or moves `MergeColumns` partitions across disks/volumes. |
+| `ADD / REALIZE / DROP PROJECTION` | Manages sort or aggregate projections (`ColumnStore` only). |
+| `DROP / DETACH / ATTACH / MOVE PARTITION` and `ATTACH PART` | Drops, detaches, re-attaches, or moves `ColumnStore` partitions across disks/volumes. |
 | `MODIFY / REMOVE / REALIZE TTL` | Manages automatic data expiration, rollup, recompress, and move rules. |
 | `MODIFY SETTING name = value [, ...]` | Changes table engine settings (place last when chaining commands). |
 | `ENABLE \| DISABLE TRIGGER {name \| ALL}` | Enables or disables one trigger or all triggers attached to the table. |

@@ -951,8 +951,8 @@ fn engine_keyword_accepts_every_ascii_case_variant() {
                     .to_string()
             })
             .collect();
-        let statement = storage(&format!("CREATE TABLE t(a Int64) {keyword} Memory"));
-        assert_eq!(statement.engine.unwrap().name, "Memory", "{keyword}");
+        let statement = storage(&format!("CREATE TABLE t(a Int64) {keyword} MemoryStore"));
+        assert_eq!(statement.engine.unwrap().name, "MemoryStore", "{keyword}");
     }
 }
 
@@ -3578,7 +3578,7 @@ fn alter_table_replaces_change_table() {
 #[test]
 fn ttl_rules_parse_and_format_losslessly() {
     let sql = "CREATE TABLE events(ts DateTime, id UInt64, v Int64 TTL ts + INTERVAL 1 DAY) \
-               ENGINE = MergeColumns ORDER BY (id, ts) \
+               ENGINE = ColumnStore ORDER BY (id, ts) \
                TTL ts + INTERVAL 1 DAY DELETE WHERE v = 0, \
                    ts + INTERVAL 2 DAY GROUP BY id SET `v` = sum(v), \
                    ts + INTERVAL 3 DAY TO DISK 'cold', \
@@ -3896,7 +3896,7 @@ fn sequence_ddl_identity_columns_and_insert_overriding() {
             s SERIAL, \
             bs BIGSERIAL, \
             ss SMALLSERIAL\
-         ) ENGINE = Memory",
+         ) ENGINE = MemoryStore",
     )
     .unwrap();
     let Statement::CreateTable(ct) = ct else {
@@ -4101,8 +4101,8 @@ fn analytical_filtering_projections_pivot_unpivot_and_sample() {
 
     // CREATE TABLE ... SAMPLE BY round-trip.
     for ddl in [
-        "CREATE TABLE events (id UInt64, v Int64) ENGINE = MergeColumns ORDER BY id SAMPLE BY id",
-        "CREATE TABLE events (ts DateTime, id UInt64, v Int64) ENGINE = MergeColumns PRIMARY KEY (id) ORDER BY (id, ts) SAMPLE BY city_hash64(id)",
+        "CREATE TABLE events (id UInt64, v Int64) ENGINE = ColumnStore ORDER BY id SAMPLE BY id",
+        "CREATE TABLE events (ts DateTime, id UInt64, v Int64) ENGINE = ColumnStore PRIMARY KEY (id) ORDER BY (id, ts) SAMPLE BY city_hash64(id)",
     ] {
         let stmt = parse_one(ddl).unwrap_or_else(|e| panic!("failed to parse `{ddl}`: {e}"));
         let Statement::CreateTable(ct) = stmt else {
@@ -4212,8 +4212,8 @@ fn phase_3c_analytical_joins_windows_operators_roundtrip() {
 
     // Column-level COLLATE in CREATE TABLE and ALTER TABLE round-trip.
     for ddl in [
-        "CREATE TABLE words (id Int64, w String COLLATE 'de') ENGINE = Memory",
-        "CREATE TABLE words (w Nullable(String) DEFAULT 'a' COLLATE 'en-u-ks-level1') ENGINE = Memory",
+        "CREATE TABLE words (id Int64, w String COLLATE 'de') ENGINE = MemoryStore",
+        "CREATE TABLE words (w Nullable(String) DEFAULT 'a' COLLATE 'en-u-ks-level1') ENGINE = MemoryStore",
     ] {
         let stmt = parse_one(ddl).unwrap_or_else(|e| panic!("failed to parse `{ddl}`: {e}"));
         let Statement::CreateTable(ct) = stmt else {
@@ -4231,7 +4231,7 @@ fn phase_3c_analytical_joins_windows_operators_roundtrip() {
     assert!(parse("ALTER TABLE words MODIFY COLUMN w COLLATE 'sv'").is_ok());
 
     // Invalid column COLLATE locale fails at parse time with UNSUPPORTED_COLLATION_LOCALE.
-    let err = parse("CREATE TABLE words (w String COLLATE 'xx') ENGINE = Memory").unwrap_err();
+    let err = parse("CREATE TABLE words (w String COLLATE 'xx') ENGINE = MemoryStore").unwrap_err();
     assert_eq!(err.error_code(), ErrorCode::UnsupportedCollationLocale);
 }
 
@@ -4335,8 +4335,8 @@ fn phase6_materialized_views_and_temporary_views_roundtrip() {
         "CREATE OR REPLACE TEMPORARY VIEW tv (x) AS SELECT 2",
         "CREATE OR REPLACE VIEW v AS SELECT 1 AS a",
         "CREATE MATERIALIZED VIEW mv TO dst AS SELECT id, v FROM src",
-        "CREATE MATERIALIZED VIEW IF NOT EXISTS mv ENGINE = Memory POPULATE AS SELECT id, v FROM src",
-        "CREATE OR REPLACE MATERIALIZED VIEW mv (id Int64, total Int64) ENGINE = MergeColumns ORDER BY id AS SELECT id, sum(v) FROM src GROUP BY id",
+        "CREATE MATERIALIZED VIEW IF NOT EXISTS mv ENGINE = MemoryStore POPULATE AS SELECT id, v FROM src",
+        "CREATE OR REPLACE MATERIALIZED VIEW mv (id Int64, total Int64) ENGINE = ColumnStore ORDER BY id AS SELECT id, sum(v) FROM src GROUP BY id",
         "CREATE MATERIALIZED VIEW mv REFRESH EVERY 5 MINUTE OFFSET 10 SECOND REPLACE AS SELECT count() FROM src",
         "CREATE MATERIALIZED VIEW mv TO dst REFRESH AFTER 30 SECOND APPEND AS SELECT id FROM src",
         "CREATE MATERIALIZED VIEW mv WITH NO DATA AS SELECT id FROM src",

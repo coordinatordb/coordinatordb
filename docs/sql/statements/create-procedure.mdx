@@ -18,7 +18,7 @@ CoordinatorDB supports persistent **stored procedures** (`CREATE [OR REPLACE] PR
 CREATE TABLE accounts (
     id Int64 UNIQUE,
     balance Int64
-) ENGINE = Memory;
+) ENGINE = MemoryStore;
 
 INSERT INTO accounts VALUES (1, 500), (2, 200);
 

@@ -76,7 +76,7 @@ SELECT
 
 To find rides within 5 km of `(lon = 13.3900, lat = 52.5150)`:
 
-1. Expand the origin cell into a `k = 2` ring with `h3_grid_disk(center, 2)` and filter on `h3_res7 IN (...)` so `MergeColumns` prunes non-matching granules via the primary key.
+1. Expand the origin cell into a `k = 2` ring with `h3_grid_disk(center, 2)` and filter on `h3_res7 IN (...)` so `ColumnStore` prunes non-matching granules via the primary key.
 2. Apply exact `geo_distance(...) <= 5000` and sort the surviving rows.
 
 ```sql

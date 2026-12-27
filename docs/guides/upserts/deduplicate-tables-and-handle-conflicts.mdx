@@ -1,6 +1,6 @@
 ---
 title: "Deduplicate Tables and Handle Conflicts"
-description: "Remove duplicates with DISTINCT ON or QUALIFY row_number(), choose Memory UNIQUE vs MergeColumns ON CONFLICT targets, and avoid CONFLICT_TARGET_REQUIRED."
+description: "Remove duplicates with DISTINCT ON or QUALIFY row_number(), choose MemoryStore UNIQUE vs ColumnStore ON CONFLICT targets, and avoid CONFLICT_TARGET_REQUIRED."
 language: en
 navigation:
   label: "Deduplicate & Conflicts"
@@ -8,7 +8,7 @@ navigation:
 
 # Deduplicate Tables and Handle Conflicts
 
-`MergeColumns` `PRIMARY KEY` / `ORDER BY` sorts data without rejecting duplicate keys. Deduplicate rows at query time with `DISTINCT ON` or `QUALIFY`, or enforce/resolve conflicts on write with `UNIQUE`, `ON CONFLICT`, and `REPLACE INTO`.
+`ColumnStore` `PRIMARY KEY` / `ORDER BY` sorts data without rejecting duplicate keys. Deduplicate rows at query time with `DISTINCT ON` or `QUALIFY`, or enforce/resolve conflicts on write with `UNIQUE`, `ON CONFLICT`, and `REPLACE INTO`.
 
 ## Query-Time Deduplication
 
@@ -66,20 +66,20 @@ ORDER BY updated_at DESC;
 
 To persist the deduplicated output into a new table, wrap the query in `CREATE TABLE clean_profiles ORDER BY user_id AS SELECT ...`.
 
-## Write-Time Conflicts: `Memory` vs `MergeColumns`
+## Write-Time Conflicts: `MemoryStore` vs `ColumnStore`
 
 | Engine | Plain `INSERT` Uniqueness | `ON CONFLICT` / `REPLACE INTO` Target |
 | --- | --- | --- |
-| `Memory` | Enforced on `UNIQUE` constraints (`UNIQUE_VIOLATION`) | A `UNIQUE` constraint on the table |
-| `MergeColumns` | Not enforced (`PRIMARY KEY` is for sorting) | Explicit `ON CONFLICT (cols)` or the table's `PRIMARY KEY` |
+| `MemoryStore` | Enforced on `UNIQUE` constraints (`UNIQUE_VIOLATION`) | A `UNIQUE` constraint on the table |
+| `ColumnStore` | Not enforced (`PRIMARY KEY` is for sorting) | Explicit `ON CONFLICT (cols)` or the table's `PRIMARY KEY` |
 
-### `Memory` with `UNIQUE`
+### `MemoryStore` with `UNIQUE`
 
 ```sql
 CREATE TABLE api_keys (
     key_id UInt64 UNIQUE,
     owner String
-) ENGINE = Memory;
+) ENGINE = MemoryStore;
 
 INSERT INTO api_keys VALUES (1, 'Alice');
 
@@ -95,9 +95,9 @@ RETURNING key_id, owner;
 | 2 | Bob |
 :::
 
-On `Memory` tables with `UNIQUE`, `ON CONFLICT DO NOTHING` and `REPLACE INTO` can omit `(cols)` to check all `UNIQUE` constraints automatically.
+On `MemoryStore` tables with `UNIQUE`, `ON CONFLICT DO NOTHING` and `REPLACE INTO` can omit `(cols)` to check all `UNIQUE` constraints automatically.
 
-### `MergeColumns` with `ON CONFLICT (cols)`
+### `ColumnStore` with `ON CONFLICT (cols)`
 
 ```sql
 CREATE TABLE profiles (
@@ -126,8 +126,8 @@ RETURNING user_id, email;
 `CONFLICT_TARGET_REQUIRED` (`1119`) occurs when `ON CONFLICT` or `REPLACE INTO` has no valid conflict target:
 
 1. **Omitting `(cols)` in `ON CONFLICT DO UPDATE`**: `DO UPDATE` always requires an explicit column list on both engines (`ON CONFLICT (id) DO UPDATE SET ...`).
-2. **Missing matching `UNIQUE` constraint on `Memory`**: `Memory` requires a `UNIQUE` constraint on the exact target columns (`UNIQUE` or `CONSTRAINT uq_name UNIQUE (col1, col2)`).
-3. **Omitting `(cols)` on a `MergeColumns` table with no `PRIMARY KEY` / `ORDER BY`**: `ON CONFLICT DO NOTHING` and `REPLACE INTO` fall back to the `PRIMARY KEY`; define `ORDER BY id` / `PRIMARY KEY id` or pass explicit `ON CONFLICT (id) DO NOTHING`.
+2. **Missing matching `UNIQUE` constraint on `MemoryStore`**: `MemoryStore` requires a `UNIQUE` constraint on the exact target columns (`UNIQUE` or `CONSTRAINT uq_name UNIQUE (col1, col2)`).
+3. **Omitting `(cols)` on a `ColumnStore` table with no `PRIMARY KEY` / `ORDER BY`**: `ON CONFLICT DO NOTHING` and `REPLACE INTO` fall back to the `PRIMARY KEY`; define `ORDER BY id` / `PRIMARY KEY id` or pass explicit `ON CONFLICT (id) DO NOTHING`.
 
 ## See Also
 
