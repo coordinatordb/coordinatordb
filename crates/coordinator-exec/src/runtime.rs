@@ -2097,6 +2097,26 @@ impl Runtime {
                 "Timeout exceeded: elapsed query execution time",
             ));
         }
+        self.check_read_rows_limit()
+    }
+
+    /**
+     * Check `max_read_rows` and live `read_rows` / `execution_time` quota limits immediately
+     * after accounting physical source rows. Fast-paths to `Ok(())` with two cheap checks
+     * when neither a read-row cap nor a quota budget is active.
+     *
+     * # Errors
+     *
+     * - `READ_ROWS_LIMIT_EXCEEDED` (`6014`) - `max_read_rows > 0` and physical rows read
+     *   exceeded the limit.
+     * - `QUOTA_EXCEEDED` (`6012`) - active quota `read_rows` or `execution_time` budget
+     *   was exceeded.
+     */
+    #[inline]
+    pub(crate) fn check_read_rows_limit(&self) -> Result<()> {
+        if self.settings.max_read_rows == 0 && self.quota_budget.is_none() {
+            return Ok(());
+        }
         let read_rows = self.current_read_rows();
         if self.settings.max_read_rows > 0 && read_rows > self.settings.max_read_rows {
             return Err(Error::new(

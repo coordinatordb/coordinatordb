@@ -1503,6 +1503,7 @@ impl BlockCursor for NativeScan<'_> {
                 ScanState::Reading(rows) => match rows.next_block(&self.schema)? {
                     Some(block) => {
                         rt.process_block_read(&block);
+                        rt.check_read_rows_limit()?;
                         return Ok(Some(block));
                     }
                     None => {

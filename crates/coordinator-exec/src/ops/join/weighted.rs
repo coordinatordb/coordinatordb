@@ -286,6 +286,7 @@ impl Weighted<'_> {
             while let Some(block) = cursor.next_block(&self.schema)? {
                 rt.check_deadline()?;
                 rt.process_block_read(&block);
+                rt.check_read_rows_limit()?;
                 probe.fold(&block, base, &mut total)?;
             }
         }

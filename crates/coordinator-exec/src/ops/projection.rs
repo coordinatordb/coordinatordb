@@ -226,11 +226,13 @@ impl BlockCursor for GroupInput<'_> {
                 None => return Ok(None),
                 Some(ProjectionBatch::Base(block)) => {
                     rt.process_block_read(&block);
+                    rt.check_read_rows_limit()?;
                     self.base(block, rt)?
                 }
                 Some(ProjectionBatch::Groups { id, rows }) => {
                     let block = self.stored(id, rows, rt)?;
                     rt.process_block_read(&block);
+                    rt.check_read_rows_limit()?;
                     block
                 }
             };

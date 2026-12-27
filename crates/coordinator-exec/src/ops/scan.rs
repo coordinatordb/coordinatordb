@@ -118,6 +118,7 @@ impl RowCursor for TableScanCursor<'_> {
                         return Ok(None);
                     };
                     rt.process_read(&local);
+                    rt.check_read_rows_limit()?;
                     if !self.generated.is_empty() {
                         self.generated.compute(&mut local, self.env, rt)?;
                     }
@@ -438,6 +439,7 @@ impl RowCursor for SortingKeyScanCursor<'_> {
                         return Ok(None);
                     };
                     rt.process_read(&local);
+                    rt.check_read_rows_limit()?;
                     if !self.generated.is_empty() {
                         self.generated.compute(&mut local, self.env, rt)?;
                     }
