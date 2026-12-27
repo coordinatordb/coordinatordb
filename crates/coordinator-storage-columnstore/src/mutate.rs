@@ -1942,6 +1942,7 @@ mod tests {
             table: &table,
             key: &key,
             settings: Settings::default(),
+            merge_mode: &crate::merge_mode::ResolvedMergeMode::Standard,
             stored: &[0, 1, 2],
             fills: &fills,
             ttl: &ttl,

@@ -38,7 +38,7 @@ pub fn plan_table_access(
     bound_where: Option<EvalExpr>,
 ) -> Result<TableAccess> {
     if takes_sorting_key_scan(td) {
-        return Ok(sorting_key_access(td, db, bound_where, 0, None));
+        return Ok(sorting_key_access(td, db, bound_where, 0, None, false));
     }
     Ok(TableAccess {
         node: PlanNode::SeqScan(SeqScan {
@@ -105,6 +105,7 @@ pub(crate) fn sorting_key_access(
     bound_where: Option<EvalExpr>,
     base: usize,
     source: Option<usize>,
+    final_merge: bool,
 ) -> TableAccess {
     let (key, projection_keys, prewhere, residual) = match bound_where {
         Some(pred) => {
@@ -132,6 +133,12 @@ pub(crate) fn sorting_key_access(
                             if !ge.result_type().holds_null() && !le.result_type().holds_null()
                     )
             };
+            // Under FINAL, only sorting-key and partition-key columns are invariant across
+            // merge folding; predicates referencing any other column must stay in residual
+            // Filter above the scan so they run after folding.
+            let prewhere_eligible = |e: &EvalExpr| {
+                prewhere_safe(e) && (!final_merge || final_pushable_inputs(td, e, base))
+            };
             let mut prefix = 0;
             if base == 0
                 && td
@@ -150,7 +157,7 @@ pub(crate) fn sorting_key_access(
                     .count();
                 let all_total = movable == conjuncts.len();
                 conjuncts[..movable].sort_by_cached_key(|e| {
-                    let priority = if !prewhere_safe(e) {
+                    let priority = if !prewhere_eligible(e) {
                         2
                     } else if !all_total && !two_valued(e) {
                         1
@@ -165,7 +172,7 @@ pub(crate) fn sorting_key_access(
                 });
                 prefix = conjuncts[..movable]
                     .iter()
-                    .take_while(|e| prewhere_safe(e))
+                    .take_while(|e| prewhere_eligible(e))
                     .count();
                 if !all_total {
                     // NULL AND an expression still evaluates its right operand.
@@ -176,7 +183,7 @@ pub(crate) fn sorting_key_access(
                 }
             }
             let residual = conjuncts.split_off(prefix);
-            let projection_keys = if conjuncts.is_empty() {
+            let projection_keys = if final_merge || conjuncts.is_empty() {
                 Vec::new()
             } else {
                 td.projections()
@@ -227,6 +234,7 @@ pub(crate) fn sorting_key_access(
         source,
         include_row_locator: false,
         runtime_filters: Vec::new(),
+        final_merge,
     });
     TableAccess { node, residual }
 }
@@ -389,6 +397,49 @@ pub(crate) fn key_terms(
     terms
 }
 
+/**
+ * Whether column `position` appears as a bare identity item (`Expr::Column`) in the table's
+ * `PARTITION BY` clause, meaning all rows inside a partition share the exact same value for
+ * this column.
+ */
+pub(crate) fn is_identity_partition_column(td: &TableDef, position: usize) -> bool {
+    let Some(col) = td.columns.get(position) else {
+        return false;
+    };
+    td.storage.partition_key.as_ref().is_some_and(|pk| {
+        pk.exprs.iter().any(|expr| {
+            matches!(
+                expr,
+                coordinator_sql::Expr::Column {
+                    schema: None,
+                    table: None,
+                    name,
+                } if name.eq_ignore_ascii_case(&col.name)
+            )
+        })
+    })
+}
+
+/**
+ * Whether column `position` belongs to the table's sorting key or is a bare identity
+ * `PARTITION BY` column, and is therefore invariant across merge folding (`FINAL`).
+ */
+pub(crate) fn is_final_pushable_column(td: &TableDef, position: usize) -> bool {
+    td.storage
+        .sorting_key
+        .as_ref()
+        .is_some_and(|sk| sk.columns.contains(&position))
+        || is_identity_partition_column(td, position)
+}
+
+/** Whether every column referenced by `expr` is invariant across merge folding (`FINAL`). */
+fn final_pushable_inputs(td: &TableDef, expr: &EvalExpr, base: usize) -> bool {
+    coordinator_expr::column_refs(expr).into_iter().all(|i| {
+        i.checked_sub(base)
+            .is_some_and(|p| is_final_pushable_column(td, p))
+    })
+}
+
 /** A generated value or missing-column default can raise an error during evaluation. */
 pub(crate) fn stored_inputs(td: &TableDef, expr: &EvalExpr, base: usize) -> bool {
     coordinator_expr::column_refs(expr)
@@ -436,6 +487,9 @@ pub(crate) fn stage_filter(td: &TableDef, scan: &SortingKeyScan, residual: &Eval
         inputs.extend(coordinator_expr::column_refs(prewhere));
     }
     if !inputs.iter().all(|&p| plain_column(td, p)) {
+        return false;
+    }
+    if scan.final_merge && !inputs.iter().all(|&p| is_final_pushable_column(td, p)) {
         return false;
     }
     inputs.sort_unstable();

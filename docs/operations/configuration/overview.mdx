@@ -17,7 +17,7 @@ Settings are organized into four layers. All setting names are case-sensitive an
 | Server config | `config.xml` + `coordinatordb serve` flags | Whole server process | At server startup |
 | Users, roles & governance | SQL RBAC (`USER`, `ROLE`, `GRANT`/`REVOKE`, `ROW POLICY`, `SETTINGS PROFILE`, `QUOTA`) + `COORDINATORDB_ADMIN_*` first-boot env | Auth, RBAC, isolation & quotas | Live without restart |
 | Query settings | `config.xml` defaults, CLI flags, `SET`, `SETTINGS` | Current session or single query | Immediately |
-| Table settings | `CREATE TABLE ... SETTINGS` / `ALTER TABLE ... MODIFY SETTING` | One table | Immediately (except `index_step`) |
+| Table settings | `CREATE TABLE ... SETTINGS` / `ALTER TABLE ... MODIFY SETTING` | One table | Immediately (except `index_step` and `merge_*` mode settings) |
 
 ## Precedence for Query Settings
 
@@ -52,7 +52,7 @@ SETTINGS max_query_time = 30;
 | signup | 1 |
 :::
 
-## Query Settings Reference (All 67 Settings)
+## Query Settings Reference (All 68 Settings)
 
 ### Execution, Memory, and Mutations
 
@@ -66,6 +66,7 @@ SETTINGS max_query_time = 30;
 | `max_read_rows` | integer (`>= 0`) | `0` | Maximum physical source rows one statement may read (`0` unlimited; raises `READ_ROWS_LIMIT_EXCEEDED`). |
 | `max_result_rows` | integer (`>= 0`) | `0` | Maximum result rows one statement may emit (`0` unlimited; raises `RESULT_ROWS_LIMIT_EXCEEDED`). |
 | `max_concurrent_queries` | integer (`>= 0`) | `0` | Maximum simultaneously executing queries per authenticated user (`0` unlimited; raises `TOO_MANY_CONCURRENT_QUERIES`, HTTP `429`). |
+| `read_merged_final` | bool (`0` / `1`) | `0` | Automatically apply `FINAL` read-time folding to every `ColumnStore` table using `merge_mode = 'replace'` or `'sum'` in `SELECT` queries (no-op on other tables and DML statements). |
 | `merge_min_rows_per_task` | integer (`>= 1`) | `16384` | Minimum rows per parallel scan task (default: 2 granules of 8,192 rows). |
 | `wait_for_mutations` | integer (`>= 0`) | `0` | Nonzero waits for `ALTER TABLE` mutations and `REALIZE` commands (`0` async). |
 | `wait_for_deletes` | integer (`>= 0`) | `2` | Whether `DELETE FROM` waits for completion (`0` async). |

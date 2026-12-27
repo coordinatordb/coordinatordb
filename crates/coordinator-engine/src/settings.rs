@@ -342,6 +342,10 @@ pub const QUERY_SETTINGS: &[QuerySettingDescriptor] = &[
         name: "async_insert_stale_timeout_ms",
         kind: INTEGER,
     },
+    QuerySettingDescriptor {
+        name: "read_merged_final",
+        kind: QuerySettingKind::Boolean,
+    },
 ];
 
 /** Whether the setting is supported by this engine. */
@@ -610,6 +614,7 @@ fn extract_setting_value(qs: &QuerySettings, name: &str) -> Option<ProfileSettin
         "async_insert_stale_timeout_ms" => Some(ProfileSettingValue::UInt64(
             qs.async_insert_stale_timeout_ms,
         )),
+        "read_merged_final" => Some(ProfileSettingValue::Bool(qs.read_merged_final)),
         "regexp_pattern" => Some(ProfileSettingValue::String(
             qs.format_options.regexp_pattern.clone(),
         )),
@@ -1413,6 +1418,7 @@ impl SqlEngine {
         changed!(async_insert_max_data_size);
         changed!(async_insert_busy_timeout_ms);
         changed!(async_insert_stale_timeout_ms);
+        changed!(read_merged_final);
         macro_rules! changed_format {
             ($name:ident) => {
                 if forced(stringify!($name))
@@ -1720,6 +1726,10 @@ pub(crate) fn with_settings(base: QuerySettings, settings: &[Setting]) -> Result
         }
         if setting.name == "wait_for_async_insert" {
             out.wait_for_async_insert = boolean(setting)?;
+            continue;
+        }
+        if setting.name == "read_merged_final" {
+            out.read_merged_final = boolean(setting)?;
             continue;
         }
         if setting.name == "bm25_global_idf" {

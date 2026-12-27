@@ -1339,6 +1339,7 @@ impl SqlEngine {
             enable_join_reordering: qs.enable_join_reordering,
             enable_runtime_bloom_filters: qs.enable_runtime_bloom_filters,
             runtime_filter_max_bytes: qs.runtime_filter_max_bytes,
+            read_merged_final: qs.read_merged_final,
         }
     }
 

@@ -35,6 +35,7 @@ use crate::cache::PartSource;
 use crate::columns::{ColumnView, PartColumns, PendingCommand, read_into};
 use crate::key::compare_key_rows;
 use crate::mask::{GranuleSkips, removed_in};
+use crate::merge_mode::{FoldedRow, MergeFolder};
 use crate::observer::Point;
 use crate::part::meta::PartTtl;
 use crate::part::reader::{PartReader, ReadAhead};
@@ -395,7 +396,7 @@ impl LifecycleMerge {
         })
     }
 
-    /** Decide one row and return any group completed before it. */
+    /** Decide one row from column buffers and return any group completed before it. */
     fn action(
         &mut self,
         values: &[ColumnBuffer],
@@ -407,6 +408,33 @@ impl LifecycleMerge {
         for (index, &position) in self.stored.iter().enumerate() {
             self.row[position] = values[index].value(at)?;
         }
+        self.action_on_loaded_row()
+    }
+
+    /** Decide one folded stored-layout row and return any group completed before it. */
+    fn action_on_stored(
+        &mut self,
+        stored_values: &[Value],
+    ) -> Result<(Option<Vec<Value>>, RowAction)> {
+        if !self.row_rules {
+            return Ok((None, RowAction::Keep));
+        }
+        for (index, &position) in self.stored.iter().enumerate() {
+            self.row[position] = stored_values[index].clone();
+        }
+        self.action_on_loaded_row()
+    }
+
+    /** Flush any active rollup group before emitting a preserved tombstone row. */
+    fn flush_active_rollup(&mut self) -> Result<Option<Vec<Value>>> {
+        match &mut self.rollup {
+            Some(rollup) if rollup.seen => rollup.finish(),
+            _ => Ok(None),
+        }
+    }
+
+    /** Evaluate row-level lifecycle rules against `self.row`. */
+    fn action_on_loaded_row(&mut self) -> Result<(Option<Vec<Value>>, RowAction)> {
         let boundary = match &mut self.rollup {
             Some(rollup) => rollup.boundary(&self.row)?,
             None => None,
@@ -484,8 +512,13 @@ impl LifecycleMerge {
         }
     }
 
-    /** Replace expired column values in the current output granule. */
-    fn apply_columns(&mut self, out: &mut [ColumnBuffer], rows: usize) -> Result<()> {
+    /** Replace expired column values in the current output granule, preserving retained tombstone rows. */
+    fn apply_columns(
+        &mut self,
+        out: &mut [ColumnBuffer],
+        rows: usize,
+        tombstone_rows: &[bool],
+    ) -> Result<()> {
         for rule in &self.program.columns {
             let target = self.stored.binary_search(&rule.position).map_err(|_| {
                 Error::internal(format!(
@@ -495,6 +528,10 @@ impl LifecycleMerge {
             })?;
             let mut expired = Vec::with_capacity(rows);
             for at in 0..rows {
+                if tombstone_rows.get(at) == Some(&true) {
+                    expired.push(false);
+                    continue;
+                }
                 for (index, &position) in self.stored.iter().enumerate() {
                     self.row[position] = out[index].value(at)?;
                 }
@@ -663,6 +700,7 @@ fn recompression(
  * assert_eq!(merged.part.rows, parts[2..7].iter().map(|p| p.rows - p.deleted).sum::<u64>());
  * ```
  */
+#[allow(clippy::too_many_arguments)]
 pub fn merge_parts<'f>(
     w: &TableWriter<'_>,
     source: &PartSource<'f>,
@@ -670,6 +708,7 @@ pub fn merge_parts<'f>(
     inputs: &[Arc<PartEntry>],
     dir: &str,
     cancel: Option<&Cancel>,
+    drop_tombstones: bool,
 ) -> Result<Option<FinishedPart<'f>>> {
     notify(w, Point::MergeStarted);
     let lifecycle_parts: Vec<&PartTtl> = inputs.iter().map(|part| &part.ttl).collect();
@@ -709,6 +748,7 @@ pub fn merge_parts<'f>(
         &source.memory(),
         codec,
         partition,
+        drop_tombstones,
     )
 }
 
@@ -716,6 +756,9 @@ pub fn merge_parts<'f>(
  * Write the one part `reader` reads, named `name` as far as its columns go, in the directory
  * `<table id>/<dir>`, without the rows `mask` removes: what a mutation does to a part it took
  * rows out of, on the way to its name.
+ *
+ * Single-part rewrites always preserve tombstones (`drop_tombstones = false`) because other
+ * active parts may still exist in the same partition.
  *
  * # Returns
  *
@@ -749,6 +792,7 @@ pub fn rewrite_part<'f>(
         &server,
         codec,
         partition,
+        false,
     )
 }
 
@@ -763,6 +807,7 @@ fn write_merged<'f>(
     server: &MemoryTracker,
     codec: Option<CodecSpec>,
     partition: crate::partition::PartPartitionMeta,
+    drop_tombstones: bool,
 ) -> Result<Option<FinishedPart<'f>>> {
     let cancelled = || cancel.is_some_and(Cancel::is_cancelled);
     let id = w.table.storage.table_id;
@@ -809,65 +854,149 @@ fn write_merged<'f>(
     let in_order: Vec<u32> = (0..granularity as u32).collect();
     let mut output_held = Reservation::new(server);
     let mut lifecycle = LifecycleMerge::new(w, files, server)?;
-    let mut buffered = 0;
-    while let Some(&top) = heap.first() {
-        let part = &mut parts[top];
-        let (boundary, action) = lifecycle.action(&part.values, part.at)?;
-        if let Some(row) = boundary {
-            push_row(&mut out, w.stored, &row)?;
-            buffered += 1;
+    let mut buffered = 0usize;
+    let mut granule_tombstones: Vec<bool> = Vec::new();
+    if !w.merge_mode.is_active() {
+        while let Some(&top) = heap.first() {
+            let part = &mut parts[top];
+            let (boundary, action) = lifecycle.action(&part.values, part.at)?;
+            if let Some(row) = boundary {
+                push_row(&mut out, w.stored, &row)?;
+                buffered += 1;
+            }
+            if buffered == granularity {
+                let allocated = out.iter().map(ColumnBuffer::allocated_bytes).sum::<u64>();
+                output_held.grow(allocated)?;
+                flush(
+                    &mut writer,
+                    &mut out,
+                    &in_order[..buffered],
+                    &mut lifecycle,
+                    &[],
+                )?;
+                output_held.shrink(allocated);
+                buffered = 0;
+                notify(w, Point::MergeGranuleWritten);
+                if cancelled() {
+                    return Ok(None);
+                }
+            }
+            let keep = match action {
+                RowAction::Keep => true,
+                RowAction::Delete | RowAction::Rollup(_) => false,
+            };
+            if keep {
+                for (column, values) in out.iter_mut().zip(&part.values) {
+                    column.push_from(values, part.at)?;
+                }
+                buffered += 1;
+            }
+            part.at += 1;
+            if buffered == granularity {
+                let allocated = out.iter().map(ColumnBuffer::allocated_bytes).sum::<u64>();
+                output_held.grow(allocated)?;
+                flush(
+                    &mut writer,
+                    &mut out,
+                    &in_order[..buffered],
+                    &mut lifecycle,
+                    &[],
+                )?;
+                output_held.shrink(allocated);
+                buffered = 0;
+                notify(w, Point::MergeGranuleWritten);
+                if cancelled() {
+                    return Ok(None);
+                }
+            }
+            if !part.ready()? {
+                let last = heap.pop().expect("the heap has its top");
+                if heap.is_empty() {
+                    break;
+                }
+                heap[0] = last;
+            }
+            sift_down(&mut heap, 0, &parts, &key);
         }
-        if buffered == granularity {
-            let allocated = out.iter().map(ColumnBuffer::allocated_bytes).sum::<u64>();
-            output_held.grow(allocated)?;
-            flush(&mut writer, &mut out, &in_order[..buffered], &mut lifecycle)?;
-            output_held.shrink(allocated);
-            buffered = 0;
-            notify(w, Point::MergeGranuleWritten);
-            if cancelled() {
+    } else {
+        let mut folder = MergeFolder::new(w.merge_mode, w.key, w.stored, drop_tombstones, server);
+        let mut consumed_rows: usize = 0;
+        let track_tombstones = !drop_tombstones && !lifecycle.program.columns.is_empty();
+        while let Some(&top) = heap.first() {
+            let part = &mut parts[top];
+            let emitted = folder.push_from_buffers(&part.values, part.at)?;
+            part.at += 1;
+            consumed_rows += 1;
+            if let Some(folded) = emitted
+                && !emit_folded_row(
+                    w,
+                    folded,
+                    drop_tombstones,
+                    track_tombstones,
+                    granularity,
+                    &in_order,
+                    &mut writer,
+                    &mut out,
+                    &mut buffered,
+                    &mut granule_tombstones,
+                    &mut output_held,
+                    &mut lifecycle,
+                    &cancelled,
+                )?
+            {
                 return Ok(None);
             }
-        }
-        let keep = match action {
-            RowAction::Keep => true,
-            RowAction::Delete | RowAction::Rollup(_) => false,
-        };
-        if keep {
-            for (column, values) in out.iter_mut().zip(&part.values) {
-                column.push_from(values, part.at)?;
-            }
-            buffered += 1;
-        }
-        part.at += 1;
-        if buffered == granularity {
-            let allocated = out.iter().map(ColumnBuffer::allocated_bytes).sum::<u64>();
-            output_held.grow(allocated)?;
-            flush(&mut writer, &mut out, &in_order[..buffered], &mut lifecycle)?;
-            output_held.shrink(allocated);
-            buffered = 0;
-            notify(w, Point::MergeGranuleWritten);
-            if cancelled() {
+            if consumed_rows.is_multiple_of(4096) && cancelled() {
                 return Ok(None);
             }
-        }
-        if !part.ready()? {
-            let last = heap.pop().expect("the heap has its top");
-            if heap.is_empty() {
-                break;
+            if !part.ready()? {
+                let last = heap.pop().expect("the heap has its top");
+                if heap.is_empty() {
+                    break;
+                }
+                heap[0] = last;
             }
-            heap[0] = last;
+            sift_down(&mut heap, 0, &parts, &key);
         }
-        sift_down(&mut heap, 0, &parts, &key);
+        if let Some(folded) = folder.finish()
+            && !emit_folded_row(
+                w,
+                folded,
+                drop_tombstones,
+                track_tombstones,
+                granularity,
+                &in_order,
+                &mut writer,
+                &mut out,
+                &mut buffered,
+                &mut granule_tombstones,
+                &mut output_held,
+                &mut lifecycle,
+                &cancelled,
+            )?
+        {
+            return Ok(None);
+        }
     }
     if let Some(row) = lifecycle.finish_rollup()? {
         push_row(&mut out, w.stored, &row)?;
+        if !granule_tombstones.is_empty() {
+            granule_tombstones.push(false);
+        }
         buffered += 1;
     }
     if buffered > 0 {
         let allocated = out.iter().map(ColumnBuffer::allocated_bytes).sum::<u64>();
         output_held.grow(allocated)?;
-        flush(&mut writer, &mut out, &in_order[..buffered], &mut lifecycle)?;
+        flush(
+            &mut writer,
+            &mut out,
+            &in_order[..buffered],
+            &mut lifecycle,
+            &granule_tombstones,
+        )?;
         output_held.shrink(allocated);
+        granule_tombstones.clear();
         notify(w, Point::MergeGranuleWritten);
         if cancelled() {
             return Ok(None);
@@ -878,14 +1007,133 @@ fn write_merged<'f>(
     Ok(Some(finished))
 }
 
+/**
+ * Emit one folded row into `out`, respecting retained-tombstone TTL exemption and flushing
+ * granules whenever `buffered == granularity`. Returns `Ok(false)` if cancelled.
+ */
+#[allow(clippy::too_many_arguments)]
+fn emit_folded_row(
+    w: &TableWriter<'_>,
+    folded: FoldedRow,
+    drop_tombstones: bool,
+    track_tombstones: bool,
+    granularity: usize,
+    in_order: &[u32],
+    writer: &mut PartWriter<'_>,
+    out: &mut [ColumnBuffer],
+    buffered: &mut usize,
+    granule_tombstones: &mut Vec<bool>,
+    output_held: &mut Reservation,
+    lifecycle: &mut LifecycleMerge,
+    cancelled: &impl Fn() -> bool,
+) -> Result<bool> {
+    let flush_if_full = |writer: &mut PartWriter<'_>,
+                         out: &mut [ColumnBuffer],
+                         buffered: &mut usize,
+                         granule_tombstones: &mut Vec<bool>,
+                         output_held: &mut Reservation,
+                         lifecycle: &mut LifecycleMerge|
+     -> Result<bool> {
+        if *buffered < granularity {
+            return Ok(true);
+        }
+        let allocated = out.iter().map(ColumnBuffer::allocated_bytes).sum::<u64>();
+        output_held.grow(allocated)?;
+        let res = flush(
+            writer,
+            out,
+            &in_order[..*buffered],
+            lifecycle,
+            granule_tombstones,
+        );
+        output_held.shrink(allocated);
+        res?;
+        *buffered = 0;
+        granule_tombstones.clear();
+        notify(w, Point::MergeGranuleWritten);
+        Ok(!cancelled())
+    };
+
+    if folded.is_tombstone && !drop_tombstones {
+        // Preserved tombstones in partial merges must NEVER be purged by TTL deletion or
+        // rollup so they continue to suppress older parts in the same partition.
+        if let Some(row) = lifecycle.flush_active_rollup()? {
+            push_row(out, w.stored, &row)?;
+            if track_tombstones {
+                granule_tombstones.push(false);
+            }
+            *buffered += 1;
+            if !flush_if_full(
+                writer,
+                out,
+                buffered,
+                granule_tombstones,
+                output_held,
+                lifecycle,
+            )? {
+                return Ok(false);
+            }
+        }
+        push_stored_row(out, folded.values)?;
+        if track_tombstones {
+            granule_tombstones.push(true);
+        }
+        *buffered += 1;
+        return flush_if_full(
+            writer,
+            out,
+            buffered,
+            granule_tombstones,
+            output_held,
+            lifecycle,
+        );
+    }
+
+    let (boundary, action) = lifecycle.action_on_stored(&folded.values)?;
+    if let Some(row) = boundary {
+        push_row(out, w.stored, &row)?;
+        if track_tombstones {
+            granule_tombstones.push(false);
+        }
+        *buffered += 1;
+        if !flush_if_full(
+            writer,
+            out,
+            buffered,
+            granule_tombstones,
+            output_held,
+            lifecycle,
+        )? {
+            return Ok(false);
+        }
+    }
+    if matches!(action, RowAction::Keep) {
+        push_stored_row(out, folded.values)?;
+        if track_tombstones {
+            granule_tombstones.push(false);
+        }
+        *buffered += 1;
+        return flush_if_full(
+            writer,
+            out,
+            buffered,
+            granule_tombstones,
+            output_held,
+            lifecycle,
+        );
+    }
+    Ok(true)
+}
+
 /** Apply column expiration, then write and empty one output granule. */
 fn flush(
     writer: &mut PartWriter<'_>,
     out: &mut [ColumnBuffer],
     rows: &[u32],
     lifecycle: &mut LifecycleMerge,
+    tombstone_rows: &[bool],
 ) -> Result<()> {
-    lifecycle.apply_columns(out, rows.len())?;
+    lifecycle.apply_columns(out, rows.len(), tombstone_rows)?;
     writer.write_granule(out, rows)?;
     out.iter_mut().for_each(ColumnBuffer::clear);
     Ok(())
@@ -895,6 +1143,14 @@ fn flush(
 fn push_row(out: &mut [ColumnBuffer], stored: &[usize], row: &[Value]) -> Result<()> {
     for (index, &position) in stored.iter().enumerate() {
         out[index].push(row[position].clone())?;
+    }
+    Ok(())
+}
+
+/** Append one already stored-aligned row to stored output column buffers. */
+fn push_stored_row(out: &mut [ColumnBuffer], values: Vec<Value>) -> Result<()> {
+    for (buf, value) in out.iter_mut().zip(values) {
+        buf.push(value)?;
     }
     Ok(())
 }

@@ -28,6 +28,9 @@ pub(super) fn grouped<'e>(
     let PlanNode::SortingKeyScan(scan) = input else {
         return Ok(None);
     };
+    if scan.final_merge {
+        return Ok(None);
+    }
     if aggregate.group_by.is_empty()
         && aggregate.grouping_sets.is_empty()
         && aggregate.having.is_none()

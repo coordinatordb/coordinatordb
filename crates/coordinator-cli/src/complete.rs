@@ -582,6 +582,14 @@ fn table_ref_at(tokens: &[Token], src: &str, index: usize) -> Option<(TableRef, 
             Some(name) => (Some(first), name, index + 3),
             None => (None, first, index + 1),
         };
+    let is_final_kw = |idx: usize| {
+        tokens.get(idx).is_some_and(|token| {
+            token.kind == TokenKind::Ident && token.text(src).eq_ignore_ascii_case("final")
+        })
+    };
+    if is_final_kw(next) {
+        next += 1;
+    }
     let alias = match tokens.get(next).map(|token| &token.kind) {
         Some(TokenKind::Keyword(Keyword::As)) => {
             next += 1;
@@ -597,6 +605,9 @@ fn table_ref_at(tokens: &[Token], src: &str, index: usize) -> Option<(TableRef, 
         }
         _ => None,
     };
+    if is_final_kw(next) {
+        next += 1;
+    }
     Some((
         TableRef {
             schema,
@@ -947,6 +958,24 @@ impl<'p> Candidates<'p> {
             &["ALL", "DEFAULT", "NONE"]
         } else if first_is("show") && second_is("grants") {
             &["FOR", "CURRENT_USER"]
+        } else if (in_from_list(before)
+            && before.last().is_some_and(|token| {
+                !matches!(
+                    token.kind,
+                    TokenKind::Keyword(Keyword::From | Keyword::Join | Keyword::As)
+                        | TokenKind::Comma
+                        | TokenKind::Dot
+                ) && !(token.kind == TokenKind::Ident
+                    && token.text(src).eq_ignore_ascii_case("final"))
+            }))
+            || (first_is("optimize")
+                && is_keyword(before, 1, Keyword::Table)
+                && before.len() >= 3
+                && !before.last().is_some_and(|token| {
+                    token.kind == TokenKind::Ident && token.text(src).eq_ignore_ascii_case("final")
+                }))
+        {
+            &["FINAL"]
         } else {
             &[]
         };

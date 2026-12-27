@@ -308,6 +308,7 @@ impl RowCursor for Explanation<'_> {
                 include_row_locator: false,
                 runtime_filters: &[],
                 metrics: None,
+                final_merge: scan.final_merge,
             };
             let table = self.env.storage.table(self.env.catalog, scan.db, def)?;
             let read = self.env.storage.read(scan.db)?;

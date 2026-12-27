@@ -425,9 +425,14 @@ fn can_attach_to_sorting_key_scan(
     ) {
         return false;
     }
+    let Ok(Some(td)) = catalog.table_in(scan.db, &scan.table) else {
+        return !scan.final_merge;
+    };
+    if scan.final_merge && !crate::access_path::is_final_pushable_column(td, col_idx) {
+        return false;
+    }
     // Skip if the scan already restricts this exact column to a single constant literal.
-    if let Ok(Some(td)) = catalog.table_in(scan.db, &scan.table)
-        && let Some(sk) = &td.storage.sorting_key
+    if let Some(sk) = &td.storage.sorting_key
         && let Some(pos) = sk.columns.iter().position(|&c| c == col_idx)
         && let Some(KeyTerm::Values(vals)) = scan.key.get(pos)
         && vals.len() == 1

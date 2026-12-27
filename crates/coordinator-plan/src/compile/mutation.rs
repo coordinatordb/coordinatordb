@@ -195,7 +195,7 @@ fn bind_predicate(
     let predicate = bind_condition(scope, ctx, selection, "WHERE")?;
     refuse_correlated(ctx, selection)?;
     let mut predicate = PlannedRowExpr::of(predicate);
-    let access = sorting_key_access(def, db, Some(predicate.expr.clone()), 0, None);
+    let access = sorting_key_access(def, db, Some(predicate.expr.clone()), 0, None, false);
     let PlanNode::SortingKeyScan(scan) = access.node else {
         unreachable!("sorting_key_access builds a sorting-key scan")
     };

@@ -2,7 +2,7 @@
 title: "Changelog"
 description: "Release history for CoordinatorDB covering new SQL features, storage improvements, replication, and bug fixes."
 language: en
-updatedAt: "2026-12-27T00:00:00Z"
+updatedAt: "2026-12-28T00:00:00Z"
 editable: false
 rss: true
 updatesPerPage: 5
@@ -14,6 +14,24 @@ navigation:
 # Changelog
 
 All notable changes to CoordinatorDB are documented on this page. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See [Installation](./get-started/installation.mdx) to download or update `coordinatordb`.
+
+<Update label="December 28, 2026" description="v0.1.44" tags={["Storage", "SQL", "Cluster", "Operations"]}>
+  ## ColumnStore Merge Modes (`replace` and `sum`) and `FINAL` Reads
+
+  ### Added
+
+  - **`ColumnStore` merge modes (`replace` and `sum`), `SELECT ... FINAL`, and `read_merged_final` (see [Table Engines](./sql/table-engines.mdx) and [FROM and JOIN](./sql/query-syntax/from.mdx)):**
+    - Added four immutable `ColumnStore` table settings fixed at table creation (with `ALTER TABLE` guards preventing setting edits and unsafe `DROP`/`RENAME`/`MODIFY` on referenced columns):
+      - `merge_mode` (`'standard'`, `'replace'`, or `'sum'`, default `'standard'`)
+      - `merge_version_column` (optional version column for `merge_mode = 'replace'`; highest version wins, `NULL` sorts lowest, newer rows break ties)
+      - `merge_delete_column` (optional integer or `Bool` soft-delete flag column for `merge_mode = 'replace'`)
+      - `merge_sum_columns` (optional comma-separated numeric/`Decimal` columns for `merge_mode = 'sum'`; omits to sum all non-key, non-partition numeric/`Decimal` columns automatically)
+    - Added streaming key-group folding across background merges, `OPTIMIZE TABLE ... FINAL` (including single-part duplicate compaction), and read-time `FINAL` scans:
+      - Preserves soft-delete tombstones across all partial merges (and exempts them from TTL row expiration) so unmerged older parts never resurrect deleted keys; drops tombstones during `FINAL` reads and full-partition merges
+      - Folds `sum` columns with `NULL + x = x`, `NULL + NULL = NULL`, bit-width wrapping integers, IEEE-754 floats, checked `Decimal` sums (`DECIMAL_OVERFLOW`), latest-row-wins for non-sum columns, and zero-sum retention
+      - Preserves MVCC snapshot part ordering so uncommitted transaction writes fold as newest on `FINAL` reads
+    - Added contextual `FINAL` syntax in `FROM` and `JOIN` (composable with aliases and `SAMPLE`, zero-overhead no-op on `standard` tables) and the `read_merged_final` query setting (`0`/`1`, default `0`; see [Configuration Overview](./operations/configuration/overview.mdx)) with distributed shard pushdown and full planner/executor soundness guards for `count()`, extrema, projections, skipping indexes, `PREWHERE`, `RuntimeFilter`, `ALIAS` columns, and DML statements
+</Update>
 
 <Update label="December 27, 2026" description="v0.1.43" tags={["Security", "SQL", "Cluster", "Operations"]}>
   ## Row-Level Security, Settings Profiles, and Resource Quotas

@@ -1638,10 +1638,12 @@ fn enable_locator_on_scan(node: &mut PlanNode) {
         PlanNode::SortingKeyScan(SortingKeyScan {
             columns,
             include_row_locator,
+            final_merge,
             ..
         }) => {
             *columns = None;
             *include_row_locator = true;
+            *final_merge = false;
         }
         _ => {}
     }

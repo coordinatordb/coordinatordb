@@ -192,9 +192,10 @@ pub(crate) fn compile_remote_scan(
     };
 
     let mut sql = format!(
-        "SELECT {select_list} FROM {}.{}",
+        "SELECT {select_list} FROM {}.{}{}",
         quote_identifier(db_name),
-        quote_identifier(&def.name)
+        quote_identifier(&def.name),
+        if request.final_merge { " FINAL" } else { "" }
     );
     if !pushed_where.is_empty() {
         sql.push_str(" WHERE ");
@@ -816,6 +817,43 @@ mod tests {
                 .contains("(user_id < 5 OR (user_id = 5 AND order_id < 200))"),
             "sql={}",
             plan.sql
+        );
+    }
+
+    #[test]
+    fn emits_final_clause_iff_final_merge_is_set() {
+        let def = sample_table();
+        let cols = [0usize, 3usize];
+
+        let plain_req = ScanRequest {
+            columns: Some(&cols),
+            final_merge: false,
+            ..ScanRequest::default()
+        };
+        let plain = compile_remote_scan("default", &def, &plain_req);
+        assert_eq!(plain.sql, "SELECT user_id, amount FROM default.orders");
+
+        let p1 = [Value::UInt64(7)];
+        let ranges = [KeyRange {
+            low: Some(KeyPrefix {
+                values: &p1,
+                inclusive: true,
+            }),
+            high: Some(KeyPrefix {
+                values: &p1,
+                inclusive: true,
+            }),
+        }];
+        let final_req = ScanRequest {
+            columns: Some(&cols),
+            key_ranges: &ranges,
+            final_merge: true,
+            ..ScanRequest::default()
+        };
+        let with_final = compile_remote_scan("default", &def, &final_req);
+        assert_eq!(
+            with_final.sql,
+            "SELECT user_id, amount FROM default.orders FINAL WHERE (user_id = 7)"
         );
     }
 }

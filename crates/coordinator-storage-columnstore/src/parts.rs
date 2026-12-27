@@ -421,6 +421,8 @@ pub struct TableShape {
     pub key: Key,
     /** Its settings. */
     pub settings: Settings,
+    /** Its resolved merge-mode folding plan. */
+    pub merge_mode: crate::merge_mode::ResolvedMergeMode,
     /** The positions of its stored columns, in column order. */
     pub stored: Vec<usize>,
     /** Its computed columns, for a part that lacks one. */
@@ -443,10 +445,14 @@ impl TableShape {
      */
     pub fn of(def: &TableDef) -> Result<TableShape> {
         crate::codec::validate_table_codecs(def)?;
+        let key = Key::of(def)?;
+        let settings = Settings::of(def)?;
+        let merge_mode = crate::merge_mode::ResolvedMergeMode::of(def, &key, &settings)?;
         Ok(TableShape {
             def: def.clone(),
-            key: Key::of(def)?,
-            settings: Settings::of(def)?,
+            key,
+            settings,
+            merge_mode,
             stored: (0..def.columns.len())
                 .filter(|&c| def.stores_column(c))
                 .collect(),
@@ -4612,6 +4618,7 @@ mod tests {
                     primary_len: 0,
                 },
                 settings: Settings::default(),
+                merge_mode: crate::merge_mode::ResolvedMergeMode::Standard,
                 stored: vec![0],
                 fills: Fills::default(),
                 ttl: crate::ttl::Ttls::default(),

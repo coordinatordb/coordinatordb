@@ -197,6 +197,10 @@ pub fn effective_shuffle_settings(
             if let Some(b) = parse_bool_setting(&s.value) {
                 out.optimizer.enable_runtime_bloom_filters = b;
             }
+        } else if s.name.eq_ignore_ascii_case("read_merged_final") {
+            if let Some(b) = parse_bool_setting(&s.value) {
+                out.optimizer.read_merged_final = b;
+            }
         } else if s.name.eq_ignore_ascii_case("runtime_filter_max_bytes")
             && let Literal::Number(n) = &s.value
             && let Ok(bytes) = n.text.parse::<u64>()
@@ -1886,4 +1890,34 @@ fn is_dag_fallback_error(err: &Error) -> bool {
         err.error_code(),
         ErrorCode::ConfigurationError | ErrorCode::UnsupportedFeature
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coordinator_sql::{NumberLiteral, NumberValue};
+
+    #[test]
+    fn effective_shuffle_settings_propagates_read_merged_final() {
+        let default_eff = effective_shuffle_settings(&[], WireCompression::Lz4, 16 * 1024 * 1024);
+        assert!(!default_eff.optimizer.read_merged_final);
+
+        let settings = vec![Setting {
+            name: "read_merged_final".to_owned(),
+            value: Literal::Number(NumberLiteral {
+                text: "1".to_owned(),
+                value: NumberValue::UInt64(1),
+            }),
+        }];
+        let enabled = effective_shuffle_settings(&settings, WireCompression::Lz4, 16 * 1024 * 1024);
+        assert!(enabled.optimizer.read_merged_final);
+
+        let disabled_settings = vec![Setting {
+            name: "read_merged_final".to_owned(),
+            value: Literal::False,
+        }];
+        let disabled =
+            effective_shuffle_settings(&disabled_settings, WireCompression::Lz4, 16 * 1024 * 1024);
+        assert!(!disabled.optimizer.read_merged_final);
+    }
 }

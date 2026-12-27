@@ -111,5 +111,6 @@ ALTER TABLE [database.]table_name
 ## Notes
 
 - Column commands always require the `COLUMN` keyword (`ADD COLUMN`, `DROP COLUMN`, `RENAME COLUMN`, `MODIFY COLUMN`).
+- On `ColumnStore` tables with `merge_mode = 'replace'` or `'sum'`, the merge-mode settings (`merge_mode`, `merge_version_column`, `merge_delete_column`, `merge_sum_columns`) are readonly after creation, and columns referenced by them cannot be dropped, renamed, or changed to an incompatible type.
 - By default, column changes wait to finish (`wait_for_alter = 1`), while `REALIZE` and row mutations run in the background (`wait_for_mutations = 0`). Add `SETTINGS wait_for_mutations = 2` to wait for them to finish.
 - For quick row updates or deletes, prefer [`UPDATE`](./update.mdx) and [`DELETE`](./delete.mdx).

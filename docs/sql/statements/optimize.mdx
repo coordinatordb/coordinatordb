@@ -33,6 +33,7 @@ OPTIMIZE TABLE [database.]table_name
 ## Notes
 
 - Without `FINAL`, merges stay within the table's `max_merge_bytes` and `max_merge_parts` settings. With `FINAL`, all active parts in the target scope merge into one part per partition.
+- On `ColumnStore` tables with `merge_mode = 'replace'` or `merge_mode = 'sum'`, `OPTIMIZE TABLE ... FINAL` also rewrites single-part partitions to physically collapse duplicate sorting keys and drops soft-delete tombstones (`merge_delete_column`) once all active parts in a partition are merged together.
 - Parts from different `PARTITION BY` partitions are never merged together.
 - `OPTIMIZE TABLE` cannot run inside an open `BEGIN ... COMMIT` transaction.
 

@@ -816,7 +816,11 @@ fn collect_stage_ops(node: &PlanNode, out: &mut Vec<String>, limit: usize) {
     match node {
         PlanNode::Parallel { input } => collect_stage_ops(input, out, limit),
         PlanNode::SeqScan(s) => out.push(format!("SeqScan({})", s.table)),
-        PlanNode::SortingKeyScan(s) => out.push(format!("SortingKeyScan({})", s.table)),
+        PlanNode::SortingKeyScan(s) => out.push(if s.final_merge {
+            format!("SortingKeyScan({}) FINAL", s.table)
+        } else {
+            format!("SortingKeyScan({})", s.table)
+        }),
         PlanNode::ExchangeScan { input_idx, .. } => {
             out.push(format!("ExchangeScan(inbox #{input_idx})"))
         }
@@ -912,7 +916,15 @@ fn write_dag_plan_node_json(out: &mut String, node: &PlanNode) {
     let (op, detail, children): (&str, String, Vec<&PlanNode>) = match node {
         PlanNode::Parallel { input } => ("Parallel", String::new(), vec![input.as_ref()]),
         PlanNode::SeqScan(s) => ("SeqScan", s.table.clone(), vec![]),
-        PlanNode::SortingKeyScan(s) => ("SortingKeyScan", s.table.clone(), vec![]),
+        PlanNode::SortingKeyScan(s) => (
+            "SortingKeyScan",
+            if s.final_merge {
+                format!("{} (FINAL)", s.table)
+            } else {
+                s.table.clone()
+            },
+            vec![],
+        ),
         PlanNode::ExchangeScan { input_idx, .. } => {
             ("ExchangeScan", format!("inbox #{input_idx}"), vec![])
         }

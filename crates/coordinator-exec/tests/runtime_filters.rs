@@ -56,6 +56,7 @@ fn run_sql_with(
         enable_join_reordering: true,
         enable_runtime_bloom_filters: enable_rf,
         runtime_filter_max_bytes: max_bytes,
+        read_merged_final: false,
     };
     let plan = plan_sql(sql, session, catalog, planner_settings);
     let mut rt = Runtime::new();

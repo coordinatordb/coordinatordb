@@ -136,6 +136,7 @@ impl PlanStatsProvider for StorageStatsProvider<'_> {
             columns: scan.columns.as_deref(),
             key_ranges: &ranges,
             partition_filter: &scan.partition_filter,
+            final_merge: scan.final_merge,
             ..Default::default()
         };
         handle.scan_cost(read_ctx, &req).ok()?

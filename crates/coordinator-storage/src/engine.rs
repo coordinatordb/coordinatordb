@@ -109,6 +109,41 @@ pub trait StorageEngine: Send + Sync + 'static {
     }
 
     /**
+     * Normalize engine-specific setting values in `clause` (for example, canonicalizing
+     * case-insensitive mode names) before catalog persistence. The default leaves `clause`
+     * unchanged.
+     */
+    fn canonicalize_settings(&self, _clause: &mut StorageClause) {}
+
+    /**
+     * Whether a table with this storage configuration performs merge-time row folding
+     * (deduplication or summation) during compaction and `FINAL` scans. The default is
+     * `false`.
+     */
+    fn merges_rows(&self, _table: &TableDef, _clause: Option<&StorageClause>) -> bool {
+        false
+    }
+
+    /**
+     * Validate column-level `ALTER TABLE` changes (`DROP`, `RENAME`, `MODIFY`) against
+     * engine-specific storage settings before the catalog commits the schema change.
+     *
+     * # Errors
+     *
+     * - `ALTER_OF_COLUMN_IS_FORBIDDEN` - an altered column is referenced by a storage
+     *   setting in a way that violates the engine's invariants.
+     */
+    fn validate_column_alter(
+        &self,
+        _before: &TableDef,
+        _after: &TableDef,
+        _before_clause: Option<&StorageClause>,
+        _after_clause: Option<&StorageClause>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /**
      * The settings every table of the engine shows in its storage clause when its
      * `CREATE TABLE` does not give them, with their values: `SHOW CREATE` and
      * `system.table_catalog.engine_clause` append them, as `ColumnStore` records

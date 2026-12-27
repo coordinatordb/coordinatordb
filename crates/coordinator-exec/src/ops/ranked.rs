@@ -120,7 +120,8 @@ fn ranked_limit<'a>(
     let PlanNode::SortingKeyScan(scan) = leaf else {
         return Ok(None);
     };
-    if scan.vector.is_some()
+    if scan.final_merge
+        || scan.vector.is_some()
         || scan.text.is_some()
         || scan.qbit.is_some()
         || scan.include_row_locator
@@ -278,7 +279,8 @@ fn ranked_window_limit<'a>(
     let PlanNode::SortingKeyScan(scan) = leaf else {
         return Ok(None);
     };
-    if scan.vector.is_some()
+    if scan.final_merge
+        || scan.vector.is_some()
         || scan.text.is_some()
         || scan.qbit.is_some()
         || scan.include_row_locator

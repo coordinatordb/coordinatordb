@@ -1339,7 +1339,7 @@ pub(crate) fn finalize_scan_columns(node: &mut PlanNode, sources: &[Source]) {
                         None => predicate.clone(),
                     });
                     *node = *std::mem::replace(input, Box::new(PlanNode::SingleRow));
-                } else {
+                } else if !scan.final_merge {
                     // Storage can read one copy of each verified string period.
                     // Row selections preserve the input of the entire predicate.
                     for column in coordinator_expr::column_refs(predicate) {
@@ -1377,6 +1377,7 @@ pub(crate) fn finalize_scan_columns(node: &mut PlanNode, sources: &[Source]) {
             ] = sources
                 && let PlanNode::SortingKeyScan(scan) = a.input.as_mut()
                 && scan.source == Some(used.id())
+                && !scan.final_merge
             {
                 let group_columns = a.group_by.iter().filter_map(|key| match key {
                     EvalExpr::Column(column) => Some(*column),
@@ -1408,6 +1409,7 @@ pub(crate) fn finalize_scan_columns(node: &mut PlanNode, sources: &[Source]) {
             ] = sources
                 && let PlanNode::SortingKeyScan(scan) = a.input.as_mut()
                 && scan.source == Some(used.id())
+                && !scan.final_merge
                 && scan.aggregate_projection.is_none()
                 && scan.vector.is_none()
                 && scan.text.is_none()

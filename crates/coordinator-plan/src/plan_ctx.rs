@@ -43,6 +43,8 @@ pub struct PlannerSettings {
     pub enable_runtime_bloom_filters: bool,
     /** Maximum byte budget per runtime Bloom filter (`0` disables runtime filters). */
     pub runtime_filter_max_bytes: u64,
+    /** Automatically apply read-time merge folding (`FINAL`) to eligible read scans. */
+    pub read_merged_final: bool,
 }
 
 impl Default for PlannerSettings {
@@ -52,6 +54,7 @@ impl Default for PlannerSettings {
             enable_join_reordering: true,
             enable_runtime_bloom_filters: true,
             runtime_filter_max_bytes: DEFAULT_RUNTIME_FILTER_MAX_BYTES,
+            read_merged_final: false,
         }
     }
 }

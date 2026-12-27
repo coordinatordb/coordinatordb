@@ -1464,6 +1464,9 @@ pub(crate) fn describe_plan_node(
         PlanNode::SortingKeyScan(scan) => {
             let mut detail = scan.table.clone();
             let mut tags = Vec::new();
+            if scan.final_merge {
+                tags.push("final");
+            }
             if !scan.key.is_empty() {
                 tags.push("pk");
             }

@@ -681,12 +681,14 @@ impl<'e> ParallelCursor<'e> {
                 };
                 let ranges = prepared.ranges();
                 let effective_prewhere = pushed_prewhere.or(s.prewhere.as_ref());
-                let inline_filter_hint =
-                    if effective_prewhere.is_none() && table.supports_inline_candidate_filter() {
-                        filter_hint.or_else(|| leaf_filter_hint(self.input))
-                    } else {
-                        None
-                    };
+                let inline_filter_hint = if !s.final_merge
+                    && effective_prewhere.is_none()
+                    && table.supports_inline_candidate_filter()
+                {
+                    filter_hint.or_else(|| leaf_filter_hint(self.input))
+                } else {
+                    None
+                };
                 let scan_metrics = active_scan_metrics(rt);
                 let request = ScanRequest {
                     columns: s.columns.as_deref(),
@@ -704,6 +706,7 @@ impl<'e> ParallelCursor<'e> {
                     include_row_locator: s.include_row_locator,
                     runtime_filters: &runtime_filters,
                     metrics: scan_metrics.as_ref(),
+                    final_merge: s.final_merge,
                 };
                 // Keep readers open across neighboring blocks in a full reduction.
                 // Two tasks per worker leave room to rebalance unequal group costs;
@@ -798,7 +801,8 @@ impl<'e> ParallelCursor<'e> {
         let PlanNode::SortingKeyScan(s) = leaf else {
             return Ok(None);
         };
-        if s.vector.is_some()
+        if s.final_merge
+            || s.vector.is_some()
             || s.text.is_some()
             || s.qbit.is_some()
             || s.aggregate_projection.is_some()

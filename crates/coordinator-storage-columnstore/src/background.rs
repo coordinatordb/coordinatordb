@@ -436,6 +436,9 @@ fn plan_merge(
         }
     };
     let inputs = parts[range].to_vec();
+    let pid = inputs[0].name.partition;
+    let total_in_partition = parts.iter().filter(|p| p.name.partition == pid).count();
+    let drop_tombstones = inputs.len() == total_in_partition;
     let name = merged_name(&shape.def.name, &inputs)?;
     let claimed: Vec<PartName> = inputs.iter().map(|p| p.name).chain([name]).collect();
     claims
@@ -459,6 +462,7 @@ fn plan_merge(
         tmp_dir: name.tmp_merge(next_tmp()),
         rewrite,
         move_to,
+        drop_tombstones,
         claim,
     }))
 }
@@ -481,6 +485,8 @@ pub struct MergeTask {
     rewrite: bool,
     /** The destination of a fully expired move rule. */
     move_to: Option<String>,
+    /** Whether this merge covers every active part in the partition and may purge tombstones. */
+    drop_tombstones: bool,
     /** The claim on the inputs and the merged part. */
     #[allow(dead_code, reason = "released when the task is dropped")]
     claim: PartsClaim,
@@ -534,6 +540,7 @@ impl MaintenanceTask for MergeTask {
             &self.inputs,
             &self.tmp_dir,
             Some(cancel),
+            self.drop_tombstones,
         ) {
             Ok(Some(finished)) => finished,
             Ok(None) => return Ok(Ran::Cancelled),
@@ -998,6 +1005,7 @@ mod tests {
             tmp_dir,
             rewrite: true,
             move_to: None,
+            drop_tombstones: false,
             claim,
         };
         let mut queue: Vec<Box<dyn MaintenanceTask>> = vec![Box::new(first)];

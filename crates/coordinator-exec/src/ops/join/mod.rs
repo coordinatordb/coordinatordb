@@ -199,7 +199,8 @@ fn join_key_stats(
         PlanNode::Parallel { input } => return join_key_stats(input, keys, env),
         PlanNode::SeqScan(scan) => (scan.db, &scan.table),
         PlanNode::SortingKeyScan(scan)
-            if scan.key.is_empty()
+            if !scan.final_merge
+                && scan.key.is_empty()
                 && scan.prewhere.is_none()
                 && scan.indexes.is_empty()
                 && scan.projection_keys.is_empty()
@@ -230,9 +231,9 @@ fn join_key_stats(
 fn join_cost(node: &PlanNode, env: Env<'_>) -> Result<Option<(u64, u64)>> {
     use coordinator_plan::KeyTerm;
     use coordinator_storage::{KeyRange, ScanRequest};
-    let (db, name, columns, ends, partition_filter) = match node {
+    let (db, name, columns, ends, partition_filter, final_merge) = match node {
         PlanNode::Parallel { input } => return join_cost(input, env),
-        PlanNode::SeqScan(s) => (s.db, &s.table, &s.columns, Vec::new(), [].as_slice()),
+        PlanNode::SeqScan(s) => (s.db, &s.table, &s.columns, Vec::new(), [].as_slice(), false),
         PlanNode::SortingKeyScan(s) => {
             if s.vector.is_some()
                 || s.text.is_some()
@@ -261,6 +262,7 @@ fn join_cost(node: &PlanNode, env: Env<'_>) -> Result<Option<(u64, u64)>> {
                 &s.columns,
                 ends,
                 s.partition_filter.as_slice(),
+                s.final_merge,
             )
         }
         _ => return Ok(None),
@@ -279,6 +281,7 @@ fn join_cost(node: &PlanNode, env: Env<'_>) -> Result<Option<(u64, u64)>> {
             columns: columns.as_deref(),
             key_ranges: &ranges,
             partition_filter,
+            final_merge,
             ..Default::default()
         },
     )
@@ -292,7 +295,8 @@ fn is_direct_parallel_scan(mut node: &PlanNode) -> bool {
             PlanNode::Parallel { input }
             | PlanNode::Filter { input, .. }
             | PlanNode::Project { input, .. } => node = input,
-            PlanNode::SortingKeyScan(_) | PlanNode::SeqScan(_) => return true,
+            PlanNode::SortingKeyScan(s) => return !s.final_merge,
+            PlanNode::SeqScan(_) => return true,
             _ => return false,
         }
     }

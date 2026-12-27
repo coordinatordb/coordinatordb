@@ -917,7 +917,11 @@ impl ColumnStoreTable {
             let Some(range) = selector.select_runs(&candidates, &runs) else {
                 return Ok(());
             };
-            if self.merge(files, &parts[range])? == MergeOutcome::Published {
+            let range_inputs = &parts[range];
+            let pid = range_inputs[0].name.partition;
+            let total_in_partition = all_parts.iter().filter(|p| p.name.partition == pid).count();
+            let drop_tombstones = range_inputs.len() == total_in_partition;
+            if self.merge(files, range_inputs, drop_tombstones)? == MergeOutcome::Published {
                 return Ok(());
             }
             stale_retries += 1;
@@ -944,7 +948,12 @@ impl ColumnStoreTable {
      * * The errors of [`merge_parts`] and of publishing the part; its temporary directory is
      *   removed then.
      */
-    fn merge(&self, files: &dyn FileStore, inputs: &[Arc<PartEntry>]) -> Result<MergeOutcome> {
+    fn merge(
+        &self,
+        files: &dyn FileStore,
+        inputs: &[Arc<PartEntry>],
+        drop_tombstones: bool,
+    ) -> Result<MergeOutcome> {
         let name = merged_name(&self.shape.def.name, inputs)?;
         let tmp_dir = name.tmp_merge(next_tmp());
         let view = self.set.view(files)?;
@@ -952,23 +961,30 @@ impl ColumnStoreTable {
         let mut writer = TableWriter::of(&shape, self.observer.as_deref());
         writer.settings = self.settings.borrow().clone();
         let source = PartSource::new(files, self.id());
-        let merged = merge_parts(&writer, &source, &view.pending, inputs, &tmp_dir, None).and_then(
-            |finished| {
-                let finished = finished.ok_or_else(|| {
-                    Error::internal(format!(
-                        "a merge of table {} without a cancel stopped",
-                        self.shape.def.name
-                    ))
-                })?;
-                notify(&writer, Point::PartWritten(Work::Merge));
-                let merged = NewPart {
-                    tmp_dir: tmp_dir.clone(),
-                    entry: finished.part.entry(name),
-                };
-                self.set
-                    .publish_merge(files, writer.publish_to(), merged, inputs)
-            },
-        );
+        let merged = merge_parts(
+            &writer,
+            &source,
+            &view.pending,
+            inputs,
+            &tmp_dir,
+            None,
+            drop_tombstones,
+        )
+        .and_then(|finished| {
+            let finished = finished.ok_or_else(|| {
+                Error::internal(format!(
+                    "a merge of table {} without a cancel stopped",
+                    self.shape.def.name
+                ))
+            })?;
+            notify(&writer, Point::PartWritten(Work::Merge));
+            let merged = NewPart {
+                tmp_dir: tmp_dir.clone(),
+                entry: finished.part.entry(name),
+            };
+            self.set
+                .publish_merge(files, writer.publish_to(), merged, inputs)
+        });
         if !matches!(merged, Ok(MergeOutcome::Published)) {
             let _ = files.remove_dir(&part_dir(self.id(), &tmp_dir));
         }
@@ -1188,11 +1204,13 @@ impl StorageTable for ColumnStoreTable {
             .iter()
             .map(|r| OwnedRange::of(r, shape.key.primary_len))
             .collect::<Vec<_>>();
-        let grouped = !groups.is_empty()
+        let grouped = !(req.final_merge && shape.merge_mode.is_active())
+            && !groups.is_empty()
             && self
                 .projection_groups(ctx, groups, &read, req.key_ranges)?
                 .is_some();
-        let ordered = groups.is_empty()
+        let ordered = !(req.final_merge && shape.merge_mode.is_active())
+            && groups.is_empty()
             && !req.projection_ranges.is_empty()
             && req.vector.is_none()
             && req.text.is_none()
@@ -1267,7 +1285,23 @@ impl StorageTable for ColumnStoreTable {
         req: &ScanRequest<'_>,
     ) -> Result<Box<dyn ScanCursor + 'a>> {
         let mut snapshot = self.snapshot(ctx.files())?;
-        if (!req.null_maps.is_empty() || !req.lengths.is_empty())
+        let final_active = req.final_merge && snapshot.schema.shape.merge_mode.is_active();
+        if final_active {
+            if req.include_row_locator {
+                return Err(Error::new(
+                    ErrorCode::UnsupportedFeature,
+                    "FINAL scan cannot emit row locators",
+                ));
+            }
+            if req.vector.is_some() || req.qbit.is_some() || req.text.is_some() {
+                return Err(Error::new(
+                    ErrorCode::UnsupportedFeature,
+                    "FINAL cannot be combined with vector or full-text index scans",
+                ));
+            }
+        }
+        if !final_active
+            && (!req.null_maps.is_empty() || !req.lengths.is_empty())
             && snapshot.schema.pending.is_empty()
         {
             let schema = Arc::make_mut(&mut snapshot.schema);
@@ -1289,7 +1323,6 @@ impl StorageTable for ColumnStoreTable {
                     .collect();
             }
         }
-        let read = self.read_columns(req);
         let ranges: Vec<_> = req
             .key_ranges
             .iter()
@@ -1315,6 +1348,20 @@ impl StorageTable for ColumnStoreTable {
         } else {
             None
         };
+        if final_active {
+            let cursor = crate::scan::FinalMergeCursor::new(
+                source,
+                snapshot.schema,
+                observer,
+                req,
+                ranges,
+                &parts,
+                metrics,
+                part_tracker,
+            )?;
+            return Ok(Box::new(cursor));
+        }
+        let read = self.read_columns(req);
         if let Some(qbit) = req.qbit {
             return crate::scan::nearest_qbit(
                 source,
@@ -1439,7 +1486,9 @@ impl StorageTable for ColumnStoreTable {
             });
             return Ok(out);
         }
-        if req.indexes.is_empty() {
+        if req.indexes.is_empty()
+            || (req.final_merge && snapshot.schema.shape.merge_mode.is_active())
+        {
             return Ok(out);
         }
         let source = PartSource::with_overlay(files, self.id(), snapshot.overlay.clone());
@@ -1503,7 +1552,7 @@ impl StorageTable for ColumnStoreTable {
         retain: usize,
         early_stop: bool,
     ) -> Result<Option<Arc<dyn coordinator_storage::RankedScan>>> {
-        if req.include_row_locator {
+        if req.include_row_locator || (req.final_merge && self.shape.merge_mode.is_active()) {
             return Ok(None);
         }
         let snapshot = self.snapshot(ctx.files())?;
@@ -1563,7 +1612,11 @@ impl StorageTable for ColumnStoreTable {
         req: &ScanRequest<'_>,
         morsel_rows: u64,
     ) -> Result<Option<Arc<dyn ScanMorsels>>> {
-        if req.qbit.is_some() || req.text.is_some() || req.include_row_locator {
+        if req.qbit.is_some()
+            || req.text.is_some()
+            || req.include_row_locator
+            || (req.final_merge && self.shape.merge_mode.is_active())
+        {
             return Ok(None);
         }
         // Short-circuit immediately when an already-ready runtime filter is provably empty.
@@ -1825,6 +1878,11 @@ impl StorageTable for ColumnStoreTable {
         let mut stale_rounds = 0usize;
         loop {
             let active = self.set.active(files)?;
+            let mut total_by_partition: BTreeMap<crate::partition::PartitionId, usize> =
+                BTreeMap::new();
+            for part in active.iter() {
+                *total_by_partition.entry(part.name.partition).or_insert(0) += 1;
+            }
             let mut by_partition: BTreeMap<crate::partition::PartitionId, Vec<Arc<PartEntry>>> =
                 BTreeMap::new();
             for part in active.iter() {
@@ -1869,22 +1927,31 @@ impl StorageTable for ColumnStoreTable {
                 same_ver_runs.push(start..parts.len());
                 if parts.len() == 1 {
                     if !merged_partitions.contains(&pid) {
-                        if self.merge(files, &parts)? == MergeOutcome::Published {
+                        let drop_tombstones = total_by_partition.get(&pid).copied() == Some(1);
+                        if self.merge(files, &parts, drop_tombstones)? == MergeOutcome::Published {
                             merged_partitions.insert(pid);
                             published_any = true;
                         }
                         did_work = true;
                     }
                 } else {
+                    let mut merged_whole_partition = false;
                     for range in same_ver_runs {
                         for run in parts[range].chunks(max_parts).filter(|run| run.len() >= 2) {
-                            if self.merge(files, run)? == MergeOutcome::Published {
+                            let drop_tombstones =
+                                total_by_partition.get(&pid).copied() == Some(run.len());
+                            if self.merge(files, run, drop_tombstones)? == MergeOutcome::Published {
                                 published_any = true;
+                                if run.len() == parts.len() {
+                                    merged_whole_partition = true;
+                                }
                             }
                             did_work = true;
                         }
                     }
-                    merged_partitions.insert(pid);
+                    if merged_whole_partition {
+                        merged_partitions.insert(pid);
+                    }
                 }
             }
             if !did_work {

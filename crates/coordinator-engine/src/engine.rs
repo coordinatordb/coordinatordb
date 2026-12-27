@@ -2788,6 +2788,12 @@ impl Engine for SqlEngine {
                 value: bool_lit(qs.bm25_global_idf),
             });
         }
+        if is_overridden("read_merged_final") {
+            out.push(coordinator_sql::Setting {
+                name: "read_merged_final".to_owned(),
+                value: bool_lit(qs.read_merged_final),
+            });
+        }
         if is_overridden("distributed_search_two_phase") {
             out.push(coordinator_sql::Setting {
                 name: "distributed_search_two_phase".to_owned(),

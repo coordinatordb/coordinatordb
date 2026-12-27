@@ -27,8 +27,10 @@ use coordinator_storage::{
 use coordinator_types::{ComparisonOp, DataType, Result, Row, Value, VectorIndexDef, VectorMetric};
 use roaring::RoaringTreemap;
 
+mod final_merge;
 mod ranked;
 mod text;
+pub(crate) use final_merge::FinalMergeCursor;
 pub(crate) use ranked::RankedParts;
 pub(crate) use text::{TextMorsels, collect_bm25_term_stats};
 

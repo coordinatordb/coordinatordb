@@ -20,7 +20,8 @@ pub(super) fn groups(
     aggregate: &Aggregate,
     scan: &SortingKeyScan,
 ) -> Option<AggregateProjection> {
-    if aggregate.aggregates.is_empty()
+    if scan.final_merge
+        || aggregate.aggregates.is_empty()
         || !aggregate.grouping_sets.is_empty()
         || aggregate.group_collations.iter().any(|&c| c != Collation::Binary)
         || scan.vector.is_some() || scan.text.is_some() || scan.qbit.is_some()

@@ -71,7 +71,8 @@ pub(super) fn build<'e>(
     let (db, name) = match leaf {
         PlanNode::SeqScan(s) => (s.db, &s.table),
         PlanNode::SortingKeyScan(s)
-            if s.key.is_empty()
+            if !s.final_merge
+                && s.key.is_empty()
                 && s.prewhere.is_none()
                 && s.indexes.is_empty()
                 && s.projection_keys.is_empty()
