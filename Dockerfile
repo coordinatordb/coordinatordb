@@ -2,7 +2,7 @@
 
 # Stage 1: Build the embedded Playground frontend assets so the Rust binary
 # always bundles up-to-date UI files (mirroring ./scripts/build.sh).
-FROM node:24-slim AS frontend
+FROM node:26-slim AS frontend
 
 WORKDIR /src/crates/coordinator-playground/web
 
