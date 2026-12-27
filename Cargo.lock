@@ -991,7 +991,7 @@ name = "coordinator-cli"
 version = "0.1.42"
 dependencies = [
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "coordinator",
  "coordinator-arrow",
@@ -1172,7 +1172,7 @@ name = "coordinator-functions"
 version = "0.1.42"
 dependencies = [
  "arrow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "coordinator-arrow",
  "coordinator-collation",
  "coordinator-columns",
@@ -1409,7 +1409,7 @@ name = "coordinator-types"
 version = "0.1.42"
 dependencies = [
  "backtrace",
- "base64 0.22.1",
+ "base64 0.23.1",
  "half",
  "roaring",
  "uuid-simd",

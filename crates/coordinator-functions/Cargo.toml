@@ -25,7 +25,7 @@ url = "2.5"
 # The locale collation of `ORDER BY ... COLLATE 'locale'` (`LocaleSortKey`).
 coordinator-collation = { path = "../coordinator-collation" }
 # RFC 4648 Base64 with permissive whitespace and trailing-bit decoding.
-base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
+base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
 # Standard digest and non-cryptographic hash algorithms; specialized variants stay native.
 md-5 = { version = "0.10.6", default-features = false }
 sha1 = { version = "0.10.6", default-features = false }
