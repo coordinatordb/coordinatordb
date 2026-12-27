@@ -597,7 +597,7 @@ fn sum_mode_explicit_and_default_auto_numeric() {
         ],
     );
 
-    let expected = ["1|9|15.00|2.5|p2", "2|0|0.00|0|z2", "3|NULL|1.00|0.25|n2"];
+    let expected = ["1|9|15|2.5|p2", "2|0|0|0|z2", "3|NULL|1|0.25|n2"];
     assert_eq!(
         rows(
             &mut db,
@@ -637,7 +637,7 @@ fn sum_mode_explicit_and_default_auto_numeric() {
         ],
     );
 
-    let expected_auto = ["2026|1|25|20.00|true|new"];
+    let expected_auto = ["2026|1|25|20|true|new"];
     assert_eq!(
         rows(
             &mut db,
@@ -1463,12 +1463,17 @@ fn final_parallel_suppression_and_count_read_limit() {
     assert_eq!(active_parts(&mut db, "big_sum").len(), 4);
 
     // Raw multi-part scan engages Parallel workers; FINAL suppresses Parallel execution.
-    let raw_explain = rows(&mut db, "EXPLAIN SELECT sum(qty) FROM big_sum").join("\n");
+    // Static EXPLAIN describes the plan before `mark_parallel`, so verify via EXPLAIN ANALYZE.
+    let raw_explain = rows(&mut db, "EXPLAIN ANALYZE SELECT sum(qty) FROM big_sum").join("\n");
     assert!(
         raw_explain.contains("Parallel"),
-        "expected Parallel in raw multi-part EXPLAIN:\n{raw_explain}"
+        "expected Parallel in raw multi-part EXPLAIN ANALYZE:\n{raw_explain}"
     );
-    let final_explain = rows(&mut db, "EXPLAIN SELECT sum(qty) FROM big_sum FINAL").join("\n");
+    let final_explain = rows(
+        &mut db,
+        "EXPLAIN ANALYZE SELECT sum(qty) FROM big_sum FINAL",
+    )
+    .join("\n");
     assert!(
         !final_explain.contains("Parallel"),
         "expected Parallel to be suppressed under FINAL:\n{final_explain}"

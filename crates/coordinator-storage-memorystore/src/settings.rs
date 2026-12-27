@@ -162,6 +162,13 @@ impl Settings {
     fn parse(clause: Option<&StorageClause>) -> std::result::Result<Settings, Refusal<'_>> {
         let mut s = Settings::default();
         for setting in clause.map_or(&[][..], |c| &c.settings[..]) {
+            let slot = match setting.name.as_str() {
+                "min_bytes" => &mut s.min_bytes,
+                "max_bytes" => &mut s.max_bytes,
+                "min_rows" => &mut s.min_rows,
+                "max_rows" => &mut s.max_rows,
+                _ => return Err(Refusal::Unknown(setting)),
+            };
             let value = match &setting.value {
                 Literal::Number(n) => match n.value {
                     NumberValue::UInt64(v) => v,
@@ -169,13 +176,7 @@ impl Settings {
                 },
                 _ => return Err(Refusal::Invalid(setting)),
             };
-            match setting.name.as_str() {
-                "min_bytes" => s.min_bytes = value,
-                "max_bytes" => s.max_bytes = value,
-                "min_rows" => s.min_rows = value,
-                "max_rows" => s.max_rows = value,
-                _ => return Err(Refusal::Unknown(setting)),
-            }
+            *slot = value;
         }
         // Validate byte limits first, then row limits, for deterministic errors.
         if s.min_bytes > s.max_bytes {
@@ -238,7 +239,11 @@ mod tests {
                 "{text}"
             );
         }
-        for text in ["compress = 1", "max_rows_to_keep = 1"] {
+        for text in [
+            "compress = 1",
+            "max_rows_to_keep = 1",
+            "merge_mode = 'replace'",
+        ] {
             assert!(
                 matches!(
                     Settings::parse(Some(&clause(text))),
