@@ -9,7 +9,7 @@
  * single-node ground truth across `VectorStore` and `MergeColumns` tables.
  */
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
@@ -156,13 +156,31 @@ impl NodeProcess {
     }
 
     fn query(&self, sql: &str) -> Output {
-        Command::new(BINARY)
+        // Pipe SQL through stdin to `coordinatordb client` so large INSERT statements
+        // never hit Linux's 128 KiB single-argument `MAX_ARG_STRLEN` (`E2BIG`) limit.
+        let mut child = Command::new(BINARY)
+            .arg("client")
             .arg("--tcp")
             .arg(self.url())
-            .arg("--query")
-            .arg(sql)
-            .output()
-            .expect("run coordinatordb --query")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn coordinatordb client");
+        let mut stdin = child.stdin.take().expect("client stdin");
+        let payload = if sql.ends_with('\n') {
+            sql.to_owned()
+        } else {
+            format!("{sql}\n")
+        };
+        let writer = thread::spawn(move || {
+            let _ = stdin.write_all(payload.as_bytes());
+        });
+        let output = child
+            .wait_with_output()
+            .expect("wait for coordinatordb client");
+        let _ = writer.join();
+        output
     }
 
     fn query_ok(&self, sql: &str) -> String {
