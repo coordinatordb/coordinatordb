@@ -17,14 +17,16 @@ coordinatordb init --path /etc/coordinatordb
 ## Command-Line Options
 
 ```bash
-coordinatordb serve [--addr HOST:PORT] [--path PATH] [--config PATH]
+coordinatordb serve [--addr HOST:PORT | [-h HOST] [-p PORT]] [--path PATH] [--config PATH]
 ```
 
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--config PATH` | Auto-discovered `config.xml` | Path to `config.xml`. Checks the current working directory first, then the directory containing `coordinatordb`. |
 | `--path PATH` | `<storage><data_dir>` (or binary directory) | Data directory. Created automatically if its parent exists. Overrides `<storage><data_dir>`. |
-| `--addr HOST:PORT` | `127.0.0.1:24700` (or `<native>` in XML) | Native TCP listen address. Port `0` selects any free port. HTTP is configured independently under `<http>`. |
+| `-h, --host HOST` | `127.0.0.1` (or `<native><host>` in XML) | Native TCP listen host or IP. Overrides only the host while preserving `<native><port>` from `config.xml`. Cannot combine with `--addr`. |
+| `-p, --port PORT` | `24700` (or `<native><port>` in XML) | Native TCP listen port (`0` selects any free port). Overrides only the port while preserving `<native><host>` from `config.xml`; HTTP is configured independently under `<http>`. Cannot combine with `--addr`. |
+| `--addr HOST:PORT` | `127.0.0.1:24700` (or `<native>` in XML) | Native TCP listen address. Port `0` selects any free port. HTTP is configured independently under `<http>`. Cannot combine with `-h`/`--host` or `-p`/`--port`. |
 
 Relative paths in `config.xml` resolve against the directory containing `config.xml`.
 

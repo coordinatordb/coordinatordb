@@ -46,11 +46,6 @@ SELECT
 | Functional | `CAST(expr, 'Type')` | Takes the target type as a constant string. |
 | Shorthand operator | `expr::Type` | Highest (postfix) precedence; parses literals directly as `Type`. |
 
-## Syntax Diagram
-
-::: syntax-diagram cast-expression
-:::
-
 ## Safe Casting (Avoiding Errors)
 
 `TRY_CAST` is not supported. To return `NULL` or a default instead of failing on invalid input or integer overflow, use one of these options:

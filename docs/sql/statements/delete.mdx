@@ -64,11 +64,6 @@ DELETE FROM [database.]table_name [[AS] alias]
 - `SETTINGS` — per-statement settings such as `wait_for_deletes = 0` or `allow_unfiltered_mutations = 1`.
 - Cross-shard `DELETE` with `USING`, `WITH`, alias, or `RETURNING` on distributed tables is rejected with `UNSUPPORTED_FEATURE`.
 
-## Syntax Diagram
-
-::: syntax-diagram delete-statement
-:::
-
 ## Deleting All Rows
 
 Prefer `TRUNCATE TABLE` to remove all rows from a table:

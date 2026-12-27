@@ -14,11 +14,6 @@ CoordinatorDB provides three table engines:
 - **`Memory`** *(default for `TEMPORARY` tables)* — column blocks in RAM (with durable `memory.bin` for persistent tables), supporting `UNIQUE` and `FOREIGN KEY` constraints.
 - **`VectorStore`** — disk-backed, low-RSS search engine for vector ANN (`vector_similarity`), BM25 full-text (`full_text`), filtered multi-tenant search, and hybrid RRF retrieval. Keeps exact vectors, payloads, and Layer-0 HNSW graphs on disk (`pread`) with automatic Roaring/range payload indexes.
 
-## Syntax Diagram
-
-::: syntax-diagram table-engines-syntax
-:::
-
 ## Choosing an Engine
 
 | Feature | `MergeColumns` (default) | `Memory` | `VectorStore` |

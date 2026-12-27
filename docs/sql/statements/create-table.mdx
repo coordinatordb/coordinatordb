@@ -79,11 +79,6 @@ CREATE [TEMPORARY] TABLE [IF NOT EXISTS] [database.]table_name (
 
 `MergeColumns` tables also support physical `PARTITION BY`, sort or aggregate `PROJECTION` definitions (`PROJECTION name (SELECT ...)`), column `CODEC(...)` pipelines, and table/column `TTL` rules (`DELETE [WHERE ...]`, `GROUP BY ... SET ...`, `TO DISK '...'`, `TO VOLUME '...'`, `RECOMPRESS CODEC(...)`). See [Partitioning](../partitioning.mdx) and [Table Engines, TTL, Projections, and Codecs](../table-engines.mdx) for details.
 
-## Syntax Diagram
-
-::: syntax-diagram create-table
-:::
-
 ## Column Options
 
 | Option | Description |

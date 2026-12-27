@@ -10,11 +10,6 @@ navigation:
 
 `SYSTEM` commands let administrators control background tasks, log flushing, async insert queue flushing, materialized view refreshes, replication, and cluster membership. Every `SYSTEM` command requires global `SYSTEM` (or `ADMIN`) privilege (except `SYSTEM FLUSH ASYNC INSERT QUEUE [database.]table_name`, which requires `INSERT` privilege on that table) and cannot run inside an open transaction.
 
-## Syntax Diagram
-
-::: syntax-diagram system-statement
-:::
-
 ## Merges, Buffered Logs, and Async Insert Queue
 
 ```sql

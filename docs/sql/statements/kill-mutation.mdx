@@ -37,11 +37,6 @@ KILL MUTATION WHERE condition [SYNC | ASYNC | TEST];
 | `SYNC` | Cancels matching mutations and waits until running work stops. |
 | `TEST` | Dry run — lists matching mutations without cancelling anything. |
 
-## Syntax Diagram
-
-::: syntax-diagram kill-mutation
-:::
-
 ## Notes
 
 - `KILL MUTATION` cannot run inside an open `BEGIN ... COMMIT` transaction.

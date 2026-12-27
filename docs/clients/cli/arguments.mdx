@@ -8,26 +8,26 @@ navigation:
 
 # CLI Arguments and Options
 
-Running `coordinatordb` with no arguments (or `-h` / `--help`) prints usage help. Run `coordinatordb --version` to print the version.
+Running `coordinatordb` with no arguments (or `-?` / `--help`) prints usage help. Run `coordinatordb --version` to print the version.
 
 ## Subcommands
 
 ```text
 coordinatordb init [--path DIRECTORY] [--force]
-coordinatordb serve [--addr HOST:PORT] [--path PATH] [--config PATH]
-coordinatordb start [--addr HOST:PORT] [--path PATH] [--config PATH] [--timeout SECONDS]
+coordinatordb serve [--addr HOST:PORT | [-h HOST] [-p PORT]] [--path PATH] [--config PATH]
+coordinatordb start [--addr HOST:PORT | [-h HOST] [-p PORT]] [--path PATH] [--config PATH] [--timeout SECONDS]
                      [--no-watchdog | --watchdog-interval SECONDS --watchdog-failures COUNT]
 coordinatordb stop [--path PATH] [--config PATH] [--timeout SECONDS] [--force]
 coordinatordb status [--path PATH] [--config PATH]
-coordinatordb ping [--url URL | --addr HOST:PORT [--tcp] | --config PATH [--tcp]] [--timeout SECONDS]
+coordinatordb ping [--url URL | --addr HOST:PORT [--tcp] | [-h HOST] [-p PORT] [--tcp] | --config PATH [--tcp]] [--timeout SECONDS]
 coordinatordb backup [--path PATH] [--config PATH] --to DIRECTORY
                       [--remote-prefix PREFIX] [--remote-connection NAME]
                       [--base-backup DIRECTORY]
 coordinatordb restore --from DIRECTORY [--path PATH] [--config PATH]
                        [--journal DIRECTORY] [--at TIME]
                        [--remote-prefix PREFIX] [--remote-connection NAME]
-coordinatordb client [--tcp] [CONNECTION_STRING] [--ask-password] [client options]
-coordinatordb [--tcp] [CONNECTION_STRING] [--query SQL | --queries-file PATH | SQL] [client options]
+coordinatordb client [--tcp] [CONNECTION_STRING | [-h HOST] [-p PORT]] [--ask-password] [client options]
+coordinatordb [--tcp] [CONNECTION_STRING | [-h HOST] [-p PORT]] [--query SQL | --queries-file PATH | SQL] [client options]
 ```
 
 ## Server, Init, Backup, and Restore Flags
@@ -36,8 +36,10 @@ coordinatordb [--tcp] [CONNECTION_STRING] [--query SQL | --queries-file PATH | S
 | --- | --- | --- | --- |
 | `--path PATH` | `init`, `serve`, `start`, `stop`, `status`, `backup`, `restore` | — | Target directory for `init`, or database directory (overrides `<storage><data_dir>`). |
 | `--config PATH` | `serve`, `start`, `stop`, `status`, `ping`, `backup`, `restore` | — | Explicit path to `config.xml`. In `ping`, auto-detects HTTP `/ping` when `<http><enabled>` is `true` or native TCP otherwise (or when `--tcp` is passed). |
-| `--addr HOST:PORT` | `serve`, `start`, `ping` | `127.0.0.1:24700` | Native TCP listen address for `serve`/`start` (port `0` selects an ephemeral port; does not override `<http>`), or target `HOST:PORT` (port `1`–`65535`) for `ping`. |
-| `--url URL` | `ping` | `http://127.0.0.1:24702/ping` | Plain `http://` URL probed with `GET` (no userinfo or `#fragment`). Mutually exclusive with `--addr`, `--config`, and `--tcp`. |
+| `-h, --host HOST` | `serve`, `start`, `ping`, `client`, query | `127.0.0.1` | Hostname or IP address (IPv6 literals may be unbracketed or bracketed). Overrides `<native><host>` in `serve`/`start` without replacing `<native><port>`. Cannot combine with `--addr`, `--url`, `--config` (in `ping`), or `CONNECTION_STRING`. |
+| `-p, --port PORT` | `serve`, `start`, `ping`, `client`, query | `24700` (`serve`/`start`/`client`/query/`ping --tcp`), `24702` (`ping`) | TCP port (`0`–`65535` in `serve`/`start` where `0` picks an ephemeral port; `1`–`65535` in `ping`, `client`, and query). Overrides `<native><port>` in `serve`/`start` without replacing `<native><host>` or `<http>`. Cannot combine with `--addr`, `--url`, `--config` (in `ping`), or `CONNECTION_STRING`. |
+| `--addr HOST:PORT` | `serve`, `start`, `ping` | `127.0.0.1:24700` | Native TCP listen address for `serve`/`start` (port `0` selects an ephemeral port; does not override `<http>`), or target `HOST:PORT` (port `1`–`65535`) for `ping`. Cannot combine with `-h`/`--host` or `-p`/`--port`. |
+| `--url URL` | `ping` | `http://127.0.0.1:24702/ping` | Plain `http://` URL probed with `GET` (no userinfo or `#fragment`). Mutually exclusive with `--addr`, `-h`/`--host`, `-p`/`--port`, `--config`, and `--tcp`. |
 | `--timeout SECONDS` | `start`, `stop`, `ping` | `60` (`start`), `30` (`stop`), `5` (`ping`) | Readiness timeout in seconds for `start` (minimum `1`), graceful shutdown wait after `SIGTERM` for `stop`, or overall wall-clock probe deadline (`1`–`86400`) for `ping`. |
 | `--no-watchdog` | `start` | `false` | Disable the auto-restarting watchdog supervisor and run detached `serve` directly. Cannot combine with `--watchdog-interval` or `--watchdog-failures`. |
 | `--watchdog-interval SECONDS` | `start` | `5` | Watchdog heartbeat interval in seconds (`1`–`3600`). |
@@ -56,7 +58,9 @@ coordinatordb [--tcp] [CONNECTION_STRING] [--query SQL | --queries-file PATH | S
 | Flag | Mode | Default | Description |
 | --- | --- | --- | --- |
 | `--tcp` | `client`, query, `ping` | enabled (`client`/query), `false` (`ping`) | Use native TCP transport for `client`/query, or perform a raw TCP connect probe for `ping` (defaulting to `127.0.0.1:24700` when no `--addr` or `--config` is given). |
-| `CONNECTION_STRING` | `client`, query | `coordinatordb://default@127.0.0.1:24700/default` | `coordinatordb://` connection URI. |
+| `CONNECTION_STRING` | `client`, query | `coordinatordb://default@127.0.0.1:24700/default` | `coordinatordb://` connection URI. Cannot combine with `-h`/`--host` or `-p`/`--port`. |
+| `-h, --host HOST` | `client`, query | `127.0.0.1` | Server hostname or IP address to connect to (cannot combine with `CONNECTION_STRING`). |
+| `-p, --port PORT` | `client`, query | `24700` | Server native TCP port to connect to (`1`–`65535`; cannot combine with `CONNECTION_STRING`). |
 | `--ask-password` | `client`, query | `false` | Prompt for a password on `/dev/tty` without echoing. |
 | `-q, --query SQL` | query | — | Run SQL (repeatable; cannot combine with `--queries-file` or positional SQL). |
 | `--queries-file PATH` | query | — | Run SQL from a UTF-8 file (repeatable). |
@@ -66,7 +70,7 @@ coordinatordb [--tcp] [CONNECTION_STRING] [--query SQL | --queries-file PATH | S
 | `--ignore-error` | `client`, query | `false` | Print batch SQL errors to `stderr`, continue running, and exit `0`. |
 | `--format NAME` | `client`, query | `table` / `tsv` | Default output format when no `FORMAT` or `\G` is specified (alias `--output-format`). |
 | `--vertical` | `client`, query | `false` | Shorthand for `--format one_field_per_line`. |
-| `-v, --version` | global | — | Print version and exit `0` (`-h, --help` prints usage). |
+| `-v, --version` | global | — | Print version and exit `0` (`-?, --help` prints usage). |
 
 ## Health Probes (`coordinatordb ping`)
 

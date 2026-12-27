@@ -105,11 +105,6 @@ HAVING sum(amount) > 250;
 | NULL | 500 |
 :::
 
-## Syntax Diagram
-
-::: syntax-diagram grouping-sets
-:::
-
 ## Identifying Subtotal Rows with `grouping()`
 
 Subtotal rows put `NULL` in columns that were rolled up. If your data can also contain real `NULL` values, call `grouping(col1, col2, ...)` to tell them apart: each bit is `0` when the column is active and `1` when it is rolled up:

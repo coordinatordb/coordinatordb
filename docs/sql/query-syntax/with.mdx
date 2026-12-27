@@ -21,11 +21,6 @@ SELECT | VALUES | INSERT | REPLACE | UPDATE | DELETE | MERGE ...
 
 Single-reference non-recursive CTEs are inlined (except inside `LATERAL` subqueries and triggers), and multi-reference CTEs are materialized once. `AS REALIZED (...)` is accepted by the parser as a no-op hint; `NOT REALIZED` is not supported.
 
-## Syntax Diagram
-
-::: syntax-diagram with-clause
-:::
-
 ## Examples
 
 ```sql

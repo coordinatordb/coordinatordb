@@ -49,11 +49,6 @@ PIVOT (
 ) [[AS] table_alias];
 ```
 
-## Syntax Diagram
-
-::: syntax-diagram pivot-statement
-:::
-
 ## Notes
 
 - `PIVOT` can compute multiple aggregates (for example, `sum(revenue) AS rev, count() AS cnt`) and pivot on multi-column tuples (`FOR (year, quarter) IN ((2026, 'Q1') AS y26_q1, ...)`).

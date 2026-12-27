@@ -107,11 +107,6 @@ CASE expr
 END
 ```
 
-## Syntax Diagram
-
-::: syntax-diagram case-expression
-:::
-
 ## Notes
 
 - **Testing for `NULL`**: simple `CASE` uses `=`, so `CASE x WHEN NULL THEN ...` never matches. Use searched `CASE WHEN x IS NULL THEN ...` instead.
