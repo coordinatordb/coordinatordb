@@ -12,10 +12,11 @@ The `coordinatordb` binary serves as both an interactive SQL console (`coordinat
 
 ## Interactive Console
 
-Connect to the local server and start an interactive prompt:
+Connect to the local server (or a specific host and port with `-h`/`-p`) and start an interactive prompt:
 
 ```bash
 coordinatordb client
+coordinatordb client -h 127.0.0.1 -p 25000
 ```
 
 ```text
@@ -73,5 +74,5 @@ cat users.parquet | coordinatordb --query "INSERT INTO users FORMAT parquet"
 
 | Exit Code | Meaning |
 | --- | --- |
-| `0` | Success (or `--help` / `--version`, or errors ignored via `--ignore-error`). |
+| `0` | Success (or `--help` / `-?` / `--version`, or errors ignored via `--ignore-error`). |
 | `1` | Invalid flags, connection/auth failure, or first unignored batch SQL error. |

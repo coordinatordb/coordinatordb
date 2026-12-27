@@ -51,10 +51,16 @@ Execute a multi-statement `.sql` file:
 coordinatordb --queries-file ./migrations/001_init.sql
 ```
 
+Connect to a custom host and port with `-h` / `-p`:
+
+```bash
+coordinatordb -h 10.0.0.5 -p 25000 --query "SELECT count() FROM events"
+```
+
 Connect to a remote server over TLS native TCP:
 
 ```bash
-coordinatordb client \
+coordinatordb \
   'coordinatordb://analyst@db.example.com:24700/analytics?tls=true' \
   --ask-password \
   --query "SELECT count() FROM events"

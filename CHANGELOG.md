@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.1.40] - 2026-12-27
+## [0.1.41] - 2026-12-27
 
 ### Added
 
@@ -9,16 +9,21 @@
     - `coordinatordb serve` and `coordinatordb start` (override `<native><host>` and/or `<native><port>` independently without replacing the other field from `config.xml`; port `0` selects an ephemeral port; mutually exclusive with `--addr`)
     - `coordinatordb client` and batch query mode (`coordinatordb -h HOST -p PORT [--query SQL]`; port `1`–`65535`; mutually exclusive with `CONNECTION_STRING`)
     - `coordinatordb ping` (overrides HTTP `/ping` or `--tcp` probe host and port; mutually exclusive with `--url`, `--addr`, and `--config`)
-- **Declarative first-boot administrator bootstrap (`coordinator-cli/src/bootstrap.rs`):**
-  - Added environment-variable administrator bootstrap for standalone servers and embedded Raft metastore clusters (runs once when zero SQL users exist, ignores variables safely once any user is created, trims trailing `\r`/`\n` from secret files, and never logs passwords):
-    - `COORDINATORDB_ADMIN_USER` (optional, defaults to `admin`)
-    - `COORDINATORDB_ADMIN_PASSWORD`
-    - `COORDINATORDB_ADMIN_PASSWORD_FILE` (mutually exclusive with `COORDINATORDB_ADMIN_PASSWORD`)
 
 ### Changed
 
 - **CLI help flag (`coordinator-cli`):**
   - Moved the short usage help flag from `-h` to `-?` (`--help` and running `coordinatordb` with no arguments remain unchanged) so `-h` is dedicated to `--host`
+
+## [0.1.40] - 2026-12-27
+
+### Added
+
+- **Declarative first-boot administrator bootstrap (`coordinator-cli/src/bootstrap.rs`):**
+  - Added environment-variable administrator bootstrap for standalone servers and embedded Raft metastore clusters (runs once when zero SQL users exist, ignores variables safely once any user is created, trims trailing `\r`/`\n` from secret files, and never logs passwords):
+    - `COORDINATORDB_ADMIN_USER` (optional, defaults to `admin`)
+    - `COORDINATORDB_ADMIN_PASSWORD`
+    - `COORDINATORDB_ADMIN_PASSWORD_FILE` (mutually exclusive with `COORDINATORDB_ADMIN_PASSWORD`)
 
 ### Removed
 
@@ -1556,6 +1561,7 @@
 
 - **Documentation intro:** Fixed introductory documentation copy.
 
+[0.1.41]: https://github.com/coordinatordb/coordinatordb/compare/0.1.40...0.1.41
 [0.1.40]: https://github.com/coordinatordb/coordinatordb/compare/0.1.39...0.1.40
 [0.1.39]: https://github.com/coordinatordb/coordinatordb/compare/0.1.38...0.1.39
 [0.1.38]: https://github.com/coordinatordb/coordinatordb/compare/0.1.37...0.1.38

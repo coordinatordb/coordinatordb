@@ -57,7 +57,7 @@ coordinatordb [--tcp] [CONNECTION_STRING | [-h HOST] [-p PORT]] [--query SQL | -
 
 | Flag | Mode | Default | Description |
 | --- | --- | --- | --- |
-| `--tcp` | `client`, query, `ping` | enabled (`client`/query), `false` (`ping`) | Use native TCP transport for `client`/query, or perform a raw TCP connect probe for `ping` (defaulting to `127.0.0.1:24700` when no `--addr` or `--config` is given). |
+| `--tcp` | `client`, query, `ping` | enabled (`client`/query), `false` (`ping`) | Use native TCP transport for `client`/query, or perform a raw TCP connect probe for `ping` (defaulting to `127.0.0.1:24700` when no `--addr`, `-h`/`--host`, `-p`/`--port`, or `--config` is given). |
 | `CONNECTION_STRING` | `client`, query | `coordinatordb://default@127.0.0.1:24700/default` | `coordinatordb://` connection URI. Cannot combine with `-h`/`--host` or `-p`/`--port`. |
 | `-h, --host HOST` | `client`, query | `127.0.0.1` | Server hostname or IP address to connect to (cannot combine with `CONNECTION_STRING`). |
 | `-p, --port PORT` | `client`, query | `24700` | Server native TCP port to connect to (`1`–`65535`; cannot combine with `CONNECTION_STRING`). |
@@ -85,6 +85,7 @@ coordinatordb ping --config /etc/coordinatordb/config.xml --timeout 3
 
 # Raw TCP connect probe (useful when HTTP is disabled or native TLS is enabled)
 coordinatordb ping --tcp --addr 127.0.0.1:24700 --timeout 5
+coordinatordb ping --tcp -h 127.0.0.1 -p 24700 --timeout 5
 ```
 
 - **Exit code `0`**: prints `Ok.` to `stdout` when the HTTP endpoint returns a `2xx` status or the TCP connect handshake succeeds.

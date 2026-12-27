@@ -9135,3 +9135,84 @@ fn admin_bootstrap_from_password_file_runs_once_and_is_ignored_on_restart() {
     assert_eq!(other_denied.status, 401, "{other_denied:?}");
     assert!(other_denied.text().contains("AUTHENTICATION_FAILED"));
 }
+
+#[test]
+fn host_and_port_flags_work_across_serve_client_query_and_ping() {
+    for help_flag in ["-?", "--help"] {
+        let output = run(BINARY.as_ref(), &[help_flag], "");
+        assert!(output.status.success(), "{help_flag}: {output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("-h, --host HOST"), "{stdout}");
+        assert!(stdout.contains("-p, --port PORT"), "{stdout}");
+        assert!(stdout.contains("-?, --help"), "{stdout}");
+    }
+
+    let bare_h = run(BINARY.as_ref(), &["-h"], "");
+    assert_eq!(bare_h.status.code(), Some(1), "{bare_h:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&bare_h.stderr),
+        "CoordinatorDB::Exception [code=5002 name=CONFIGURATION_ERROR]: --host requires HOST\n"
+    );
+
+    let dir = temp_directory();
+    let mut cleanup = Cleanup {
+        child: None,
+        directories: vec![dir.clone()],
+    };
+    let config_path = dir.join("config.xml");
+    std::fs::write(
+        &config_path,
+        "<coordinator><http><port>0</port></http></coordinator>",
+    )
+    .unwrap();
+    let data_dir = dir.join("data");
+    let args = [
+        OsStr::new("-h"),
+        OsStr::new("127.0.0.1"),
+        OsStr::new("-p"),
+        OsStr::new("0"),
+        OsStr::new("--path"),
+        data_dir.as_os_str(),
+        OsStr::new("--config"),
+        config_path.as_os_str(),
+    ];
+    let spawned = spawn_server(BINARY.as_ref(), &args, &dir);
+    let native_addr = spawned.address.clone();
+    let http_addr = spawned.http_address.clone().expect("HTTP listener enabled");
+    cleanup.child = Some(spawned.child);
+
+    let (native_host, native_port) = native_addr.rsplit_once(':').unwrap();
+    let (http_host, http_port) = http_addr.rsplit_once(':').unwrap();
+
+    let query_out = run(
+        BINARY.as_ref(),
+        &["-h", native_host, "-p", native_port, "-q", "SELECT 40 + 2"],
+        "",
+    );
+    assert!(query_out.status.success(), "{query_out:?}");
+    assert_eq!(String::from_utf8_lossy(&query_out.stdout).trim(), "42");
+
+    let client_out = run(
+        BINARY.as_ref(),
+        &["client", "--host", native_host, "--port", native_port],
+        "SELECT 7\n",
+    );
+    assert!(client_out.status.success(), "{client_out:?}");
+    assert_eq!(String::from_utf8_lossy(&client_out.stdout).trim(), "7");
+
+    let tcp_ping = run(
+        BINARY.as_ref(),
+        &["ping", "--tcp", "-h", native_host, "-p", native_port],
+        "",
+    );
+    assert!(tcp_ping.status.success(), "{tcp_ping:?}");
+    assert_eq!(String::from_utf8_lossy(&tcp_ping.stdout).trim(), "Ok.");
+
+    let http_ping = run(
+        BINARY.as_ref(),
+        &["ping", "-h", http_host, "-p", http_port],
+        "",
+    );
+    assert!(http_ping.status.success(), "{http_ping:?}");
+    assert_eq!(String::from_utf8_lossy(&http_ping.stdout).trim(), "Ok.");
+}

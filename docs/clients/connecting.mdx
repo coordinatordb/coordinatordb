@@ -8,7 +8,7 @@ navigation:
 
 # Connecting to CoordinatorDB
 
-Native CLI clients connect with a `coordinatordb://` URI over TCP (`:24700`). HTTP clients and Playground use `http://` (`:24702`).
+Native CLI clients connect with either `-h`/`--host` and `-p`/`--port` flags or a `coordinatordb://` URI over TCP (`:24700`). HTTP clients and Playground use `http://` (`:24702`).
 
 ## Connection String Format
 
@@ -27,13 +27,17 @@ coordinatordb://[user[:password]@]host[:port][/database][?tls=true[&tls_ca=PATH]
 | `tls` | `false` | Set `tls=true` to require native TLS (`tls=false` is rejected). |
 | `tls_ca` | Public WebPKI roots | Optional <Tooltip headline="PEM" tip="Base64-encoded X.509 certificate format framed by BEGIN/END CERTIFICATE headers.">PEM</Tooltip> CA bundle path for self-signed or private CAs (requires `tls=true`). |
 
-Omitting the URI connects to `coordinatordb://default@127.0.0.1:24700/default`.
+Omitting both the URI and `-h`/`-p` connects to `coordinatordb://default@127.0.0.1:24700/default`. Do not combine `-h`/`--host` or `-p`/`--port` with a `coordinatordb://` URI in the same command.
 
 ## Examples
 
 ```bash
 # Default local server
 coordinatordb client
+
+# Custom host and port using -h / -p
+coordinatordb client -h 10.0.0.5 -p 25000
+coordinatordb -h 10.0.0.5 -p 25000 -q "SELECT 1"
 
 # Specific host, port, user, and database (prompts for password safely)
 coordinatordb client 'coordinatordb://analyst@db.example.com:24700/analytics' --ask-password

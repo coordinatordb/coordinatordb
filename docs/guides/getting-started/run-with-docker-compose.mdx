@@ -59,12 +59,12 @@ docker run --rm -v "$(pwd)/config:/out" ghcr.io/coordinatordb/coordinatordb:late
   init --path /out
 ```
 
-Create a secret file containing the initial administrator password (used once on first boot to seed the SQL RBAC admin account, then ignored safely on restarts — see [Secure Your Server](../security/secure-your-server.mdx)), pin an explicit version tag (`:0.1.40`), and mount config and TLS certificates read-only:
+Create a secret file containing the initial administrator password (used once on first boot to seed the SQL RBAC admin account, then ignored safely on restarts — see [Secure Your Server](../security/secure-your-server.mdx)), pin an explicit version tag (`:0.1.41`), and mount config and TLS certificates read-only:
 
 ```yaml
 services:
   coordinatordb:
-    image: ghcr.io/coordinatordb/coordinatordb:0.1.40
+    image: ghcr.io/coordinatordb/coordinatordb:0.1.41
     container_name: coordinatordb
     restart: unless-stopped
     ports:
@@ -97,7 +97,7 @@ HTTP (`:24702`) binds to loopback (`127.0.0.1`) only, so a plain Docker port pub
 ```yaml
 services:
   coordinatordb:
-    image: ghcr.io/coordinatordb/coordinatordb:0.1.40
+    image: ghcr.io/coordinatordb/coordinatordb:0.1.41
     restart: unless-stopped
     ports:
       - "127.0.0.1:24700:24700"

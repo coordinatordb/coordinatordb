@@ -700,31 +700,18 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
     } else {
         None
     };
-    let listen = if matches!(mode, Mode::Serve | Mode::Start) {
-        if addr.is_some() && (host.is_some() || port.is_some()) {
-            return Err(usage(
-                "--addr cannot be combined with --host or --port",
-                false,
-            ));
-        }
-        if let Some(addr) = addr {
-            ListenOverride::Addr(addr)
-        } else if host.is_some() || port.is_some() {
-            ListenOverride::HostPort { host, port }
-        } else {
-            ListenOverride::Default
-        }
-    } else {
-        ListenOverride::Default
-    };
     Ok(match mode {
         Mode::Init => Command::Init {
             directory: db,
             force,
         },
-        Mode::Serve => Command::Serve { listen, db, config },
+        Mode::Serve => Command::Serve {
+            listen: build_listen_override(addr, host, port)?,
+            db,
+            config,
+        },
         Mode::Start => Command::Start {
-            listen,
+            listen: build_listen_override(addr, host, port)?,
             db,
             config,
             timeout,
@@ -846,6 +833,27 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
             files,
             options,
         },
+    })
+}
+
+/** Build a validated [`ListenOverride`] for `serve` and `start`. */
+fn build_listen_override(
+    addr: Option<String>,
+    host: Option<String>,
+    port: Option<u16>,
+) -> Result<ListenOverride, UsageError> {
+    if addr.is_some() && (host.is_some() || port.is_some()) {
+        return Err(usage(
+            "--addr cannot be combined with --host or --port",
+            false,
+        ));
+    }
+    Ok(if let Some(addr) = addr {
+        ListenOverride::Addr(addr)
+    } else if host.is_some() || port.is_some() {
+        ListenOverride::HostPort { host, port }
+    } else {
+        ListenOverride::Default
     })
 }
 

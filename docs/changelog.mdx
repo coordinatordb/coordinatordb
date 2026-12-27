@@ -15,8 +15,8 @@ navigation:
 
 All notable changes to CoordinatorDB are documented on this page. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See [Installation](./get-started/installation.mdx) to download or update `coordinatordb`.
 
-<Update label="December 27, 2026" description="v0.1.40" tags={["CLI", "Security", "Cluster", "Operations"]}>
-  ## CLI `-h`/`-p` Host and Port Flags, Admin Bootstrap, and Removal of `users.xml`
+<Update label="December 27, 2026" description="v0.1.41" tags={["CLI", "Operations"]}>
+  ## CLI `-h`/`-p` Host and Port Flags
 
   ### Added
 
@@ -25,16 +25,23 @@ All notable changes to CoordinatorDB are documented on this page. The format is 
       - `coordinatordb serve` and `coordinatordb start` (override `<native><host>` and/or `<native><port>` independently while preserving the other field from `config.xml`; port `0` selects an ephemeral port; mutually exclusive with `--addr`)
       - `coordinatordb client` and batch query mode (`coordinatordb -h HOST -p PORT [--query SQL]`; port `1`–`65535`; mutually exclusive with `CONNECTION_STRING`)
       - `coordinatordb ping` (overrides HTTP `/ping` or `--tcp` target host and port; mutually exclusive with `--url`, `--addr`, and `--config`)
-  - **Declarative first-boot administrator bootstrap (see [Security Overview](./operations/security/overview.mdx)):**
-    - Added environment variables to seed the initial SQL `ADMIN` user automatically when starting against an empty database (works on standalone nodes and embedded Raft metastore clusters, ignores the variables safely once any user exists, trims trailing `\r`/`\n` from secret files, and never writes passwords to logs):
-      - `COORDINATORDB_ADMIN_USER` (optional, defaults to `admin`)
-      - `COORDINATORDB_ADMIN_PASSWORD`
-      - `COORDINATORDB_ADMIN_PASSWORD_FILE` (mutually exclusive with `COORDINATORDB_ADMIN_PASSWORD`)
 
   ### Changed
 
   - **CLI help flag:**
     - Moved the short help flag from `-h` to `-?` (`--help` and running `coordinatordb` with no arguments are unchanged) so `-h` is reserved for `--host`
+</Update>
+
+<Update label="December 27, 2026" description="v0.1.40" tags={["Security", "Cluster", "Operations"]}>
+  ## Environment-Variable Admin Bootstrap and Removal of `users.xml`
+
+  ### Added
+
+  - **Declarative first-boot administrator bootstrap (see [Security Overview](./operations/security/overview.mdx)):**
+    - Added environment variables to seed the initial SQL `ADMIN` user automatically when starting against an empty database (works on standalone nodes and embedded Raft metastore clusters, ignores the variables safely once any user exists, trims trailing `\r`/`\n` from secret files, and never writes passwords to logs):
+      - `COORDINATORDB_ADMIN_USER` (optional, defaults to `admin`)
+      - `COORDINATORDB_ADMIN_PASSWORD`
+      - `COORDINATORDB_ADMIN_PASSWORD_FILE` (mutually exclusive with `COORDINATORDB_ADMIN_PASSWORD`)
 
   ### Removed
 
