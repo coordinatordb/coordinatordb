@@ -72,9 +72,11 @@ fn col_strings(res: &coordinator::QueryResult, col: usize) -> Vec<String> {
 #[test]
 fn row_policy_permissive_restrictive_commands_fail_closed_and_admin_bypass() {
     let mut db = Connection::open_in_memory().unwrap();
+    db.execute("CREATE USER admin WITH PASSWORD 'admin-pw' ADMIN")
+        .unwrap();
+    db.set_user("admin");
     db.execute(
-        "CREATE USER admin WITH PASSWORD 'admin-pw' ADMIN;
-         CREATE USER alice WITH PASSWORD 'alice-pw';
+        "CREATE USER alice WITH PASSWORD 'alice-pw';
          CREATE USER bob WITH PASSWORD 'bob-pw';
          CREATE USER outsider WITH PASSWORD 'out-pw';
          CREATE TABLE orders(id Int64, tenant String, region String, amount Int64) ENGINE = MemoryStore;
@@ -207,9 +209,11 @@ fn row_policy_permissive_restrictive_commands_fail_closed_and_admin_bypass() {
 #[test]
 fn row_policy_current_user_roles_views_ctes_joins_and_async_insert() {
     let mut db = Connection::open_in_memory().unwrap();
+    db.execute("CREATE USER admin WITH PASSWORD 'admin-pw' ADMIN")
+        .unwrap();
+    db.set_user("admin");
     db.execute(
-        "CREATE USER admin WITH PASSWORD 'admin-pw' ADMIN;
-         CREATE USER u_eng WITH PASSWORD 'pw';
+        "CREATE USER u_eng WITH PASSWORD 'pw';
          CREATE ROLE r_eng;
          CREATE ROLE r_audit;
          GRANT r_eng, r_audit TO u_eng;
@@ -302,15 +306,16 @@ fn row_policy_ddl_validation_alter_show_system_and_persistence() {
     let tmp = TempDb::new("rls_persist");
     {
         let mut db = Connection::open(&tmp.path).unwrap();
+        db.execute("CREATE USER admin WITH PASSWORD 'admin-pw' ADMIN")
+            .unwrap();
+        db.set_user("admin");
         db.execute(
-            "CREATE USER admin WITH PASSWORD 'admin-pw' ADMIN;
-             CREATE USER alice WITH PASSWORD 'pw';
+            "CREATE USER alice WITH PASSWORD 'pw';
              CREATE USER bob WITH PASSWORD 'pw';
              CREATE TABLE items(id Int64, owner String) ENGINE = MemoryStore;
              CREATE VIEW items_v AS SELECT id, owner FROM items;",
         )
         .unwrap();
-        db.set_user("admin");
 
         // Validation errors.
         assert_eq!(
@@ -440,9 +445,11 @@ fn settings_profiles_inheritance_constraints_limits_concurrency_and_persistence(
     {
         let mut db = Connection::open(&tmp.path).unwrap();
         let ctx = db.server_context().unwrap();
+        db.execute("CREATE USER admin WITH PASSWORD 'admin-pw' ADMIN")
+            .unwrap();
+        db.set_user("admin");
         db.execute(
-            "CREATE USER admin WITH PASSWORD 'admin-pw' ADMIN;
-             CREATE USER analyst WITH PASSWORD 'pw';
+            "CREATE USER analyst WITH PASSWORD 'pw';
              CREATE USER other WITH PASSWORD 'pw';
              CREATE ROLE analysts;
              GRANT analysts TO analyst;
@@ -451,7 +458,6 @@ fn settings_profiles_inheritance_constraints_limits_concurrency_and_persistence(
              GRANT SELECT ON default.big TO analysts;",
         )
         .unwrap();
-        db.set_user("admin");
 
         // Create parent and child profiles with MIN/MAX/READONLY + defaults.
         db.execute(
@@ -620,16 +626,17 @@ fn quotas_metrics_key_types_tracking_no_limits_show_and_persistence() {
     let tmp = TempDb::new("quotas_persist");
     {
         let mut db = Connection::open(&tmp.path).unwrap();
+        db.execute("CREATE USER admin WITH PASSWORD 'admin-pw' ADMIN")
+            .unwrap();
+        db.set_user("admin");
         db.execute(
-            "CREATE USER admin WITH PASSWORD 'admin-pw' ADMIN;
-             CREATE USER u1 WITH PASSWORD 'pw';
+            "CREATE USER u1 WITH PASSWORD 'pw';
              CREATE USER u2 WITH PASSWORD 'pw';
              CREATE TABLE nums(id UInt64) ENGINE = MemoryStore;
              INSERT INTO nums SELECT number FROM numbers(20);
              GRANT SELECT ON default.nums TO u1, u2;",
         )
         .unwrap();
-        db.set_user("admin");
 
         // 1. KEYED BY USER_NAME with queries + errors + result_rows + read_rows limits.
         db.execute(
@@ -835,9 +842,11 @@ fn quotas_metrics_key_types_tracking_no_limits_show_and_persistence() {
 #[test]
 fn rls_blocks_alter_mutations_truncate_conflict_oracle_and_returning_select_bypass() {
     let mut db = Connection::open_in_memory().unwrap();
+    db.execute("CREATE USER admin WITH PASSWORD 'admin-pw' ADMIN")
+        .unwrap();
+    db.set_user("admin");
     db.execute(
-        "CREATE USER admin WITH PASSWORD 'admin-pw' ADMIN;
-         CREATE USER alice WITH PASSWORD 'alice-pw';
+        "CREATE USER alice WITH PASSWORD 'alice-pw';
          CREATE USER bob WITH PASSWORD 'bob-pw';
          CREATE TABLE docs(id Int64 PRIMARY KEY, tenant String, region String, val Int64)
              ENGINE = MemoryStore;
@@ -848,7 +857,6 @@ fn rls_blocks_alter_mutations_truncate_conflict_oracle_and_returning_select_bypa
          GRANT SELECT, INSERT, UPDATE, DELETE, ALTER ON default.docs TO alice, bob;",
     )
     .unwrap();
-    db.set_user("admin");
     db.execute(
         "CREATE ROW POLICY tenant_all ON docs
              AS PERMISSIVE FOR ALL
@@ -922,9 +930,11 @@ fn rls_blocks_alter_mutations_truncate_conflict_oracle_and_returning_select_bypa
 #[test]
 fn settings_profile_max_only_readonly_bool_and_max_zero_tightening() {
     let mut db = Connection::open_in_memory().unwrap();
+    db.execute("CREATE USER admin WITH PASSWORD 'admin-pw' ADMIN")
+        .unwrap();
+    db.set_user("admin");
     db.execute(
-        "CREATE USER admin WITH PASSWORD 'admin-pw' ADMIN;
-         CREATE USER alice WITH PASSWORD 'alice-pw';
+        "CREATE USER alice WITH PASSWORD 'alice-pw';
          CREATE ROLE locked_role;
          GRANT locked_role TO alice;
          CREATE TABLE nums(n Int64) ENGINE = MemoryStore;
@@ -932,7 +942,6 @@ fn settings_profile_max_only_readonly_bool_and_max_zero_tightening() {
          GRANT SELECT ON default.nums TO alice;",
     )
     .unwrap();
-    db.set_user("admin");
     db.execute(
         "CREATE SETTINGS PROFILE cap_only
              SETTINGS max_read_rows MAX 2

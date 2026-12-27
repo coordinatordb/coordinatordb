@@ -59,9 +59,11 @@ const FIXTURE: &str = "
     CREATE ROLE _rbac_r2;
     GRANT _rbac_r1 TO _rbac_r2;
     CREATE ROW POLICY _rbac_rp1 ON t USING (id > 0) TO _rbac_u1;
+    CREATE ROW POLICY _rbac_rp2 ON t USING (id > 1) TO _rbac_u1;
     CREATE SETTINGS PROFILE _rbac_sp1 SETTINGS max_workers = 2;
     CREATE SETTINGS PROFILE _rbac_sp2 INHERIT _rbac_sp1;
     CREATE QUOTA _rbac_q1 FOR INTERVAL 1 MINUTE MAX queries = 10 TO _rbac_u1;
+    CREATE QUOTA _rbac_q2 FOR INTERVAL 1 MINUTE MAX queries = 20 TO _rbac_u1;
 ";
 
 const FIXTURE_ROWS: &[&str] = &[
@@ -721,18 +723,23 @@ fn cases() -> Vec<Case> {
         case(InvalidAccessOperation, "CREATE USER _rbac_bad WITH PASSWORD HASH 'not-a-valid-hash'"),
         case(InvalidAccessOperation, "GRANT SYSTEM ON default.t TO _rbac_u1"),
         case(RowPolicyAlreadyExists, "CREATE ROW POLICY _rbac_rp1 ON t USING (id > 0) TO _rbac_u1"),
+        case(RowPolicyAlreadyExists, "ALTER ROW POLICY _rbac_rp2 ON t RENAME TO _rbac_rp1"),
         case(UnknownRowPolicy, "DROP ROW POLICY _rbac_rp_missing ON t"),
         case(UnknownRowPolicy, "SHOW CREATE ROW POLICY _rbac_rp_missing ON t"),
         case(SettingsProfileAlreadyExists, "CREATE SETTINGS PROFILE _rbac_sp1 SETTINGS max_workers = 1"),
+        case(SettingsProfileAlreadyExists, "ALTER SETTINGS PROFILE _rbac_sp2 RENAME TO _rbac_sp1"),
         case(UnknownSettingsProfile, "DROP SETTINGS PROFILE _rbac_sp_missing"),
         case(UnknownSettingsProfile, "SHOW CREATE SETTINGS PROFILE _rbac_sp_missing"),
         case(SettingsProfileCycle, "ALTER SETTINGS PROFILE _rbac_sp1 INHERIT _rbac_sp1"),
         case(SettingsProfileCycle, "ALTER SETTINGS PROFILE _rbac_sp1 INHERIT _rbac_sp2"),
         case(QuotaAlreadyExists, "CREATE QUOTA _rbac_q1 FOR INTERVAL 1 MINUTE MAX queries = 5"),
+        case(QuotaAlreadyExists, "ALTER QUOTA _rbac_q2 RENAME TO _rbac_q1"),
         case(UnknownQuota, "DROP QUOTA _rbac_q_missing"),
         case(UnknownQuota, "SHOW CREATE QUOTA _rbac_q_missing"),
         case(ReadRowsLimitExceeded, "SELECT id FROM t SETTINGS max_read_rows = 1"),
+        case(ReadRowsLimitExceeded, "SELECT count() FROM t SETTINGS max_read_rows = 1"),
         case(ResultRowsLimitExceeded, "SELECT id FROM t SETTINGS max_result_rows = 1"),
+        case(ResultRowsLimitExceeded, "SELECT number FROM numbers(5) SETTINGS max_result_rows = 2"),
     ]
 }
 
@@ -1640,9 +1647,12 @@ fn rbac_wave2_error_codes() {
     let mut admin = Connection::open_in_memory().expect("open in-memory db");
     let ctx = admin.server_context().expect("server context");
     admin
+        .execute("CREATE USER admin WITH PASSWORD 'admin-pass' ADMIN")
+        .expect("create initial admin");
+    admin.set_user("admin");
+    admin
         .execute(
-            "CREATE USER admin WITH PASSWORD 'admin-pass' ADMIN;
-             CREATE USER tenant_a WITH PASSWORD 'tenant-pass';
+            "CREATE USER tenant_a WITH PASSWORD 'tenant-pass';
              CREATE TABLE docs(id Int64, tenant String) ENGINE = MemoryStore;
              GRANT SELECT, INSERT, UPDATE, DELETE ON default.docs TO tenant_a;
              CREATE ROW POLICY tenant_a_only ON docs
