@@ -893,6 +893,7 @@ fn in_table_select_star(name: &QualifiedName, args: &[Expr]) -> Select {
                 .map(coordinator_sql::TableFunctionArg::Expr)
                 .collect(),
             alias: None,
+            column_aliases: Vec::new(),
             lateral: false,
         }
     };

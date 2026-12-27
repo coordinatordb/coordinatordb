@@ -630,6 +630,7 @@ impl Writer {
                 name,
                 args,
                 alias,
+                column_aliases,
                 lateral,
             } => {
                 self.push(" ");
@@ -646,6 +647,16 @@ impl Writer {
                 }
                 self.push(")");
                 self.alias(alias.as_deref());
+                if !column_aliases.is_empty() {
+                    self.push("(");
+                    for (index, col) in column_aliases.iter().enumerate() {
+                        if index != 0 {
+                            self.push(", ");
+                        }
+                        self.push(&quote_identifier(col));
+                    }
+                    self.push(")");
+                }
             }
             TableOrSubquery::Join(tree) => {
                 self.clause_break();

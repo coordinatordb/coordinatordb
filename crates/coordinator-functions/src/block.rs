@@ -674,6 +674,12 @@ pub(crate) fn call(
     if name == "regex_extract" {
         return crate::scalar::string::extract_block(call, types, args, result);
     }
+    if name.eq_ignore_ascii_case("regex_replace") || name.eq_ignore_ascii_case("regexp_replace") {
+        return crate::scalar::string::replace_block(call, types, args, result);
+    }
+    if name.eq_ignore_ascii_case("split_part") {
+        return crate::scalar::string::split_part_block(call, types, args, result);
+    }
     if name.eq_ignore_ascii_case("bit_and")
         && types.len() == 2
         && types.iter().all(|ty| {
@@ -814,6 +820,9 @@ pub(crate) fn call(
     }
     if name.eq_ignore_ascii_case("start_of_interval") {
         return crate::datetime::start_interval_block(call, types, args, result);
+    }
+    if name.eq_ignore_ascii_case("date_trunc") {
+        return crate::datetime::date_trunc_block(call, types, args, result);
     }
     match call.name.as_ref() {
         "greatest" | "least"

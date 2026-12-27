@@ -113,6 +113,9 @@ fn table_functions_have_descriptions_and_explicit_readonly_contracts() {
                         | "null"
                         | "view"
                         | "viewIfPermitted"
+                        | "unnest"
+                        | "json_each"
+                        | "json_array_elements"
                 ),
                 "{}",
                 function.name

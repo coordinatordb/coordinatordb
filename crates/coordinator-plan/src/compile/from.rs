@@ -300,6 +300,7 @@ fn resolve_leaf<'a>(
             name,
             args,
             alias,
+            column_aliases,
             lateral: true,
         } => {
             let src = resolve_lateral_table_function(
@@ -308,6 +309,7 @@ fn resolve_leaf<'a>(
                 name,
                 args,
                 alias.as_deref(),
+                column_aliases,
                 base_offset,
                 parent,
                 corr,
@@ -653,12 +655,24 @@ fn resolve_table<'a>(
             })
         }
         TableOrSubquery::TableFunction {
-            name, args, alias, ..
+            name,
+            args,
+            alias,
+            column_aliases,
+            ..
         } => {
             if name.schema.is_none()
                 && let Some(udf) = catalog.user_function(&name.name)?
             {
-                return resolve_sql_udtf(catalog, ctx, udf, args, alias.as_deref(), base);
+                return resolve_sql_udtf(
+                    catalog,
+                    ctx,
+                    udf,
+                    args,
+                    alias.as_deref(),
+                    column_aliases,
+                    base,
+                );
             }
             let bound = match ctx {
                 Some(ctx) => bind_table_function(ctx, name, args)?,
@@ -674,7 +688,7 @@ fn resolve_table<'a>(
                     bind_table_function(&mut local, name, args)?
                 }
             };
-            let columns = bound
+            let mut columns: Vec<SynthCol> = bound
                 .columns
                 .iter()
                 .map(|column| SynthCol {
@@ -685,6 +699,7 @@ fn resolve_table<'a>(
                     register: None,
                 })
                 .collect();
+            apply_table_function_column_aliases(&mut columns, column_aliases)?;
             let exposed_name = alias.clone().unwrap_or_else(|| name.name.clone());
             Ok(Source::table_function(exposed_name, columns, base, bound))
         }
@@ -1899,6 +1914,35 @@ fn resolve_lateral_subquery<'a>(
     ))
 }
 
+/**
+ * Rename visible output columns of a table-valued function according to explicit
+ * `AS alias(c1, c2, ...)` column aliases.
+ *
+ * # Errors
+ *
+ * Returns `COLUMN_COUNT_MISMATCH` when `column_aliases` is non-empty and its length
+ * differs from the number of visible (non-hidden) output columns.
+ */
+fn apply_table_function_column_aliases(
+    columns: &mut [SynthCol],
+    column_aliases: &[String],
+) -> Result<()> {
+    if column_aliases.is_empty() {
+        return Ok(());
+    }
+    let visible_count = columns.iter().filter(|c| !c.hidden).count();
+    if column_aliases.len() != visible_count {
+        return Err(Error::new(
+            ErrorCode::ColumnCountMismatch,
+            "Table-function column alias count differs from its result width",
+        ));
+    }
+    for (column, name) in columns.iter_mut().filter(|c| !c.hidden).zip(column_aliases) {
+        column.name.clone_from(name);
+    }
+    Ok(())
+}
+
 /** Resolve a `LATERAL func(args)` table-valued function against the preceding FROM sources. */
 #[allow(clippy::too_many_arguments)]
 fn resolve_lateral_table_function<'a>(
@@ -1907,6 +1951,7 @@ fn resolve_lateral_table_function<'a>(
     name: &QualifiedName,
     args: &[TableFunctionArg],
     alias: Option<&str>,
+    column_aliases: &[String],
     base_offset: usize,
     parent: Option<&Scope>,
     corr: CorrelationOut<'_>,
@@ -1923,6 +1968,7 @@ fn resolve_lateral_table_function<'a>(
             udf,
             args,
             &exposed_name,
+            column_aliases,
             base_offset,
             parent,
             corr,
@@ -1943,7 +1989,7 @@ fn resolve_lateral_table_function<'a>(
                 bind_table_function(&mut local, name, args)?
             }
         };
-        let columns = bound
+        let mut columns: Vec<SynthCol> = bound
             .columns
             .iter()
             .map(|c| SynthCol {
@@ -1954,6 +2000,7 @@ fn resolve_lateral_table_function<'a>(
                 register: None,
             })
             .collect();
+        apply_table_function_column_aliases(&mut columns, column_aliases)?;
         return Ok(Source::table_function(
             exposed_name,
             columns,
@@ -2137,7 +2184,7 @@ fn resolve_lateral_table_function<'a>(
     if !any_dynamic && !saw_corr.get() {
         plan_ctx.subqueries.truncate(sub_start);
         let bound = bind_table_function(plan_ctx, name, args)?;
-        let columns = bound
+        let mut columns: Vec<SynthCol> = bound
             .columns
             .iter()
             .map(|c| SynthCol {
@@ -2148,6 +2195,7 @@ fn resolve_lateral_table_function<'a>(
                 register: None,
             })
             .collect();
+        apply_table_function_column_aliases(&mut columns, column_aliases)?;
         return Ok(Source::table_function(
             exposed_name,
             columns,
@@ -2166,7 +2214,7 @@ fn resolve_lateral_table_function<'a>(
     };
     let mut bound = function.bind(&name.name, &probe_args, &host)?;
     resolve_source_schema(plan_ctx, &mut bound)?;
-    let columns: Vec<SynthCol> = bound
+    let mut columns: Vec<SynthCol> = bound
         .columns
         .iter()
         .map(|c| SynthCol {
@@ -2177,6 +2225,7 @@ fn resolve_lateral_table_function<'a>(
             register: None,
         })
         .collect();
+    apply_table_function_column_aliases(&mut columns, column_aliases)?;
     let right_types: Vec<DataType> = columns.iter().map(|c| c.data_type.clone()).collect();
     let deterministic = !nondet.get()
         && bound
@@ -3794,6 +3843,7 @@ fn resolve_sql_udtf<'a>(
     udf: &'a UserFunctionDef,
     args: &[TableFunctionArg],
     alias: Option<&str>,
+    column_aliases: &[String],
     base_offset: usize,
 ) -> Result<Source<'a>> {
     let (parameters, returns, body) = match &udf.kind {
@@ -3821,7 +3871,7 @@ fn resolve_sql_udtf<'a>(
         ));
     }
     let exposed_name = alias.unwrap_or(&udf.name).to_owned();
-    let columns: Vec<SynthCol> = returns
+    let mut columns: Vec<SynthCol> = returns
         .iter()
         .map(|col| SynthCol {
             name: col.name.clone(),
@@ -3831,6 +3881,7 @@ fn resolve_sql_udtf<'a>(
             register: None,
         })
         .collect();
+    apply_table_function_column_aliases(&mut columns, column_aliases)?;
     let Some(plan_ctx) = ctx.as_deref_mut().filter(|c| !c.schema_only) else {
         return Ok(Source::derived(exposed_name, columns, base_offset));
     };
@@ -3884,6 +3935,7 @@ fn resolve_lateral_sql_udtf<'a>(
     udf: &'a UserFunctionDef,
     args: &[TableFunctionArg],
     exposed_name: &str,
+    column_aliases: &[String],
     base_offset: usize,
     parent: Option<&Scope>,
     corr: CorrelationOut<'_>,
@@ -3914,7 +3966,7 @@ fn resolve_lateral_sql_udtf<'a>(
             ),
         ));
     }
-    let columns: Vec<SynthCol> = returns
+    let mut columns: Vec<SynthCol> = returns
         .iter()
         .map(|col| SynthCol {
             name: col.name.clone(),
@@ -3924,6 +3976,7 @@ fn resolve_lateral_sql_udtf<'a>(
             register: None,
         })
         .collect();
+    apply_table_function_column_aliases(&mut columns, column_aliases)?;
     let Some(plan_ctx) = ctx.as_deref_mut().filter(|c| !c.schema_only) else {
         return Ok(Source::derived(
             exposed_name.to_owned(),

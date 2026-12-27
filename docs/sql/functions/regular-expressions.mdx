@@ -1,6 +1,6 @@
 ---
 title: "Regular Expression Functions"
-description: "Match, extract capture groups, and split strings with regular expressions and LIKE."
+description: "Match, extract capture groups, replace, and split strings with regular expressions and LIKE."
 language: en
 navigation:
   label: "Regular Expressions"
@@ -54,9 +54,25 @@ SELECT
 | `['db1','9000']` | `[['a','1'],['b','2']]` | `['one','two','three']` |
 :::
 
+Replace matches with flags and capture-group backreferences (`$1`, `\1`, `${1}`, `$0`, `\0`):
+
+```sql
+SELECT
+    regex_replace('foo-123-bar-456', '\d+', 'X') AS replace_all,
+    regex_replace('foo-123-bar-456', '\d+', 'X', '1') AS replace_first,
+    regex_replace('2026-07-19', '(\d{4})-(\d{2})-(\d{2})', '$3/$2/$1') AS reordered,
+    regexp_replace('Hello world', 'hello', 'Hi', 'i') AS case_insensitive;
+```
+
+::: sql-output
+| replace_all | replace_first | reordered | case_insensitive |
+| --- | --- | --- | --- |
+| foo-X-bar-X | foo-X-bar-456 | 19/07/2026 | Hi world |
+:::
+
 ## Reference
 
-All functions below are case-sensitive.
+All functions below are case-sensitive unless marked `case-insensitive`.
 
 <ParamField name="regex_matches(text, pattern)" type="UInt8">
   Returns `1` if `text` matches `pattern`, else `0` (also written `text REGEXP pattern`). Accepts column patterns. Example: `regex_matches('order-4291', '^order-\d+$')` → `1`.
@@ -78,6 +94,10 @@ All functions below are case-sensitive.
   Capture groups for every non-empty match. Example: `regex_extract_all_groups('a=1,b=2', '(\w+)=(\d+)')` → `[['a','1'],['b','2']]`.
 </ParamField>
 
+<ParamField name="regex_replace(text, pattern, replacement[, flags])" type="String" post={["case-insensitive"]}>
+  Replaces matches of `pattern` in `text` with `replacement` (case-insensitive alias: `regexp_replace`). Replaces all non-overlapping matches by default. Optional constant `flags` accepts `g` (all matches, default), `1` (first match only), `i` (case-insensitive), `c` (case-sensitive), `m` (multi-line `^`/`$`), and `s` (`.` matches newlines). Supports capture backreferences `\0`/`$0` (whole match), `\1`–`\9`, `$1`–`$9`, and `${N}`, plus escaped literals `\\` and `$$`. Example: `regex_replace('2026-07-19', '(\d{4})-(\d{2})-(\d{2})', '$3/$2/$1')` → `'19/07/2026'`.
+</ParamField>
+
 <ParamField name="split_by_regex(pattern, text[, max])" type="Array(String)">
   Splits `text` on `pattern` into an array of strings (with optional `max` limit). Example: `split_by_regex('\s*[,;]\s*', 'one, two; three')` → `['one','two','three']`.
 </ParamField>
@@ -89,7 +109,7 @@ All functions below are case-sensitive.
 ## Notes
 
 - Use `(?i)` inside a regex for case-insensitive matching (for example, `regex_matches(name, '(?i)alice')`).
-- `regex_extract*` and `split_by_regex` require a constant `pattern` string. Only `regex_matches` accepts a dynamic column pattern.
+- `regex_extract*` and `split_by_regex` require a constant `pattern` string. `regex_matches` and `regex_replace` accept dynamic column patterns (the optional `flags` argument of `regex_replace` must be a constant string).
 - `ILIKE`, `GLOB`, and `MATCH` are not supported. See [Comparisons](../expressions/comparison-operators.mdx).
 
 ## See Also

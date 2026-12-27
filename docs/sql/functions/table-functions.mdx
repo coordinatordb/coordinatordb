@@ -1,6 +1,6 @@
 ---
 title: "Table Functions"
-description: "Generate sequences, random datasets, inline rows, read dictionaries, explain plans, and query external files in FROM."
+description: "Generate sequences, expand arrays and JSON into rows, join with LATERAL, read dictionaries, and query external files in FROM."
 language: en
 navigation:
   label: "Table Functions"
@@ -12,11 +12,56 @@ Table functions return a table of rows and are used inside a `FROM` clause (incl
 
 ## Examples
 
+Generate numeric or random sequences:
+
 ```sql
 SELECT number FROM numbers(1, 5);
 SELECT generate_series FROM generate_series(10, 30, 10);
 SELECT * FROM generateRandom('id UInt64, name String', 42, 8, 4) LIMIT 3;
 ```
+
+Expand one or more arrays into rows and rename output columns with `AS alias(c1, c2)`:
+
+```sql
+SELECT u.id, u.tag
+FROM unnest([1, 2, 3], ['a', 'b']) AS u(id, tag);
+```
+
+::: sql-output
+| id | tag |
+| ---: | --- |
+| 1 | a |
+| 2 | b |
+| 3 | NULL |
+:::
+
+Expand a JSON object's key/value entries or a per-row array column with `LATERAL`:
+
+```sql
+SELECT e.k, e.v
+FROM json_each('{"name": "Ada", "age": 36}') AS e(k, v);
+```
+
+::: sql-output
+| k | v |
+| --- | --- |
+| name | `"Ada"` |
+| age | 36 |
+:::
+
+```sql
+SELECT o.id, t.tag
+FROM VALUES('id Int64, tags Array(String)', (1, ['sql', 'fast']), (2, ['json'])) AS o
+CROSS JOIN LATERAL unnest(o.tags) AS t(tag);
+```
+
+::: sql-output
+| id | tag |
+| ---: | --- |
+| 1 | sql |
+| 1 | fast |
+| 2 | json |
+:::
 
 ## Row and Series Generators
 
@@ -45,6 +90,42 @@ Table functions are case-sensitive unless marked `case-insensitive`.
 <ParamField name="generateRandom([structure[, seed[, max_str_len[, max_arr_len]]]])" type="table function">
   Generates random typed rows matching `structure` (combine with `LIMIT`). Example: `SELECT * FROM generateRandom('a UInt8', 1, 2, 3) LIMIT 3` → `168, 204, 213`.
 </ParamField>
+
+## Array and JSON Expansion
+
+<ParamField name="unnest(arr1[, arr2, ...])" type="table function" post={["case-insensitive"]}>
+  Expands one or more `Array` expressions into rows. A single array produces one column named `unnest`; multiple arrays zip row-by-row up to the longest array into columns `unnest_1`, `unnest_2`, ..., padding shorter arrays with `NULL` (or the element type's default for non-nullable composite elements). `NULL` inputs produce 0 rows. Combine with `LATERAL` to unnest a table column per row and `AS alias(c1, c2)` to rename output columns. Example: `SELECT * FROM unnest([10, 20, 30]) AS u(x)` → `10, 20, 30`.
+</ParamField>
+
+<ParamField name="json_each(doc)" type="table function" post={["case-insensitive"]}>
+  Expands the top-level key/value entries of a JSON object (`String`, `FixedString`, or `JSON`) into rows with columns `key String` and `value String` (raw JSON text). Returns 0 rows for `NULL` and raises `INCORRECT_DATA` if `doc` is not a valid JSON object. Example: `SELECT key, value FROM json_each('{"a": 1, "b": "hi"}')` → `('a', '1'), ('b', '"hi"')`.
+</ParamField>
+
+<ParamField name="json_array_elements(doc)" type="table function" post={["case-insensitive"]}>
+  Expands the top-level elements of a JSON array (`String`, `FixedString`, or `JSON`) into rows with a single column `value String` (raw JSON text). Returns 0 rows for `NULL` and raises `INCORRECT_DATA` if `doc` is not a valid JSON array. Example: `SELECT value FROM json_array_elements('[1, "two", null]')` → `'1', '"two"', 'null'`.
+</ParamField>
+
+## LATERAL Joins and Column Aliases
+
+Use `LATERAL` to evaluate a table function (or subquery) once per row from preceding tables in `FROM`, letting its arguments reference left-hand columns. `LATERAL` is supported with `CROSS JOIN LATERAL`, `INNER JOIN LATERAL ... ON ...`, `LEFT JOIN LATERAL ... ON true`, and comma joins (`FROM t, LATERAL ...`).
+
+Any table function (built-in or user-defined, regular or `LATERAL`) also accepts explicit column aliases via `AS alias(c1, c2, ...)`. The alias list must match the number of visible output columns (`COLUMN_COUNT_MISMATCH` otherwise).
+
+Use `LEFT JOIN LATERAL ... ON true` when you want to keep left-hand rows whose expanded array or JSON payload is `NULL` or empty:
+
+```sql
+SELECT r.id, elem.val
+FROM VALUES('id Int64, payload Nullable(String)', (1, '[10, 20]'), (2, NULL)) AS r
+LEFT JOIN LATERAL json_array_elements(r.payload) AS elem(val) ON true;
+```
+
+::: sql-output
+| id | val |
+| ---: | --- |
+| 1 | 10 |
+| 1 | 20 |
+| 2 | NULL |
+:::
 
 ## Inline, Empty, Dictionary, and Wrapper Relations
 
@@ -126,5 +207,6 @@ External I/O table functions are documented in detail in [Data Sources](../forma
 
 ## See Also
 
+- [JSON Functions](./json.mdx)
 - [CREATE FUNCTION (UDTF)](../statements/create-function.mdx)
 - [System Tables](../meta/overview.mdx)

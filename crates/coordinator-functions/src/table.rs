@@ -8,6 +8,7 @@ mod archive;
 mod arrow;
 mod basic;
 mod catalog;
+mod expand;
 mod file;
 mod filesystem;
 mod format;
@@ -550,6 +551,7 @@ pub trait TableFunctionCursor {
 pub(crate) fn register(reg: &mut FunctionRegistry) {
     series::register(reg);
     basic::register(reg);
+    expand::register(reg);
     catalog::register(reg);
     format::register(reg);
     file::register(reg);

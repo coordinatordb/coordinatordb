@@ -48,13 +48,15 @@ Formatting, splitting, and joining:
 SELECT
     format_string('User {} has {} points', 'Ada', 42) AS fmt,
     split_by_char(',', 'a,b,c') AS parts,
+    split_part('a.b.c.d', '.', 2) AS second_part,
+    split_part('a.b.c.d', '.', -1) AS last_part,
     array_join_to_string(['a', 'b', 'c'], ' - ') AS merged;
 ```
 
 ::: sql-output
-| fmt | parts | merged |
-| --- | --- | --- |
-| User Ada has 42 points | `['a','b','c']` | a - b - c |
+| fmt | parts | second_part | last_part | merged |
+| --- | --- | --- | --- | --- |
+| User Ada has 42 points | `['a','b','c']` | b | d | a - b - c |
 :::
 
 ## Inspection and Case
@@ -193,6 +195,10 @@ Functions below are case-sensitive unless marked `case-insensitive`.
 
 <ParamField name="replace_all(s, old, new)" type="String" post={["case-insensitive"]}>
   Replaces every occurrence of `old` with `new`. Example: `replace_all('a-b-c', '-', '_')` → `'a_b_c'`.
+</ParamField>
+
+<ParamField name="split_part(s, sep, n)" type="String" post={["case-insensitive"]}>
+  Splits `s` on `sep` and returns the 1-based `n`-th field (negative `n` counts from the end, where `-1` is the last field). Returns `''` when `n` is out of range and raises an error when `n = 0`. An empty separator `''` treats `s` as a single field (`n = 1` or `n = -1` returns `s`). Example: `split_part('a.b.c', '.', -1)` → `'c'`.
 </ParamField>
 
 <ParamField name="split_by_char(sep, s[, max])" type="Array(String)">

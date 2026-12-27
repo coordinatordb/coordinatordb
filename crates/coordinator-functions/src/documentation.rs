@@ -20717,3 +20717,231 @@ pub static DOC_REGR_R2: FunctionDocumentation = FunctionDocumentation {
     deterministic: None,
     higher_order: None,
 };
+
+pub static DOC_REGEX_REPLACE: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Replaces matches of a regular expression in a string with a replacement template, supporting capture references (`\1`..`\9`, `$1`..`$9`, `\0`, `$0`, `$&`) and optional flags (`g`, `i`, `m`, `s`, `c`)."#,
+    syntax: r#"regex_replace(haystack, pattern, replacement[, flags])"#,
+    arguments: r#"- `haystack` — Input string.
+- `pattern` — Regular expression pattern.
+- `replacement` — Replacement template string.
+- `flags` — Optional flag string (`g` for global, `i` for case-insensitive, `m` for multi-line, `s` for dot-matches-newline, `c` for case-sensitive)."#,
+    parameters: r#""#,
+    returned_value: r#"The transformed string. [`String`](/reference/data-types/string)"#,
+    examples: r#"```sql
+SELECT regex_replace('foo-123-bar-456', '[0-9]+', 'X', 'g');
+```"#,
+    introduced_in: r#"0.1.41"#,
+    categories: r#"Strings"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_SPLIT_PART: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Splits a string on a delimiter and returns the requested 1-based field (or negative index counting from the end), returning an empty string when the index is out of range."#,
+    syntax: r#"split_part(str, delimiter, n)"#,
+    arguments: r#"- `str` — Input string.
+- `delimiter` — Separator string.
+- `n` — 1-based field index (negative values count from the right; `0` raises an error)."#,
+    parameters: r#""#,
+    returned_value: r#"The selected field or an empty string if out of range. [`String`](/reference/data-types/string)"#,
+    examples: r#"```sql
+SELECT split_part('a.b.c', '.', 2);
+```"#,
+    introduced_in: r#"0.1.41"#,
+    categories: r#"Strings"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_DATE_TRUNC: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Truncates a date or timestamp down to the specified calendar or time unit (`microsecond`, `millisecond`, `second`, `minute`, `hour`, `day`, `week`, `month`, `quarter`, `year`), optionally in a specific time zone."#,
+    syntax: r#"date_trunc(unit, value[, timezone])"#,
+    arguments: r#"- `unit` — Truncation unit string.
+- `value` — Input `Date`, `Date32`, `DateTime`, or `DateTime64` value.
+- `timezone` — Optional IANA time zone name."#,
+    parameters: r#""#,
+    returned_value: r#"Truncated temporal value matching the input type family."#,
+    examples: r#"```sql
+SELECT date_trunc('month', to_datetime('2026-04-19 14:35:22'));
+```"#,
+    introduced_in: r#"0.1.41"#,
+    categories: r#"Dates and Times"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_DATE_PART: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Extracts a numeric date or time field (`year`, `quarter`, `month`, `week`, `day`, `dow`, `isodow`, `doy`, `hour`, `minute`, `second`, `millisecond`, `microsecond`, `nanosecond`, `epoch`, etc.) from a temporal value. Also backs the SQL `EXTRACT(field FROM expr)` syntax."#,
+    syntax: r#"date_part(field, value[, timezone])"#,
+    arguments: r#"- `field` — Field name to extract.
+- `value` — Input `Date`, `Date32`, `DateTime`, `DateTime64`, `Time`, or `Time64` value.
+- `timezone` — Optional IANA time zone name."#,
+    parameters: r#""#,
+    returned_value: r#"Extracted numeric component as `Int64` (or `Float64` for `epoch`)."#,
+    examples: r#"```sql
+SELECT date_part('year', to_date('2026-04-19')), EXTRACT(MONTH FROM to_date('2026-04-19'));
+```"#,
+    introduced_in: r#"0.1.41"#,
+    categories: r#"Dates and Times"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_PARSE_DATETIME: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Parses a string into a `DateTime64(6)` timestamp using an explicit strftime-style format string (`%Y`, `%m`, `%d`, `%H`, `%M`, `%S`, `%f`, `%z`, `%Z`, `%s`, etc.) and an optional time zone."#,
+    syntax: r#"parse_datetime(text, format[, timezone])"#,
+    arguments: r#"- `text` — Input date/time string.
+- `format` — Format template using `%` specifiers.
+- `timezone` — Optional IANA time zone name."#,
+    parameters: r#""#,
+    returned_value: r#"Parsed timestamp as `DateTime64(6)` (or `DateTime64(6, timezone)`)."#,
+    examples: r#"```sql
+SELECT parse_datetime('19/04/2026 14:30:05', '%d/%m/%Y %H:%M:%S');
+```"#,
+    introduced_in: r#"0.1.41"#,
+    categories: r#"Dates and Times"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_PARSE_DATETIME_OR_NULL: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Parses a string into a `Nullable(DateTime64(6))` timestamp using an explicit strftime-style format string, returning `NULL` when an input value does not match the format or represents an invalid date/time."#,
+    syntax: r#"parse_datetime_or_null(text, format[, timezone])"#,
+    arguments: r#"- `text` — Input date/time string.
+- `format` — Format template using `%` specifiers.
+- `timezone` — Optional IANA time zone name."#,
+    parameters: r#""#,
+    returned_value: r#"Parsed timestamp as `Nullable(DateTime64(6))` or `NULL` on parse failure."#,
+    examples: r#"```sql
+SELECT parse_datetime_or_null('not-a-date', '%Y-%m-%d');
+```"#,
+    introduced_in: r#"0.1.41"#,
+    categories: r#"Dates and Times"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_JSON_BUILD_OBJECT: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Constructs a JSON object string from an even number of alternating key and value arguments, encoding SQL `NULL` values as JSON `null`."#,
+    syntax: r#"json_build_object([key1, val1, ...])"#,
+    arguments: r#"- `keyN` — Non-NULL string key.
+- `valN` — Value of any supported SQL type."#,
+    parameters: r#""#,
+    returned_value: r#"JSON object encoded as a [`String`](/reference/data-types/string)."#,
+    examples: r#"```sql
+SELECT json_build_object('id', 1, 'name', 'alice', 'active', true);
+```"#,
+    introduced_in: r#"0.1.41"#,
+    categories: r#"JSON"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_JSON_BUILD_ARRAY: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Constructs a JSON array string from zero or more arguments of any SQL types, encoding SQL `NULL` values as JSON `null`."#,
+    syntax: r#"json_build_array([val1, val2, ...])"#,
+    arguments: r#"- `valN` — Value of any supported SQL type."#,
+    parameters: r#""#,
+    returned_value: r#"JSON array encoded as a [`String`](/reference/data-types/string)."#,
+    examples: r#"```sql
+SELECT json_build_array(1, 'two', true, NULL);
+```"#,
+    introduced_in: r#"0.1.41"#,
+    categories: r#"JSON"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_JSON_SET: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns a modified copy of a JSON document after inserting or updating values at one or more JSONPath (`$.a.b[0]`) or path-array (`['a', 'b']`) locations."#,
+    syntax: r#"json_set(doc, path1, val1[, path2, val2, ...])"#,
+    arguments: r#"- `doc` — Input JSON string.
+- `pathN` — JSONPath string or `Array(String)` path.
+- `valN` — Value to insert or replace at `pathN`."#,
+    parameters: r#""#,
+    returned_value: r#"Updated JSON document string (or `NULL` if `doc` is `NULL`)."#,
+    examples: r#"```sql
+SELECT json_set('{"a": 1}', '$.b', 2);
+```"#,
+    introduced_in: r#"0.1.41"#,
+    categories: r#"JSON"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_JSON_REMOVE: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns a modified copy of a JSON document after removing one or more JSONPath (`$.a.b[0]`) or path-array (`['a', 'b']`) locations if present."#,
+    syntax: r#"json_remove(doc, path1[, path2, ...])"#,
+    arguments: r#"- `doc` — Input JSON string.
+- `pathN` — JSONPath string or `Array(String)` path to remove."#,
+    parameters: r#""#,
+    returned_value: r#"Updated JSON document string (or `NULL` if `doc` is `NULL`)."#,
+    examples: r#"```sql
+SELECT json_remove('{"a": 1, "b": 2}', '$.a');
+```"#,
+    introduced_in: r#"0.1.41"#,
+    categories: r#"JSON"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_BOOL_AND: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns `true` if every non-NULL input value in the group is true (non-zero), `false` if any non-NULL input is false (zero), or `NULL` if there are no non-NULL inputs. Also available as `every`."#,
+    syntax: r#"bool_and(expr)"#,
+    arguments: r#"- `expr` — Boolean or native integer expression."#,
+    parameters: r#""#,
+    returned_value: r#"`Nullable(Bool)` logical conjunction across the group."#,
+    examples: r#"```sql
+SELECT bool_and(active) FROM users;
+```"#,
+    introduced_in: r#"0.1.41"#,
+    categories: r#"Aggregate Functions"#,
+    deterministic: None,
+    higher_order: None,
+};
+
+pub static DOC_BOOL_OR: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Returns `true` if at least one non-NULL input value in the group is true (non-zero), `false` if all non-NULL inputs are false (zero), or `NULL` if there are no non-NULL inputs."#,
+    syntax: r#"bool_or(expr)"#,
+    arguments: r#"- `expr` — Boolean or native integer expression."#,
+    parameters: r#""#,
+    returned_value: r#"`Nullable(Bool)` logical disjunction across the group."#,
+    examples: r#"```sql
+SELECT bool_or(has_error) FROM events;
+```"#,
+    introduced_in: r#"0.1.41"#,
+    categories: r#"Aggregate Functions"#,
+    deterministic: None,
+    higher_order: None,
+};
+
+pub static DOC_JSON_AGG: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Aggregates all input values in a group (including SQL `NULL` values as JSON `null`) into a single JSON array string, returning `NULL` for an empty group."#,
+    syntax: r#"json_agg(expr)"#,
+    arguments: r#"- `expr` — Expression of any supported SQL type."#,
+    parameters: r#""#,
+    returned_value: r#"`Nullable(String)` containing a JSON array, or `NULL` when the group is empty."#,
+    examples: r#"```sql
+SELECT dept, json_agg(name) FROM employees GROUP BY dept;
+```"#,
+    introduced_in: r#"0.1.41"#,
+    categories: r#"Aggregate Functions"#,
+    deterministic: None,
+    higher_order: None,
+};
+
+pub static DOC_JSON_OBJECT_AGG: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Aggregates key/value pairs in a group into a single JSON object string, preserving SQL `NULL` values as JSON `null` and returning `NULL` for an empty group. Duplicate keys keep the last value in first-seen key order; `NULL` keys raise an error."#,
+    syntax: r#"json_object_agg(key, value)"#,
+    arguments: r#"- `key` — Non-NULL string key expression.
+- `value` — Value expression of any supported SQL type."#,
+    parameters: r#""#,
+    returned_value: r#"`Nullable(String)` containing a JSON object, or `NULL` when the group is empty."#,
+    examples: r#"```sql
+SELECT user_id, json_object_agg(setting_key, setting_val) FROM user_settings GROUP BY user_id;
+```"#,
+    introduced_in: r#"0.1.41"#,
+    categories: r#"Aggregate Functions"#,
+    deterministic: None,
+    higher_order: None,
+};

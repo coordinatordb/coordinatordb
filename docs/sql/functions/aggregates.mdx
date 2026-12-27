@@ -24,19 +24,23 @@ FROM numbers(1, 5);
 | 5 | 15 | 3 |
 :::
 
-Collect values into an array or join them into a string:
+Collect values into an array, string, boolean summary, or JSON document:
 
 ```sql
 SELECT
     groupArray(name) AS names,
-    string_agg(name, ', ') AS joined
-FROM VALUES('name String', 'Ada', 'Lin', 'Sam');
+    string_agg(name, ', ') AS joined,
+    bool_and(active) AS all_active,
+    bool_or(active) AS any_active,
+    json_agg(name) AS names_json,
+    json_object_agg(name, active) AS status_by_name
+FROM VALUES('name String, active Bool', ('Ada', true), ('Lin', false), ('Sam', true));
 ```
 
 ::: sql-output
-| names | joined |
-| --- | --- |
-| `['Ada','Lin','Sam']` | Ada, Lin, Sam |
+| names | joined | all_active | any_active | names_json | status_by_name |
+| --- | --- | --- | --- | --- | --- |
+| `['Ada','Lin','Sam']` | Ada, Lin, Sam | false | true | `["Ada","Lin","Sam"]` | `{"Ada":true,"Lin":false,"Sam":true}` |
 :::
 
 Parametric aggregates take settings in the first parentheses and input columns in the second:
@@ -89,6 +93,14 @@ Functions are case-sensitive unless marked `case-insensitive`.
 
 <ParamField name="max(x)" type="same as x" post={["case-insensitive"]}>
   Largest value in the group. Example: `SELECT max(number) FROM numbers(1, 5)` → `5`.
+</ParamField>
+
+<ParamField name="bool_and(x)" type="Nullable(Bool)" post={["case-insensitive"]}>
+  Logical AND across all non-`NULL` `Bool` or native integer values in the group (`NULL` on empty or all-`NULL` groups; SQL-standard case-insensitive alias: `every`). Non-zero integers count as `true`. Example: `SELECT bool_and(x) FROM VALUES('x Bool', true, true)` → `true`.
+</ParamField>
+
+<ParamField name="bool_or(x)" type="Nullable(Bool)" post={["case-insensitive"]}>
+  Logical OR across all non-`NULL` `Bool` or native integer values in the group (`NULL` on empty or all-`NULL` groups). Non-zero integers count as `true`. Example: `SELECT bool_or(x) FROM VALUES('x Bool', false, true)` → `true`.
 </ParamField>
 
 <ParamField name="any(x)" type="same as x" post={["first_value: case-insensitive"]}>
@@ -227,6 +239,14 @@ Functions are case-sensitive unless marked `case-insensitive`.
 
 <ParamField name="groupConcat(x[, sep])" type="String" post={["group_concat, string_agg: case-insensitive"]}>
   Joins non-`NULL` values into a `String` (aliases `group_concat`, `string_agg`). Example: `SELECT groupConcat(name, ', ') FROM VALUES('name String', 'Ada', 'Lin', 'Sam')` → `'Ada, Lin, Sam'`.
+</ParamField>
+
+<ParamField name="json_agg(x)" type="Nullable(String)" post={["case-insensitive"]}>
+  Collects all values in the group into a compact JSON array string (`NULL` for an empty group). Unlike most aggregates, SQL `NULL` values are preserved as JSON `null` elements. Example: `SELECT json_agg(x) FROM VALUES('x Nullable(Int64)', 1, NULL, 2)` → `'[1,null,2]'`.
+</ParamField>
+
+<ParamField name="json_object_agg(k, v)" type="Nullable(String)" post={["case-insensitive"]}>
+  Collects `(k, v)` pairs into a compact JSON object string (`NULL` for an empty group). Preserves SQL `NULL` values as JSON `null`, rejects `NULL` keys with `INVALID_ARGUMENT`, formats non-string keys as text, and keeps the latest value for duplicate keys in first-seen key order. Example: `SELECT json_object_agg(k, v) FROM VALUES('k String, v Int64', ('a', 1), ('b', 2))` → `'{"a":1,"b":2}'`.
 </ParamField>
 
 <ParamField name="sumMapWithOverflow(keys, vals, ...)" type="Tuple(Array, Array, ...)">
@@ -401,6 +421,6 @@ SELECT sumMerge(s) AS total FROM partial;
 
 ## Notes
 
-- Most aggregates ignore `NULL` values and return `NULL` when every row in a group is `NULL`. `count()` and `count(*)` count all rows including `NULL`s.
+- Most aggregates ignore `NULL` values and return `NULL` when every row in a group is `NULL`. `count()` and `count(*)` count all rows including `NULL`s, while `json_agg` preserves SQL `NULL` values as JSON `null` elements and `json_object_agg` preserves SQL `NULL` values as JSON `null` (rejecting `NULL` keys).
 - `-If` and `-Distinct` can be combined (`sumDistinctIf`), but cannot be stacked with `-State`, `-Merge`, or `-MergeState`.
 - Every built-in aggregate can also run as a window function with `OVER (...)`. See [Window Functions](./window-functions.mdx).

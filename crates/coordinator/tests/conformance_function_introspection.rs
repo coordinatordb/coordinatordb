@@ -127,7 +127,7 @@ fn table_function_rows_have_descriptions_and_readonly_flags() {
         &mut db,
         "SELECT function_name, summary, allowed_in_read_only_mode FROM system.source_functions ORDER BY function_name",
     );
-    assert_eq!(result.rows.len(), 26);
+    assert_eq!(result.rows.len(), 29);
     for row in result.rows {
         assert!(!row[1].as_bytes().unwrap().is_empty());
         assert!(matches!(row[2], coordinator::Value::UInt64(0 | 1)));
@@ -135,7 +135,7 @@ fn table_function_rows_have_descriptions_and_readonly_flags() {
     assert_scalar(
         &mut db,
         "SELECT count() FROM system.source_functions WHERE allowed_in_read_only_mode = 1",
-        uint(12),
+        uint(15),
     );
     assert_rows(
         &mut db,

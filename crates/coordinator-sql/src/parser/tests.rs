@@ -4478,3 +4478,143 @@ fn insert_settings_parse_format_and_prefix_fallback() {
         ErrorCode::SyntaxError
     );
 }
+
+#[test]
+fn extract_from_syntax_and_fallback() {
+    use crate::{Layout, format_statement};
+
+    // SQL-standard `EXTRACT(<field> FROM <expr>)` desugars to `date_part('<field>', <expr>)`.
+    for (sql, expected_field) in [
+        ("EXTRACT(YEAR FROM dt)", "year"),
+        ("EXTRACT(EPOCH FROM dt)", "epoch"),
+        ("extract(Month FROM dt)", "month"),
+        ("EXTRACT(TIMEZONE_HOUR FROM dt)", "timezone_hour"),
+    ] {
+        let expr = parse_expr_str(sql).unwrap();
+        match &expr {
+            Expr::Function {
+                name,
+                params,
+                distinct,
+                args: FunctionArgs::List(args),
+                order_by,
+                within_group,
+                null_treatment,
+                filter,
+                over,
+            } => {
+                assert_eq!(name, "date_part");
+                assert!(params.is_empty());
+                assert!(!*distinct);
+                assert!(order_by.is_empty());
+                assert!(!*within_group);
+                assert!(null_treatment.is_none());
+                assert!(filter.is_none());
+                assert!(over.is_none());
+                assert_eq!(args.len(), 2);
+                assert_eq!(args[0], Expr::Literal(Literal::Text(expected_field.into())));
+                assert_eq!(
+                    args[1],
+                    Expr::Column {
+                        schema: None,
+                        table: None,
+                        name: "dt".into(),
+                    }
+                );
+            }
+            other => panic!("expected Function for `{sql}`, got {other:?}"),
+        }
+    }
+
+    // Comma form `extract('month', dt)` parses as a normal function call.
+    let comma_expr = parse_expr_str("extract('month', dt)").unwrap();
+    assert!(matches!(
+        comma_expr,
+        Expr::Function {
+            ref name,
+            args: FunctionArgs::List(ref args),
+            ..
+        } if name == "extract" && args.len() == 2
+    ));
+
+    // Bare `extract` remains a valid column identifier (not a reserved keyword).
+    let Statement::Select(sel) = one("SELECT extract FROM t") else {
+        panic!("expected Select");
+    };
+    let SelectBody::Select(SelectCore::Query { columns, .. }) = &sel.body else {
+        panic!("expected Query");
+    };
+    assert!(matches!(
+        &columns[0],
+        ResultColumn::Expr {
+            expr: Expr::Column {
+                schema: None,
+                table: None,
+                name,
+            },
+            alias: None,
+        } if name == "extract"
+    ));
+
+    // Canonical formatting round-trip of `EXTRACT(YEAR FROM dt)`.
+    let stmt = one("SELECT EXTRACT(YEAR FROM dt) FROM t");
+    let formatted = format_statement(&stmt, Layout::OneLine).unwrap();
+    assert_eq!(formatted, "SELECT date_part('year', dt) FROM t");
+    let reparsed = one(&formatted);
+    assert_eq!(
+        format_statement(&reparsed, Layout::OneLine),
+        Some(formatted)
+    );
+}
+
+#[test]
+fn table_function_column_aliases_parse_and_round_trip() {
+    use crate::{Layout, format_statement};
+
+    let Statement::Select(sel) = one("SELECT u.val FROM unnest([1, 2]) AS u(val)") else {
+        panic!("expected Select");
+    };
+    let SelectBody::Select(SelectCore::Query {
+        from:
+            Some(JoinTree::Table(TableOrSubquery::TableFunction {
+                name,
+                alias,
+                column_aliases,
+                lateral,
+                ..
+            })),
+        ..
+    }) = &sel.body
+    else {
+        panic!("expected TableFunction in FROM");
+    };
+    assert_eq!(name.name, "unnest");
+    assert_eq!(alias.as_deref(), Some("u"));
+    assert_eq!(column_aliases, &vec!["val".to_owned()]);
+    assert!(!lateral);
+
+    // Canonical formatting round-trip for non-lateral and LATERAL table functions with column aliases.
+    for (input, expected) in [
+        (
+            "SELECT u.val FROM unnest([1, 2]) AS u(val)",
+            "SELECT u.val FROM unnest([1, 2]) AS u(val)",
+        ),
+        (
+            "SELECT u.a, u.b FROM t, LATERAL unnest([1, 2]) AS u(a, b)",
+            "SELECT u.a, u.b FROM t, LATERAL unnest([1, 2]) AS u(a, b)",
+        ),
+        (
+            "SELECT u.val FROM unnest([1, 2]) u(val)",
+            "SELECT u.val FROM unnest([1, 2]) AS u(val)",
+        ),
+    ] {
+        let stmt = one(input);
+        let formatted = format_statement(&stmt, Layout::OneLine).unwrap();
+        assert_eq!(formatted, expected);
+        let reparsed = one(&formatted);
+        assert_eq!(
+            format_statement(&reparsed, Layout::OneLine),
+            Some(formatted)
+        );
+    }
+}

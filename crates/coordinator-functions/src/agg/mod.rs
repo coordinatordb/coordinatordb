@@ -1,12 +1,14 @@
 /*! Typed native aggregate kernels and their combinators. */
 
 mod bitmap;
+mod bool_agg;
 mod collection;
 mod collection_extra;
 pub(crate) mod combinator;
 mod concat;
 mod count;
 mod event;
+mod json_agg;
 mod map;
 mod minmax;
 mod ordered_set;
@@ -72,6 +74,8 @@ pub(crate) fn register(reg: &mut FunctionRegistry) {
     concat::register(reg);
     event::register(reg);
     bitmap::register(reg);
+    bool_agg::register(reg);
+    json_agg::register(reg);
 }
 
 /**

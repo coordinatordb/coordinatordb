@@ -3,8 +3,8 @@
 mod daily;
 mod format;
 mod regex;
-pub(crate) use daily::push_base64;
-pub(crate) use regex::extract_block;
+pub(crate) use daily::{push_base64, split_part_block};
+pub(crate) use regex::{extract_block, replace_block};
 
 /** Count Unicode scalar values, including one replacement character for each
  * malformed sequence, without allocating a repaired copy of the string. */

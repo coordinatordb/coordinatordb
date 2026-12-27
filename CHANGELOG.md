@@ -4,6 +4,31 @@
 
 ### Added
 
+- **Core SQL functions, SQL `EXTRACT` syntax, and table-function expansion (`coordinator-sql`, `coordinator-plan`, `coordinator-functions`, `coordinator-types`):**
+  - Added regular-expression and string scalar functions:
+    - `regex_replace(text, pattern, replacement[, flags])` (with case-insensitive alias `regexp_replace`), supporting flags (`g`, `1`, `i`, `c`, `m`, `s`), capture-group backreferences (`\0`–`\9`, `$0`–`$9`, `${N}`), escaped literals (`\\`, `$$`), and dynamic column patterns
+    - `split_part(str, sep, n)` with positive and negative 1-based field indices
+  - Added date and time scalar functions and standard SQL syntax:
+    - `date_trunc(unit, dt[, tz])` across sub-second through millennium units with vectorized UTC fast paths for `second`, `minute`, `hour`, and `day`
+    - `date_part(field, dt[, tz])` (with case-insensitive alias `extract(field, dt[, tz])`) covering calendar, ISO week/weekday, sub-second, timezone offset, and `epoch` fields
+    - `EXTRACT(field FROM expr)` SQL syntax desugaring to `date_part`
+    - `parse_datetime(str, fmt[, tz])` (with case-insensitive alias `strptime`) for explicit format-driven parsing into `DateTime64(6)`
+    - `parse_datetime_or_null(str, fmt[, tz])` returning `NULL` on parse failures
+  - Added boolean and JSON aggregate functions:
+    - `bool_and(x)` (with SQL-standard alias `every`)
+    - `bool_or(x)`
+    - `json_agg(x)` preserving SQL `NULL` elements as JSON `null`
+    - `json_object_agg(k, v)` preserving SQL `NULL` values as JSON `null` and deduplicating keys in insertion order
+  - Added JSON construction and mutation scalar functions:
+    - `json_build_object([k1, v1, ...])` (with case-insensitive alias `json_object`)
+    - `json_build_array([v1, ...])` (with case-insensitive alias `json_array`)
+    - `json_set(doc, path, value[, ...])` accepting JSONPath strings and `Array(String)` paths
+    - `json_remove(doc, path[, ...])` accepting JSONPath strings and `Array(String)` paths
+  - Added array and JSON expansion table functions and table-function column aliases:
+    - `unnest(arr1[, arr2, ...])` for single- and multi-array row expansion (padding shorter arrays with `NULL`)
+    - `json_each(doc)` expanding JSON objects into `(key String, value String)` rows
+    - `json_array_elements(doc)` expanding JSON arrays into `(value String)` rows
+    - `AS alias(c1, c2, ...)` explicit column aliases on regular and `LATERAL` table functions (including UDTFs)
 - **Distributed hybrid search across shards (`coordinator-types`, `coordinator-storage`, `coordinator-storage-vectorstore`, `coordinator-storage-mergecolumns`, `coordinator-storage-memory`, `coordinator-plan`, `coordinator-exec`, `coordinator-engine`, `coordinator`, `coordinator-cluster`, `coordinator-cli`):**
   - Added dedicated cluster search routing (`RoutePlan::SelectSearch` and `RoutePlan::ExplainSearchDistributed`) with explicit `DistributedSearchState` execution across `VectorStore`, `MergeColumns`, and `Memory` shards for:
     - Single-table vector Top-K (`l2_distance`, `cosine_distance`, `dot_product`, and QBit `*_transposed` functions with `PREWHERE`/`WHERE`, `OFFSET`, and tie-breakers)

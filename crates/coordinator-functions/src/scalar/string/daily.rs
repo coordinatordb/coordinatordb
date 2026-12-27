@@ -49,6 +49,7 @@ pub(crate) fn register(reg: &mut FunctionRegistry) {
         Arity::Range(1, 2),
         standard_scalar(split),
     );
+    reg.add_scalar("split_part", Arity::Exact(3), standard_scalar(split_part));
     reg.add_scalar(
         "base64_encode",
         Arity::Exact(1),
@@ -630,6 +631,274 @@ fn split(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
     }
 }
 
+/** Extract a native signed or unsigned integer value as `i128` without wrap-around. */
+fn integer_index(value: &Value) -> i128 {
+    match value {
+        Value::Int64(n) => i128::from(*n),
+        Value::UInt64(n) => i128::from(*n),
+        _ => 0,
+    }
+}
+
+/** Zero-allocation forward scan for the 1-based `target`-th part split by single byte `sep`. */
+#[inline]
+fn split_part_byte_forward(text: &[u8], sep: u8, target: u128) -> &[u8] {
+    if target > text.len() as u128 + 1 {
+        return &[];
+    }
+    let target = target as usize;
+    let mut part = 1;
+    let mut start = 0;
+    while part < target {
+        let Some(offset) = memchr::memchr(sep, &text[start..]) else {
+            return &[];
+        };
+        start += offset + 1;
+        part += 1;
+    }
+    let end = memchr::memchr(sep, &text[start..]).map_or(text.len(), |offset| start + offset);
+    &text[start..end]
+}
+
+/** Zero-allocation backward scan for the 1-based `target`-th part from the end split by `sep`. */
+#[inline]
+fn split_part_byte_backward(text: &[u8], sep: u8, target: u128) -> &[u8] {
+    if target > text.len() as u128 + 1 {
+        return &[];
+    }
+    let target = target as usize;
+    let mut part = 1;
+    let mut end = text.len();
+    while part < target {
+        let Some(pos) = memchr::memrchr(sep, &text[..end]) else {
+            return &[];
+        };
+        end = pos;
+        part += 1;
+    }
+    let start = memchr::memrchr(sep, &text[..end]).map_or(0, |pos| pos + 1);
+    &text[start..end]
+}
+
+/**
+ * Forward scan for the 1-based `target`-th part split by a multi-byte delimiter using
+ * `find_next` to locate each left-to-right occurrence.
+ */
+fn split_part_multi_forward(
+    text: &[u8],
+    delim_len: usize,
+    target: u128,
+    find_next: impl Fn(&[u8]) -> Option<usize>,
+) -> &[u8] {
+    if target > text.len() as u128 + 1 {
+        return &[];
+    }
+    let target = target as usize;
+    let mut part = 1;
+    let mut start = 0;
+    while part < target {
+        let Some(offset) = find_next(&text[start..]) else {
+            return &[];
+        };
+        start += offset + delim_len;
+        part += 1;
+    }
+    let end = find_next(&text[start..]).map_or(text.len(), |offset| start + offset);
+    &text[start..end]
+}
+
+/**
+ * Left-to-right split for a negative index (`target = |index| >= 1`) with a multi-byte
+ * delimiter so overlapping delimiters split identically to positive indices.
+ */
+fn split_part_multi_backward(
+    text: &[u8],
+    delim_len: usize,
+    target: u128,
+    find_next: impl Fn(&[u8]) -> Option<usize>,
+) -> &[u8] {
+    if target > text.len() as u128 + 1 {
+        return &[];
+    }
+    let target = target as usize;
+    if target == 1 {
+        let mut start = 0;
+        while let Some(offset) = find_next(&text[start..]) {
+            start += offset + delim_len;
+        }
+        return &text[start..];
+    }
+    let mut spans = Vec::new();
+    let mut start = 0;
+    loop {
+        match find_next(&text[start..]) {
+            Some(offset) => {
+                let end = start + offset;
+                spans.push((start, end));
+                start = end + delim_len;
+            }
+            None => {
+                spans.push((start, text.len()));
+                break;
+            }
+        }
+    }
+    if target > spans.len() {
+        return &[];
+    }
+    let (s, e) = spans[spans.len() - target];
+    &text[s..e]
+}
+
+enum SplitDelimiter {
+    Empty,
+    Byte(u8),
+    Multi(memchr::memmem::Finder<'static>, usize),
+    Dynamic,
+}
+
+fn split_part_slice<'a>(
+    text: &'a [u8],
+    delimiter: &SplitDelimiter,
+    raw_delimiter: &[u8],
+    index: i128,
+) -> Result<&'a [u8]> {
+    if index == 0 {
+        return Err(Error::new(
+            ErrorCode::ArgumentOutOfBound,
+            "split_part field position must not be zero",
+        ));
+    }
+    match delimiter {
+        SplitDelimiter::Empty => Ok(if index == 1 || index == -1 { text } else { &[] }),
+        SplitDelimiter::Byte(sep) => Ok(if index > 0 {
+            split_part_byte_forward(text, *sep, index as u128)
+        } else {
+            split_part_byte_backward(text, *sep, index.unsigned_abs())
+        }),
+        SplitDelimiter::Multi(finder, len) => Ok(if index > 0 {
+            split_part_multi_forward(text, *len, index as u128, |s| finder.find(s))
+        } else {
+            split_part_multi_backward(text, *len, index.unsigned_abs(), |s| finder.find(s))
+        }),
+        SplitDelimiter::Dynamic => {
+            if raw_delimiter.is_empty() {
+                Ok(if index == 1 || index == -1 { text } else { &[] })
+            } else if raw_delimiter.len() == 1 {
+                let sep = raw_delimiter[0];
+                Ok(if index > 0 {
+                    split_part_byte_forward(text, sep, index as u128)
+                } else {
+                    split_part_byte_backward(text, sep, index.unsigned_abs())
+                })
+            } else {
+                let len = raw_delimiter.len();
+                Ok(if index > 0 {
+                    split_part_multi_forward(text, len, index as u128, |s| {
+                        memchr::memmem::find(s, raw_delimiter)
+                    })
+                } else {
+                    split_part_multi_backward(text, len, index.unsigned_abs(), |s| {
+                        memchr::memmem::find(s, raw_delimiter)
+                    })
+                })
+            }
+        }
+    }
+}
+
+/**
+ * `split_part(text, delimiter, index)`: split `text` on `delimiter` and return the
+ * 1-based `index`-th part (or count from the end when `index < 0`), returning `""`
+ * when `|index|` exceeds the number of parts.
+ *
+ * # Errors
+ *
+ * - `ErrorCode::IllegalTypeOfArgument` when `text` or `delimiter` is not a string or
+ *   `index` is not a native integer.
+ * - `ErrorCode::ArgumentOutOfBound` when `index` is `0`.
+ */
+fn split_part(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
+    check_args(&call.name, args, |i, ty| {
+        if i < 2 {
+            is_string(ty)
+        } else {
+            is_native_integer(ty)
+        }
+    })?;
+    let delimiter = match call.constant(1) {
+        Some(Value::String(delim)) if delim.is_empty() => SplitDelimiter::Empty,
+        Some(Value::String(delim)) if delim.len() == 1 => SplitDelimiter::Byte(delim[0]),
+        Some(Value::String(delim)) => {
+            SplitDelimiter::Multi(memchr::memmem::Finder::new(delim).into_owned(), delim.len())
+        }
+        _ => SplitDelimiter::Dynamic,
+    };
+    Ok((
+        body(move |values| {
+            let part = split_part_slice(
+                bytes(&values[0]),
+                &delimiter,
+                bytes(&values[1]),
+                integer_index(&values[2]),
+            )?;
+            Ok(Value::string(part))
+        }),
+        DataType::String,
+    ))
+}
+
+/**
+ * Evaluate `split_part` directly into a string column when the delimiter is a constant
+ * single byte and the index is a constant positive integer.
+ */
+pub(crate) fn split_part_block(
+    call: &Call,
+    types: &[DataType],
+    args: &[coordinator_columns::Column],
+    result: &DataType,
+) -> Result<Option<coordinator_columns::Column>> {
+    if *result != DataType::String
+        || !matches!(
+            types,
+            [
+                DataType::String | DataType::FixedString(_),
+                DataType::String | DataType::FixedString(_),
+                idx
+            ] if is_native_integer(idx)
+        )
+        || args.len() != 3
+    {
+        return Ok(None);
+    }
+    let Some(&[sep]) = call
+        .constant(1)
+        .or_else(|| args[1].constant_value())
+        .and_then(Value::as_bytes)
+    else {
+        return Ok(None);
+    };
+    let Some(raw_index) = call.constant(2).or_else(|| args[2].constant_value()) else {
+        return Ok(None);
+    };
+    if raw_index.is_null() {
+        return Ok(None);
+    }
+    let index = integer_index(raw_index);
+    if index <= 0 {
+        return Ok(None);
+    }
+    let target = index as u128;
+    let read = args[0].string_reader();
+    let out = coordinator_columns::ColumnBuffer::from_string_rows(args[0].len(), |row, output| {
+        let text = read(row).expect("non-null split_part input");
+        output.extend_from_slice(split_part_byte_forward(text, sep, target));
+    });
+    Ok(Some(coordinator_columns::Column::new(std::sync::Arc::new(
+        out,
+    ))))
+}
+
 fn base64_engine() -> GeneralPurpose {
     GeneralPurpose::new(
         &alphabet::STANDARD,
@@ -938,5 +1207,121 @@ mod tests {
         )
         .unwrap();
         assert_eq!((v, ty), (Value::string([0xAB]), DataType::FixedString(1)));
+    }
+
+    #[test]
+    fn split_part_handles_positive_negative_empty_multibyte_and_zero() {
+        let i = |n: i64| column("Int64", Value::Int64(n));
+        let u = |n: u64| column("UInt64", Value::UInt64(n));
+        let sep = |text: &str| constant("String", Value::string(text));
+
+        assert_eq!(
+            crate::testing::text("split_part", &[s("a,b,c"), sep(","), i(1)]),
+            "a"
+        );
+        assert_eq!(
+            crate::testing::text("split_part", &[s("a,b,c"), sep(","), i(2)]),
+            "b"
+        );
+        assert_eq!(
+            crate::testing::text("split_part", &[s("a,b,c"), sep(","), i(3)]),
+            "c"
+        );
+        assert_eq!(
+            crate::testing::text("split_part", &[s("a,b,c"), sep(","), i(4)]),
+            ""
+        );
+        assert_eq!(
+            crate::testing::text("split_part", &[s("a,b,c"), sep(","), i(-1)]),
+            "c"
+        );
+        assert_eq!(
+            crate::testing::text("split_part", &[s("a,b,c"), sep(","), i(-2)]),
+            "b"
+        );
+        assert_eq!(
+            crate::testing::text("split_part", &[s("a,b,c"), sep(","), i(-3)]),
+            "a"
+        );
+        assert_eq!(
+            crate::testing::text("split_part", &[s("a,b,c"), sep(","), i(-4)]),
+            ""
+        );
+        assert_eq!(
+            crate::testing::text("split_part", &[s("a,b,"), sep(","), i(3)]),
+            ""
+        );
+        assert_eq!(
+            crate::testing::text("split_part", &[s("a,b,"), sep(","), i(-1)]),
+            ""
+        );
+        assert_eq!(
+            crate::testing::text("split_part", &[s("a,b,"), sep(","), i(-2)]),
+            "b"
+        );
+        assert_eq!(
+            crate::testing::text("split_part", &[s("aaa"), sep("aa"), i(1)]),
+            ""
+        );
+        assert_eq!(
+            crate::testing::text("split_part", &[s("aaa"), sep("aa"), i(2)]),
+            "a"
+        );
+        assert_eq!(
+            crate::testing::text("split_part", &[s("aaa"), sep("aa"), i(-1)]),
+            "a"
+        );
+        assert_eq!(
+            crate::testing::text("split_part", &[s("aaa"), sep("aa"), i(-2)]),
+            ""
+        );
+        assert_eq!(
+            crate::testing::text("split_part", &[s("aaa"), sep("aa"), i(-3)]),
+            ""
+        );
+        assert_eq!(
+            crate::testing::text("split_part", &[s("abc"), sep(""), i(1)]),
+            "abc"
+        );
+        assert_eq!(
+            crate::testing::text("split_part", &[s("abc"), sep(""), i(-1)]),
+            "abc"
+        );
+        assert_eq!(
+            crate::testing::text("split_part", &[s("abc"), sep(""), i(2)]),
+            ""
+        );
+        assert_eq!(
+            crate::testing::text("split_part", &[s("abc"), sep(""), i(-2)]),
+            ""
+        );
+        assert_eq!(
+            crate::testing::text("split_part", &[s("a::b::c"), s("::"), i(2)]),
+            "b"
+        );
+        assert_eq!(
+            crate::testing::text("split_part", &[s("a::b::c"), s("::"), i(-2)]),
+            "b"
+        );
+        assert_eq!(
+            crate::testing::text("split_part", &[s("a,b"), sep(","), u(u64::MAX)]),
+            ""
+        );
+        assert_eq!(
+            crate::testing::text("split_part", &[s("a,b"), sep(","), i(i64::MIN)]),
+            ""
+        );
+        assert_eq!(
+            call("split_part", &[s("a,b"), sep(","), i(0)])
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::ArgumentOutOfBound
+        );
+        assert_eq!(
+            call("split_part", &[s("a,b"), sep(","), u(0)])
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::ArgumentOutOfBound
+        );
     }
 }

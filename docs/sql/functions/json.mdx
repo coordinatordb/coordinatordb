@@ -1,6 +1,6 @@
 ---
 title: "JSON Functions"
-description: "Validate JSON strings, extract typed values and keys, merge JSON objects, and serialize values to JSON."
+description: "Validate JSON strings, extract typed values and keys, construct and modify JSON documents, merge objects, and serialize values."
 language: en
 navigation:
   label: "JSON"
@@ -41,7 +41,21 @@ SELECT
 | `['sql','fast']` | 2 | `['a','b']` | B2 |
 :::
 
-Merge JSON objects (RFC 7396) and serialize values to JSON:
+Build and modify JSON documents, merge objects (RFC 7396), and serialize values to JSON:
+
+```sql
+SELECT
+    json_build_object('name', 'Ada', 'score', 42) AS obj,
+    json_build_array(1, 'two', NULL) AS arr,
+    json_set('{"a": 1, "tags": ["x", "y"]}', '$.a', 9, '$.tags[1]', 'z') AS updated,
+    json_remove('{"a": 1, "b": 2}', '$.b') AS trimmed;
+```
+
+::: sql-output
+| obj | arr | updated | trimmed |
+| --- | --- | --- | --- |
+| `{"name":"Ada","score":42}` | `[1,"two",null]` | `{"a":9,"tags":["x","z"]}` | `{"a":1}` |
+:::
 
 ```sql
 SELECT
@@ -115,6 +129,22 @@ All functions below are case-sensitive unless marked `case-insensitive`.
   Object key-value pairs as an array of tuples. Example: `json_extract_keys_and_values('{"x": {"a": 5, "b": 7}}', 'x', 'Int8')` → `[('a',5),('b',7)]`.
 </ParamField>
 
+<ParamField name="json_build_object([k1, v1, ...])" type="String" post={["case-insensitive"]}>
+  Builds a compact JSON object string from alternating key/value pairs (case-insensitive alias: `json_object`). SQL `NULL` values become JSON `null`; a `NULL` key raises `INVALID_ARGUMENT`, and an odd argument count raises `WRONG_ARGUMENT_COUNT`. Non-string keys are formatted as text. Example: `json_build_object('a', 1, 'b', NULL)` → `'{"a":1,"b":null}'`.
+</ParamField>
+
+<ParamField name="json_build_array([v1, ...])" type="String" post={["case-insensitive"]}>
+  Builds a compact JSON array string from zero or more SQL values (case-insensitive alias: `json_array`). SQL `NULL` elements become JSON `null`. Example: `json_build_array(1, 'two', NULL)` → `'[1,"two",null]'`.
+</ParamField>
+
+<ParamField name="json_set(doc, path, value[, path2, value2, ...])" type="String" post={["case-insensitive"]}>
+  Inserts or updates values at one or more JSONPath (`'$'`, `$.a.b`, `$."quoted key"`, `$[0]`, `$['key']`) or `Array(String)` key paths sequentially inside `doc` (`String`, `FixedString`, or `JSON`). Updates existing keys in place, appends missing keys (auto-creating missing intermediate objects when the next step is a key), replaces in-bounds 0-based array indices, or appends at the array's length. SQL `NULL` values become JSON `null`; a `NULL` document or `NULL` path returns SQL `NULL`. Example: `json_set('{"a": 1}', '$.b', 2)` → `'{"a":1,"b":2}'`.
+</ParamField>
+
+<ParamField name="json_remove(doc, path[, path2, ...])" type="String" post={["case-insensitive"]}>
+  Removes one or more JSONPath (`$.a`, `$[0]`, etc.) or `Array(String)` key paths sequentially from `doc` (`String`, `FixedString`, or `JSON`). Missing paths and mismatched containers are no-ops; removing an array index shifts subsequent elements left; removing the root `'$'` raises `INVALID_ARGUMENT`. Example: `json_remove('{"a": 1, "b": 2}', '$.b')` → `'{"a":1}'`.
+</ParamField>
+
 <ParamField name="json_merge_patch(j1, j2[, ...])" type="String">
   Merges JSON objects sequentially (RFC 7396). Example: `json_merge_patch('{"a": 1, "b": 2}', '{"b": 3, "c": 4}')` → `'{"a":1,"b":3,"c":4}'`.
 </ParamField>
@@ -125,6 +155,12 @@ All functions below are case-sensitive unless marked `case-insensitive`.
 
 ## Notes
 
-- Array indexes in path arguments are **1-based**, and negative indexes count from the end (`-1` is the last element).
-- Missing or incompatible values return the target type's default (`''`, `0`, `[]`, or `NULL` for `Nullable(...)`) instead of raising an error.
+- Array indexes in `json_extract*`, `json_has_path`, `json_type`, and `json_length` path arguments are **1-based**, and negative indexes count from the end (`-1` is the last element). JSONPath expressions in `json_set` and `json_remove` use **0-based** array indexes (`$[0]`, `$[1]`, ...).
+- Extraction functions return the target type's default (`''`, `0`, `[]`, or `NULL` for `Nullable(...)`) when a path is missing or incompatible. `json_set` and `json_remove` require valid JSON input (`INCORRECT_DATA` on parse failures) and valid path syntax (`INVALID_ARGUMENT`).
 - If you store JSON objects in a table and query fields often, prefer the native [JSON Type](../data-types/json.mdx) over storing raw JSON in a `String` column.
+
+## See Also
+
+- [Aggregate Functions](./aggregates.mdx#collections-and-strings) — `json_agg` and `json_object_agg`
+- [Table Functions](./table-functions.mdx#array-and-json-expansion) — `json_each` and `json_array_elements`
+- [JSON Data Type](../data-types/json.mdx)

@@ -1124,3 +1124,48 @@ SELECT count(), sum(amount) FROM r2Cluster('default', 'analytics_r2', 'orders/20
     deterministic: Some(false),
     higher_order: Some(false),
 };
+
+pub(crate) static DOC_UNNEST_TABLE: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Expands one or more array expressions into rows. When multiple arrays are given, they are zipped up to the maximum length and shorter arrays are padded with `NULL` (or the element type's default for non-nullable composite elements)."#,
+    syntax: r#"unnest(array1[, array2, ...])"#,
+    arguments: r#"- `arrayN` — Array expression to expand into rows."#,
+    parameters: r#""#,
+    returned_value: r#"A table with column `unnest` (for a single array) or `unnest_1`, `unnest_2`, ... (for multiple arrays)."#,
+    examples: r#"
+SELECT * FROM unnest([10, 20, 30]) AS u(x);
+"#,
+    introduced_in: r#"0.1.41"#,
+    categories: r#"Table Functions"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub(crate) static DOC_JSON_EACH_TABLE: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Expands the top-level key/value entries of a JSON object string into rows with `key` (`String`) and `value` (`String`, raw JSON representation) columns. Returns zero rows for `NULL` inputs."#,
+    syntax: r#"json_each(json_object)"#,
+    arguments: r#"- `json_object` — String containing a JSON object."#,
+    parameters: r#""#,
+    returned_value: r#"A table with columns `key String` and `value String`."#,
+    examples: r#"
+SELECT * FROM json_each('{"a": 1, "b": "hello"}');
+"#,
+    introduced_in: r#"0.1.41"#,
+    categories: r#"Table Functions"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub(crate) static DOC_JSON_ARRAY_ELEMENTS_TABLE: FunctionDocumentation = FunctionDocumentation {
+    description: r#"Expands the top-level elements of a JSON array string into rows with a single `value` (`String`, raw JSON representation) column. Returns zero rows for `NULL` inputs."#,
+    syntax: r#"json_array_elements(json_array)"#,
+    arguments: r#"- `json_array` — String containing a JSON array."#,
+    parameters: r#""#,
+    returned_value: r#"A table with a single column `value String`."#,
+    examples: r#"
+SELECT * FROM json_array_elements('[1, "two", {"three": 3}]');
+"#,
+    introduced_in: r#"0.1.41"#,
+    categories: r#"Table Functions"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};

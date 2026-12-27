@@ -15,11 +15,34 @@ navigation:
 
 All notable changes to CoordinatorDB are documented on this page. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See [Installation](./get-started/installation.mdx) to download or update `coordinatordb`.
 
-<Update label="December 27, 2026" description="v0.1.41" tags={["Search", "Cluster", "SQL", "CLI", "Operations"]}>
-  ## Distributed Hybrid Search and CLI `-h`/`-p` Host and Port Flags
+<Update label="December 27, 2026" description="v0.1.41" tags={["SQL", "Search", "Cluster", "CLI", "Operations"]}>
+  ## Core SQL Functions, Distributed Hybrid Search, and CLI `-h`/`-p` Flags
 
   ### Added
 
+  - **Core SQL functions, `EXTRACT`, and table-function expansion:**
+    - Regular-expression and string functions (see [Regular Expression Functions](./sql/functions/regular-expressions.mdx) and [String Functions](./sql/functions/string.mdx)):
+      - `regex_replace` (alias `regexp_replace`) with flags (`g`, `1`, `i`, `c`, `m`, `s`), backreferences (`\0`–`\9`, `$0`–`$9`, `${N}`), and dynamic column patterns
+      - `split_part` with positive and negative 1-based field indexing
+    - Date and time functions (see [Date and Time Functions](./sql/functions/date-and-time.mdx)):
+      - `date_trunc` for truncating dates and timestamps across sub-second through millennium units
+      - `date_part` (alias `extract`) and SQL-standard `EXTRACT(field FROM expr)` syntax
+      - `parse_datetime` (alias `strptime`) and `parse_datetime_or_null` for explicit format-driven `DateTime64(6)` parsing
+    - Boolean and JSON aggregates (see [Aggregate Functions](./sql/functions/aggregates.mdx)):
+      - `bool_and` (alias `every`)
+      - `bool_or`
+      - `json_agg`
+      - `json_object_agg`
+    - JSON construction and mutation functions (see [JSON Functions](./sql/functions/json.mdx)):
+      - `json_build_object` (alias `json_object`)
+      - `json_build_array` (alias `json_array`)
+      - `json_set`
+      - `json_remove`
+    - Array and JSON expansion table functions and column aliases (see [Table Functions](./sql/functions/table-functions.mdx)):
+      - `unnest` for single- and multi-array expansion into rows
+      - `json_each` for expanding JSON objects into `(key, value)` rows
+      - `json_array_elements` for expanding JSON arrays into `(value)` rows
+      - `AS alias(c1, c2, ...)` explicit column aliases on regular and `LATERAL` table functions
   - **Distributed hybrid search across shards (see [Distributed Queries](./cluster/distributed-queries.mdx) and [Hybrid Search Guide](./guides/vector-search/hybrid-search.mdx)):**
     - Added dedicated multi-shard search execution across `VectorStore`, `MergeColumns`, and `Memory` tables with replica failover and memory-tracked coordinator fusion for:
       - Single-table vector Top-K (`l2_distance`, `cosine_distance`, `dot_product`, and QBit `*_transposed`)

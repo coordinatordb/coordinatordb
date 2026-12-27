@@ -10,21 +10,21 @@ navigation:
 
 | Category | Description |
 | --- | --- |
-| [Aggregates](./aggregates.mdx) | `count`, `sum`, `avg`, statistics, quantiles, `topK`, collections, funnels, and combinators |
+| [Aggregates](./aggregates.mdx) | `count`, `sum`, `avg`, `bool_and`/`bool_or`, `json_agg`, statistics, quantiles, `topK`, collections, funnels, and combinators |
 | [Array](./array.mdx) | Creation, slicing, searching, set operations, sorting, math, and `array_expand_rows` |
 | [Bit](./bit.mdx) | Bitwise logic (`bit_and`, `bit_or`, `bit_xor`, `bit_not`), shifts, and `bit_count` |
 | [Bitmap](./bitmap.mdx) | 64-bit Roaring Bitmap scalar and aggregate functions |
-| [Date & Time](./date-and-time.mdx) | Clocks, calendar extraction, time buckets, arithmetic, formatting, and parsing |
+| [Date & Time](./date-and-time.mdx) | Clocks, `date_trunc`, `date_part`/`EXTRACT`, time buckets, arithmetic, formatting, and `parse_datetime`/`strptime` |
 | [Geospatial](./geospatial.mdx) | Geodesic/planar metrics, OGC predicates, constructive ops, WKT/GeoJSON, and H3 cells |
 | [Hash & Encoding](./hash-and-encoding.mdx) | 64-bit non-cryptographic hashes, MD5/SHA digests, hex encoding, and UUID v4 |
-| [JSON](./json.mdx) | JSON string validation, typed path extraction, RFC 7396 merge patch, and serialization |
+| [JSON](./json.mdx) | JSON validation, typed extraction, `json_build_object`/`json_build_array`, `json_set`/`json_remove`, merge patch, and serialization |
 | [Lambda](./lambda.mdx) | Higher-order arrow-lambda functions over arrays and maps |
 | [Map](./map.mdx) | Map construction, inspection, filtering, transformation, merging, and arithmetic |
 | [Numeric](./numeric.mdx) | Arithmetic, rounding, powers, logarithms, trigonometry, float checks, and RNG |
-| [Regular Expressions](./regular-expressions.mdx) | Regex matching, capture extraction, regex splitting, and `like` |
+| [Regular Expressions](./regular-expressions.mdx) | Regex matching, capture extraction, `regex_replace`, regex splitting, and `like` |
 | [Search & Vector](./search-and-vector.mdx) | Exact and `QBit` vector distances, `bm25`, and `rrf_score` |
-| [String](./string.mdx) | Byte and UTF-8 inspection, case, slicing, padding, trimming, searching, splitting, Base64 |
-| [Table Functions](./table-functions.mdx) | Generators (`numbers`, `generate_series`, `generateRandom`), inline relations, and external I/O |
+| [String](./string.mdx) | Byte and UTF-8 inspection, case, slicing, padding, trimming, searching, `split_part`, splitting, Base64 |
+| [Table Functions](./table-functions.mdx) | Generators (`numbers`, `generate_series`), `unnest`, `json_each`/`json_array_elements`, `LATERAL`, inline relations, and external I/O |
 | [Tuple](./tuple.mdx) | `tuple` construction and positional or named `tuple_element` access |
 | [Type Conversion](./type-conversion.mdx) | `to_<type>`, `*_or_null`, `*_or_zero`, `*_or_default`, and `checked_cast` |
 | [Utility](./utility.mdx) | Conditionals (`if`, `multiIf`), `NULL` helpers, type/variant inspection, sequences, and session info |

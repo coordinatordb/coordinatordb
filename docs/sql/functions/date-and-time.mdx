@@ -14,16 +14,16 @@ Extract calendar parts and truncate to period boundaries:
 
 ```sql
 SELECT
-    year(to_date('2026-07-19')) AS yr,
-    quarter(to_date('2026-07-19')) AS qtr,
-    start_of_month(to_date('2026-07-19')) AS month_start,
+    date_trunc('month', to_datetime('2026-07-19 14:23:45', 'UTC')) AS month_start,
+    date_part('dow', to_date('2026-07-19')) AS dow,
+    EXTRACT(HOUR FROM to_datetime('2026-07-19 14:23:45', 'UTC')) AS hr,
     time_bucket(INTERVAL 15 MINUTE, to_datetime('2026-07-19 14:23:45', 'UTC')) AS bucket_15m;
 ```
 
 ::: sql-output
-| yr | qtr | month_start | bucket_15m |
-| ---: | ---: | --- | --- |
-| 2026 | 3 | 2026-07-01 | 2026-07-19 14:15:00 |
+| month_start | dow | hr | bucket_15m |
+| --- | ---: | ---: | --- |
+| 2026-07-01 00:00:00 | 0 | 14 | 2026-07-19 14:15:00 |
 :::
 
 Add or subtract calendar units and measure differences:
@@ -46,13 +46,15 @@ Format and parse timestamps:
 ```sql
 SELECT
     format_datetime(to_datetime('2026-07-04 18:30:00', 'UTC'), '%Y/%m/%d %H:%i') AS formatted,
-    parse_datetime_auto('2026-07-04T18:30:00Z') AS parsed;
+    parse_datetime('04/07/2026 18:30:00', '%d/%m/%Y %H:%M:%S', 'UTC') AS parsed,
+    parse_datetime_or_null('not-a-date', '%Y-%m-%d') AS fallback,
+    parse_datetime_auto('2026-07-04T18:30:00Z') AS auto_parsed;
 ```
 
 ::: sql-output
-| formatted | parsed |
-| --- | --- |
-| 2026/07/04 18:30 | 2026-07-04 18:30:00 |
+| formatted | parsed | fallback | auto_parsed |
+| --- | --- | --- | --- |
+| 2026/07/04 18:30 | 2026-07-04 18:30:00.000000 | NULL | 2026-07-04 18:30:00 |
 :::
 
 ## Clock and Time Zone
@@ -82,6 +84,14 @@ Clock functions capture one timestamp per statement. Functions below are case-se
 ## Extracting Calendar Parts
 
 Most extraction functions accept an optional constant IANA `tz` string as their last argument.
+
+<ParamField name="date_part(field, dt[, tz])" type="Int64 | Float64" post={["case-insensitive"]}>
+  Extracts a named numeric field from a `Date`, `Date32`, `DateTime`, `DateTime64`, or (`hour`–`nanosecond`, `epoch`) `Time`/`Time64` value (case-insensitive alias: `extract(field, dt[, tz])`). Supported `field` names include `year`, `isoyear`, `quarter`, `month`, `week` (`isoweek`), `day`, `dow` (Sun=0..Sat=6), `isodow` (Mon=1..Sun=7), `doy`, `hour`, `minute`, `second`, `millisecond`, `microsecond`, `nanosecond`, `decade`, `century`, `millennium`, `timezone`, `timezone_hour`, `timezone_minute`, and `epoch` (returns `Float64` Unix seconds with fractional sub-seconds). Example: `date_part('month', to_date('2026-07-19'))` → `7`.
+</ParamField>
+
+<ParamField name="EXTRACT(field FROM dt)" type="Int64 | Float64" post={["case-insensitive"]}>
+  SQL-standard syntax equivalent to `date_part('field', dt)`. Accepts the same field names and temporal types as `date_part`. Example: `EXTRACT(YEAR FROM to_date('2026-07-19'))` → `2026`.
+</ParamField>
 
 <ParamField name="year(dt[, tz])" type="UInt16">
   Calendar year. Example: `year(to_date('2026-07-19'))` → `2026`.
@@ -132,6 +142,10 @@ Most extraction functions accept an optional constant IANA `tz` string as their 
 </ParamField>
 
 ## Truncating and Time Buckets
+
+<ParamField name="date_trunc(unit, dt[, tz])" type="Date | Date32 | DateTime | DateTime64" post={["case-insensitive"]}>
+  Truncates `dt` down to the start of `unit`, preserving the input temporal type family (when `tz` is given, truncation runs in `tz` and `DateTime`/`DateTime64` results carry `tz`). Supported `unit` values (singular, plural, or short forms): `nanosecond` (`ns`), `microsecond` (`us`), `millisecond` (`ms`), `second` (`s`), `minute` (`min`), `hour` (`h`), `day` (`d`), `week` (`w`, ISO Monday), `month` (`m`), `quarter` (`q`), `year` (`y`), `decade`, `century`, and `millennium`. Example: `date_trunc('month', to_datetime('2026-07-19 14:23:45', 'UTC'))` → `2026-07-01 00:00:00`.
+</ParamField>
 
 <ParamField name="start_of_day(dt[, tz])" type="DateTime">
   Round down to `00:00:00` of the same day. Example: `start_of_day(to_datetime('2026-07-19 14:23:45', 'UTC'))` → `2026-07-19 00:00:00`.
@@ -255,6 +269,14 @@ Most extraction functions accept an optional constant IANA `tz` string as their 
 
 <ParamField name="from_unix_timestamp(ts[, fmt[, tz]])" type="DateTime | String">
   Convert Unix epoch seconds to `DateTime` (or formatted `String` if `fmt` is given). Example: `from_unix_timestamp(60)` → `1970-01-01 00:01:00`.
+</ParamField>
+
+<ParamField name="parse_datetime(s, fmt[, tz])" type="DateTime64(6)" post={["case-insensitive"]}>
+  Parses `s` into `DateTime64(6)` using an explicit `strptime`-style format string (case-insensitive alias: `strptime`). Supports `%Y`, `%y`, `%m`, `%b`/`%h`, `%B`, `%d`, `%e`, `%j`, `%H`, `%k`, `%I`, `%l`, `%p`, `%M`/`%i`, `%S`, `%s`, `%f`, `%z`/`%:z`, `%Z`, `%F`, `%T`, `%R`, `%D`, `%a`, `%A`, and `%%`. Inputs without `%z`/`%Z` use `tz` (default UTC); invalid input raises `CANNOT_PARSE_DATETIME`. Example: `strptime('2026-07-04 18:30:00', '%Y-%m-%d %H:%M:%S')` → `2026-07-04 18:30:00.000000`.
+</ParamField>
+
+<ParamField name="parse_datetime_or_null(s, fmt[, tz])" type="Nullable(DateTime64(6))" post={["case-insensitive"]}>
+  Same format syntax as `parse_datetime`, returning `NULL` instead of an error when `s` does not match `fmt` or holds an invalid calendar date or time (unrecognized format specifiers in a constant `fmt` still fail at bind time). Example: `parse_datetime_or_null('not-a-date', '%Y-%m-%d')` → `NULL`.
 </ParamField>
 
 <ParamField name="parse_datetime_auto(s[, tz])" type="DateTime | DateTime64">

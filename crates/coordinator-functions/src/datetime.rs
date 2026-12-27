@@ -3,6 +3,7 @@
 mod arithmetic;
 pub(crate) use arithmetic::start_interval_block;
 mod extract;
+pub(crate) use extract::date_trunc_block;
 mod format;
 mod parse;
 mod windows;

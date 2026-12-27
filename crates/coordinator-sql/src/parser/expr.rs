@@ -947,6 +947,33 @@ impl<'a> Parser<'a> {
      * malformed argument, ordering, filter, or window.
      */
     fn parse_function_call(&mut self, mut name: String) -> Result<Expr> {
+        // SQL-standard `EXTRACT(<field> FROM <expr>)` desugars to `date_part('<field>', <expr>)`.
+        // Comma-form `extract('year', dt)` and bare column `extract` stay unaffected.
+        if name.eq_ignore_ascii_case("extract") {
+            let cp = self.checkpoint();
+            if self.eat(&TokenKind::LParen)
+                && matches!(self.kind(), TokenKind::Ident | TokenKind::Keyword(_))
+                && self.kw_at(1) == Some(Keyword::From)
+            {
+                let field = self.tokens[self.pos].text(self.src).to_ascii_lowercase();
+                self.bump(); // field
+                self.bump(); // FROM
+                let expr = self.parse_expr()?;
+                self.expect(&TokenKind::RParen, "')' after EXTRACT(...)")?;
+                return Ok(Expr::Function {
+                    name: "date_part".to_owned(),
+                    params: Vec::new(),
+                    distinct: false,
+                    args: FunctionArgs::List(vec![Expr::Literal(Literal::Text(field)), expr]),
+                    order_by: Vec::new(),
+                    within_group: false,
+                    null_treatment: None,
+                    filter: None,
+                    over: None,
+                });
+            }
+            self.restore(cp);
+        }
         // TRIM spellings are normalized by the engine's SQL parser before function lookup.
         if ["trim", "trim_left", "trim_right"]
             .iter()

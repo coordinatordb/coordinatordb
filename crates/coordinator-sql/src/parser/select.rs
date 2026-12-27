@@ -1307,6 +1307,7 @@ impl<'a> Parser<'a> {
                         select: Box::new(select),
                     }],
                     alias,
+                    column_aliases: Vec::new(),
                     lateral: false,
                 }
             } else if self.at_select_start() || self.at_query_operand(true) {
@@ -1349,10 +1350,16 @@ impl<'a> Parser<'a> {
                 let (args, _) = self.parse_table_function_args()?;
                 self.expect(&TokenKind::RParen, "')' after table-function arguments")?;
                 let alias = self.parse_opt_alias(false)?;
+                let column_aliases = if alias.is_some() && self.check(&TokenKind::LParen) {
+                    self.parse_paren_name_list()?
+                } else {
+                    Vec::new()
+                };
                 TableOrSubquery::TableFunction {
                     name,
                     args,
                     alias,
+                    column_aliases,
                     lateral,
                 }
             } else {

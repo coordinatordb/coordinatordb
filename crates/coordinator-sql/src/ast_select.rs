@@ -422,11 +422,13 @@ pub enum TableOrSubquery {
         /** Whether `LATERAL` permits referencing preceding `FROM` items. */
         lateral: bool,
     },
-    /** `[LATERAL] [schema.]func(args) [[AS] alias]` — a table-valued function. */
+    /** `[LATERAL] [schema.]func(args) [[AS] alias [(c1, c2, ...)]]` — a table-valued function. */
     TableFunction {
         name: QualifiedName,
         args: Vec<TableFunctionArg>,
         alias: Option<String>,
+        /** Optional SQL-standard output names: `AS t(c1, c2, ...)`. */
+        column_aliases: Vec<String>,
         /** Whether `LATERAL` permits referencing preceding `FROM` items. */
         lateral: bool,
     },
