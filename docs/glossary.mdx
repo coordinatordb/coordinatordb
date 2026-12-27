@@ -191,7 +191,7 @@ related:
 
 ## N
 
-**Native wire protocol**: CoordinatorDB's binary TCP/TLS protocol (v21, default port `24700`) carrying framed columnar blocks, authentication, bind parameters, distributed transactions, Raft metastore traffic, and distributed online shard backup/restore RPCs over one port. [More info](./server/protocol.mdx)
+**Native wire protocol**: CoordinatorDB's binary TCP/TLS protocol (v23, default port `24700`) carrying framed columnar blocks, authentication, bind parameters, distributed transactions, Raft metastore traffic, distributed hybrid search, online shard backup/restore, and end-user `ExecutionIdentity` forwarding over one port. [More info](./server/protocol.mdx)
 
 **Nested type**: Columnar wrapper (`Nested(col1 T1, col2 T2, ...)`) storing repeating lists of named fields inside a single row as parallel arrays. [More info](./sql/data-types/nested.mdx)
 
@@ -237,9 +237,11 @@ related:
 
 **Query log (`system.query_log`)**: Persistent `ColumnStore` system table (14-day default `TTL`, configured via `<query_log>`) recording completed query telemetry (`ok`, `error`, `cancelled`, `timeout`), timing, I/O and memory counters, `used_tables`, `query_settings`, and secret-redacted SQL without `INSERT` payloads. [More info](./guides/security/monitor-coordinatordb-with-system-tables.mdx#persistent-query-history-systemquery_log)
 
+**Quota (`QUOTA`)**: Named SQL RBAC resource budget (`CREATE`/`ALTER`/`DROP QUOTA`) capping cumulative `queries`, `errors`, `result_rows`, `read_rows`, and `execution_time` across one or more rolling or randomized time intervals (`SECOND`, `MINUTE`, `HOUR`, `DAY`), bucketed by `NONE`, `USER_NAME`, or `CLIENT_KEY`, and inspected via `SHOW QUOTA [CURRENT]`, `system.quotas`, and `system.quota_usage`. [More info](./operations/security/isolation-and-quotas.mdx)
+
 ## R
 
-**RBAC (Role-Based Access Control)**: Fail-closed privilege system managed live in SQL (`CREATE`/`ALTER`/`DROP USER`, `CREATE`/`ALTER`/`DROP ROLE`, `GRANT`, `REVOKE`, `SET ROLE`, `SHOW USERS`/`ROLES`/`GRANTS`, `Argon2id` password hashing, acyclic role hierarchies, and Raft metastore cluster replication) with first-boot administrator bootstrap via `COORDINATORDB_ADMIN_USER` and `COORDINATORDB_ADMIN_PASSWORD` / `COORDINATORDB_ADMIN_PASSWORD_FILE`. [More info](./sql/statements/access-control.mdx)
+**RBAC (Role-Based Access Control)**: Fail-closed privilege and governance system managed live in SQL (`USER`, `ROLE`, `GRANT`, `REVOKE`, `SET ROLE`, `ROW POLICY`, `SETTINGS PROFILE`, `QUOTA`, `Argon2id` password hashing, acyclic role and profile hierarchies, and Raft metastore cluster replication) with first-boot administrator bootstrap via `COORDINATORDB_ADMIN_USER` and `COORDINATORDB_ADMIN_PASSWORD` / `COORDINATORDB_ADMIN_PASSWORD_FILE`. [More info](./sql/statements/access-control.mdx)
 
 **Read preference**: Replication routing setting (`<read_preference>`: `primary_first`, `prefer_replica`, or `round_robin`) controlling whether read queries go to a shard primary or fresh replicas. [More info](./cluster/replication.mdx)
 
@@ -252,6 +254,8 @@ related:
 **Replica**: Read-only follower node that streams committed storage mutations from a shard primary over a checksummed replication log, serves read traffic according to `<read_preference>`, and can be promoted to primary during failover. [More info](./cluster/replication.mdx)
 
 **RETURNING**: DML clause supported on `INSERT`, `UPDATE`, `DELETE`, and `MERGE INTO` that returns affected rows directly from the write statement. [More info](./sql/statements/update.mdx)
+
+**Row Policy (`ROW POLICY`)**: Table-level SQL row-level security rule (`CREATE`/`ALTER`/`DROP ROW POLICY`) attaching `PERMISSIVE` (OR-combined) and `RESTRICTIVE` (AND-combined) `USING` and `WITH CHECK` predicates to `SELECT`, `INSERT`, `UPDATE`, and `DELETE` (or `ALL`) on persistent base tables, with fail-closed semantics, `ADMIN` bypass, and cluster-wide `ExecutionIdentity` enforcement. [More info](./operations/security/isolation-and-quotas.mdx)
 
 **RRF (Reciprocal Rank Fusion)**: Rank-combining function (`rrf_score(rank[, rank_constant])`, default `60`) used to merge full-text (`bm25`) and vector similarity search hits into one hybrid ranking. [More info](./sql/functions/search-and-vector.mdx)
 
@@ -269,6 +273,8 @@ related:
 
 **Set index**: `ColumnStore` data skipping index (`TYPE set(N)`) storing up to `N` distinct column values per index block to accelerate `=` and `IN` filters on low-cardinality columns. [More info](./sql/indexes.mdx)
 
+**Settings Profile (`SETTINGS PROFILE`)**: Named SQL RBAC bundle (`CREATE`/`ALTER`/`DROP SETTINGS PROFILE`) assigning default query settings and enforcing `MIN`, `MAX`, and `READONLY` bounds across `SET`, request parameters, and statement `SETTINGS`, with acyclic `INHERIT` hierarchies that strictly tighten constraints. [More info](./operations/security/isolation-and-quotas.mdx)
+
 **Shard**: Independent storage unit (one primary plus optional replicas) holding a portion of cluster data. All shards act as equal peers that can accept client queries and coordinate distributed execution. [More info](./cluster/overview.mdx)
 
 **SimpleAggregateFunction**: Lightweight aggregate state wrapper (`SimpleAggregateFunction(agg, T)`) for functions whose state matches their final value (`sum`, `min`, `max`, `any`), avoiding binary state serialization overhead. [More info](./sql/data-types/aggregate-function.mdx)
@@ -283,7 +289,7 @@ related:
 
 **Stored procedure**: Persistent procedural SQL program (`CREATE PROCEDURE ... AS BEGIN ... END`, called via `CALL`) supporting variables, `IF`/`WHILE`/`LOOP`/`FOR` control flow, `EXCEPTION` handling over MVCC savepoints, and `Privilege::Execute` RBAC checks. [More info](./sql/statements/create-procedure.mdx)
 
-**System tables (`system.*`)**: Built-in metadata and observability tables — 30 read-only virtual tables (`system.table_catalog`, `system.data_parts`, `system.running_queries`, `system.users`, `system.roles`, `system.role_grants`, `system.grants`, `system.replication_status`, `system.metastore`, `system.storage_cache`, and more) plus two persistent `ColumnStore` log tables (`system.client_history` and `system.query_log`). [More info](./sql/meta/overview.mdx)
+**System tables (`system.*`)**: Built-in metadata and observability tables — 34 read-only virtual tables (`system.table_catalog`, `system.data_parts`, `system.running_queries`, `system.users`, `system.roles`, `system.role_grants`, `system.grants`, `system.row_policies`, `system.settings_profiles`, `system.quotas`, `system.quota_usage`, `system.replication_status`, `system.metastore`, `system.storage_cache`, and more) plus two persistent `ColumnStore` log tables (`system.client_history` and `system.query_log`). [More info](./sql/meta/overview.mdx)
 
 ## T
 

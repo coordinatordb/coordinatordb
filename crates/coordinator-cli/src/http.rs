@@ -1797,6 +1797,16 @@ fn execute_query(
                 | Statement::ShowTables(_)
                 | Statement::ShowDatabases(_)
                 | Statement::ShowCreate(_)
+                | Statement::ShowUsers
+                | Statement::ShowRoles
+                | Statement::ShowGrants { .. }
+                | Statement::ShowRowPolicies { .. }
+                | Statement::ShowCreateRowPolicy { .. }
+                | Statement::ShowSettingsProfiles
+                | Statement::ShowCreateSettingsProfile { .. }
+                | Statement::ShowQuotas
+                | Statement::ShowCreateQuota { .. }
+                | Statement::ShowQuotaCurrent
                 | Statement::Describe(_)
                 | Statement::Exists(_)
         ) || matches!(
@@ -1815,7 +1825,13 @@ fn execute_query(
             };
             if is_dist_stream {
                 let current_db = db.current_database().to_owned();
-                let provider = nodes.distributed_table_provider(&current_db, settings);
+                let identity = {
+                    use coordinator_cluster::LocalExecutor as _;
+                    let local_exec = ConnectionLocalExecutor::new(db);
+                    local_exec.execution_identity()
+                };
+                let provider =
+                    nodes.distributed_table_provider_with_identity(&current_db, settings, identity);
                 db.query_stream_prefix_with_settings_and_params_and_distributed_provider(
                     prefix,
                     settings,
@@ -1827,6 +1843,13 @@ fn execute_query(
                 let started = Instant::now();
                 let stmt_kind = coordinator_sql::query_kind(statement);
                 let format = resolved_format.unwrap_or(Format::TSV);
+                let gov = match db.begin_coordinator_governance(settings, Some(statement)) {
+                    Ok(gov) => gov,
+                    Err(error) => {
+                        db.record_query_log_error(source, stmt_kind, &error);
+                        return Err(error);
+                    }
+                };
                 db.set_suppress_query_log(true);
                 let dist_result = (|| -> coordinator::Result<(WorkerSuccess, u64)> {
                     let format_options = distributed_format_options(statement, settings)?;
@@ -1894,6 +1917,7 @@ fn execute_query(
                 db.set_suppress_query_log(false);
                 match dist_result {
                     Ok((success, result_bytes)) => {
+                        db.finish_coordinator_governance(gov, success.rows as u64, None);
                         db.record_external_query_log(
                             started.elapsed(),
                             source,
@@ -1907,6 +1931,7 @@ fn execute_query(
                         return Ok(success);
                     }
                     Err(error) => {
+                        db.finish_coordinator_governance(gov, 0, Some(error.error_code()));
                         db.record_external_query_log(
                             started.elapsed(),
                             source,
@@ -1984,6 +2009,16 @@ fn execute_transaction(
         };
         if is_distributed {
             let started = Instant::now();
+            let parsed_stmt = coordinator_sql::parse(sql)
+                .ok()
+                .and_then(|mut ast| (ast.statements.len() == 1).then(|| ast.statements.remove(0)));
+            let gov = match db.begin_coordinator_governance(settings, parsed_stmt.as_ref()) {
+                Ok(gov) => gov,
+                Err(error) => {
+                    db.record_query_log_error(sql, "Begin", &error);
+                    return Err(error);
+                }
+            };
             db.set_suppress_query_log(true);
             let res = {
                 let mut local_exec = ConnectionLocalExecutor::new(db);
@@ -1994,6 +2029,9 @@ fn execute_transaction(
                 }
             };
             db.set_suppress_query_log(false);
+            let result_rows = res.as_ref().map_or(0, |qr| qr.rows.len() as u64);
+            let err_code = res.as_ref().err().map(Error::error_code);
+            db.finish_coordinator_governance(gov, result_rows, err_code);
             match &res {
                 Ok(qr) => db.record_external_query_log(
                     started.elapsed(),
@@ -2095,8 +2133,16 @@ fn execute_insert(
     mut input: async_mpsc::Receiver<InputEvent>,
     cancellation: &QueryCancellation,
 ) -> coordinator::Result<WorkerSuccess> {
+    let mut coord_gov: Option<coordinator::CoordinatorGovernance> = None;
     if let Some(nodes) = nodes {
         let insert_sql = format!("{prefix} FORMAT {format}");
+        let gov = match db.begin_coordinator_governance(settings, None) {
+            Ok(gov) => gov,
+            Err(error) => {
+                db.record_query_log_error(&insert_sql, "Insert", &error);
+                return Err(error);
+            }
+        };
         let target = {
             let mut local_exec = ConnectionLocalExecutor::new(db);
             nodes.begin_streaming_insert(&mut local_exec, prefix, format, settings)
@@ -2139,6 +2185,7 @@ fn execute_insert(
                 };
                 match remote_res {
                     Ok(()) => {
+                        db.finish_coordinator_governance(gov, 0, None);
                         db.record_external_query_log(
                             started.elapsed(),
                             &insert_sql,
@@ -2156,6 +2203,7 @@ fn execute_insert(
                         });
                     }
                     Err(err) => {
+                        db.finish_coordinator_governance(gov, 0, Some(err.error_code()));
                         db.record_external_query_log(
                             started.elapsed(),
                             &insert_sql,
@@ -2170,8 +2218,11 @@ fn execute_insert(
                     }
                 }
             }
-            Ok(StreamingInsertTarget::Local) => {}
+            Ok(StreamingInsertTarget::Local) => {
+                coord_gov = Some(gov);
+            }
             Err(error) => {
+                db.finish_coordinator_governance(gov, 0, Some(error.error_code()));
                 db.record_query_log_error(&insert_sql, "Insert", &error);
                 return Err(error);
             }
@@ -2180,12 +2231,18 @@ fn execute_insert(
     let result = insert_inner(db, prefix, format, settings, &mut input, cancellation);
     match result {
         Ok(written_bytes) => {
+            if let Some(gov) = coord_gov.take() {
+                db.finish_coordinator_governance(gov, 0, None);
+            }
             if let Some(nodes) = nodes {
                 nodes.note_local_written_bytes(written_bytes);
             }
         }
         Err(error) => {
             db.abort_batch_with_error(prefix, format, &error);
+            if let Some(gov) = coord_gov.take() {
+                db.finish_coordinator_governance(gov, 0, Some(error.error_code()));
+            }
             return Err(error);
         }
     }
@@ -2717,8 +2774,13 @@ fn error_status(error: &Error) -> StatusCode {
         ErrorCode::AuthenticationRequired | ErrorCode::AuthenticationFailed => {
             StatusCode::UNAUTHORIZED
         }
-        ErrorCode::ReadOnly | ErrorCode::AccessDenied | ErrorCode::AccountDisabled => {
-            StatusCode::FORBIDDEN
+        ErrorCode::ReadOnly
+        | ErrorCode::AccessDenied
+        | ErrorCode::AccountDisabled
+        | ErrorCode::RowPolicyViolation
+        | ErrorCode::SettingConstraintViolation => StatusCode::FORBIDDEN,
+        ErrorCode::QuotaExceeded | ErrorCode::TooManyConcurrentQueries => {
+            StatusCode::TOO_MANY_REQUESTS
         }
         ErrorCode::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         ErrorCode::TransactionConflict => StatusCode::CONFLICT,
@@ -2938,6 +3000,31 @@ mod tests {
                 "snapshot lease expired"
             )),
             StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            error_status(&Error::new(
+                ErrorCode::RowPolicyViolation,
+                "row policy violated"
+            )),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            error_status(&Error::new(
+                ErrorCode::SettingConstraintViolation,
+                "setting is readonly"
+            )),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            error_status(&Error::new(ErrorCode::QuotaExceeded, "quota exceeded")),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            error_status(&Error::new(
+                ErrorCode::TooManyConcurrentQueries,
+                "too many concurrent queries"
+            )),
+            StatusCode::TOO_MANY_REQUESTS
         );
 
         // Distributed search and vector float query settings via HTTP query params.

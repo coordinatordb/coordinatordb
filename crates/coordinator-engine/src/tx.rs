@@ -219,6 +219,15 @@ fn statement_writes_state(statement: &Statement) -> bool {
             | Statement::DropRole(_)
             | Statement::Grant(_)
             | Statement::Revoke(_)
+            | Statement::CreateRowPolicy(_)
+            | Statement::AlterRowPolicy(_)
+            | Statement::DropRowPolicy(_)
+            | Statement::CreateSettingsProfile(_)
+            | Statement::AlterSettingsProfile(_)
+            | Statement::DropSettingsProfile(_)
+            | Statement::CreateQuota(_)
+            | Statement::AlterQuota(_)
+            | Statement::DropQuota(_)
     )
 }
 
@@ -238,7 +247,16 @@ fn is_forbidden_in_tx(statement: &Statement) -> bool {
         | Statement::AlterRole(_)
         | Statement::DropRole(_)
         | Statement::Grant(_)
-        | Statement::Revoke(_) => true,
+        | Statement::Revoke(_)
+        | Statement::CreateRowPolicy(_)
+        | Statement::AlterRowPolicy(_)
+        | Statement::DropRowPolicy(_)
+        | Statement::CreateSettingsProfile(_)
+        | Statement::AlterSettingsProfile(_)
+        | Statement::DropSettingsProfile(_)
+        | Statement::CreateQuota(_)
+        | Statement::AlterQuota(_)
+        | Statement::DropQuota(_) => true,
         Statement::AlterTable(alter) => alter.commands.iter().any(|cmd| {
             cmd.is_partition_command()
                 || matches!(

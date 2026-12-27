@@ -23,11 +23,13 @@ use crate::protocol::{
     write_node_status, write_query_settings_with_limit, write_query_stream_settings_with_limit,
     write_query_stream_with_limit, write_query_with_limit, write_restore_shard_with_limit,
     write_search_release_snapshot_with_limit, write_search_scatter_with_limit,
-    write_search_term_stats_with_limit, write_shuffle_abort_with_limit,
-    write_shuffle_eof_with_limit, write_shuffle_prepare_with_limit, write_shuffle_push_with_limit,
-    write_table_stats_with_limit, write_tx_abort_with_limit, write_tx_begin_with_limit,
-    write_tx_commit_with_limit, write_tx_insert_with_limit, write_tx_prepare_with_limit,
-    write_tx_query_stream_with_limit, write_tx_query_with_limit, write_tx_savepoint_with_limit,
+    write_search_term_stats_with_limit, write_shard_insert_with_limit,
+    write_shard_query_stream_with_limit, write_shard_query_with_limit,
+    write_shuffle_abort_with_limit, write_shuffle_eof_with_limit, write_shuffle_prepare_with_limit,
+    write_shuffle_push_with_limit, write_table_stats_with_limit, write_tx_abort_with_limit,
+    write_tx_begin_with_limit, write_tx_commit_with_limit, write_tx_insert_with_limit,
+    write_tx_prepare_with_limit, write_tx_query_stream_with_limit, write_tx_query_with_limit,
+    write_tx_savepoint_with_limit,
 };
 use crate::server::{InsertDecoder, append_insert_rows, flush_insert_rows};
 use crate::tls::{self, AsyncClientStream, ClientStream, TlsClientCache};
@@ -139,6 +141,17 @@ impl LocalExecutor for ConnectionLocalExecutor<'_> {
 
     fn current_user(&self) -> &str {
         self.db.current_user()
+    }
+
+    fn active_roles(&self) -> coordinator::ActiveRoleSet {
+        self.db.active_roles()
+    }
+
+    fn access_version(&self) -> u64 {
+        self.db
+            .access_store()
+            .map(|store| store.sql_version())
+            .unwrap_or(0)
     }
 
     fn has_system_privilege(&self) -> bool {
@@ -598,6 +611,17 @@ impl LocalExecutor for OwnedConnectionLocalExecutor {
 
     fn current_user(&self) -> &str {
         self.db.current_user()
+    }
+
+    fn active_roles(&self) -> coordinator::ActiveRoleSet {
+        self.db.active_roles()
+    }
+
+    fn access_version(&self) -> u64 {
+        self.db
+            .access_store()
+            .map(|store| store.sql_version())
+            .unwrap_or(0)
     }
 
     fn has_system_privilege(&self) -> bool {
@@ -1108,11 +1132,12 @@ impl NativeNodeTransport {
         current_db: &str,
         sql: &str,
         settings: &[Setting],
+        identity: Option<&coordinator::ExecutionIdentity>,
     ) -> Result<QueryResult, Error> {
         let (pool, mut conn, from_pool) = self.acquire_async(endpoint).await?;
         let mut db_switch_failed = false;
         let res = match conn.ensure_database_async(current_db, endpoint).await {
-            Ok(()) => conn.query_async(sql, settings, endpoint).await,
+            Ok(()) => conn.query_async(sql, settings, identity, endpoint).await,
             Err(err) => {
                 db_switch_failed = true;
                 Err(err)
@@ -1132,7 +1157,7 @@ impl NativeNodeTransport {
             {
                 let mut fresh = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
                 fresh.ensure_database_async(current_db, endpoint).await?;
-                let result = fresh.query_async(sql, settings, endpoint).await?;
+                let result = fresh.query_async(sql, settings, identity, endpoint).await?;
                 pool.checkin(fresh);
                 Ok(result)
             }
@@ -1151,10 +1176,14 @@ impl NativeNodeTransport {
         current_db: &str,
         sql: &str,
         settings: &[Setting],
+        identity: Option<&coordinator::ExecutionIdentity>,
     ) -> Result<(Arc<NodePool>, NativeNodeConn, Vec<String>, Vec<DataType>), Error> {
         let (pool, mut conn, from_pool) = self.acquire_async(endpoint).await?;
         let opened = match conn.ensure_database_async(current_db, endpoint).await {
-            Ok(()) => conn.begin_query_stream_async(sql, settings, endpoint).await,
+            Ok(()) => {
+                conn.begin_query_stream_async(sql, settings, identity, endpoint)
+                    .await
+            }
             Err(err) => Err(err),
         };
         match opened {
@@ -1163,7 +1192,7 @@ impl NativeNodeTransport {
                 let mut fresh = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
                 fresh.ensure_database_async(current_db, endpoint).await?;
                 let (columns, types) = fresh
-                    .begin_query_stream_async(sql, settings, endpoint)
+                    .begin_query_stream_async(sql, settings, identity, endpoint)
                     .await?;
                 Ok((pool, fresh, columns, types))
             }
@@ -1372,10 +1401,11 @@ impl NativeNodeTransport {
         current_db: &str,
         sql: &str,
         settings: &[Setting],
+        identity: Option<&coordinator::ExecutionIdentity>,
     ) -> Result<QueryResult, Error> {
         let (pool, mut conn, from_pool) = self.acquire_async(endpoint).await?;
         match conn
-            .tx_query_async(gtx_id, current_db, sql, settings, endpoint)
+            .tx_query_async(gtx_id, current_db, sql, settings, identity, endpoint)
             .await
         {
             Ok(res) => {
@@ -1385,7 +1415,7 @@ impl NativeNodeTransport {
             Err(_) if from_pool && conn.last_write_failed => {
                 let mut fresh = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
                 let res = fresh
-                    .tx_query_async(gtx_id, current_db, sql, settings, endpoint)
+                    .tx_query_async(gtx_id, current_db, sql, settings, identity, endpoint)
                     .await?;
                 pool.checkin(fresh);
                 Ok(res)
@@ -1406,17 +1436,20 @@ impl NativeNodeTransport {
         current_db: &str,
         sql: &str,
         settings: &[Setting],
+        identity: Option<&coordinator::ExecutionIdentity>,
     ) -> Result<(Arc<NodePool>, NativeNodeConn, Vec<String>, Vec<DataType>), Error> {
         let (pool, mut conn, from_pool) = self.acquire_async(endpoint).await?;
         match conn
-            .begin_tx_query_stream_async(gtx_id, current_db, sql, settings, endpoint)
+            .begin_tx_query_stream_async(gtx_id, current_db, sql, settings, identity, endpoint)
             .await
         {
             Ok((columns, types)) => Ok((pool, conn, columns, types)),
             Err(_) if from_pool && conn.last_stale_retryable => {
                 let mut fresh = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
                 let (columns, types) = fresh
-                    .begin_tx_query_stream_async(gtx_id, current_db, sql, settings, endpoint)
+                    .begin_tx_query_stream_async(
+                        gtx_id, current_db, sql, settings, identity, endpoint,
+                    )
                     .await?;
                 Ok((pool, fresh, columns, types))
             }
@@ -1429,6 +1462,7 @@ impl NativeNodeTransport {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn begin_tx_insert_async(
         &self,
         endpoint: &NodeEndpoint,
@@ -1437,17 +1471,22 @@ impl NativeNodeTransport {
         prefix: &str,
         format: &str,
         settings: &[Setting],
+        identity: Option<&coordinator::ExecutionIdentity>,
     ) -> Result<(Arc<NodePool>, NativeNodeConn), Error> {
         let (pool, mut conn, from_pool) = self.acquire_async(endpoint).await?;
         match conn
-            .begin_tx_insert_async(gtx_id, current_db, prefix, format, settings, endpoint)
+            .begin_tx_insert_async(
+                gtx_id, current_db, prefix, format, settings, identity, endpoint,
+            )
             .await
         {
             Ok(()) => Ok((pool, conn)),
             Err(_) if from_pool && conn.last_write_failed => {
                 let mut fresh = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
                 fresh
-                    .begin_tx_insert_async(gtx_id, current_db, prefix, format, settings, endpoint)
+                    .begin_tx_insert_async(
+                        gtx_id, current_db, prefix, format, settings, identity, endpoint,
+                    )
                     .await?;
                 Ok((pool, fresh))
             }
@@ -1774,11 +1813,12 @@ impl NativeNodeTransport {
         prefix: &str,
         format: &str,
         settings: &[Setting],
+        identity: Option<&coordinator::ExecutionIdentity>,
     ) -> Result<(Arc<NodePool>, NativeNodeConn), Error> {
         let (pool, mut conn, from_pool) = self.acquire_async(endpoint).await?;
         let started = match conn.ensure_database_async(current_db, endpoint).await {
             Ok(()) => {
-                conn.begin_insert_async(prefix, format, settings, endpoint)
+                conn.begin_insert_async(prefix, format, settings, identity, endpoint)
                     .await
             }
             Err(err) => Err(err),
@@ -1789,7 +1829,7 @@ impl NativeNodeTransport {
                 let mut fresh = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
                 fresh.ensure_database_async(current_db, endpoint).await?;
                 fresh
-                    .begin_insert_async(prefix, format, settings, endpoint)
+                    .begin_insert_async(prefix, format, settings, identity, endpoint)
                     .await?;
                 Ok((pool, fresh))
             }
@@ -1888,7 +1928,19 @@ impl NodeTransport for NativeNodeTransport {
         settings: &[Setting],
     ) -> Result<QueryResult, Error> {
         self.runtime
-            .block_on(self.query_async(endpoint, current_db, sql, settings))
+            .block_on(self.query_async(endpoint, current_db, sql, settings, None))
+    }
+
+    fn query_with_identity(
+        &self,
+        endpoint: &NodeEndpoint,
+        current_db: &str,
+        sql: &str,
+        settings: &[Setting],
+        identity: Option<&coordinator::ExecutionIdentity>,
+    ) -> Result<QueryResult, Error> {
+        self.runtime
+            .block_on(self.query_async(endpoint, current_db, sql, settings, identity))
     }
 
     fn query_stream(
@@ -1898,9 +1950,20 @@ impl NodeTransport for NativeNodeTransport {
         sql: &str,
         settings: &[Setting],
     ) -> Result<Box<dyn RemoteResultStream>, Error> {
-        let (pool, conn, columns, types) = self
-            .runtime
-            .block_on(self.open_query_stream_async(endpoint, current_db, sql, settings))?;
+        self.query_stream_with_identity(endpoint, current_db, sql, settings, None)
+    }
+
+    fn query_stream_with_identity(
+        &self,
+        endpoint: &NodeEndpoint,
+        current_db: &str,
+        sql: &str,
+        settings: &[Setting],
+        identity: Option<&coordinator::ExecutionIdentity>,
+    ) -> Result<Box<dyn RemoteResultStream>, Error> {
+        let (pool, conn, columns, types) = self.runtime.block_on(
+            self.open_query_stream_async(endpoint, current_db, sql, settings, identity),
+        )?;
         let label = format!("{} ({})", endpoint.id, endpoint.address);
         Ok(self.spawn_result_stream(
             pool,
@@ -2356,7 +2419,20 @@ impl NodeTransport for NativeNodeTransport {
         settings: &[Setting],
     ) -> Result<QueryResult, Error> {
         self.runtime
-            .block_on(self.tx_query_async(endpoint, gtx_id, current_db, sql, settings))
+            .block_on(self.tx_query_async(endpoint, gtx_id, current_db, sql, settings, None))
+    }
+
+    fn tx_query_with_identity(
+        &self,
+        endpoint: &NodeEndpoint,
+        gtx_id: u128,
+        current_db: &str,
+        sql: &str,
+        settings: &[Setting],
+        identity: Option<&coordinator::ExecutionIdentity>,
+    ) -> Result<QueryResult, Error> {
+        self.runtime
+            .block_on(self.tx_query_async(endpoint, gtx_id, current_db, sql, settings, identity))
     }
 
     fn tx_query_stream(
@@ -2367,8 +2443,20 @@ impl NodeTransport for NativeNodeTransport {
         sql: &str,
         settings: &[Setting],
     ) -> Result<Box<dyn RemoteResultStream>, Error> {
+        self.tx_query_stream_with_identity(endpoint, gtx_id, current_db, sql, settings, None)
+    }
+
+    fn tx_query_stream_with_identity(
+        &self,
+        endpoint: &NodeEndpoint,
+        gtx_id: u128,
+        current_db: &str,
+        sql: &str,
+        settings: &[Setting],
+        identity: Option<&coordinator::ExecutionIdentity>,
+    ) -> Result<Box<dyn RemoteResultStream>, Error> {
         let (pool, conn, columns, types) = self.runtime.block_on(
-            self.open_tx_query_stream_async(endpoint, gtx_id, current_db, sql, settings),
+            self.open_tx_query_stream_async(endpoint, gtx_id, current_db, sql, settings, identity),
         )?;
         let label = format!("{} ({})", endpoint.id, endpoint.address);
         Ok(self.spawn_result_stream(
@@ -2390,9 +2478,24 @@ impl NodeTransport for NativeNodeTransport {
         format: &str,
         settings: &[Setting],
     ) -> Result<Box<dyn RemoteInsertStream>, Error> {
-        let (pool, conn) = self.runtime.block_on(
-            self.begin_tx_insert_async(endpoint, gtx_id, current_db, prefix, format, settings),
-        )?;
+        self.tx_begin_insert_with_identity(
+            endpoint, gtx_id, current_db, prefix, format, settings, None,
+        )
+    }
+
+    fn tx_begin_insert_with_identity(
+        &self,
+        endpoint: &NodeEndpoint,
+        gtx_id: u128,
+        current_db: &str,
+        prefix: &str,
+        format: &str,
+        settings: &[Setting],
+        identity: Option<&coordinator::ExecutionIdentity>,
+    ) -> Result<Box<dyn RemoteInsertStream>, Error> {
+        let (pool, conn) = self.runtime.block_on(self.begin_tx_insert_async(
+            endpoint, gtx_id, current_db, prefix, format, settings, identity,
+        ))?;
         Ok(Box::new(NativeInsertStream {
             runtime: self.runtime.clone(),
             pool,
@@ -2471,11 +2574,20 @@ impl NodeTransport for NativeNodeTransport {
         self: Arc<Self>,
         tasks: Vec<(NodeEndpoint, u128, String, String, Vec<Setting>)>,
     ) -> Box<dyn PendingBatch<Result<QueryResult, Error>>> {
+        self.start_tx_query_many_with_identity(tasks, None)
+    }
+
+    fn start_tx_query_many_with_identity(
+        self: Arc<Self>,
+        tasks: Vec<(NodeEndpoint, u128, String, String, Vec<Setting>)>,
+        identity: Option<coordinator::ExecutionIdentity>,
+    ) -> Box<dyn PendingBatch<Result<QueryResult, Error>>> {
         if tasks.is_empty() {
             return Box::new(TokioPendingBatch::ready(Vec::new()));
         }
         let count = tasks.len();
         let runtime = self.runtime.clone();
+        let identity = Arc::new(identity);
         Box::new(TokioPendingBatch::spawn(
             &runtime,
             count,
@@ -2484,9 +2596,17 @@ impl NodeTransport for NativeNodeTransport {
                 tasks,
                 move |(ep, gtx_id, db, sql, settings)| {
                     let transport = Arc::clone(&self);
+                    let identity = Arc::clone(&identity);
                     async move {
                         transport
-                            .tx_query_async(&ep, gtx_id, &db, &sql, &settings)
+                            .tx_query_async(
+                                &ep,
+                                gtx_id,
+                                &db,
+                                &sql,
+                                &settings,
+                                identity.as_ref().as_ref(),
+                            )
                             .await
                     }
                 },
@@ -2738,9 +2858,21 @@ impl NodeTransport for NativeNodeTransport {
         format: &str,
         settings: &[Setting],
     ) -> Result<Box<dyn RemoteInsertStream>, Error> {
-        let (pool, conn) = self
-            .runtime
-            .block_on(self.begin_insert_async(endpoint, current_db, prefix, format, settings))?;
+        self.begin_insert_with_identity(endpoint, current_db, prefix, format, settings, None)
+    }
+
+    fn begin_insert_with_identity(
+        &self,
+        endpoint: &NodeEndpoint,
+        current_db: &str,
+        prefix: &str,
+        format: &str,
+        settings: &[Setting],
+        identity: Option<&coordinator::ExecutionIdentity>,
+    ) -> Result<Box<dyn RemoteInsertStream>, Error> {
+        let (pool, conn) = self.runtime.block_on(
+            self.begin_insert_async(endpoint, current_db, prefix, format, settings, identity),
+        )?;
         Ok(Box::new(NativeInsertStream {
             runtime: self.runtime.clone(),
             pool,
@@ -2797,11 +2929,20 @@ impl NodeTransport for NativeNodeTransport {
         self: Arc<Self>,
         tasks: Vec<(NodeEndpoint, String, String, Vec<Setting>)>,
     ) -> Box<dyn PendingBatch<Result<QueryResult, Error>>> {
+        self.start_query_many_with_identity(tasks, None)
+    }
+
+    fn start_query_many_with_identity(
+        self: Arc<Self>,
+        tasks: Vec<(NodeEndpoint, String, String, Vec<Setting>)>,
+        identity: Option<coordinator::ExecutionIdentity>,
+    ) -> Box<dyn PendingBatch<Result<QueryResult, Error>>> {
         if tasks.is_empty() {
             return Box::new(TokioPendingBatch::ready(Vec::new()));
         }
         let count = tasks.len();
         let runtime = self.runtime.clone();
+        let identity = Arc::new(identity);
         Box::new(TokioPendingBatch::spawn(
             &runtime,
             count,
@@ -2810,7 +2951,12 @@ impl NodeTransport for NativeNodeTransport {
                 tasks,
                 move |(ep, db, sql, settings)| {
                     let transport = Arc::clone(&self);
-                    async move { transport.query_async(&ep, &db, &sql, &settings).await }
+                    let identity = Arc::clone(&identity);
+                    async move {
+                        transport
+                            .query_async(&ep, &db, &sql, &settings, identity.as_ref().as_ref())
+                            .await
+                    }
                 },
                 |_, msg| Err(Error::internal(format!("cluster query task failed: {msg}"))),
             ),
@@ -2852,6 +2998,7 @@ impl NodeTransport for NativeNodeTransport {
                                         &req.current_db,
                                         &req.sql,
                                         &req.settings,
+                                        req.identity.as_ref(),
                                     )
                                     .await
                             } else {
@@ -2861,6 +3008,7 @@ impl NodeTransport for NativeNodeTransport {
                                         &req.current_db,
                                         &req.sql,
                                         &req.settings,
+                                        req.identity.as_ref(),
                                     )
                                     .await
                             };
@@ -3074,6 +3222,7 @@ impl NodeTransport for NativeNodeTransport {
                                     &req.current_db,
                                     &req.sql,
                                     &req.settings,
+                                    req.identity.as_ref(),
                                 )
                                 .await
                         } else {
@@ -3083,6 +3232,7 @@ impl NodeTransport for NativeNodeTransport {
                                     &req.current_db,
                                     &req.sql,
                                     &req.settings,
+                                    req.identity.as_ref(),
                                 )
                                 .await
                         };
@@ -3171,6 +3321,7 @@ impl NodeTransport for NativeNodeTransport {
                                     &req.current_db,
                                     &req.sql,
                                     &req.settings,
+                                    req.identity.as_ref(),
                                 )
                                 .await
                         } else {
@@ -3180,6 +3331,7 @@ impl NodeTransport for NativeNodeTransport {
                                     &req.current_db,
                                     &req.sql,
                                     &req.settings,
+                                    req.identity.as_ref(),
                                 )
                                 .await
                         };
@@ -3391,11 +3543,18 @@ impl NodeTransport for NativeNodeTransport {
                                 &req.current_db,
                                 &req.sql,
                                 &req.settings,
+                                req.identity.as_ref(),
                             )
                             .await
                     } else {
                         transport
-                            .open_query_stream_async(ep, &req.current_db, &req.sql, &req.settings)
+                            .open_query_stream_async(
+                                ep,
+                                &req.current_db,
+                                &req.sql,
+                                &req.settings,
+                                req.identity.as_ref(),
+                            )
                             .await
                     };
                     match opened_res {
@@ -4268,7 +4427,7 @@ impl NativeNodeConn {
             return Ok(());
         }
         let sql = format!("USE {}", quote_identifier(db));
-        self.query_async(&sql, &[], endpoint).await?;
+        self.query_async(&sql, &[], None, endpoint).await?;
         self.current_db = db.to_owned();
         Ok(())
     }
@@ -4277,12 +4436,15 @@ impl NativeNodeConn {
         &mut self,
         sql: &str,
         settings: &[Setting],
+        identity: Option<&coordinator::ExecutionIdentity>,
         endpoint: &NodeEndpoint,
     ) -> Result<QueryResult, Error> {
         let timeout = endpoint_timeout(endpoint);
         let label = format!("{} ({})", endpoint.id, endpoint.address);
-        let mut buf = Vec::with_capacity(sql.len() + 32);
-        if settings.is_empty() {
+        let mut buf = Vec::with_capacity(sql.len() + 48);
+        if identity.is_some() {
+            write_shard_query_with_limit(&mut buf, sql, settings, identity, self.max_message_size)
+        } else if settings.is_empty() {
             write_query_with_limit(&mut buf, sql, self.max_message_size)
         } else {
             write_query_settings_with_limit(&mut buf, sql, settings, self.max_message_size)
@@ -4327,12 +4489,21 @@ impl NativeNodeConn {
         &mut self,
         sql: &str,
         settings: &[Setting],
+        identity: Option<&coordinator::ExecutionIdentity>,
         endpoint: &NodeEndpoint,
     ) -> Result<(Vec<String>, Vec<DataType>), Error> {
         let timeout = endpoint_timeout(endpoint);
         let label = format!("{} ({})", endpoint.id, endpoint.address);
-        let mut buf = Vec::with_capacity(sql.len() + 32);
-        if settings.is_empty() {
+        let mut buf = Vec::with_capacity(sql.len() + 48);
+        if identity.is_some() {
+            write_shard_query_stream_with_limit(
+                &mut buf,
+                sql,
+                settings,
+                identity,
+                self.max_message_size,
+            )
+        } else if settings.is_empty() {
             write_query_stream_with_limit(&mut buf, sql, self.max_message_size)
         } else {
             write_query_stream_settings_with_limit(&mut buf, sql, settings, self.max_message_size)
@@ -4384,13 +4555,26 @@ impl NativeNodeConn {
         prefix: &str,
         format: &str,
         settings: &[Setting],
+        identity: Option<&coordinator::ExecutionIdentity>,
         endpoint: &NodeEndpoint,
     ) -> Result<(), Error> {
         let timeout = endpoint_timeout(endpoint);
         let label = format!("{} ({})", endpoint.id, endpoint.address);
-        let mut buf = Vec::with_capacity(prefix.len() + format.len() + 32);
-        write_insert_with_limit(&mut buf, prefix, format, settings, self.max_message_size)
-            .map_err(|e| map_io_error(e, &label, "encode streaming INSERT"))?;
+        let mut buf = Vec::with_capacity(prefix.len() + format.len() + 64);
+        if identity.is_some() {
+            write_shard_insert_with_limit(
+                &mut buf,
+                prefix,
+                format,
+                settings,
+                identity,
+                self.max_message_size,
+            )
+            .map_err(|e| map_io_error(e, &label, "encode shard streaming INSERT"))?;
+        } else {
+            write_insert_with_limit(&mut buf, prefix, format, settings, self.max_message_size)
+                .map_err(|e| map_io_error(e, &label, "encode streaming INSERT"))?;
+        }
         self.write_all_timed(&buf, timeout, &label, "begin streaming INSERT")
             .await
     }
@@ -4699,6 +4883,7 @@ impl NativeNodeConn {
         current_db: &str,
         sql: &str,
         settings: &[Setting],
+        identity: Option<&coordinator::ExecutionIdentity>,
         endpoint: &NodeEndpoint,
     ) -> Result<QueryResult, Error> {
         let timeout = endpoint_timeout(endpoint);
@@ -4710,6 +4895,7 @@ impl NativeNodeConn {
             current_db,
             sql,
             settings,
+            identity,
             self.max_message_size,
         )
         .map_err(|e| map_io_error(e, &label, "encode tx query"))?;
@@ -4753,6 +4939,7 @@ impl NativeNodeConn {
         current_db: &str,
         sql: &str,
         settings: &[Setting],
+        identity: Option<&coordinator::ExecutionIdentity>,
         endpoint: &NodeEndpoint,
     ) -> Result<(Vec<String>, Vec<DataType>), Error> {
         let timeout = endpoint_timeout(endpoint);
@@ -4764,6 +4951,7 @@ impl NativeNodeConn {
             current_db,
             sql,
             settings,
+            identity,
             self.max_message_size,
         )
         .map_err(|e| map_io_error(e, &label, "encode tx query stream"))?;
@@ -4807,6 +4995,7 @@ impl NativeNodeConn {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn begin_tx_insert_async(
         &mut self,
         gtx_id: u128,
@@ -4814,11 +5003,12 @@ impl NativeNodeConn {
         prefix: &str,
         format: &str,
         settings: &[Setting],
+        identity: Option<&coordinator::ExecutionIdentity>,
         endpoint: &NodeEndpoint,
     ) -> Result<(), Error> {
         let timeout = endpoint_timeout(endpoint);
         let label = format!("{} ({})", endpoint.id, endpoint.address);
-        let mut buf = Vec::with_capacity(64 + current_db.len() + prefix.len() + format.len());
+        let mut buf = Vec::with_capacity(96 + current_db.len() + prefix.len() + format.len());
         write_tx_insert_with_limit(
             &mut buf,
             gtx_id,
@@ -4826,6 +5016,7 @@ impl NativeNodeConn {
             prefix,
             format,
             settings,
+            identity,
             self.max_message_size,
         )
         .map_err(|e| map_io_error(e, &label, "encode tx insert"))?;

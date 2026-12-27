@@ -144,6 +144,28 @@ pub fn parse_qualified_name_text(sql: &str) -> Result<QualifiedName> {
     Ok(name)
 }
 
+/**
+ * Parse a standalone SQL scalar expression without trailing tokens.
+ *
+ * Used by stored predicates such as `ROW POLICY` `USING` / `WITH CHECK` expressions when
+ * re-binding persisted canonical SQL text during planning.
+ *
+ * # Errors
+ *
+ * Returns the lexer error or a parse error if `sql` is not a valid single expression.
+ */
+pub fn parse_expr(sql: &str) -> Result<crate::ast_expr::Expr> {
+    let mut parser = Parser::new(sql)?;
+    let expr = parser.parse_expr()?;
+    if parser.kind() != &TokenKind::Eof {
+        return parser.error("unexpected tokens after expression");
+    }
+    if let Some(e) = parser.collation_error.take() {
+        return Err(e);
+    }
+    Ok(expr)
+}
+
 /** Return the start and name of a trailing client-side `FORMAT name` clause. */
 fn output_format_clause(sql: &str) -> Result<Option<(usize, String)>> {
     let tokens = tokenize(sql)?;
@@ -551,6 +573,18 @@ impl<'a> Parser<'a> {
             return Ok(name);
         }
         self.parse_ident()
+    }
+
+    /**
+     * Whether token `pos + off` is an unquoted identifier or keyword equal
+     * (ASCII case-insensitively) to `word`, without mutating highlight marks.
+     */
+    pub(crate) fn peek_ident_eq(&self, off: usize, word: &str) -> bool {
+        let idx = (self.pos + off).min(self.tokens.len() - 1);
+        matches!(
+            self.tokens[idx].kind,
+            TokenKind::Ident | TokenKind::Keyword(_)
+        ) && self.tokens[idx].text(self.src).eq_ignore_ascii_case(word)
     }
 
     /**

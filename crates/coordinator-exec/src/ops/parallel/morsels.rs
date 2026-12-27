@@ -194,6 +194,14 @@ pub(super) struct Shared {
     pub(super) total_rows: Option<u64>,
     /** The statement's monotonic deadline shared with workers. */
     pub(super) deadline: Option<std::time::Instant>,
+    /** Per-statement `max_read_rows` limit (`0` = unlimited). */
+    pub(super) max_read_rows: u64,
+    /** Baseline `QueryStatus::read_rows()` captured at statement start. */
+    pub(super) read_rows_baseline: u64,
+    /** Statement-local atomic physical read-row counter. */
+    pub(super) statement_read_rows: Arc<std::sync::atomic::AtomicU64>,
+    /** Active live mid-query quota budget, if any. */
+    pub(super) quota_budget: Option<Arc<crate::runtime::QuotaLiveBudget>>,
     /** Shared statement spill manager when external sort is enabled. */
     pub(super) spill: Option<Arc<SpillManager>>,
     pub(super) worker_budget: u64,
@@ -244,6 +252,23 @@ impl Shared {
                 ErrorCode::TimeoutExceeded,
                 "Timeout exceeded: elapsed query execution time",
             ));
+        }
+        let local = self.statement_read_rows.load(Atomic::Relaxed);
+        let process_delta = self.process.as_ref().map_or(0, |process| {
+            process.read_rows().saturating_sub(self.read_rows_baseline)
+        });
+        let read_rows = local.max(process_delta);
+        if self.max_read_rows > 0 && read_rows > self.max_read_rows {
+            return Err(Error::new(
+                ErrorCode::ReadRowsLimitExceeded,
+                format!(
+                    "Read rows limit exceeded: read {read_rows} rows, max_read_rows = {}",
+                    self.max_read_rows
+                ),
+            ));
+        }
+        if let Some(budget) = &self.quota_budget {
+            budget.check_read_and_time(read_rows)?;
         }
         Ok(())
     }

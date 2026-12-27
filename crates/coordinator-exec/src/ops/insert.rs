@@ -24,7 +24,7 @@ use crate::context::EvalCtx;
 use crate::env::Env;
 use crate::keys::{CellKey, join_key};
 use crate::memory::{Reservation, row_bytes};
-use crate::ops::constraints::{check_nested_sizes, enforce_checks};
+use crate::ops::constraints::{check_nested_sizes, enforce_checks, enforce_rls_check};
 use crate::ops::dml::{eval_returning, unpack_locator};
 use crate::ops::generated::{GeneratedRead, RowFills};
 use crate::ops::trigger::{
@@ -391,6 +391,17 @@ impl InsertCursor<'_> {
                 }
             }
 
+            // Enforce INSERT WITH CHECK before probing unique/primary keys so
+            // `ON CONFLICT DO NOTHING` cannot be used as a hidden-row existence oracle.
+            if node.rls_check.is_some() {
+                let mut ctx = EvalCtx {
+                    rt,
+                    env,
+                    outer: &excluded,
+                };
+                enforce_rls_check(node.rls_check.as_ref(), &excluded, &mut ctx)?;
+            }
+
             // Locate all conflicting existing rows (intra-batch and snapshot) across key groups.
             let hits = find_conflicts(
                 table,
@@ -453,6 +464,18 @@ impl InsertCursor<'_> {
                     }
                     // Delete every conflicting snapshot row and drop every conflicting batch row.
                     for (hit, existing_row) in hits {
+                        if conflict.rls_delete_using.is_some() {
+                            let mut ctx = EvalCtx {
+                                rt,
+                                env,
+                                outer: &existing_row,
+                            };
+                            enforce_rls_check(
+                                conflict.rls_delete_using.as_ref(),
+                                &existing_row,
+                                &mut ctx,
+                            )?;
+                        }
                         if !node.conflict_delete_triggers.before_row.is_empty()
                             && matches!(
                                 run_before_row_triggers(
@@ -528,6 +551,18 @@ impl InsertCursor<'_> {
                     where_clause,
                 } => {
                     for (hit, existing_row) in hits {
+                        if conflict.rls_update_using.is_some() {
+                            let mut ctx = EvalCtx {
+                                rt,
+                                env,
+                                outer: &existing_row,
+                            };
+                            enforce_rls_check(
+                                conflict.rls_update_using.as_ref(),
+                                &existing_row,
+                                &mut ctx,
+                            )?;
+                        }
                         let mut combined = Vec::with_capacity(n * 2);
                         combined.extend(existing_row.iter().cloned());
                         combined.extend(excluded.iter().cloned());
@@ -584,13 +619,18 @@ impl InsertCursor<'_> {
                             }
                         }
                         check_nested_sizes(&node.nested, &updated_row)?;
-                        if !node.checks.is_empty() {
+                        if !node.checks.is_empty() || conflict.rls_update_check.is_some() {
                             let mut ctx = EvalCtx {
                                 rt,
                                 env,
                                 outer: &updated_row,
                             };
                             enforce_checks(&node.checks, &updated_row, &mut ctx)?;
+                            enforce_rls_check(
+                                conflict.rls_update_check.as_ref(),
+                                &updated_row,
+                                &mut ctx,
+                            )?;
                         }
                         if has_after_update {
                             held.grow(row_bytes(&existing_row) + row_bytes(&updated_row))?;
@@ -1116,7 +1156,7 @@ fn prepare_insert_row(
     Ok(logical)
 }
 
-/** Enforce `Nested` array-length invariants and `CHECK` constraints on a prepared logical row. */
+/** Enforce `Nested` array-length invariants, `CHECK` constraints, and `ROW POLICY` checks on a prepared logical row. */
 fn validate_insert_constraints(
     node: &Insert,
     logical: &Row,
@@ -1124,13 +1164,14 @@ fn validate_insert_constraints(
     rt: &mut Runtime,
 ) -> Result<()> {
     check_nested_sizes(&node.nested, logical)?;
-    if !node.checks.is_empty() {
+    if !node.checks.is_empty() || node.rls_check.is_some() {
         let mut ctx = EvalCtx {
             rt,
             env,
             outer: logical,
         };
         enforce_checks(&node.checks, logical, &mut ctx)?;
+        enforce_rls_check(node.rls_check.as_ref(), logical, &mut ctx)?;
     }
     Ok(())
 }

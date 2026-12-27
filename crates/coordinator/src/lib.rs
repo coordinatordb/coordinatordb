@@ -38,34 +38,38 @@ pub use coordinator_engine::{
     Bm25TermStats, BootstrapCatalogExport, BootstrapSequenceInfo, BootstrapTableInfo,
     CLUSTER_BACKUP_FORMAT, CLUSTER_MANIFEST_FILE, ClientHistoryConfig, ClientInfo,
     ClusterBackupHandle, ClusterBackupManifest, ClusterMetricsSnapshot, ClusterShardManifestEntry,
-    ClusterStats, ConnectionSource, DEFAULT_ASYNC_INSERT_HISTORY_SIZE,
+    ClusterStats, ConnectionSource, CoordinatorGovernance, DEFAULT_ASYNC_INSERT_HISTORY_SIZE,
     DEFAULT_ASYNC_INSERT_MAX_CONCURRENT_FLUSHES, DEFAULT_ASYNC_INSERT_MAX_QUEUE_MEMORY,
     DEFAULT_DAG_BROADCAST_THRESHOLD_BYTES, DEFAULT_QUERY_LOG_FLUSH_BATCH_SIZE,
     DEFAULT_QUERY_LOG_FLUSH_INTERVAL_MS, DEFAULT_QUERY_LOG_MAX_BUFFER_ROWS,
     DEFAULT_QUERY_LOG_MAX_QUERY_TEXT_BYTES, DEFAULT_QUERY_LOG_MIN_DURATION_MS,
     DEFAULT_QUERY_LOG_TTL_DAYS, DagGroupByMode, DagJoinMode, DagPlanConfig, DagStage,
-    DistributedDag, DistributedTableProvider, DistributedTransactionSource, EngineCacheStats,
-    EngineConfig, ExchangeRouting, ExchangeSource, GatherSortKey, GrantObjectKind, GrantTarget,
-    GranteeKind, INTERFACE_HTTP, INTERFACE_TCP, MAX_ASYNC_INSERT_CONCURRENT_FLUSHES,
-    MAX_CLIENT_HISTORY_ENTRIES, MAX_SEARCH_SCATTER_BRANCHES, MAX_TWO_PHASE_FETCH_COLUMNS,
-    MAX_TWO_PHASE_FETCH_ROWS, MIN_CLIENT_HISTORY_FLUSH_INTERVAL_MS,
-    MIN_QUERY_LOG_FLUSH_INTERVAL_MS, MaintenanceMetricsSnapshot, MemoryMetricsSnapshot,
-    MetastoreAdmin, MetastoreSource, MvRefreshMetricsSnapshot, NodeSource, ONLINE_BACKUP_FORMAT,
-    ObjectConnectionRegistry, ObjectStorageKind, OutputChannel, PasswordCredential,
-    PlannerSettings, Privilege, ProcessMetrics, QUERY_DURATION_BUCKETS_SEC, QUERY_LOG_TABLE,
-    QUERY_SETTINGS, QueryCancellation, QueryCountKey, QueryHistogramSnapshot, QueryId,
-    QueryLogConfig, QueryMetricsSnapshot, QueryStream, RESERVED_NODE_USER, ReplicationAdmin,
+    DistributedDag, DistributedTableProvider, DistributedTransactionSource, EffectiveProfile,
+    EffectiveSettingRule, EngineCacheStats, EngineConfig, ExchangeRouting, ExchangeSource,
+    ExecutionIdentity, GatherSortKey, GrantObjectKind, GrantTarget, GranteeKind, INTERFACE_HTTP,
+    INTERFACE_TCP, MAX_ASYNC_INSERT_CONCURRENT_FLUSHES, MAX_CLIENT_HISTORY_ENTRIES,
+    MAX_SEARCH_SCATTER_BRANCHES, MAX_TWO_PHASE_FETCH_COLUMNS, MAX_TWO_PHASE_FETCH_ROWS,
+    MIN_CLIENT_HISTORY_FLUSH_INTERVAL_MS, MIN_QUERY_LOG_FLUSH_INTERVAL_MS,
+    MaintenanceMetricsSnapshot, MemoryMetricsSnapshot, MetastoreAdmin, MetastoreSource,
+    MvRefreshMetricsSnapshot, NodeSource, ONLINE_BACKUP_FORMAT, ObjectConnectionRegistry,
+    ObjectStorageKind, OutputChannel, PasswordCredential, PlannerSettings, Privilege,
+    ProcessMetrics, ProfileSettingEntry, ProfileSettingValue, QUERY_DURATION_BUCKETS_SEC,
+    QUERY_LOG_TABLE, QUERY_SETTINGS, QueryCancellation, QueryCountKey, QueryHistogramSnapshot,
+    QueryId, QueryLogConfig, QueryMetricsSnapshot, QueryStream, QuotaInterval, QuotaIntervalMode,
+    QuotaKeyType, QuotaLimits, QuotaRecord, RESERVED_NODE_USER, ReplicationAdmin,
     ReplicationBootstrapMode, ReplicationSource, RestoreConflictMode, RestorePhase,
-    RestoreSettings, RestoreStatement, RowLocator, RunningQueriesSnapshot, ScheduledHandle,
-    SearchScatterBranchInput, SearchScatterBranchOutput, SearchScatterOutput, SelectAccess,
-    ServerContext, ShardBackupOptions, ShardBackupReport, ShardRestoreOptions, ShardRestoreReport,
-    SpillBytesSnapshot, SqlAccessState, StageInput, StageOutput, StagePlacement, StatementPrefix,
-    StorageMetricsSnapshot, StreamBatch, StreamBlock, StreamMetadata, SystemConnection,
-    SystemDistributedTransaction, SystemLogBufferSnapshot, SystemLogMetricsSnapshot,
-    SystemMetastore, SystemNode, SystemReplicationStatus, TableDef, TableStatsSnapshot,
-    TableStorageMetric, TransactionMetricsSnapshot, format_distributed_dag,
-    format_options_with_settings, hash_password, hostname, is_query_setting, open_file_limit,
-    parse_query_setting, parse_query_setting_http, process_metrics, schedule_periodic, thread_id,
+    RestoreSettings, RestoreStatement, RowLocator, RowPolicyCommand, RowPolicyKey, RowPolicyMode,
+    RowPolicyRecord, RunningQueriesSnapshot, ScheduledHandle, SearchScatterBranchInput,
+    SearchScatterBranchOutput, SearchScatterOutput, SelectAccess, ServerContext,
+    SettingWritability, SettingsProfileRecord, ShardBackupOptions, ShardBackupReport,
+    ShardRestoreOptions, ShardRestoreReport, SpillBytesSnapshot, SqlAccessState, StageInput,
+    StageOutput, StagePlacement, StatementPrefix, StorageMetricsSnapshot, StreamBatch, StreamBlock,
+    StreamMetadata, SubjectFilter, SystemConnection, SystemDistributedTransaction,
+    SystemLogBufferSnapshot, SystemLogMetricsSnapshot, SystemMetastore, SystemNode,
+    SystemReplicationStatus, TableDef, TableStatsSnapshot, TableStorageMetric,
+    TransactionMetricsSnapshot, format_distributed_dag, format_options_with_settings,
+    hash_password, hostname, is_query_setting, open_file_limit, parse_query_setting,
+    parse_query_setting_http, process_metrics, schedule_periodic, thread_id,
 };
 pub use coordinator_fileformat::options::{
     ArrowCompression, FormatOptions, MessagePackUuidFormat, ParquetCompression, RegexpValueFormat,
@@ -1222,5 +1226,42 @@ impl Connection {
         statement: &coordinator_engine::Statement,
     ) -> Result<AccessMutation> {
         self.engine.prepare_access_mutation(statement)
+    }
+
+    /**
+     * Toggle whether this session skips quota and per-user concurrency enforcement (used on
+     * shard-forwarded inter-node requests where the coordinator already accounted for the query).
+     */
+    pub fn set_skip_quota_and_concurrency(&mut self, skip: bool) {
+        self.engine.set_skip_quota_and_concurrency(skip);
+    }
+
+    /**
+     * Acquire coordinator-level per-user concurrency and resource quota guards once for a
+     * client statement routed through `coordinator-cluster`.
+     */
+    pub fn begin_coordinator_governance(
+        &mut self,
+        settings: &[coordinator_engine::Setting],
+        statement: Option<&coordinator_engine::Statement>,
+    ) -> Result<CoordinatorGovernance> {
+        self.engine
+            .begin_coordinator_governance(settings, statement)
+    }
+
+    /** Release and record a [`CoordinatorGovernance`] acquired by [`Self::begin_coordinator_governance`]. */
+    pub fn finish_coordinator_governance(
+        &mut self,
+        guard: CoordinatorGovernance,
+        result_rows: u64,
+        error_code: Option<ErrorCode>,
+    ) {
+        self.engine
+            .finish_coordinator_governance(guard, result_rows, error_code);
+    }
+
+    /** Set the session's client-supplied `quota_key` (used by `KEYED BY CLIENT_KEY` quotas). */
+    pub fn set_quota_key(&mut self, quota_key: &str) {
+        self.engine.set_quota_key(quota_key);
     }
 }

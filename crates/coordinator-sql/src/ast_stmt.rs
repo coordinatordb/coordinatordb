@@ -13,8 +13,10 @@ use crate::ast_dml::{Delete, Insert, Merge, Update};
 use crate::ast_expr::Expr;
 use crate::ast_proc::{CallStatement, CreateProcedure, DoStatement};
 use crate::ast_rbac::{
-    AlterRoleStmt, AlterUserStmt, CreateRoleStmt, CreateUserStmt, DropRoleStmt, DropUserStmt,
-    GrantStmt, RevokeStmt, SetRoleStmt, UserTarget,
+    AlterQuotaStmt, AlterRoleStmt, AlterRowPolicyStmt, AlterSettingsProfileStmt, AlterUserStmt,
+    CreateQuotaStmt, CreateRoleStmt, CreateRowPolicyStmt, CreateSettingsProfileStmt,
+    CreateUserStmt, DropQuotaStmt, DropRoleStmt, DropRowPolicyStmt, DropSettingsProfileStmt,
+    DropUserStmt, GrantStmt, RevokeStmt, SetRoleStmt, UserTarget,
 };
 use crate::ast_select::Select;
 
@@ -346,6 +348,52 @@ pub enum Statement {
         /** Explicit grantee or `CURRENT_USER`; `None` inspects the current session user. */
         target: Option<UserTarget>,
     },
+    /** `CREATE ROW POLICY [IF NOT EXISTS] <name> ON [db.]<table> ...`. */
+    CreateRowPolicy(Box<CreateRowPolicyStmt>),
+    /** `ALTER ROW POLICY [IF EXISTS] <name> ON [db.]<table> ...`. */
+    AlterRowPolicy(Box<AlterRowPolicyStmt>),
+    /** `DROP ROW POLICY [IF EXISTS] <name> ON [db.]<table>`. */
+    DropRowPolicy(DropRowPolicyStmt),
+    /** `SHOW ROW POLICIES [ON [db.]<table>]`. */
+    ShowRowPolicies {
+        /** Optional table filter (`ON [db.]<table>`). */
+        target: Option<QualifiedName>,
+    },
+    /** `SHOW CREATE ROW POLICY <name> ON [db.]<table>`. */
+    ShowCreateRowPolicy {
+        /** Policy name. */
+        name: String,
+        /** Target table (`[db.]<table>`). */
+        target: QualifiedName,
+    },
+    /** `CREATE SETTINGS PROFILE [IF NOT EXISTS] <name> ...`. */
+    CreateSettingsProfile(Box<CreateSettingsProfileStmt>),
+    /** `ALTER SETTINGS PROFILE [IF EXISTS] <name> ...`. */
+    AlterSettingsProfile(Box<AlterSettingsProfileStmt>),
+    /** `DROP SETTINGS PROFILE [IF EXISTS] <name>`. */
+    DropSettingsProfile(DropSettingsProfileStmt),
+    /** `SHOW SETTINGS PROFILES`. */
+    ShowSettingsProfiles,
+    /** `SHOW CREATE SETTINGS PROFILE <name>`. */
+    ShowCreateSettingsProfile {
+        /** Settings profile name. */
+        name: String,
+    },
+    /** `CREATE QUOTA [IF NOT EXISTS] <name> ...`. */
+    CreateQuota(Box<CreateQuotaStmt>),
+    /** `ALTER QUOTA [IF EXISTS] <name> ...`. */
+    AlterQuota(Box<AlterQuotaStmt>),
+    /** `DROP QUOTA [IF EXISTS] <name>`. */
+    DropQuota(DropQuotaStmt),
+    /** `SHOW QUOTAS`. */
+    ShowQuotas,
+    /** `SHOW CREATE QUOTA <name>`. */
+    ShowCreateQuota {
+        /** Quota name. */
+        name: String,
+    },
+    /** `SHOW QUOTA [CURRENT]`. */
+    ShowQuotaCurrent,
 }
 
 /** `SHOW [TEMPORARY] TABLES ...`: see [`Statement::ShowTables`]. */

@@ -24,6 +24,7 @@ mod optimize;
 mod prepared;
 mod procedure;
 mod query_log;
+mod quota;
 mod registry;
 mod resolve;
 mod scheduler;
@@ -79,8 +80,8 @@ pub use search::{
     SearchScatterBranchInput, SearchScatterBranchOutput, SearchScatterOutput,
 };
 pub use settings::{
-    QUERY_SETTINGS, format_options_with_settings, is_query_setting, parse_query_setting,
-    parse_query_setting_http,
+    CoordinatorGovernance, QUERY_SETTINGS, format_options_with_settings, is_query_setting,
+    parse_query_setting, parse_query_setting_http,
 };
 pub use system_logs::{
     CLIENT_HISTORY_TABLE, ClientHistoryConfig, DEFAULT_CLIENT_HISTORY_FLUSH_BATCH_SIZE,
@@ -99,8 +100,11 @@ pub use system_logs::{
 // `open_in_memory` wires concrete implementations of these behind the `Engine`
 // trait without changing the public surface.
 pub use coordinator_catalog::access::{
-    AccessMutation, AccessStore, AccountStatus, AuthMode, GrantTarget, GranteeKind,
-    PasswordCredential, RESERVED_NODE_USER, SqlAccessState, hash_password,
+    AccessMutation, AccessStore, AccountStatus, AuthMode, EffectiveProfile, EffectiveSettingRule,
+    GrantTarget, GranteeKind, PasswordCredential, ProfileSettingEntry, ProfileSettingValue,
+    QuotaInterval, QuotaIntervalMode, QuotaKeyType, QuotaLimits, QuotaRecord, RESERVED_NODE_USER,
+    RowPolicyCommand, RowPolicyKey, RowPolicyMode, RowPolicyRecord, SettingWritability,
+    SettingsProfileRecord, SqlAccessState, SubjectFilter, hash_password,
 };
 pub use coordinator_catalog::{Catalog, TableDef};
 pub use coordinator_exec::{Executor, RowCursor};
@@ -121,7 +125,7 @@ pub use coordinator_system::{
     SystemConnection, SystemDistributedTransaction, SystemMetastore, SystemNode,
     SystemReplicationStatus, hostname, open_file_limit, process_metrics, thread_id,
 };
-pub use coordinator_types::{ParamValue, QueryParams};
+pub use coordinator_types::{ExecutionIdentity, ParamValue, QueryParams};
 pub use stream::{QueryStream, StreamBatch, StreamBlock, StreamMetadata};
 
 /** Process maintenance, memory, part-cache, and default query-execution settings. */
@@ -949,6 +953,40 @@ pub trait Engine: Send {
             "SQL RBAC mutation preparation is not supported by this engine",
         ))
     }
+
+    /**
+     * Toggle whether this session skips quota and per-user concurrency accounting (set to
+     * `true` on shard-forwarded inter-node requests where the coordinator already accounted
+     * for the client query).
+     */
+    fn set_skip_quota_and_concurrency(&mut self, _skip: bool) {}
+
+    /**
+     * Acquire coordinator-level per-user concurrency and resource quota guards once for a
+     * client statement routed through `coordinator-cluster`.
+     */
+    fn begin_coordinator_governance(
+        &mut self,
+        _settings: &[coordinator_sql::Setting],
+        _statement: Option<&coordinator_sql::Statement>,
+    ) -> Result<CoordinatorGovernance> {
+        Err(coordinator_types::Error::new(
+            coordinator_types::ErrorCode::UnsupportedFeature,
+            "coordinator governance is not supported by this engine",
+        ))
+    }
+
+    /** Release and record a [`CoordinatorGovernance`] acquired by [`Self::begin_coordinator_governance`]. */
+    fn finish_coordinator_governance(
+        &mut self,
+        _guard: CoordinatorGovernance,
+        _result_rows: u64,
+        _error_code: Option<coordinator_types::ErrorCode>,
+    ) {
+    }
+
+    /** Set the session's client-supplied `quota_key` (used by `KEYED BY CLIENT_KEY` quotas). */
+    fn set_quota_key(&mut self, _quota_key: &str) {}
 }
 
 pub fn open(path: &Path) -> Result<Box<dyn Engine>> {

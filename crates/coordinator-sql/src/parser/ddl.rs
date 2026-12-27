@@ -108,6 +108,27 @@ impl<'a> Parser<'a> {
             return self.parse_create_role();
         }
 
+        if self.check_kw(Keyword::Row) && self.peek_ident_eq(1, "policy") {
+            if temp {
+                return self.error("A row policy cannot be temporary");
+            }
+            return self.parse_create_row_policy();
+        }
+
+        if self.peek_ident_eq(0, "settings") && self.peek_ident_eq(1, "profile") {
+            if temp {
+                return self.error("A settings profile cannot be temporary");
+            }
+            return self.parse_create_settings_profile();
+        }
+
+        if self.peek_ident_eq(0, "quota") {
+            if temp {
+                return self.error("A quota cannot be temporary");
+            }
+            return self.parse_create_quota();
+        }
+
         if self.eat_kw(Keyword::Database) {
             if temp {
                 return self.error("A database cannot be temporary");
@@ -1861,6 +1882,24 @@ impl<'a> Parser<'a> {
             }
             return self.parse_drop_role();
         }
+        if self.check_kw(Keyword::Row) && self.peek_ident_eq(1, "policy") {
+            if temporary {
+                return self.error("TEMPORARY is not valid with DROP ROW POLICY");
+            }
+            return self.parse_drop_row_policy();
+        }
+        if self.peek_ident_eq(0, "settings") && self.peek_ident_eq(1, "profile") {
+            if temporary {
+                return self.error("TEMPORARY is not valid with DROP SETTINGS PROFILE");
+            }
+            return self.parse_drop_settings_profile();
+        }
+        if self.peek_ident_eq(0, "quota") {
+            if temporary {
+                return self.error("TEMPORARY is not valid with DROP QUOTA");
+            }
+            return self.parse_drop_quota();
+        }
         let kind = if self.eat_kw(Keyword::Table) {
             DropKind::Table
         } else if self.at_ident_eq("dictionary") {
@@ -1963,7 +2002,18 @@ impl<'a> Parser<'a> {
         if self.at_ident_eq("role") {
             return self.parse_alter_role();
         }
-        self.error("expected TABLE, SEQUENCE, USER or ROLE after ALTER")
+        if self.check_kw(Keyword::Row) && self.peek_ident_eq(1, "policy") {
+            return self.parse_alter_row_policy();
+        }
+        if self.peek_ident_eq(0, "settings") && self.peek_ident_eq(1, "profile") {
+            return self.parse_alter_settings_profile();
+        }
+        if self.peek_ident_eq(0, "quota") {
+            return self.parse_alter_quota();
+        }
+        self.error(
+            "expected TABLE, SEQUENCE, USER, ROLE, ROW POLICY, SETTINGS PROFILE or QUOTA after ALTER",
+        )
     }
 
     /**

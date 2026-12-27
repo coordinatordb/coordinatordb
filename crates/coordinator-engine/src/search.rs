@@ -245,7 +245,50 @@ impl SqlEngine {
             .filter(|setting| !self.overridden_settings.contains(&setting.name))
             .cloned()
             .collect();
-        let effective_settings = with_settings(session_settings.clone(), &request)?;
+        let (effective_settings, effective_profile) =
+            match self.resolve_statement_base_settings(&session_settings, &request) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    self.record_early_quota_error(&error);
+                    return Err(error);
+                }
+            };
+        let restore_settings = !request.is_empty() || !effective_profile.is_empty();
+
+        // Enforce per-user concurrency and quota limits when invoked directly (not already
+        // governed by a coordinator guard or shard-forwarded ScopedShardIdentity).
+        let enforce_quotas = self.should_enforce_quotas();
+        let concurrency_guard = if enforce_quotas {
+            crate::quota::UserConcurrencyTracker::of(self.session.files())
+                .try_acquire(self.rt.user(), effective_settings.max_concurrent_queries)?
+        } else {
+            None
+        };
+        let (mut quota_guard, live_budget) = if enforce_quotas {
+            let quotas = self
+                .access_store
+                .matching_quotas(self.rt.user(), &self.active_roles);
+            match crate::quota::QuotaTracker::of(self.session.files()).begin_query(
+                &quotas,
+                self.rt.user(),
+                self.rt.client_quota_key(),
+                crate::quota::now_utc_ms(),
+            ) {
+                Ok(Some((guard, budget))) => (Some(guard), budget),
+                Ok(None) => (None, None),
+                Err(error) => {
+                    drop(concurrency_guard);
+                    return Err(error);
+                }
+            }
+        } else {
+            (None, None)
+        };
+        let previous_quota_budget = if live_budget.is_some() {
+            Some(self.rt.set_quota_budget(live_budget))
+        } else {
+            None
+        };
 
         let prev_current = self.current;
         let prev_current_name = Arc::clone(&self.current_name);
@@ -257,7 +300,7 @@ impl SqlEngine {
         }
         self.refresh_snapshot();
 
-        if !request.is_empty() {
+        if restore_settings {
             self.rt.set_query_settings(effective_settings.clone());
         }
         self.rt.start_statement_memory();
@@ -319,11 +362,13 @@ impl SqlEngine {
                 self.tx_check_allowed(statement)?;
                 self.authorize_statement(statement)?;
 
-                // Apply any statement-level SETTINGS attached directly to this branch.
+                // Apply any statement-level SETTINGS attached directly to this branch,
+                // validating them against the caller's active settings profile.
                 let own = statement_own_settings(statement);
                 let pre_branch_settings = if !own.is_empty() {
                     let prev = self.rt.query_settings().clone();
                     let next = with_settings(prev.clone(), own)?;
+                    crate::settings::validate_settings_against_profile(&effective_profile, own)?;
                     self.rt.set_query_settings(next);
                     Some(prev)
                 } else {
@@ -414,8 +459,33 @@ impl SqlEngine {
             })
         })();
 
+        let read_rows = self.rt.current_read_rows();
+        if let Some(acc) = self.coordinator_read_rows.as_mut() {
+            *acc = acc.saturating_add(read_rows);
+        }
+        if let Some(prev) = previous_quota_budget {
+            self.rt.set_quota_budget(prev);
+        }
+        if let Some(mut qg) = quota_guard.take() {
+            let result_rows = match &outcome {
+                Ok(out) => out
+                    .branches
+                    .iter()
+                    .flat_map(|b| &b.blocks)
+                    .map(|blk| blk.rows() as u64)
+                    .sum(),
+                Err(_) => 0,
+            };
+            qg.finish(
+                read_rows,
+                result_rows,
+                outcome.as_ref().err().map(Error::error_code),
+            );
+        }
+        drop(concurrency_guard);
+
         self.rt.set_bm25_global_stats(prev_bm25_stats);
-        if !request.is_empty() {
+        if restore_settings {
             self.rt.set_query_settings(session_settings);
         }
         if self.current != prev_current || self.current_name.as_ref() != prev_current_name.as_ref()

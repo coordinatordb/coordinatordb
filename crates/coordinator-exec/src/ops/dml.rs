@@ -17,7 +17,7 @@ use crate::RowCursor;
 use crate::context::EvalCtx;
 use crate::env::Env;
 use crate::memory::{Reservation, row_bytes};
-use crate::ops::constraints::{check_nested_sizes, enforce_checks};
+use crate::ops::constraints::{check_nested_sizes, enforce_checks, enforce_rls_check};
 use crate::ops::generated::RowFills;
 use crate::ops::insert::recompute_generated_fills;
 use crate::ops::trigger::{
@@ -237,13 +237,14 @@ impl UpdateCursor<'_> {
                 }
             }
             check_nested_sizes(&node.nested, &target_row)?;
-            if !node.checks.is_empty() {
+            if !node.checks.is_empty() || node.rls_check.is_some() {
                 let mut ctx = EvalCtx {
                     rt,
                     env,
                     outer: &target_row,
                 };
                 enforce_checks(&node.checks, &target_row, &mut ctx)?;
+                enforce_rls_check(node.rls_check.as_ref(), &target_row, &mut ctx)?;
             }
 
             let written_bytes = target_row.iter().map(value_bytes).sum::<usize>() as u64;
@@ -555,6 +556,14 @@ impl MergeCursor<'_> {
                         ));
                     }
                     let old_row = &row[base..base + n];
+                    if node.rls_delete_using.is_some() {
+                        let mut ctx = EvalCtx {
+                            rt,
+                            env,
+                            outer: old_row,
+                        };
+                        enforce_rls_check(node.rls_delete_using.as_ref(), old_row, &mut ctx)?;
+                    }
                     if !node.delete_triggers.before_row.is_empty()
                         && matches!(
                             run_before_row_triggers(
@@ -611,6 +620,14 @@ impl MergeCursor<'_> {
                         }
                     }
                     let old_row: Row = row[base..base + n].to_vec();
+                    if node.rls_update_using.is_some() {
+                        let mut ctx = EvalCtx {
+                            rt,
+                            env,
+                            outer: &old_row,
+                        };
+                        enforce_rls_check(node.rls_update_using.as_ref(), &old_row, &mut ctx)?;
+                    }
                     let mut target_row: Row = old_row.clone();
                     for (col_idx, val) in new_vals {
                         target_row[col_idx] = val;
@@ -640,13 +657,14 @@ impl MergeCursor<'_> {
                         }
                     }
                     check_nested_sizes(&node.nested, &target_row)?;
-                    if !node.checks.is_empty() {
+                    if !node.checks.is_empty() || node.rls_update_check.is_some() {
                         let mut ctx = EvalCtx {
                             rt,
                             env,
                             outer: &target_row,
                         };
                         enforce_checks(&node.checks, &target_row, &mut ctx)?;
+                        enforce_rls_check(node.rls_update_check.as_ref(), &target_row, &mut ctx)?;
                     }
                     let written_bytes = target_row.iter().map(value_bytes).sum::<usize>() as u64;
                     if let Some(process) = rt.query_status() {
@@ -735,13 +753,14 @@ impl MergeCursor<'_> {
                         }
                     }
                     check_nested_sizes(&node.nested, &logical)?;
-                    if !node.checks.is_empty() {
+                    if !node.checks.is_empty() || node.rls_insert_check.is_some() {
                         let mut ctx = EvalCtx {
                             rt,
                             env,
                             outer: &logical,
                         };
                         enforce_checks(&node.checks, &logical, &mut ctx)?;
+                        enforce_rls_check(node.rls_insert_check.as_ref(), &logical, &mut ctx)?;
                     }
                     let written_bytes = logical.iter().map(value_bytes).sum::<usize>() as u64;
                     if let Some(process) = rt.query_status() {

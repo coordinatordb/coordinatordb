@@ -703,14 +703,110 @@ pub struct SystemGrant {
     pub with_grant_option: bool,
 }
 
+/** One row-level security policy row exposed by `system.row_policies`. */
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemRowPolicy {
+    /** Policy name unique within `(database, table)`. */
+    pub name: String,
+    /** Target database name. */
+    pub database: String,
+    /** Target base table name. */
+    pub table: String,
+    /** Policy combination mode: `"PERMISSIVE"` or `"RESTRICTIVE"`. */
+    pub mode: String,
+    /** Operation scope: `"ALL"`, `"SELECT"`, `"INSERT"`, `"UPDATE"`, or `"DELETE"`. */
+    pub command: String,
+    /** Canonical SQL text of the `USING` predicate, if present. */
+    pub using_expression: Option<String>,
+    /** Canonical SQL text of the `WITH CHECK` predicate, if present. */
+    pub with_check_expression: Option<String>,
+    /** Whether the policy targets `ALL` users and roles (minus `apply_to_except`). */
+    pub apply_to_all: bool,
+    /** Explicitly targeted user and role names when `apply_to_all` is `false`. */
+    pub apply_to_list: Vec<String>,
+    /** User and role names excluded via `EXCEPT`. */
+    pub apply_to_except: Vec<String>,
+}
+
+/** One settings profile row exposed by `system.settings_profiles`. */
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemSettingsProfile {
+    /** Settings profile name. */
+    pub name: String,
+    /** Canonical summary of setting defaults and `MIN`/`MAX`/`READONLY`/`WRITABLE` rules. */
+    pub settings: String,
+    /** Ordered parent settings profile names from `INHERIT`. */
+    pub inherit: Vec<String>,
+    /** Whether the profile targets `ALL` users and roles (minus `apply_to_except`). */
+    pub apply_to_all: bool,
+    /** Explicitly targeted user and role names when `apply_to_all` is `false`. */
+    pub apply_to_list: Vec<String>,
+    /** User and role names excluded via `EXCEPT`. */
+    pub apply_to_except: Vec<String>,
+}
+
+/** One resource quota definition row exposed by `system.quotas`. */
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemQuota {
+    /** Resource quota name. */
+    pub name: String,
+    /** Quota accounting key type: `"NONE"`, `"USER_NAME"`, or `"CLIENT_KEY"`. */
+    pub key_type: String,
+    /** Canonical summary of configured time intervals and resource limits. */
+    pub intervals: String,
+    /** Whether the quota targets `ALL` users and roles (minus `apply_to_except`). */
+    pub apply_to_all: bool,
+    /** Explicitly targeted user and role names when `apply_to_all` is `false`. */
+    pub apply_to_list: Vec<String>,
+    /** User and role names excluded via `EXCEPT`. */
+    pub apply_to_except: Vec<String>,
+}
+
+/** One active resource quota interval usage row exposed by `system.quota_usage`. */
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemQuotaUsage {
+    /** Name of the active resource quota. */
+    pub quota_name: String,
+    /** Resolved accounting bucket key (`""` for `KEYED BY NONE`). */
+    pub quota_key: String,
+    /** UTC start timestamp of the active interval in milliseconds since Unix epoch. */
+    pub start_time_ms: i64,
+    /** UTC end timestamp of the active interval in milliseconds since Unix epoch. */
+    pub end_time_ms: i64,
+    /** Configured interval duration in seconds. */
+    pub duration_seconds: u64,
+    /** Executed queries counted in the active interval. */
+    pub queries: u64,
+    /** Configured query limit for the interval, or `None` when unlimited. */
+    pub max_queries: Option<u64>,
+    /** Failed queries counted in the active interval. */
+    pub errors: u64,
+    /** Configured error limit for the interval, or `None` when unlimited. */
+    pub max_errors: Option<u64>,
+    /** Result rows emitted in the active interval. */
+    pub result_rows: u64,
+    /** Configured result-row limit for the interval, or `None` when unlimited. */
+    pub max_result_rows: Option<u64>,
+    /** Physical source rows read in the active interval. */
+    pub read_rows: u64,
+    /** Configured read-row limit for the interval, or `None` when unlimited. */
+    pub max_read_rows: Option<u64>,
+    /** Accumulated query execution time in milliseconds in the active interval. */
+    pub execution_time_ms: u64,
+    /** Configured execution-time limit in milliseconds, or `None` when unlimited. */
+    pub max_execution_time_ms: Option<u64>,
+}
+
 /**
  * Engine-neutral RBAC data source backing `system.users`, `system.roles`,
- * `system.role_grants`, and `system.grants`.
+ * `system.role_grants`, `system.grants`, `system.row_policies`,
+ * `system.settings_profiles`, `system.quotas`, and `system.quota_usage`.
  *
  * When `scoped_user` is `Some(user)`, implementations MUST return only rows visible to
  * that unprivileged user (their own user row, roles granted directly or transitively to
- * them, role grants for them and their granted roles, and privilege grants held by them
- * or their granted roles). When `scoped_user` is `None`, all rows are returned.
+ * them, role grants for them and their granted roles, privilege grants held by them or
+ * their granted roles, and row policies, settings profiles, quotas, and active quota
+ * usage applicable to them). When `scoped_user` is `None`, all rows are returned.
  */
 pub trait AccessSource: Send + Sync {
     /** Return visible user rows in deterministic order. */
@@ -721,6 +817,31 @@ pub trait AccessSource: Send + Sync {
     fn role_grants(&self, scoped_user: Option<&str>) -> Vec<SystemRoleGrant>;
     /** Return visible object/server privilege grant rows in deterministic order. */
     fn grants(&self, scoped_user: Option<&str>) -> Vec<SystemGrant>;
+    /** Return visible row-level security policies in deterministic order. */
+    fn row_policies(&self, _scoped_user: Option<&str>) -> Vec<SystemRowPolicy> {
+        Vec::new()
+    }
+    /** Return visible settings profiles (plus inherited parents when scoped) in deterministic order. */
+    fn settings_profiles(&self, _scoped_user: Option<&str>) -> Vec<SystemSettingsProfile> {
+        Vec::new()
+    }
+    /** Return visible resource quota definitions in deterministic order. */
+    fn quotas(&self, _scoped_user: Option<&str>) -> Vec<SystemQuota> {
+        Vec::new()
+    }
+    /**
+     * Return visible live resource quota usage rows in deterministic order.
+     *
+     * `client_quota_key` is used when `scoped_user` is `Some(user)` to match `CLIENT_KEY`
+     * quotas (falling back to `user` when `client_quota_key` is empty).
+     */
+    fn quota_usage(
+        &self,
+        _scoped_user: Option<&str>,
+        _client_quota_key: &str,
+    ) -> Vec<SystemQuotaUsage> {
+        Vec::new()
+    }
 }
 
 /**
@@ -816,6 +937,26 @@ pub trait SystemContext<'c> {
 
     /** Object and server privilege grants visible to the current session (`system.grants`). */
     fn grants(&self) -> Vec<SystemGrant> {
+        Vec::new()
+    }
+
+    /** Row-level security policies visible to the current session (`system.row_policies`). */
+    fn row_policies(&self) -> Vec<SystemRowPolicy> {
+        Vec::new()
+    }
+
+    /** Settings profiles visible to the current session (`system.settings_profiles`). */
+    fn settings_profiles(&self) -> Vec<SystemSettingsProfile> {
+        Vec::new()
+    }
+
+    /** Resource quota definitions visible to the current session (`system.quotas`). */
+    fn quotas(&self) -> Vec<SystemQuota> {
+        Vec::new()
+    }
+
+    /** Live resource quota usage rows visible to the current session (`system.quota_usage`). */
+    fn quota_usage(&self) -> Vec<SystemQuotaUsage> {
         Vec::new()
     }
 

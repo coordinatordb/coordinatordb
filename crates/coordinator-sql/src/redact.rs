@@ -616,4 +616,20 @@ mod tests {
             "CREATE USER alice WITH PASSWORD '***'"
         );
     }
+
+    #[test]
+    fn wave2_rbac_ddl_redacts_secret_settings_and_borrows_clean_statements() {
+        let policy = "CREATE ROW POLICY p ON db.t USING (tenant_id = 1) TO analyst";
+        assert!(matches!(redact_sql_secrets(policy), Cow::Borrowed(_)));
+
+        let quota = "CREATE QUOTA q KEYED BY USER_NAME FOR INTERVAL 1 HOUR MAX queries = 100";
+        assert!(matches!(redact_sql_secrets(quota), Cow::Borrowed(_)));
+
+        let profile_with_secret =
+            "CREATE SETTINGS PROFILE p SETTINGS secret_access_key = 'top-secret', max_workers = 4";
+        assert_eq!(
+            redact_sql_secrets(profile_with_secret),
+            "CREATE SETTINGS PROFILE p SETTINGS secret_access_key = '***', max_workers = 4"
+        );
+    }
 }

@@ -440,6 +440,8 @@ impl<'e> ParallelCursor<'e> {
                 requested
             }
             .min(morsels.len());
+            let (max_read_rows, read_rows_baseline, statement_read_rows, quota_budget) =
+                rt.parallel_read_limits();
             let shared = Arc::new(Shared {
                 session: rt.worker_session(),
                 now_ns: rt.now_ns(),
@@ -457,6 +459,10 @@ impl<'e> ParallelCursor<'e> {
                 profile_node: rt.profiler().and_then(|p| p.current_node()),
                 total_rows,
                 deadline: rt.deadline(),
+                max_read_rows,
+                read_rows_baseline,
+                statement_read_rows,
+                quota_budget,
                 spill: None,
                 ordered: false,
                 ordered_morsels: false,

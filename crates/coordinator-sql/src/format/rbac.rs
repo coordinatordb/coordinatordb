@@ -1,13 +1,17 @@
-/*! Canonical SQL formatting for Wave 1 RBAC statements. */
+/*! Canonical SQL formatting for Wave 1 and Wave 2 RBAC statements. */
 
 use coordinator_types::GrantObjectKind;
 
 use crate::ast_rbac::{
-    AlterRoleStmt, AlterUserStmt, CreateRoleStmt, CreateUserStmt, DropRoleStmt, DropUserStmt,
-    GrantPrivilegeSpec, GrantStmt, GrantTargetSpec, PasswordSpec, RevokeStmt, SetRoleStmt,
-    UserTarget, ValidUntilAction,
+    AlterQuotaStmt, AlterRoleStmt, AlterRowPolicyStmt, AlterSettingsProfileStmt, AlterUserStmt,
+    CreateQuotaStmt, CreateRoleStmt, CreateRowPolicyStmt, CreateSettingsProfileStmt,
+    CreateUserStmt, DropQuotaStmt, DropRoleStmt, DropRowPolicyStmt, DropSettingsProfileStmt,
+    DropUserStmt, GrantPrivilegeSpec, GrantStmt, GrantTargetSpec, PasswordSpec, ProfileSettingSpec,
+    QuotaIntervalModeSpec, QuotaIntervalSpec, RevokeStmt, RowPolicyExprUpdate, SetRoleStmt,
+    SubjectListSpec, SubjectUpdateSpec, UserTarget, ValidUntilAction,
 };
-use crate::format::{Layout, Writer, quote_identifier, quote_string};
+use crate::ast_stmt::QualifiedName;
+use crate::format::{Layout, Writer, format_number, quote_identifier, quote_string};
 
 /** Format a [`CreateUserStmt`] into canonical SQL text. */
 pub fn format_create_user(stmt: &CreateUserStmt, layout: Layout) -> String {
@@ -69,6 +73,69 @@ pub fn format_revoke(stmt: &RevokeStmt, layout: Layout) -> String {
 pub fn format_set_role(stmt: &SetRoleStmt, layout: Layout) -> String {
     let mut w = Writer::new(layout);
     w.set_role_stmt(stmt);
+    w.finish()
+}
+
+/** Format a [`CreateRowPolicyStmt`] into canonical SQL text. */
+pub fn format_create_row_policy(stmt: &CreateRowPolicyStmt, layout: Layout) -> String {
+    let mut w = Writer::new(layout);
+    w.create_row_policy_stmt(stmt);
+    w.finish()
+}
+
+/** Format an [`AlterRowPolicyStmt`] into canonical SQL text. */
+pub fn format_alter_row_policy(stmt: &AlterRowPolicyStmt, layout: Layout) -> String {
+    let mut w = Writer::new(layout);
+    w.alter_row_policy_stmt(stmt);
+    w.finish()
+}
+
+/** Format a [`DropRowPolicyStmt`] into canonical SQL text. */
+pub fn format_drop_row_policy(stmt: &DropRowPolicyStmt, layout: Layout) -> String {
+    let mut w = Writer::new(layout);
+    w.drop_row_policy_stmt(stmt);
+    w.finish()
+}
+
+/** Format a [`CreateSettingsProfileStmt`] into canonical SQL text. */
+pub fn format_create_settings_profile(stmt: &CreateSettingsProfileStmt, layout: Layout) -> String {
+    let mut w = Writer::new(layout);
+    w.create_settings_profile_stmt(stmt);
+    w.finish()
+}
+
+/** Format an [`AlterSettingsProfileStmt`] into canonical SQL text. */
+pub fn format_alter_settings_profile(stmt: &AlterSettingsProfileStmt, layout: Layout) -> String {
+    let mut w = Writer::new(layout);
+    w.alter_settings_profile_stmt(stmt);
+    w.finish()
+}
+
+/** Format a [`DropSettingsProfileStmt`] into canonical SQL text. */
+pub fn format_drop_settings_profile(stmt: &DropSettingsProfileStmt, layout: Layout) -> String {
+    let mut w = Writer::new(layout);
+    w.drop_settings_profile_stmt(stmt);
+    w.finish()
+}
+
+/** Format a [`CreateQuotaStmt`] into canonical SQL text. */
+pub fn format_create_quota(stmt: &CreateQuotaStmt, layout: Layout) -> String {
+    let mut w = Writer::new(layout);
+    w.create_quota_stmt(stmt);
+    w.finish()
+}
+
+/** Format an [`AlterQuotaStmt`] into canonical SQL text. */
+pub fn format_alter_quota(stmt: &AlterQuotaStmt, layout: Layout) -> String {
+    let mut w = Writer::new(layout);
+    w.alter_quota_stmt(stmt);
+    w.finish()
+}
+
+/** Format a [`DropQuotaStmt`] into canonical SQL text. */
+pub fn format_drop_quota(stmt: &DropQuotaStmt, layout: Layout) -> String {
+    let mut w = Writer::new(layout);
+    w.drop_quota_stmt(stmt);
     w.finish()
 }
 
@@ -297,5 +364,294 @@ impl Writer {
             self.push(" FOR ");
             self.user_target(target);
         }
+    }
+
+    fn subject_list(&mut self, subjects: &SubjectListSpec, emit_none_when_empty: bool) {
+        if subjects.is_empty() {
+            if emit_none_when_empty {
+                self.push(" TO NONE");
+            }
+            return;
+        }
+        self.push(" TO ");
+        if subjects.apply_to_all {
+            self.push("ALL");
+        } else {
+            self.ident_csv(&subjects.roles_and_users);
+        }
+        if !subjects.except.is_empty() {
+            self.push(" EXCEPT ");
+            self.ident_csv(&subjects.except);
+        }
+    }
+
+    fn subject_update(&mut self, update: &SubjectUpdateSpec) {
+        match update {
+            SubjectUpdateSpec::Set(spec) => self.subject_list(spec, true),
+            SubjectUpdateSpec::Clear => self.push(" TO NONE"),
+        }
+    }
+
+    pub(super) fn create_row_policy_stmt(&mut self, stmt: &CreateRowPolicyStmt) {
+        self.push("CREATE ROW POLICY ");
+        if stmt.if_not_exists {
+            self.push("IF NOT EXISTS ");
+        }
+        self.push(&quote_identifier(&stmt.name));
+        self.push(" ON ");
+        self.qualified(stmt.table.schema.as_deref(), &stmt.table.name);
+        self.push(" AS ");
+        self.push(stmt.mode.as_str());
+        self.push(" FOR ");
+        self.push(stmt.command.as_str());
+        if let Some(expr) = &stmt.using_expr {
+            self.push(" USING (");
+            self.expr(expr, false);
+            self.push(")");
+        }
+        if let Some(expr) = &stmt.with_check_expr {
+            self.push(" WITH CHECK (");
+            self.expr(expr, false);
+            self.push(")");
+        }
+        self.subject_list(&stmt.subjects, true);
+    }
+
+    pub(super) fn alter_row_policy_stmt(&mut self, stmt: &AlterRowPolicyStmt) {
+        self.push("ALTER ROW POLICY ");
+        if stmt.if_exists {
+            self.push("IF EXISTS ");
+        }
+        self.push(&quote_identifier(&stmt.name));
+        self.push(" ON ");
+        self.qualified(stmt.table.schema.as_deref(), &stmt.table.name);
+        if let Some(rename_to) = &stmt.rename_to {
+            self.push(" RENAME TO ");
+            self.push(&quote_identifier(rename_to));
+        }
+        if let Some(mode) = stmt.mode {
+            self.push(" AS ");
+            self.push(mode.as_str());
+        }
+        if let Some(command) = stmt.command {
+            self.push(" FOR ");
+            self.push(command.as_str());
+        }
+        if let Some(using_expr) = &stmt.using_expr {
+            match using_expr {
+                RowPolicyExprUpdate::Set(expr) => {
+                    self.push(" USING (");
+                    self.expr(expr, false);
+                    self.push(")");
+                }
+                RowPolicyExprUpdate::Clear => self.push(" USING NONE"),
+            }
+        }
+        if let Some(with_check_expr) = &stmt.with_check_expr {
+            match with_check_expr {
+                RowPolicyExprUpdate::Set(expr) => {
+                    self.push(" WITH CHECK (");
+                    self.expr(expr, false);
+                    self.push(")");
+                }
+                RowPolicyExprUpdate::Clear => self.push(" WITH CHECK NONE"),
+            }
+        }
+        if let Some(subjects) = &stmt.subjects {
+            self.subject_update(subjects);
+        }
+    }
+
+    pub(super) fn drop_row_policy_stmt(&mut self, stmt: &DropRowPolicyStmt) {
+        self.push("DROP ROW POLICY ");
+        if stmt.if_exists {
+            self.push("IF EXISTS ");
+        }
+        self.push(&quote_identifier(&stmt.name));
+        self.push(" ON ");
+        self.qualified(stmt.table.schema.as_deref(), &stmt.table.name);
+    }
+
+    pub(super) fn show_row_policies_stmt(&mut self, target: Option<&QualifiedName>) {
+        self.push("SHOW ROW POLICIES");
+        if let Some(target) = target {
+            self.push(" ON ");
+            self.qualified(target.schema.as_deref(), &target.name);
+        }
+    }
+
+    pub(super) fn show_create_row_policy_stmt(&mut self, name: &str, target: &QualifiedName) {
+        self.push("SHOW CREATE ROW POLICY ");
+        self.push(&quote_identifier(name));
+        self.push(" ON ");
+        self.qualified(target.schema.as_deref(), &target.name);
+    }
+
+    fn profile_setting_items(&mut self, items: &[ProfileSettingSpec]) {
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                self.push(", ");
+            }
+            self.push(&quote_identifier(&item.name));
+            if let Some(val) = &item.value {
+                self.push(" = ");
+                self.literal(val);
+            }
+            if let Some(min) = &item.min {
+                self.push(" MIN ");
+                self.literal(min);
+            }
+            if let Some(max) = &item.max {
+                self.push(" MAX ");
+                self.literal(max);
+            }
+            if let Some(w) = item.writability {
+                self.push(" ");
+                self.push(w.as_str());
+            }
+        }
+    }
+
+    pub(super) fn create_settings_profile_stmt(&mut self, stmt: &CreateSettingsProfileStmt) {
+        self.push("CREATE SETTINGS PROFILE ");
+        if stmt.if_not_exists {
+            self.push("IF NOT EXISTS ");
+        }
+        self.push(&quote_identifier(&stmt.name));
+        if !stmt.settings.is_empty() {
+            self.push(" SETTINGS ");
+            self.profile_setting_items(&stmt.settings);
+        }
+        if !stmt.inherit.is_empty() {
+            self.push(" INHERIT ");
+            self.ident_csv(&stmt.inherit);
+        }
+        self.subject_list(&stmt.subjects, false);
+    }
+
+    pub(super) fn alter_settings_profile_stmt(&mut self, stmt: &AlterSettingsProfileStmt) {
+        self.push("ALTER SETTINGS PROFILE ");
+        if stmt.if_exists {
+            self.push("IF EXISTS ");
+        }
+        self.push(&quote_identifier(&stmt.name));
+        if let Some(rename_to) = &stmt.rename_to {
+            self.push(" RENAME TO ");
+            self.push(&quote_identifier(rename_to));
+        }
+        if let Some(settings) = &stmt.settings {
+            if settings.is_empty() {
+                self.push(" SETTINGS NONE");
+            } else {
+                self.push(" SETTINGS ");
+                self.profile_setting_items(settings);
+            }
+        }
+        if let Some(inherit) = &stmt.inherit {
+            if inherit.is_empty() {
+                self.push(" INHERIT NONE");
+            } else {
+                self.push(" INHERIT ");
+                self.ident_csv(inherit);
+            }
+        }
+        if let Some(subjects) = &stmt.subjects {
+            self.subject_update(subjects);
+        }
+    }
+
+    pub(super) fn drop_settings_profile_stmt(&mut self, stmt: &DropSettingsProfileStmt) {
+        self.push("DROP SETTINGS PROFILE ");
+        if stmt.if_exists {
+            self.push("IF EXISTS ");
+        }
+        self.push(&quote_identifier(&stmt.name));
+    }
+
+    pub(super) fn show_create_settings_profile_stmt(&mut self, name: &str) {
+        self.push("SHOW CREATE SETTINGS PROFILE ");
+        self.push(&quote_identifier(name));
+    }
+
+    fn quota_intervals(&mut self, intervals: &[QuotaIntervalSpec]) {
+        for (i, interval) in intervals.iter().enumerate() {
+            if i > 0 {
+                self.push(", ");
+            } else {
+                self.push(" ");
+            }
+            self.push("FOR ");
+            if interval.randomized {
+                self.push("RANDOMIZED ");
+            }
+            self.push("INTERVAL ");
+            self.push(&interval.duration.to_string());
+            self.push(" ");
+            self.push(interval.unit.as_str(interval.duration));
+            match &interval.mode {
+                QuotaIntervalModeSpec::Max(limits) => {
+                    self.push(" MAX ");
+                    for (j, lim) in limits.iter().enumerate() {
+                        if j > 0 {
+                            self.push(", ");
+                        }
+                        self.push(lim.metric.as_str());
+                        self.push(" = ");
+                        self.push(&format_number(&lim.value));
+                    }
+                }
+                QuotaIntervalModeSpec::NoLimits => self.push(" NO LIMITS"),
+                QuotaIntervalModeSpec::TrackingOnly => self.push(" TRACKING ONLY"),
+            }
+        }
+    }
+
+    pub(super) fn create_quota_stmt(&mut self, stmt: &CreateQuotaStmt) {
+        self.push("CREATE QUOTA ");
+        if stmt.if_not_exists {
+            self.push("IF NOT EXISTS ");
+        }
+        self.push(&quote_identifier(&stmt.name));
+        self.push(" KEYED BY ");
+        self.push(stmt.key_type.as_str());
+        if !stmt.intervals.is_empty() {
+            self.quota_intervals(&stmt.intervals);
+        }
+        self.subject_list(&stmt.subjects, false);
+    }
+
+    pub(super) fn alter_quota_stmt(&mut self, stmt: &AlterQuotaStmt) {
+        self.push("ALTER QUOTA ");
+        if stmt.if_exists {
+            self.push("IF EXISTS ");
+        }
+        self.push(&quote_identifier(&stmt.name));
+        if let Some(rename_to) = &stmt.rename_to {
+            self.push(" RENAME TO ");
+            self.push(&quote_identifier(rename_to));
+        }
+        if let Some(key_type) = stmt.key_type {
+            self.push(" KEYED BY ");
+            self.push(key_type.as_str());
+        }
+        if let Some(intervals) = &stmt.intervals {
+            self.quota_intervals(intervals);
+        }
+        if let Some(subjects) = &stmt.subjects {
+            self.subject_update(subjects);
+        }
+    }
+
+    pub(super) fn drop_quota_stmt(&mut self, stmt: &DropQuotaStmt) {
+        self.push("DROP QUOTA ");
+        if stmt.if_exists {
+            self.push("IF EXISTS ");
+        }
+        self.push(&quote_identifier(&stmt.name));
+    }
+
+    pub(super) fn show_create_quota_stmt(&mut self, name: &str) {
+        self.push("SHOW CREATE QUOTA ");
+        self.push(&quote_identifier(name));
     }
 }

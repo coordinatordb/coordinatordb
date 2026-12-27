@@ -715,3 +715,160 @@ async fn metastore_access_mutation_replication_snapshot_and_no_plaintext() {
         s.shutdown().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn metastore_replicates_wave2_rbac_and_recovers_via_snapshot() {
+    use coordinator_catalog::access::{
+        AccessMutation, ProfileSettingEntry, ProfileSettingValue, QuotaInterval, QuotaIntervalMode,
+        QuotaKeyType, QuotaLimits, QuotaRecord, RowPolicyCommand, RowPolicyMode, RowPolicyRecord,
+        SettingWritability, SettingsProfileRecord, SubjectFilter, hash_password,
+    };
+
+    let mut cfg = fast_config();
+    cfg.snapshot_threshold_logs = 4;
+    let (router, _dirs, services) = start_three_node_cluster(cfg).await;
+
+    let leader_id = services[0].current_leader().await.expect("elect leader");
+    let leader = services.iter().find(|s| s.raft_id() == leader_id).unwrap();
+    let follower = services.iter().find(|s| s.raft_id() != leader_id).unwrap();
+    let follower_id = follower.raft_id();
+
+    let tenant_only = || SubjectFilter {
+        apply_to_all: false,
+        roles_and_users: ["tenant_a".to_owned()].into_iter().collect(),
+        except: Default::default(),
+    };
+
+    let admin_hash = hash_password("wave2-admin-pass").unwrap();
+    let user_hash = hash_password("wave2-user-pass").unwrap();
+    let v1 = leader
+        .propose_access_change(
+            AccessMutation::CreateUser {
+                name: "admin".into(),
+                if_not_exists: false,
+                password_hash: Some(admin_hash),
+                is_admin: true,
+                is_enabled: true,
+                valid_until_ms: None,
+            },
+            1_700_000_000_000,
+        )
+        .await
+        .expect("create admin");
+    assert_eq!(v1, 1);
+
+    // Isolate follower so Wave 2 mutations compact into an LZ4 Raft snapshot.
+    router.isolate(follower_id);
+    leader
+        .propose_access_change(
+            AccessMutation::CreateUser {
+                name: "tenant_a".into(),
+                if_not_exists: false,
+                password_hash: Some(user_hash),
+                is_admin: false,
+                is_enabled: true,
+                valid_until_ms: None,
+            },
+            1_700_000_000_001,
+        )
+        .await
+        .expect("create tenant_a");
+    leader
+        .propose_access_change(
+            AccessMutation::CreateRowPolicy {
+                record: RowPolicyRecord {
+                    name: "tenant_iso".into(),
+                    database: "default".into(),
+                    table: "events".into(),
+                    mode: RowPolicyMode::Permissive,
+                    command: RowPolicyCommand::All,
+                    using_expr: Some("tenant = 'a'".into()),
+                    with_check_expr: Some("tenant = 'a'".into()),
+                    subjects: tenant_only(),
+                },
+                if_not_exists: false,
+            },
+            1_700_000_000_002,
+        )
+        .await
+        .expect("create row policy");
+    leader
+        .propose_access_change(
+            AccessMutation::CreateSettingsProfile {
+                record: SettingsProfileRecord {
+                    name: "tenant_prof".into(),
+                    settings: vec![ProfileSettingEntry {
+                        name: "max_read_rows".into(),
+                        value: Some(ProfileSettingValue::UInt64(1000)),
+                        min: None,
+                        max: Some(ProfileSettingValue::UInt64(5000)),
+                        writability: Some(SettingWritability::Writable),
+                    }],
+                    inherit: Vec::new(),
+                    subjects: tenant_only(),
+                },
+                if_not_exists: false,
+            },
+            1_700_000_000_003,
+        )
+        .await
+        .expect("create settings profile");
+    let latest_ver = leader
+        .propose_access_change(
+            AccessMutation::CreateQuota {
+                record: QuotaRecord {
+                    name: "tenant_quota".into(),
+                    key_type: QuotaKeyType::UserName,
+                    intervals: vec![QuotaInterval {
+                        duration_secs: 60,
+                        randomized: false,
+                        mode: QuotaIntervalMode::Limited(QuotaLimits {
+                            max_queries: Some(100),
+                            ..QuotaLimits::default()
+                        }),
+                    }],
+                    subjects: tenant_only(),
+                    generation: 0,
+                },
+                if_not_exists: false,
+            },
+            1_700_000_000_004,
+        )
+        .await
+        .expect("create quota");
+    assert_eq!(latest_ver, 5);
+
+    // Extra roles to guarantee snapshot compaction triggers.
+    let mut final_ver = latest_ver;
+    for i in 0..6u64 {
+        final_ver = leader
+            .propose_access_change(
+                AccessMutation::CreateRole {
+                    name: format!("wave2_snap_r_{i}"),
+                    if_not_exists: false,
+                },
+                1_700_000_000_010 + i as i64,
+            )
+            .await
+            .expect("create padding role");
+    }
+
+    router.heal(follower_id);
+    follower
+        .wait_access_version(final_ver, Duration::from_secs(10))
+        .await
+        .expect("follower catches up Wave 2 RBAC state via snapshot");
+    let fstate = follower.state();
+    assert_eq!(fstate.access_state.row_policies.len(), 1);
+    assert!(
+        fstate
+            .access_state
+            .settings_profiles
+            .contains_key("tenant_prof")
+    );
+    assert!(fstate.access_state.quotas.contains_key("tenant_quota"));
+
+    for s in services {
+        s.shutdown().await;
+    }
+}

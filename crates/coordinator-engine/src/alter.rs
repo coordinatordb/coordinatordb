@@ -801,7 +801,21 @@ impl SqlEngine {
             }
             Err(error) => return Err(error),
         };
-        if db != DatabaseId::TEMPORARY {
+        if db != DatabaseId::TEMPORARY && db != DatabaseId::SYSTEM {
+            let db_name = self
+                .snapshot
+                .database(db)
+                .map(|d| d.name.as_str())
+                .unwrap_or(&self.current_name);
+            if self.statement_access().has_row_policies(db_name, &def.name) {
+                return Err(Error::new(
+                    ErrorCode::RowPolicyViolation,
+                    format!(
+                        "TRUNCATE TABLE is not permitted on table '{}' while row-level security policies apply; use DELETE FROM instead",
+                        def.name
+                    ),
+                ));
+            }
             self.flush_async_insert_table_barrier(def.storage.table_id)?;
         }
         if self.tx.is_active() {

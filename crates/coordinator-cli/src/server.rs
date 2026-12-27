@@ -1546,8 +1546,11 @@ struct ClientSession {
     nodes: Option<Arc<NodeCoordinator>>,
     dtx_hub: Arc<ParticipantTxHub>,
     replication: Option<Arc<ReplicationService>>,
+    metastore: Option<Arc<MetastoreHost>>,
+    access: Arc<coordinator::AccessStore>,
     self_node_id: Arc<str>,
     local_only: bool,
+    authenticated_as_node: bool,
     is_replication: bool,
     repl_session: ReplicationSessionState,
     connection: Option<ConnectionGuard>,
@@ -1556,6 +1559,78 @@ struct ClientSession {
     playground: Arc<PlaygroundManager>,
     /** Whether this session recorded any interactive history entries to flush on disconnect. */
     wrote_history: bool,
+}
+
+/**
+ * RAII guard temporarily switching an authenticated inter-node shard [`Connection`] from
+ * [`NodeAllowAllAccess`] (`__node__`) to the end-user's [`coordinator::ExecutionIdentity`]
+ * so `ROW POLICY` and `SETTINGS PROFILE` rules apply identically across shards while
+ * avoiding duplicate quota and concurrency accounting.
+ */
+struct ScopedShardIdentity<'a> {
+    db: &'a mut Connection,
+    active: bool,
+}
+
+impl<'a> ScopedShardIdentity<'a> {
+    /**
+     * Apply `identity` onto `db` when `authenticated_as_node` is true and `identity` names a
+     * real end-user; returns an RAII guard that restores `NodeAllowAllAccess` on drop.
+     */
+    fn enter(
+        db: &'a mut Connection,
+        identity: Option<&coordinator::ExecutionIdentity>,
+        authenticated_as_node: bool,
+        access: &Arc<coordinator::AccessStore>,
+        metastore: Option<&Arc<MetastoreHost>>,
+    ) -> Self {
+        if authenticated_as_node
+            && let Some(id) = identity
+            && !id.user.is_empty()
+            && id.user != crate::cluster_transport::NODE_AUTH_USER
+        {
+            if access.sql_version() < id.access_version
+                && let Some(host) = metastore
+            {
+                let _ = host.sync_access_now();
+            }
+            db.set_select_access(Arc::clone(access) as Arc<dyn coordinator::SelectAccess>);
+            db.set_user(&id.user);
+            db.set_active_roles(id.active_roles.clone());
+            db.set_skip_quota_and_concurrency(true);
+            return Self { db, active: true };
+        }
+        Self { db, active: false }
+    }
+}
+
+impl Drop for ScopedShardIdentity<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.db.set_skip_quota_and_concurrency(false);
+            self.db.set_select_access(Arc::new(NodeAllowAllAccess));
+            self.db.set_user(crate::cluster_transport::NODE_AUTH_USER);
+            self.db.set_active_roles(coordinator::ActiveRoleSet::All);
+        }
+    }
+}
+
+/** Clone `base` with `user` and `is_internal = false` when a shard identity is active. */
+fn process_client_for_identity(
+    base: &ClientInfo,
+    identity: Option<&coordinator::ExecutionIdentity>,
+    authenticated_as_node: bool,
+) -> ClientInfo {
+    let mut out = base.clone();
+    if authenticated_as_node
+        && let Some(id) = identity
+        && !id.user.is_empty()
+        && id.user != crate::cluster_transport::NODE_AUTH_USER
+    {
+        out.user = id.user.clone();
+        out.is_internal = false;
+    }
+    out
 }
 
 impl Drop for ClientSession {
@@ -1863,8 +1938,11 @@ async fn greet_async(
                                     nodes,
                                     dtx_hub,
                                     replication,
+                                    metastore,
+                                    access,
                                     self_node_id,
                                     local_only: local_only || is_replication,
+                                    authenticated_as_node,
                                     is_replication,
                                     repl_session: ReplicationSessionState::default(),
                                     connection,
@@ -1951,12 +2029,14 @@ async fn dispatch_native_request(
         StreamQuery {
             sql: String,
             settings: Vec<coordinator_sql::Setting>,
+            identity: Option<coordinator::ExecutionIdentity>,
         },
         StreamTxQuery {
             gtx_id: u128,
             current_db: String,
             sql: String,
             settings: Vec<coordinator_sql::Setting>,
+            identity: Option<coordinator::ExecutionIdentity>,
         },
         StreamDagStage(Box<coordinator_cluster::DagStageStreamRequest>),
         StreamSearchScatter(Box<coordinator_cluster::SearchScatterRequest>),
@@ -1965,6 +2045,7 @@ async fn dispatch_native_request(
             prefix: String,
             format: String,
             settings: Vec<coordinator_sql::Setting>,
+            identity: Option<coordinator::ExecutionIdentity>,
         },
         StreamTxInsert {
             gtx_id: u128,
@@ -1972,6 +2053,7 @@ async fn dispatch_native_request(
             prefix: String,
             format: String,
             settings: Vec<coordinator_sql::Setting>,
+            identity: Option<coordinator::ExecutionIdentity>,
         },
         WorkerRequest,
     }
@@ -2175,21 +2257,47 @@ async fn dispatch_native_request(
         Ok(Request::QueryStream(sql)) => RouteKind::StreamQuery {
             sql: sql.to_owned(),
             settings: Vec::new(),
+            identity: None,
         },
         Ok(Request::QueryStreamWithSettings { sql, settings }) => RouteKind::StreamQuery {
             sql: sql.to_owned(),
             settings,
+            identity: None,
         },
+        Ok(Request::ShardQueryStream {
+            sql,
+            settings,
+            identity,
+        }) => {
+            if !client.local_only || !client.authenticated_as_node {
+                RouteKind::FastResponse(refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::AccessDenied,
+                        "shard query stream RPC requires an authenticated inter-node session",
+                    ),
+                    max_message_size,
+                ))
+            } else {
+                RouteKind::StreamQuery {
+                    sql: sql.to_owned(),
+                    settings,
+                    identity,
+                }
+            }
+        }
         Ok(Request::TxQueryStream {
             gtx_id,
             current_db,
             sql,
             settings,
+            identity,
         }) => RouteKind::StreamTxQuery {
             gtx_id,
             current_db: current_db.to_owned(),
             sql: sql.to_owned(),
             settings,
+            identity,
         },
         Ok(Request::DagStageStream(req)) => RouteKind::StreamDagStage(Box::new(req)),
         Ok(Request::SearchScatter(req)) => RouteKind::StreamSearchScatter(req),
@@ -2202,6 +2310,18 @@ async fn dispatch_native_request(
             prefix: prefix.to_owned(),
             format: format.to_owned(),
             settings,
+            identity: None,
+        },
+        Ok(Request::ShardInsert {
+            prefix,
+            format,
+            settings,
+            identity,
+        }) => RouteKind::StreamInsert {
+            prefix: prefix.to_owned(),
+            format: format.to_owned(),
+            settings,
+            identity,
         },
         Ok(Request::TxInsert {
             gtx_id,
@@ -2209,12 +2329,14 @@ async fn dispatch_native_request(
             prefix,
             format,
             settings,
+            identity,
         }) => RouteKind::StreamTxInsert {
             gtx_id,
             current_db: current_db.to_owned(),
             prefix: prefix.to_owned(),
             format: format.to_owned(),
             settings,
+            identity,
         },
         _ => RouteKind::WorkerRequest,
     };
@@ -2256,7 +2378,11 @@ async fn dispatch_native_request(
             }
             DispatchOutcome::Continue(client)
         }
-        RouteKind::StreamQuery { sql, settings } => {
+        RouteKind::StreamQuery {
+            sql,
+            settings,
+            identity,
+        } => {
             let Some(permit) = admission.queries.acquire() else {
                 let kind = statement_kind_from_sql(&sql);
                 let payload = refuse_too_many_queries(
@@ -2291,6 +2417,7 @@ async fn dispatch_native_request(
                         &mut client,
                         &sql,
                         &settings,
+                        identity.as_ref(),
                         max_message_size,
                         &permit,
                         cancel_worker,
@@ -2306,6 +2433,7 @@ async fn dispatch_native_request(
                         &mut client,
                         &sql,
                         &settings,
+                        identity.as_ref(),
                         max_message_size,
                         &permit,
                         cancel_worker,
@@ -2377,6 +2505,7 @@ async fn dispatch_native_request(
             current_db,
             sql,
             settings,
+            identity,
         } => {
             if !client.local_only {
                 let payload = refuse(
@@ -2433,6 +2562,7 @@ async fn dispatch_native_request(
                     &current_db,
                     &sql,
                     &settings,
+                    identity.as_ref(),
                     max_message_size,
                     &permit,
                     cancel_worker,
@@ -2851,7 +2981,33 @@ async fn dispatch_native_request(
             prefix,
             format,
             settings,
+            identity,
         } => {
+            if identity.is_some() && !client.local_only {
+                if let Err(err) = drain_insert_async(stream, max_message_size).await {
+                    return DispatchOutcome::Close {
+                        client: Some(client),
+                        result: Err(err.into()),
+                    };
+                }
+                let payload = refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::AccessDenied,
+                        "shard insert RPC requires an authenticated inter-node session",
+                    ),
+                    max_message_size,
+                );
+                if let Err(err) =
+                    write_frame_with_limit_async(stream, &payload, max_message_size).await
+                {
+                    return DispatchOutcome::Close {
+                        client: Some(client),
+                        result: Err(err.into()),
+                    };
+                }
+                return DispatchOutcome::Continue(client);
+            }
             let Some(permit) = admission.queries.acquire() else {
                 if let Err(err) = drain_insert_async(stream, max_message_size).await {
                     return DispatchOutcome::Close {
@@ -2894,6 +3050,7 @@ async fn dispatch_native_request(
                         &prefix,
                         &format,
                         &settings,
+                        identity.as_ref(),
                         max_message_size,
                         permit,
                         cancel_worker,
@@ -2910,6 +3067,7 @@ async fn dispatch_native_request(
                         &prefix,
                         &format,
                         &settings,
+                        identity.as_ref(),
                         max_message_size,
                         permit,
                         cancel_worker,
@@ -2993,6 +3151,7 @@ async fn dispatch_native_request(
             prefix,
             format,
             settings,
+            identity,
         } => {
             if !client.local_only {
                 if let Err(err) = drain_insert_async(stream, max_message_size).await {
@@ -3063,6 +3222,7 @@ async fn dispatch_native_request(
                     &prefix,
                     &format,
                     &settings,
+                    identity.as_ref(),
                     max_message_size,
                     permit,
                     cancel_worker,
@@ -3276,6 +3436,7 @@ fn execute_worker_request(
                 client,
                 sql,
                 &[],
+                None,
                 max_message_size,
                 &permit,
                 cancellation,
@@ -3295,6 +3456,7 @@ fn execute_worker_request(
                 client,
                 sql,
                 &settings,
+                None,
                 max_message_size,
                 &permit,
                 cancellation,
@@ -3308,6 +3470,43 @@ fn execute_worker_request(
                 max_message_size,
             ),
         },
+        Ok(Request::ShardQuery {
+            sql,
+            settings,
+            identity,
+        }) => {
+            if !client.local_only || !client.authenticated_as_node {
+                refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::AccessDenied,
+                        "shard query RPC requires an authenticated inter-node session",
+                    ),
+                    max_message_size,
+                )
+            } else {
+                match admission.queries.acquire() {
+                    Some(permit) => run_query(
+                        peer,
+                        client,
+                        sql,
+                        &settings,
+                        identity.as_ref(),
+                        max_message_size,
+                        &permit,
+                        cancellation,
+                    ),
+                    None => refuse_too_many_queries(
+                        peer,
+                        client,
+                        sql,
+                        statement_kind_from_sql(sql),
+                        admission,
+                        max_message_size,
+                    ),
+                }
+            }
+        }
         Ok(Request::QueryParams {
             sql,
             params,
@@ -3581,16 +3780,29 @@ fn execute_worker_request(
                     .connection
                     .as_ref()
                     .map(|connection| connection.start_query(id));
-                client
-                    .db
-                    .begin_query(id, client.process_client.clone(), cancellation);
+                let req_client = process_client_for_identity(
+                    &client.process_client,
+                    req.identity.as_ref(),
+                    client.authenticated_as_node,
+                );
+                client.db.begin_query(id, req_client, cancellation);
                 if let Err(error) = nodes.wait_for_catalog_version(req.catalog_version) {
                     return refuse(peer, &error, max_message_size);
                 }
                 let scatter_res = if let Some(gtx_id) = req.gtx_id {
                     let db_opt = (!req.current_db.is_empty()).then_some(req.current_db.as_str());
+                    let auth_node = client.authenticated_as_node;
+                    let access = Arc::clone(&client.access);
+                    let metastore = client.metastore.clone();
                     client.dtx_hub.with_active_conn(gtx_id, db_opt, |conn| {
-                        let mut local_exec = ConnectionLocalExecutor::new(conn);
+                        let scoped = ScopedShardIdentity::enter(
+                            conn,
+                            req.identity.as_ref(),
+                            auth_node,
+                            &access,
+                            metastore.as_ref(),
+                        );
+                        let mut local_exec = ConnectionLocalExecutor::new(scoped.db);
                         nodes.execute_local_dag_scatter(&mut local_exec, &req)
                     })
                 } else {
@@ -3606,7 +3818,14 @@ fn execute_worker_request(
                             return refuse(peer, &error, max_message_size);
                         }
                     }
-                    let mut local_exec = ConnectionLocalExecutor::new(&mut client.db);
+                    let scoped = ScopedShardIdentity::enter(
+                        &mut client.db,
+                        req.identity.as_ref(),
+                        client.authenticated_as_node,
+                        &client.access,
+                        client.metastore.as_ref(),
+                    );
+                    let mut local_exec = ConnectionLocalExecutor::new(scoped.db);
                     nodes.execute_local_dag_scatter(&mut local_exec, &req)
                 };
                 match scatter_res {
@@ -3658,6 +3877,7 @@ fn execute_worker_request(
             current_db,
             sql,
             settings,
+            identity,
         }) => {
             if !client.local_only {
                 return refuse(
@@ -3670,8 +3890,18 @@ fn execute_worker_request(
                 );
             }
             let db_opt = (!current_db.is_empty()).then_some(current_db);
+            let auth_node = client.authenticated_as_node;
+            let access = Arc::clone(&client.access);
+            let metastore = client.metastore.clone();
             match client.dtx_hub.with_active_conn(gtx_id, db_opt, |conn| {
-                conn.query_with_settings(sql, &settings)
+                let scoped = ScopedShardIdentity::enter(
+                    conn,
+                    identity.as_ref(),
+                    auth_node,
+                    &access,
+                    metastore.as_ref(),
+                );
+                scoped.db.query_with_settings(sql, &settings)
             }) {
                 Ok(res) => match result_response_with_limit(&res, max_message_size) {
                     Ok(payload) => payload,
@@ -3927,6 +4157,7 @@ fn run_insert(
     prefix: &str,
     format: &str,
     settings: &[coordinator_sql::Setting],
+    identity: Option<&coordinator::ExecutionIdentity>,
     max_message_size: usize,
     _permit: Permit,
     cancellation: QueryCancellation,
@@ -3935,6 +4166,9 @@ fn run_insert(
         db,
         nodes,
         local_only,
+        authenticated_as_node,
+        access,
+        metastore,
         connection,
         process_client,
         user,
@@ -3945,7 +4179,16 @@ fn run_insert(
     let _activity = connection
         .as_ref()
         .map(|connection| connection.start_query(id));
-    db.begin_query(id, process_client.clone(), cancellation);
+    let req_client = process_client_for_identity(process_client, identity, *authenticated_as_node);
+    let scoped = ScopedShardIdentity::enter(
+        db,
+        identity,
+        *authenticated_as_node,
+        access,
+        metastore.as_ref(),
+    );
+    let db = &mut *scoped.db;
+    db.begin_query(id, req_client, cancellation);
     let started = Instant::now();
 
     let insert_sql = format!("{prefix} FORMAT {format}");
@@ -3957,7 +4200,26 @@ fn run_insert(
         return Ok(refuse(peer, &err, max_message_size));
     }
 
+    let mut coord_gov: Option<coordinator::CoordinatorGovernance> = None;
     if !*local_only && let Some(nodes) = nodes.as_ref() {
+        let gov = match db.begin_coordinator_governance(settings, None) {
+            Ok(gov) => gov,
+            Err(error) => {
+                drain_insert_channel(frames);
+                db.record_query_log_error(&insert_sql, "Insert", &error);
+                crate::audit::query(
+                    "native",
+                    user,
+                    peer,
+                    id,
+                    "Insert",
+                    false,
+                    Some(error.error_code()),
+                    started.elapsed(),
+                );
+                return Ok(reject(&error, max_message_size, |_| {}));
+            }
+        };
         let target = {
             let mut local_exec = ConnectionLocalExecutor::new(db);
             nodes.begin_streaming_insert(&mut local_exec, prefix, format, settings)
@@ -3975,6 +4237,11 @@ fn run_insert(
                         let cancelled = Error::new(
                             ErrorCode::QueryWasCancelled,
                             "client closed the connection during INSERT",
+                        );
+                        db.finish_coordinator_governance(
+                            gov,
+                            0,
+                            Some(ErrorCode::QueryWasCancelled),
                         );
                         db.record_external_query_log(
                             started.elapsed(),
@@ -4026,6 +4293,11 @@ fn run_insert(
                                 nodes.dtx_manager().mark_aborted(gtx);
                             }
                             let elapsed = started.elapsed();
+                            let (success, error_code) = match &failure {
+                                Some(error) => (false, Some(error.error_code())),
+                                None => (true, None),
+                            };
+                            db.finish_coordinator_governance(gov, 0, error_code);
                             db.record_external_query_log(
                                 elapsed,
                                 &insert_sql,
@@ -4036,10 +4308,6 @@ fn run_insert(
                                 total_bytes,
                                 failure.as_ref().map_or(Ok(()), Err),
                             );
-                            let (success, error_code) = match &failure {
-                                Some(error) => (false, Some(error.error_code())),
-                                None => (true, None),
-                            };
                             crate::audit::query(
                                 "native", user, peer, id, "Insert", success, error_code, elapsed,
                             );
@@ -4067,8 +4335,11 @@ fn run_insert(
                     }
                 }
             }
-            Ok(StreamingInsertTarget::Local) => {}
+            Ok(StreamingInsertTarget::Local) => {
+                coord_gov = Some(gov);
+            }
             Err(error) => {
+                db.finish_coordinator_governance(gov, 0, Some(error.error_code()));
                 drain_insert_channel(frames);
                 db.record_query_log_error(&insert_sql, "Insert", &error);
                 crate::audit::query(
@@ -4110,6 +4381,9 @@ fn run_insert(
     loop {
         let Some(frame) = frames.blocking_recv() else {
             db.abort_batch();
+            if let Some(gov) = coord_gov.take() {
+                db.finish_coordinator_governance(gov, 0, Some(ErrorCode::QueryWasCancelled));
+            }
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "client closed the connection during INSERT",
@@ -4200,6 +4474,9 @@ fn run_insert(
                     Some(error) => (false, Some(error.error_code())),
                     None => (true, None),
                 };
+                if let Some(gov) = coord_gov.take() {
+                    db.finish_coordinator_governance(gov, 0, error_code);
+                }
                 crate::audit::query(
                     "native",
                     user,
@@ -4302,6 +4579,7 @@ fn run_import(
             client,
             &sql,
             &[],
+            None,
             max_message_size,
             &permit,
             cancellation.clone(),
@@ -4328,11 +4606,13 @@ fn run_import(
     unreachable!("u64 table suffix space is finite")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_query(
     peer: &str,
     client: &mut ClientSession,
     sql: &str,
     settings: &[coordinator_sql::Setting],
+    identity: Option<&coordinator::ExecutionIdentity>,
     max_message_size: usize,
     _permit: &Permit,
     cancellation: QueryCancellation,
@@ -4341,6 +4621,9 @@ fn run_query(
         db,
         nodes,
         local_only,
+        authenticated_as_node,
+        access,
+        metastore,
         connection,
         process_client,
         user,
@@ -4351,7 +4634,16 @@ fn run_query(
     let _activity = connection
         .as_ref()
         .map(|connection| connection.start_query(id));
-    db.begin_query(id, process_client.clone(), cancellation);
+    let req_client = process_client_for_identity(process_client, identity, *authenticated_as_node);
+    let scoped = ScopedShardIdentity::enter(
+        db,
+        identity,
+        *authenticated_as_node,
+        access,
+        metastore.as_ref(),
+    );
+    let db = &mut *scoped.db;
+    db.begin_query(id, req_client, cancellation);
     // Only the log drops the trailing whitespace; the engine runs the SQL as sent.
     let logged = coordinator_sql::redact_sql_secrets(sql.trim_end());
     let logged = logged.as_ref();
@@ -4383,35 +4675,46 @@ fn run_query(
                         }
                     }
                 } else {
-                    db.set_suppress_query_log(true);
-                    let res = {
-                        let mut local_exec = ConnectionLocalExecutor::new(db);
-                        nodes.execute_query(&mut local_exec, sql, settings)
-                    };
-                    db.set_suppress_query_log(false);
-                    match &res {
-                        Ok(qr) => db.record_external_query_log(
-                            started.elapsed(),
-                            sql,
-                            statement,
-                            settings,
-                            qr.rows.len() as u64,
-                            0,
-                            0,
-                            Ok(()),
-                        ),
-                        Err(error) => db.record_external_query_log(
-                            started.elapsed(),
-                            sql,
-                            statement,
-                            settings,
-                            0,
-                            0,
-                            0,
-                            Err(error),
-                        ),
+                    match db.begin_coordinator_governance(settings, Some(&ast.statements[0])) {
+                        Ok(gov) => {
+                            db.set_suppress_query_log(true);
+                            let res = {
+                                let mut local_exec = ConnectionLocalExecutor::new(db);
+                                nodes.execute_query(&mut local_exec, sql, settings)
+                            };
+                            db.set_suppress_query_log(false);
+                            let result_rows = res.as_ref().map_or(0, |qr| qr.rows.len() as u64);
+                            let err_code = res.as_ref().err().map(Error::error_code);
+                            db.finish_coordinator_governance(gov, result_rows, err_code);
+                            match &res {
+                                Ok(qr) => db.record_external_query_log(
+                                    started.elapsed(),
+                                    sql,
+                                    statement,
+                                    settings,
+                                    qr.rows.len() as u64,
+                                    0,
+                                    0,
+                                    Ok(()),
+                                ),
+                                Err(error) => db.record_external_query_log(
+                                    started.elapsed(),
+                                    sql,
+                                    statement,
+                                    settings,
+                                    0,
+                                    0,
+                                    0,
+                                    Err(error),
+                                ),
+                            }
+                            res
+                        }
+                        Err(error) => {
+                            db.record_query_log_error(sql, statement, &error);
+                            Err(error)
+                        }
                     }
-                    res
                 }
             } else if let Some(nodes) = nodes.as_ref() {
                 match nodes.ensure_catalog_caught_up() {
@@ -4527,35 +4830,51 @@ fn run_query_params(
                         }
                     }
                 } else {
-                    db.set_suppress_query_log(true);
-                    let res = {
-                        let mut local_exec = ConnectionLocalExecutor::new(db);
-                        nodes.execute_query_with_params(&mut local_exec, sql, params, settings)
-                    };
-                    db.set_suppress_query_log(false);
-                    match &res {
-                        Ok(qr) => db.record_external_query_log(
-                            started.elapsed(),
-                            sql,
-                            statement,
-                            settings,
-                            qr.rows.len() as u64,
-                            0,
-                            0,
-                            Ok(()),
-                        ),
-                        Err(error) => db.record_external_query_log(
-                            started.elapsed(),
-                            sql,
-                            statement,
-                            settings,
-                            0,
-                            0,
-                            0,
-                            Err(error),
-                        ),
+                    match db.begin_coordinator_governance(settings, Some(&ast.statements[0])) {
+                        Ok(gov) => {
+                            db.set_suppress_query_log(true);
+                            let res = {
+                                let mut local_exec = ConnectionLocalExecutor::new(db);
+                                nodes.execute_query_with_params(
+                                    &mut local_exec,
+                                    sql,
+                                    params,
+                                    settings,
+                                )
+                            };
+                            db.set_suppress_query_log(false);
+                            let result_rows = res.as_ref().map_or(0, |qr| qr.rows.len() as u64);
+                            let err_code = res.as_ref().err().map(Error::error_code);
+                            db.finish_coordinator_governance(gov, result_rows, err_code);
+                            match &res {
+                                Ok(qr) => db.record_external_query_log(
+                                    started.elapsed(),
+                                    sql,
+                                    statement,
+                                    settings,
+                                    qr.rows.len() as u64,
+                                    0,
+                                    0,
+                                    Ok(()),
+                                ),
+                                Err(error) => db.record_external_query_log(
+                                    started.elapsed(),
+                                    sql,
+                                    statement,
+                                    settings,
+                                    0,
+                                    0,
+                                    0,
+                                    Err(error),
+                                ),
+                            }
+                            res
+                        }
+                        Err(error) => {
+                            db.record_query_log_error(sql, statement, &error);
+                            Err(error)
+                        }
                     }
-                    res
                 }
             } else if let Some(nodes) = nodes.as_ref() {
                 match nodes.ensure_catalog_caught_up() {
@@ -4735,6 +5054,7 @@ fn run_query_stream(
     client: &mut ClientSession,
     sql: &str,
     settings: &[coordinator_sql::Setting],
+    identity: Option<&coordinator::ExecutionIdentity>,
     max_message_size: usize,
     _permit: &Permit,
     cancellation: QueryCancellation,
@@ -4745,6 +5065,9 @@ fn run_query_stream(
         process_client,
         connection,
         local_only,
+        authenticated_as_node,
+        access,
+        metastore,
         nodes,
         ..
     } = client;
@@ -4753,7 +5076,16 @@ fn run_query_stream(
     let _activity = connection
         .as_ref()
         .map(|connection| connection.start_query(id));
-    db.begin_query(id, process_client.clone(), cancellation);
+    let req_client = process_client_for_identity(process_client, identity, *authenticated_as_node);
+    let scoped = ScopedShardIdentity::enter(
+        db,
+        identity,
+        *authenticated_as_node,
+        access,
+        metastore.as_ref(),
+    );
+    let db = &mut *scoped.db;
+    db.begin_query(id, req_client, cancellation);
     let logged = coordinator_sql::redact_sql_secrets(sql.trim_end());
     let logged = logged.as_ref();
     EXECUTE_QUERY.write(
@@ -4779,8 +5111,8 @@ fn run_query_stream(
 
     let mut total_rows = 0usize;
     let outcome: Result<(), Error> = (|| {
-        match parsed {
-            Ok(ast) if ast.statements.len() == 1 => {}
+        let parsed_stmt = match parsed {
+            Ok(mut ast) if ast.statements.len() == 1 => ast.statements.remove(0),
             Ok(_) => {
                 let error = Error::new(ErrorCode::SyntaxError, "Multi-statements are not allowed");
                 db.record_query_log_error(sql, statement, &error);
@@ -4790,7 +5122,7 @@ fn run_query_stream(
                 db.record_query_log_error(sql, statement, &error);
                 return Err(error);
             }
-        }
+        };
 
         let default_comp = nodes
             .as_ref()
@@ -4805,6 +5137,13 @@ fn run_query_stream(
                 nodes.is_local_only_query(&local_exec, sql) && !nodes.has_metastore()
             };
             if !local_direct {
+                let gov = match db.begin_coordinator_governance(settings, Some(&parsed_stmt)) {
+                    Ok(gov) => gov,
+                    Err(error) => {
+                        db.record_query_log_error(sql, statement, &error);
+                        return Err(error);
+                    }
+                };
                 db.set_suppress_query_log(true);
                 let mut result_bytes = 0u64;
                 let stream_res: Result<(), Error> = (|| {
@@ -4826,6 +5165,11 @@ fn run_query_stream(
                     Ok(())
                 })();
                 db.set_suppress_query_log(false);
+                db.finish_coordinator_governance(
+                    gov,
+                    total_rows as u64,
+                    stream_res.as_ref().err().map(Error::error_code),
+                );
                 db.record_external_query_log(
                     started.elapsed(),
                     sql,
@@ -4933,6 +5277,9 @@ fn run_shuffle_stage(
         connection,
         nodes,
         dtx_hub,
+        authenticated_as_node,
+        access,
+        metastore,
         ..
     } = client;
     let id = QueryId::random();
@@ -4940,7 +5287,12 @@ fn run_shuffle_stage(
     let _activity = connection
         .as_ref()
         .map(|connection| connection.start_query(id));
-    db.begin_query(id, process_client.clone(), cancellation);
+    let req_client = process_client_for_identity(
+        process_client,
+        req.identity.as_ref(),
+        *authenticated_as_node,
+    );
+    db.begin_query(id, req_client, cancellation);
     let started = Instant::now();
 
     let mut client_disconnected = false;
@@ -4978,6 +5330,14 @@ fn run_shuffle_stage(
                         format!("USE {}", coordinator_sql::quote_identifier(&req.current_db));
                     conn.execute(&use_sql)?;
                 }
+                let scoped = ScopedShardIdentity::enter(
+                    conn,
+                    req.identity.as_ref(),
+                    *authenticated_as_node,
+                    access,
+                    metastore.as_ref(),
+                );
+                let conn = &mut *scoped.db;
                 let mut query = conn.execute_dag_stage_stream(
                     &req.sql,
                     &req.settings,
@@ -5096,6 +5456,9 @@ fn run_search_scatter(
         process_client,
         connection,
         nodes,
+        authenticated_as_node,
+        access,
+        metastore,
         ..
     } = client;
     let id = QueryId::random();
@@ -5104,7 +5467,20 @@ fn run_search_scatter(
         .as_ref()
         .map(|connection| connection.start_query(id));
     let cancel_check = cancellation.clone();
-    db.begin_query(id, process_client.clone(), cancellation);
+    let req_client = process_client_for_identity(
+        process_client,
+        req.identity.as_ref(),
+        *authenticated_as_node,
+    );
+    let scoped = ScopedShardIdentity::enter(
+        db,
+        req.identity.as_ref(),
+        *authenticated_as_node,
+        access,
+        metastore.as_ref(),
+    );
+    let db = &mut *scoped.db;
+    db.begin_query(id, req_client, cancellation);
     let started = Instant::now();
 
     let mut client_disconnected = false;
@@ -5436,6 +5812,7 @@ fn run_tx_query_stream(
     current_db: &str,
     sql: &str,
     settings: &[coordinator_sql::Setting],
+    identity: Option<&coordinator::ExecutionIdentity>,
     max_message_size: usize,
     _permit: &Permit,
     cancellation: QueryCancellation,
@@ -5445,6 +5822,9 @@ fn run_tx_query_stream(
         dtx_hub,
         process_client,
         connection,
+        authenticated_as_node,
+        access,
+        metastore,
         ..
     } = client;
     let id = QueryId::random();
@@ -5465,8 +5845,17 @@ fn run_tx_query_stream(
         effective_shuffle_settings(settings, n.config().compression, 0).compression
     });
     let db_opt = (!current_db.is_empty()).then_some(current_db);
+    let req_client = process_client_for_identity(process_client, identity, *authenticated_as_node);
     let outcome: Result<(), Error> = dtx_hub.with_active_conn(gtx_id, db_opt, |conn| {
-        conn.begin_query(id, process_client.clone(), cancellation);
+        let scoped = ScopedShardIdentity::enter(
+            conn,
+            identity,
+            *authenticated_as_node,
+            access,
+            metastore.as_ref(),
+        );
+        let conn = &mut *scoped.db;
+        conn.begin_query(id, req_client, cancellation);
         let run = (|| -> Result<(), Error> {
             let mut query = conn.query_stream_with_settings(sql, settings)?;
             let meta = query.metadata().clone();
@@ -5513,12 +5902,16 @@ fn run_tx_insert(
     prefix: &str,
     format: &str,
     settings: &[coordinator_sql::Setting],
+    identity: Option<&coordinator::ExecutionIdentity>,
     max_message_size: usize,
     _permit: Permit,
     cancellation: QueryCancellation,
 ) -> io::Result<Vec<u8>> {
     let ClientSession {
         dtx_hub,
+        authenticated_as_node,
+        access,
+        metastore,
         process_client,
         connection,
         ..
@@ -5530,11 +5923,20 @@ fn run_tx_insert(
         .map(|connection| connection.start_query(id));
 
     let db_opt = (!current_db.is_empty()).then_some(current_db);
+    let req_client = process_client_for_identity(process_client, identity, *authenticated_as_node);
     let mut eof_err: Option<io::Error> = None;
     let mut entered = false;
     let outcome = dtx_hub.with_active_conn(gtx_id, db_opt, |db| {
         entered = true;
-        db.begin_query(id, process_client.clone(), cancellation);
+        let scoped = ScopedShardIdentity::enter(
+            db,
+            identity,
+            *authenticated_as_node,
+            access,
+            metastore.as_ref(),
+        );
+        let db = &mut *scoped.db;
+        db.begin_query(id, req_client.clone(), cancellation);
         let mut decoder = InsertDecoder::new(format);
         let mut failure = decoder.as_ref().err().cloned();
         let mut rows = Vec::new();

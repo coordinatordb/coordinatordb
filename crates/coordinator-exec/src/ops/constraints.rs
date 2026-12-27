@@ -1,7 +1,7 @@
 /*! INSERT constraint checks require true and equal lengths within each Nested structure. */
 
 use coordinator_expr::eval;
-use coordinator_plan::{CheckConstraint, NestedSizes};
+use coordinator_plan::{CheckConstraint, NestedSizes, RowPolicyCheck};
 use coordinator_types::{ConstraintKind, Error, ErrorCode, Result, Value, truth};
 
 use crate::context::EvalCtx;
@@ -15,6 +15,37 @@ pub(crate) fn enforce_checks(
         if check_violated(&eval(&check.expr, logical, ctx)?) {
             return Err(Error::constraint(ConstraintKind::Check, &check.detail));
         }
+    }
+    Ok(())
+}
+
+/**
+ * Enforce an optional compiled `ROW POLICY` predicate against a logical table row.
+ *
+ * Evaluates to `Err(ErrorCode::RowPolicyViolation)` (`4007`) whenever the predicate
+ * yields `false` (`0`) or `NULL` (fail-closed, identical to SQL `CHECK` / `WHERE` truth).
+ *
+ * # Errors
+ *
+ * - `ROW_POLICY_VIOLATION` (`4007`) - the row fails the active row-level security policy.
+ * - Propagates any expression evaluation error.
+ */
+pub(crate) fn enforce_rls_check(
+    check: Option<&RowPolicyCheck>,
+    logical: &[Value],
+    ctx: &mut EvalCtx<'_>,
+) -> Result<()> {
+    let Some(check) = check else {
+        return Ok(());
+    };
+    if check_violated(&eval(&check.expr, logical, ctx)?) {
+        return Err(Error::new(
+            ErrorCode::RowPolicyViolation,
+            format!(
+                "Row violates row-level security policy for table \"{}\" ({})",
+                check.table, check.operation
+            ),
+        ));
     }
     Ok(())
 }

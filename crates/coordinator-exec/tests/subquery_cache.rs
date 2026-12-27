@@ -1496,6 +1496,7 @@ fn correlated_memo_disabled_when_statement_mutates() {
         source: Box::new(source),
         source_width: 1,
         checks: vec![],
+        rls_check: None,
         nested: vec![],
         nested_fills: vec![],
         fills: vec![],

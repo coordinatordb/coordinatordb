@@ -65,8 +65,11 @@ pub use ddl::{
 };
 pub use proc::{can_format_proc_embedded_sql, format_call, format_create_procedure, format_do};
 pub use rbac::{
-    format_alter_role, format_alter_user, format_create_role, format_create_user, format_drop_role,
-    format_drop_user, format_grant, format_revoke, format_set_role,
+    format_alter_quota, format_alter_role, format_alter_row_policy, format_alter_settings_profile,
+    format_alter_user, format_create_quota, format_create_role, format_create_row_policy,
+    format_create_settings_profile, format_create_user, format_drop_quota, format_drop_role,
+    format_drop_row_policy, format_drop_settings_profile, format_drop_user, format_grant,
+    format_revoke, format_set_role,
 };
 
 use coordinator_types::{DataType, TextStyle, Value, write_quoted, write_text};
@@ -202,6 +205,24 @@ pub fn format_statement(stmt: &Statement, layout: Layout) -> Option<String> {
         Statement::ShowUsers => w.push("SHOW USERS"),
         Statement::ShowRoles => w.push("SHOW ROLES"),
         Statement::ShowGrants { target } => w.show_grants_stmt(target.as_ref()),
+        Statement::CreateRowPolicy(stmt) => w.create_row_policy_stmt(stmt),
+        Statement::AlterRowPolicy(stmt) => w.alter_row_policy_stmt(stmt),
+        Statement::DropRowPolicy(stmt) => w.drop_row_policy_stmt(stmt),
+        Statement::ShowRowPolicies { target } => w.show_row_policies_stmt(target.as_ref()),
+        Statement::ShowCreateRowPolicy { name, target } => {
+            w.show_create_row_policy_stmt(name, target);
+        }
+        Statement::CreateSettingsProfile(stmt) => w.create_settings_profile_stmt(stmt),
+        Statement::AlterSettingsProfile(stmt) => w.alter_settings_profile_stmt(stmt),
+        Statement::DropSettingsProfile(stmt) => w.drop_settings_profile_stmt(stmt),
+        Statement::ShowSettingsProfiles => w.push("SHOW SETTINGS PROFILES"),
+        Statement::ShowCreateSettingsProfile { name } => w.show_create_settings_profile_stmt(name),
+        Statement::CreateQuota(stmt) => w.create_quota_stmt(stmt),
+        Statement::AlterQuota(stmt) => w.alter_quota_stmt(stmt),
+        Statement::DropQuota(stmt) => w.drop_quota_stmt(stmt),
+        Statement::ShowQuotas => w.push("SHOW QUOTAS"),
+        Statement::ShowCreateQuota { name } => w.show_create_quota_stmt(name),
+        Statement::ShowQuotaCurrent => w.push("SHOW QUOTA CURRENT"),
         _ => return None,
     }
     Some(w.finish())

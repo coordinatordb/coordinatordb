@@ -13,6 +13,7 @@ pub mod mutation;
 pub mod parallel;
 pub(crate) mod partition;
 mod projection;
+pub(crate) mod rls;
 pub mod select;
 pub(crate) mod skipping;
 pub mod trigger;

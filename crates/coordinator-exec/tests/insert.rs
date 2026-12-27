@@ -22,6 +22,7 @@ fn insert(rows: Vec<Vec<Value>>, width: usize, columns: Option<Vec<usize>>) -> P
                     .collect(),
             }),
             checks: vec![],
+            rls_check: None,
             nested: vec![],
             nested_fills: vec![],
             fills: vec![],

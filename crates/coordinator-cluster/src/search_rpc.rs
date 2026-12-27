@@ -14,7 +14,7 @@ use std::sync::Arc;
 use coordinator_columns::{Block, WireCompression};
 use coordinator_sql::{Literal, NumberValue, Setting};
 use coordinator_storage::{Bm25GlobalStats, Bm25TermStats, RowLocator};
-use coordinator_types::DataType;
+use coordinator_types::{DataType, ExecutionIdentity};
 use serde::{Deserialize, Serialize};
 
 use crate::topology::NodeEndpoint;
@@ -303,6 +303,8 @@ pub struct SearchScatterRequest {
     pub snapshot_ttl_ms: u64,
     /** Preferred wire compression for streamed candidate blocks. */
     pub compression: WireCompression,
+    /** Optional end-user RBAC execution identity enforced on the remote shard. */
+    pub identity: Option<ExecutionIdentity>,
 }
 
 /** Columnar candidate output returned by one shard for one Phase-1 branch. */

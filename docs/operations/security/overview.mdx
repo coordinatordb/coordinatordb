@@ -1,6 +1,6 @@
 ---
 title: "Security Overview"
-description: "Configure live SQL RBAC with Argon2id and Raft replication, first-boot environment bootstrap, native TCP TLS, and security audit logging."
+description: "Configure live SQL RBAC with Argon2id and Raft replication, row-level security, settings profiles, quotas, first-boot environment bootstrap, native TCP TLS, and audit logging."
 language: en
 navigation:
   label: "Security"
@@ -68,8 +68,9 @@ Key security properties of SQL RBAC:
 - **No user-enumeration timing leaks**: Password verification always runs in constant time with `Argon2id`, unknown usernames execute a matching dummy check, and account status (`DISABLE` / `VALID UNTIL` → `ACCOUNT_DISABLED`, HTTP `403 Forbidden`) is only checked **after** the password verifies.
 - **Zero plaintext secret leakage**: `WITH PASSWORD '...'` and `WITH PASSWORD HASH '...'` literals are redacted to `'***'` in `system.query_log`, `system.running_queries`, `system.client_history`, audit logs, and error logs. `SHOW CREATE USER` and `system.users` never expose password hashes.
 - **Crash-safe local storage**: Users, roles, and grants are persisted atomically to `access/access.bin` (inside `system-head.cdb`) with a magic header (`CDBACCESS1`) and CRC32C checksum.
-- **Live cluster replication via Raft**: On a cluster with the embedded Raft metastore, the coordinator hashes plaintext passwords with `Argon2id` **before** proposing the change to Raft (`ApplyAccessChange`). Committed mutations replicate linearizably across all leaders, followers, learners, and LZ4 snapshots with zero plaintext passwords on the wire or in Raft WAL. If a client logs into another node immediately after a `CREATE USER` or password change, that node performs a single automatic metastore catch-up so new credentials work right away.
-- **Session controls & inspection**: Users can rotate their own passwords (`ALTER USER CURRENT_USER WITH PASSWORD '...'`) without `ACCESS` privilege, narrow active privileges with `SET ROLE`, and inspect permissions through `SHOW USERS`, `SHOW ROLES`, `SHOW GRANTS`, `SHOW CREATE USER/ROLE`, `current_roles()`, and the four virtual tables `system.users`, `system.roles`, `system.role_grants`, and `system.grants`.
+- **Live cluster replication via Raft**: On a cluster with the embedded Raft metastore, the coordinator hashes plaintext passwords with `Argon2id` **before** proposing the change to Raft (`ApplyAccessChange`). Committed mutations (users, roles, grants, row policies, settings profiles, and quotas) replicate linearizably across all leaders, followers, learners, and LZ4 snapshots with zero plaintext passwords on the wire or in Raft WAL. If a client logs into another node immediately after a `CREATE USER` or password change, that node performs a single automatic metastore catch-up so new credentials work right away.
+- **Row-level security, settings profiles, and quotas**: Enforce multi-tenant row filtering and write checks with `ROW POLICY`, lock or bound query settings (`max_workers`, `max_query_memory`, `max_read_rows`, `max_result_rows`, `max_concurrent_queries`, etc.) with `SETTINGS PROFILE`, and cap windowed resource consumption with `QUOTA`. On clustered queries, the coordinator forwards end-user `ExecutionIdentity` over native protocol v23 so shards enforce identical row policies locally. See [Row-Level Security, Settings Profiles, and Quotas](./isolation-and-quotas.mdx).
+- **Session controls & inspection**: Users can rotate their own passwords (`ALTER USER CURRENT_USER WITH PASSWORD '...'`) without `ACCESS` privilege, narrow active privileges with `SET ROLE`, and inspect permissions, policies, profiles, and quotas through `SHOW USERS`, `SHOW ROLES`, `SHOW GRANTS`, `SHOW ROW POLICIES`, `SHOW SETTINGS PROFILES`, `SHOW QUOTAS`, `SHOW QUOTA [CURRENT]`, `SHOW CREATE ...`, `current_roles()`, and the eight virtual RBAC tables (`system.users`, `system.roles`, `system.role_grants`, `system.grants`, `system.row_policies`, `system.settings_profiles`, `system.quotas`, and `system.quota_usage`).
 
 See [Access Control Statements (SQL RBAC)](../../sql/statements/access-control.mdx) for complete SQL syntax, privilege compatibility rules, and system table schemas.
 
@@ -89,7 +90,7 @@ See [Access Control Statements (SQL RBAC)](../../sql/statements/access-control.m
 | `RESTORE` | Online SQL `RESTORE TABLE`, `RESTORE DATABASE`, and `RESTORE ALL` on matching target objects (`*.*`, `db.*`, or `db.table`) |
 | `EXECUTE` | `CALL` stored procedures (`PROCEDURE *.*`, `db.*`, `db.proc`, or table scope) and anonymous `DO` blocks |
 | `SYSTEM` | Global-only (`ON *.*`): `SYSTEM` commands (including server-wide `SYSTEM FLUSH ASYNC INSERT QUEUE`), `KILL MUTATION`, `file()`, `url()`, `filesystem()`, `s3()`, `r2()`, `s3Cluster()`, `r2Cluster()`, and authenticated [Prometheus `/metrics`](../metrics.mdx) scrapes (`<require_auth>true</require_auth>`) |
-| `ACCESS` | Global-only (`ON *.*`): SQL RBAC management (`CREATE`/`ALTER`/`DROP USER`, `CREATE`/`ALTER`/`DROP ROLE`, `GRANT`/`REVOKE`, and unrestricted `SHOW USERS`/`SHOW ROLES`/`SHOW GRANTS` & `system.{users, roles, role_grants, grants}` inspection) |
+| `ACCESS` | Global-only (`ON *.*`): SQL RBAC management (`CREATE`/`ALTER`/`DROP USER`, `ROLE`, `ROW POLICY`, `SETTINGS PROFILE`, `QUOTA`, `GRANT`/`REVOKE`, and unrestricted RBAC `SHOW` & `system.{users, roles, role_grants, grants, row_policies, settings_profiles, quotas, quota_usage}` inspection) |
 
 ### Visibility and Sandbox Rules
 
@@ -98,7 +99,7 @@ See [Access Control Statements (SQL RBAC)](../../sql/statements/access-control.m
 - **`system.*` visibility**:
   - Public `system.*` catalog tables remain readable to authenticated users even without explicit table grants.
   - `system.running_queries`, `system.transactions`, `system.backups`, and `system.client_connections` filter rows to the current user unless `ADMIN` or `SYSTEM` is granted.
-  - `system.users`, `system.roles`, `system.role_grants`, and `system.grants` filter rows to the current user and their granted roles unless `ADMIN`, `ACCESS`, or `SYSTEM` is granted.
+  - `system.users`, `system.roles`, `system.role_grants`, `system.grants`, `system.row_policies`, `system.settings_profiles`, `system.quotas`, and `system.quota_usage` filter rows to the current user and their granted roles (plus inherited parent profiles) unless `ADMIN`, `ACCESS`, or `SYSTEM` is granted.
   - `system.client_history` and `system.query_log` require `ADMIN`, `SYSTEM`, or an explicit `SELECT` grant on the respective table.
 - **SSRF & sandbox limits**: In server mode, `url()` blocks loopback and private networks (link-local and cloud metadata addresses are always blocked), and `protobuf_schema_directory` is restricted to `<data_dir>/user_files/`.
 

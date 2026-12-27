@@ -1,6 +1,6 @@
 ---
 title: "Access Control Statements (SQL RBAC)"
-description: "Manage users, roles, privileges, active session roles, and RBAC inspection directly with SQL."
+description: "Manage users, roles, privileges, row policies, settings profiles, resource quotas, active session roles, and RBAC inspection directly with SQL."
 language: en
 navigation:
   label: "Access Control"
@@ -8,7 +8,7 @@ navigation:
 
 # Access Control Statements (SQL RBAC)
 
-CoordinatorDB provides dynamic Role-Based Access Control (RBAC) through standard SQL statements. You can create users and roles, grant and revoke object or administrative privileges, organize roles into hierarchies, switch active roles per session, and inspect effective grants — all live without restarting the server.
+CoordinatorDB provides dynamic Role-Based Access Control (RBAC) through standard SQL statements. You can create users and roles, grant and revoke object or administrative privileges, organize roles into hierarchies, switch active roles per session, isolate rows with `ROW POLICY`, govern query settings with `SETTINGS PROFILE`, enforce windowed budgets with `QUOTA`, and inspect effective rules — all live without restarting the server.
 
 SQL-managed accounts store salted `Argon2id` password hashes in a crash-safe, checksummed local store (`access/access.bin`) and replicate linearizably across cluster nodes through the embedded Raft metastore. For automated first-boot provisioning, set `COORDINATORDB_ADMIN_USER` and `COORDINATORDB_ADMIN_PASSWORD` (or `COORDINATORDB_ADMIN_PASSWORD_FILE`) before starting `coordinatordb serve` — see [Security Overview](../../operations/security/overview.mdx#first-boot-administrator-bootstrap).
 
@@ -207,6 +207,116 @@ SET ROLE role1 [, role2, ...];
 - **`SET ROLE role1, role2`** restricts the session to the listed roles plus any roles they inherit transitively. Every named role must exist (`UNKNOWN_ROLE`) and be granted to the current user (`ACCESS_DENIED`).
 - Active roles are session-local (stateless HTTP requests reset to `ALL` on every request). If a role is later revoked while a session holds it, authorization drops the revoked role immediately on the next statement.
 
+## Managing Row Policies
+
+Row policies enforce row-level security (RLS) on persistent base tables for non-`ADMIN` users. See [Row-Level Security, Settings Profiles, and Quotas](../../operations/security/isolation-and-quotas.mdx) for evaluation semantics and examples.
+
+### `CREATE ROW POLICY`
+
+```sql
+CREATE ROW POLICY [IF NOT EXISTS] name ON [db.]table
+  [AS { PERMISSIVE | RESTRICTIVE }]
+  [FOR { ALL | SELECT | INSERT | UPDATE | DELETE }]
+  [USING (expr)]
+  [WITH CHECK (expr)]
+  [TO { ALL | grantee [, ...] } [EXCEPT grantee [, ...]] | TO NONE];
+```
+
+- Defaults: `AS PERMISSIVE`, `FOR ALL`, `TO ALL`.
+- `FOR SELECT` and `FOR DELETE` accept only `USING`; `FOR INSERT` accepts only `WITH CHECK`; `FOR ALL` and `FOR UPDATE` accept either or both (when `WITH CHECK` is omitted, `USING` is reused for write checks).
+- Policy expressions cannot contain subqueries, aggregate functions, window functions, bind parameters, or `DEFAULT` (`INVALID_ACCESS_OPERATION` `1142`).
+- Once any policy exists on a table, access is fail-closed: if zero `PERMISSIVE` policies match the user's identity and active roles for an operation, reads see zero rows and writes fail with `ROW_POLICY_VIOLATION` (`4007`).
+
+### `ALTER ROW POLICY`
+
+```sql
+ALTER ROW POLICY [IF EXISTS] name ON [db.]table
+  [RENAME TO new_name]
+  [AS { PERMISSIVE | RESTRICTIVE }]
+  [FOR { ALL | SELECT | INSERT | UPDATE | DELETE }]
+  [USING (expr) | USING NONE]
+  [WITH CHECK (expr) | WITH CHECK NONE]
+  [TO { ALL | grantee [, ...] } [EXCEPT grantee [, ...]] | TO NONE];
+```
+
+### `DROP ROW POLICY`
+
+```sql
+DROP ROW POLICY [IF EXISTS] name ON [db.]table;
+```
+
+## Managing Settings Profiles
+
+Settings profiles assign default query settings and enforce `MIN`, `MAX`, and `READONLY` constraints across `SET`, HTTP/native request settings, and statement `SETTINGS` clauses.
+
+### `CREATE SETTINGS PROFILE`
+
+```sql
+CREATE SETTINGS PROFILE [IF NOT EXISTS] name
+  [SETTINGS setting_name [= literal] [MIN literal] [MAX literal] [READONLY | WRITABLE] [, ...]]
+  [INHERIT parent_profile [, ...]]
+  [TO { ALL | grantee [, ...] } [EXCEPT grantee [, ...]] | TO NONE];
+```
+
+- When `TO` is omitted, the profile is unassigned (ideal for reusable base profiles inherited by other profiles).
+- Constraints strictly tighten across `INHERIT` hierarchies and multiple assigned profiles (`MIN` takes the largest lower bound, `MAX` takes the smallest upper bound, `READONLY` is sticky).
+- Setting a `max_*` setting to `0` (unlimited) is rejected with `SETTING_CONSTRAINT_VIOLATION` (`1094`) whenever an active profile defines a positive `MAX` bound.
+- Inheritance cycles fail with `SETTINGS_PROFILE_CYCLE` (`1147`).
+
+### `ALTER SETTINGS PROFILE`
+
+```sql
+ALTER SETTINGS PROFILE [IF EXISTS] name
+  [RENAME TO new_name]
+  [SETTINGS { setting_spec [, ...] | NONE }]
+  [INHERIT { parent_profile [, ...] | NONE }]
+  [TO { ALL | grantee [, ...] } [EXCEPT grantee [, ...]] | TO NONE];
+```
+
+Renaming a profile automatically cascades to every child profile's `INHERIT` list.
+
+### `DROP SETTINGS PROFILE`
+
+```sql
+DROP SETTINGS PROFILE [IF EXISTS] name;
+```
+
+Dropping a profile that another profile inherits fails with `DEPENDENT_OBJECTS_EXIST` (`1035`).
+
+## Managing Resource Quotas
+
+Quotas cap cumulative resource consumption across one or more time intervals.
+
+### `CREATE QUOTA`
+
+```sql
+CREATE QUOTA [IF NOT EXISTS] name
+  [KEYED BY { NONE | USER_NAME | CLIENT_KEY }]
+  [FOR [RANDOMIZED] INTERVAL count { SECOND | MINUTE | HOUR | DAY }
+     { MAX metric = value [, ...] | NO LIMITS | TRACKING ONLY } [, ...]]
+  [TO { ALL | grantee [, ...] } [EXCEPT grantee [, ...]] | TO NONE];
+```
+
+- Supported `MAX` metrics: `queries`, `errors`, `result_rows`, `read_rows` (non-negative integers), and `execution_time` (non-negative integer or decimal seconds, tracked in milliseconds).
+- `KEYED BY NONE` (default) shares one bucket across all matched subjects; `KEYED BY USER_NAME` isolates one bucket per authenticated username; `KEYED BY CLIENT_KEY` isolates one bucket per client-supplied `quota_key` (falling back to username).
+- Exceeding any `MAX` metric fails with `QUOTA_EXCEEDED` (`6012`, HTTP `429`).
+
+### `ALTER QUOTA`
+
+```sql
+ALTER QUOTA [IF EXISTS] name
+  [RENAME TO new_name]
+  [KEYED BY { NONE | USER_NAME | CLIENT_KEY }]
+  [FOR [RANDOMIZED] INTERVAL count unit { MAX ... | NO LIMITS | TRACKING ONLY } [, ...]]
+  [TO { ALL | grantee [, ...] } [EXCEPT grantee [, ...]] | TO NONE];
+```
+
+### `DROP QUOTA`
+
+```sql
+DROP QUOTA [IF EXISTS] name;
+```
+
 ## Inspection Statements, Functions, and System Tables
 
 ### `SHOW` Statements
@@ -217,6 +327,13 @@ SHOW ROLES;
 SHOW GRANTS [FOR { name | CURRENT_USER }];
 SHOW CREATE USER name;
 SHOW CREATE ROLE name;
+SHOW ROW POLICIES [ON [db.]table];
+SHOW CREATE ROW POLICY name ON [db.]table;
+SHOW SETTINGS PROFILES;
+SHOW CREATE SETTINGS PROFILE name;
+SHOW QUOTAS;
+SHOW CREATE QUOTA name;
+SHOW QUOTA [CURRENT];
 ```
 
 | Statement | Output Columns | Required Privilege |
@@ -226,6 +343,13 @@ SHOW CREATE ROLE name;
 | `SHOW GRANTS [FOR ...]` | `grant` (canonical `GRANT ...` strings) | Own account always allowed; other users/roles require `ACCESS` or `SYSTEM` |
 | `SHOW CREATE USER name` | `statement` (never includes password or hash) | Own account always allowed; other users require `ACCESS` or `SYSTEM` |
 | `SHOW CREATE ROLE name` | `statement` | Granted role always allowed; other roles require `ACCESS` or `SYSTEM` |
+| `SHOW ROW POLICIES [ON [db.]table]` | `name`, `database`, `table`, `mode`, `command`, `using_expression`, `with_check_expression`, `apply_to_all`, `apply_to_list`, `apply_to_except` | Scoped to own/role policies; `ACCESS` or `SYSTEM` sees all |
+| `SHOW CREATE ROW POLICY name ON [db.]table` | `statement` | Applicable policy allowed; other policies require `ACCESS` or `SYSTEM` |
+| `SHOW SETTINGS PROFILES` | `name`, `settings`, `inherit`, `apply_to_all`, `apply_to_list`, `apply_to_except` | Scoped to own/role profiles and inherited parents; `ACCESS` or `SYSTEM` sees all |
+| `SHOW CREATE SETTINGS PROFILE name` | `statement` | Applicable or inherited profile allowed; others require `ACCESS` or `SYSTEM` |
+| `SHOW QUOTAS` | `name`, `key_type`, `intervals`, `apply_to_all`, `apply_to_list`, `apply_to_except` | Scoped to own/role quotas; `ACCESS` or `SYSTEM` sees all |
+| `SHOW CREATE QUOTA name` | `statement` | Applicable quota allowed; other quotas require `ACCESS` or `SYSTEM` |
+| `SHOW QUOTA [CURRENT]` | `quota_name`, `quota_key`, `start_time`, `end_time`, `duration_seconds`, `queries`, `max_queries`, `errors`, `max_errors`, `result_rows`, `max_result_rows`, `read_rows`, `max_read_rows`, `execution_time_ms`, `max_execution_time_ms` | Always allowed for current session (bypasses quota throttling) |
 
 ### Session Functions
 
@@ -238,7 +362,7 @@ SELECT current_user() AS user, current_roles() AS roles;
 
 ### System Tables
 
-Four read-only virtual tables expose live RBAC metadata (passwords and hashes are never stored or returned):
+Eight read-only virtual tables expose live RBAC metadata and quota usage (passwords and hashes are never stored or returned):
 
 #### `system.users`
 
@@ -277,19 +401,77 @@ Four read-only virtual tables expose live RBAC metadata (passwords and hashes ar
 | `object_name` | `String` | Target object name, or `'*'` for database-wide or global grants. |
 | `with_grant_option` | `Bool` | Whether the grantee can re-grant or revoke this privilege. |
 
-**Row-level visibility**: Users with `ADMIN`, `ACCESS`, or `SYSTEM` see all rows across all four tables. Other users see only their own row in `system.users`, their granted roles (direct and transitive) in `system.roles`, and the role/privilege grants belonging to themselves or their granted roles.
+#### `system.row_policies`
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `name` | `String` | Row policy name. |
+| `database` | `String` | Target database name. |
+| `table` | `String` | Target base table name. |
+| `mode` | `LowCardinality(String)` | `'PERMISSIVE'` or `'RESTRICTIVE'`. |
+| `command` | `LowCardinality(String)` | `'ALL'`, `'SELECT'`, `'INSERT'`, `'UPDATE'`, or `'DELETE'`. |
+| `using_expression` | `Nullable(String)` | Canonical SQL `USING` predicate, or `NULL`. |
+| `with_check_expression` | `Nullable(String)` | Canonical SQL `WITH CHECK` predicate, or `NULL`. |
+| `apply_to_all` | `Bool` | Whether the policy targets `ALL` users and roles (minus `apply_to_except`). |
+| `apply_to_list` | `Array(String)` | Explicitly targeted user and role names. |
+| `apply_to_except` | `Array(String)` | Excluded user and role names (`EXCEPT`). |
+
+#### `system.settings_profiles`
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `name` | `String` | Settings profile name. |
+| `settings` | `String` | Canonical summary of defaults and `MIN`/`MAX`/`READONLY`/`WRITABLE` constraints. |
+| `inherit` | `Array(String)` | Ordered list of inherited parent profiles. |
+| `apply_to_all` | `Bool` | Whether the profile targets `ALL` users and roles (minus `apply_to_except`). |
+| `apply_to_list` | `Array(String)` | Explicitly targeted user and role names. |
+| `apply_to_except` | `Array(String)` | Excluded user and role names (`EXCEPT`). |
+
+#### `system.quotas`
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `name` | `String` | Resource quota name. |
+| `key_type` | `LowCardinality(String)` | Accounting bucket key: `'NONE'`, `'USER_NAME'`, or `'CLIENT_KEY'`. |
+| `intervals` | `String` | Canonical summary of configured intervals and limits. |
+| `apply_to_all` | `Bool` | Whether the quota targets `ALL` users and roles (minus `apply_to_except`). |
+| `apply_to_list` | `Array(String)` | Explicitly targeted user and role names. |
+| `apply_to_except` | `Array(String)` | Excluded user and role names (`EXCEPT`). |
+
+#### `system.quota_usage`
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `quota_name` | `String` | Name of the active resource quota. |
+| `quota_key` | `String` | Resolved accounting bucket key (empty for `KEYED BY NONE`). |
+| `start_time` | `DateTime64(3)` | UTC start timestamp of the active interval. |
+| `end_time` | `DateTime64(3)` | UTC end timestamp when the active interval resets. |
+| `duration_seconds` | `UInt64` | Interval length in seconds. |
+| `queries` | `UInt64` | Queries started in the current interval. |
+| `max_queries` | `Nullable(UInt64)` | Configured query cap, or `NULL`. |
+| `errors` | `UInt64` | Failed queries recorded in the current interval. |
+| `max_errors` | `Nullable(UInt64)` | Configured error cap, or `NULL`. |
+| `result_rows` | `UInt64` | Result rows returned in the current interval. |
+| `max_result_rows` | `Nullable(UInt64)` | Configured result-row cap, or `NULL`. |
+| `read_rows` | `UInt64` | Physical source rows read in the current interval. |
+| `max_read_rows` | `Nullable(UInt64)` | Configured read-row cap, or `NULL`. |
+| `execution_time_ms` | `UInt64` | Accumulated query execution time in milliseconds. |
+| `max_execution_time_ms` | `Nullable(UInt64)` | Configured execution-time cap in milliseconds, or `NULL`. |
+
+**Row-level visibility**: Users with `ADMIN`, `ACCESS`, or `SYSTEM` see all rows across all eight tables. Other users see only their own row in `system.users`, their granted roles (direct and transitive) in `system.roles`, the grants belonging to themselves or their granted roles in `system.role_grants` and `system.grants`, the policies/quotas/usage applicable to themselves or their granted roles in `system.row_policies`, `system.quotas`, and `system.quota_usage`, and their applicable profiles plus transitively inherited parents in `system.settings_profiles`.
 
 ## Safety, Transactions, and Cluster Behavior
 
 - **No plaintext secrets anywhere**: `WITH PASSWORD '...'` and `WITH PASSWORD HASH '...'` literals are automatically redacted to `'***'` in `system.query_log`, `system.running_queries`, `system.client_history`, audit logs, and error logs. `SHOW CREATE USER` never prints credentials.
 - **Anti-lockout guard**: Any statement that would leave the server with one or more users but zero active administrators (an active user with `ADMIN` or global `ACCESS`) is rejected with `INVALID_ACCESS_OPERATION` (`1142`).
 - **Reserved identity**: The name `__node__` is reserved for internal cluster authentication and cannot be used for a user or role (`INVALID_ACCESS_OPERATION`).
-- **Transactions and replicas**: Mutating RBAC statements (`CREATE`/`ALTER`/`DROP USER`, `CREATE`/`ALTER`/`DROP ROLE`, `GRANT`, `REVOKE`) cannot run inside an open `BEGIN ... COMMIT` transaction (`INVALID_TRANSACTION_STATE` `1014`) or on a read-only replica (`READ_ONLY` `1017`).
-- **Cluster replication**: In a cluster with the embedded Raft metastore, the coordinator hashes plaintext passwords with `Argon2id` before proposing the mutation to Raft. Committed changes apply atomically across all nodes and snapshots with zero plaintext passwords on the wire or in Raft WAL.
+- **Transactions and replicas**: Mutating RBAC statements (`CREATE`/`ALTER`/`DROP USER`, `ROLE`, `ROW POLICY`, `SETTINGS PROFILE`, `QUOTA`, `GRANT`, `REVOKE`) cannot run inside an open `BEGIN ... COMMIT` transaction (`INVALID_TRANSACTION_STATE` `1014`) or on a read-only replica (`READ_ONLY` `1017`).
+- **Cluster replication and distributed RLS**: In a cluster with the embedded Raft metastore, the coordinator hashes plaintext passwords with `Argon2id` before proposing mutations to Raft. Committed users, roles, grants, row policies, settings profiles, and quotas apply atomically across all nodes and snapshots. Distributed queries forward end-user `ExecutionIdentity` across shards over native protocol v23 so row policies evaluate identically on every shard.
 
 ## See Also
 
 - [Security Overview](../../operations/security/overview.mdx)
+- [Row-Level Security, Settings Profiles, and Quotas](../../operations/security/isolation-and-quotas.mdx)
 - [System Tables and Metadata](../meta/overview.mdx)
 - [Utility Functions](../functions/utility.mdx)
 - [Error Codes Reference](../../operations/error-codes.mdx)

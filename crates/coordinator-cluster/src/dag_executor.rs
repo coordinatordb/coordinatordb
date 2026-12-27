@@ -983,6 +983,7 @@ impl NodeCoordinator {
                         compression: eff.compression,
                         settings: settings.to_vec(),
                         gtx_id,
+                        identity: local.execution_identity(),
                     },
                 ));
 
@@ -1007,6 +1008,7 @@ impl NodeCoordinator {
                                 compression: eff.compression,
                                 settings: settings.to_vec(),
                                 gtx_id,
+                                identity: local.execution_identity(),
                             },
                         ));
                     }
@@ -1138,6 +1140,7 @@ impl NodeCoordinator {
                 consumed_inputs,
                 settings: settings.to_vec(),
                 gtx_id,
+                identity: local.execution_identity(),
             };
             let opened = Arc::clone(self.transport())
                 .open_dag_stage_streams_timed(remote_endpoints.clone(), stream_req);
@@ -1573,6 +1576,7 @@ impl NodeCoordinator {
                     compression: eff.compression,
                     settings: settings.to_vec(),
                     gtx_id,
+                    identity: local.execution_identity(),
                 });
 
                 if stage.placement == StagePlacement::AllShards {
@@ -1595,6 +1599,7 @@ impl NodeCoordinator {
                                 compression: eff.compression,
                                 settings: settings.to_vec(),
                                 gtx_id,
+                                identity: local.execution_identity(),
                             },
                         ));
                     }
@@ -1663,6 +1668,7 @@ impl NodeCoordinator {
                 consumed_inputs,
                 settings: settings.to_vec(),
                 gtx_id,
+                identity: local.execution_identity(),
             };
             let opened = Arc::clone(self.transport())
                 .open_dag_stage_streams(remote_endpoints.clone(), stream_req);

@@ -384,8 +384,9 @@ error_codes! {
      */
     ReadonlySetting = 1093, "READONLY_SETTING";
     /**
-     * The settings of a storage clause contradict each other: a lower bound above its upper
-     * bound (`min_rows` above `max_rows` of `MemoryStore`).
+     * A setting constraint was violated: either storage-clause settings contradict each other
+     * (e.g. `min_rows` above `max_rows`), or a session/request setting or `SETTINGS PROFILE`
+     * definition violates `READONLY`, `MIN`, or `MAX` bounds.
      */
     SettingConstraintViolation = 1094, "SETTING_CONSTRAINT_VIOLATION";
     /**
@@ -498,6 +499,20 @@ error_codes! {
     RoleCycle = 1140, "ROLE_CYCLE";
     /** An RBAC operation violated a semantic or safety invariant (empty password, invalid Argon2id hash, invalid `VALID UNTIL`, user/role name collision, reserved name, invalid privilege/target pair, self-drop/rename, or anti-lockout violation). */
     InvalidAccessOperation = 1142, "INVALID_ACCESS_OPERATION";
+    /** `CREATE ROW POLICY` (without `IF NOT EXISTS`) or `ALTER ROW POLICY ... RENAME TO` targeted an existing policy on the same table. */
+    RowPolicyAlreadyExists = 1143, "ROW_POLICY_ALREADY_EXISTS";
+    /** `ALTER ROW POLICY`, `DROP ROW POLICY` (without `IF EXISTS`), or `SHOW CREATE ROW POLICY` named a policy that does not exist. */
+    UnknownRowPolicy = 1144, "UNKNOWN_ROW_POLICY";
+    /** `CREATE SETTINGS PROFILE` (without `IF NOT EXISTS`) or `ALTER SETTINGS PROFILE ... RENAME TO` targeted an existing profile name. */
+    SettingsProfileAlreadyExists = 1145, "SETTINGS_PROFILE_ALREADY_EXISTS";
+    /** `ALTER`, `DROP`, `SHOW CREATE`, or `INHERIT` referenced a settings profile that does not exist. */
+    UnknownSettingsProfile = 1146, "UNKNOWN_SETTINGS_PROFILE";
+    /** `INHERIT` in `CREATE` or `ALTER SETTINGS PROFILE` would introduce a self-reference or inheritance cycle. */
+    SettingsProfileCycle = 1147, "SETTINGS_PROFILE_CYCLE";
+    /** `CREATE QUOTA` (without `IF NOT EXISTS`) or `ALTER QUOTA ... RENAME TO` targeted an existing quota name. */
+    QuotaAlreadyExists = 1148, "QUOTA_ALREADY_EXISTS";
+    /** `ALTER QUOTA`, `DROP QUOTA` (without `IF EXISTS`), or `SHOW CREATE QUOTA` named a quota that does not exist. */
+    UnknownQuota = 1149, "UNKNOWN_QUOTA";
 
     // 2000–2999: the database file or a table's data file is corrupt.
 
@@ -543,6 +558,8 @@ error_codes! {
     UniqueViolation = 4005, "UNIQUE_VIOLATION";
     /** A write leaves a referencing row without its declared parent key. */
     ForeignKeyViolation = 4006, "FOREIGN_KEY_VIOLATION";
+    /** A written row (`INSERT`, `UPDATE`, or `MERGE`) violated an active `ROW POLICY` check predicate. */
+    RowPolicyViolation = 4007, "ROW_POLICY_VIOLATION";
 
     // 5000–5999: server, protocol, and engine faults.
 
@@ -603,6 +620,14 @@ error_codes! {
     BackupWasCancelled = 6010, "BACKUP_WAS_CANCELLED";
     /** The number of concurrent backup/restore jobs reached the configured `max_concurrent_jobs` limit. */
     TooManyBackups = 6011, "TOO_MANY_BACKUPS";
+    /** An active `QUOTA` interval exceeded one of its configured resource limits (`queries`, `errors`, `result_rows`, `read_rows`, or `execution_time`). */
+    QuotaExceeded = 6012, "QUOTA_EXCEEDED";
+    /** The user reached their effective `max_concurrent_queries` limit. */
+    TooManyConcurrentQueries = 6013, "TOO_MANY_CONCURRENT_QUERIES";
+    /** A query read more physical rows than permitted by `max_read_rows`. */
+    ReadRowsLimitExceeded = 6014, "READ_ROWS_LIMIT_EXCEEDED";
+    /** A query produced more result rows than permitted by `max_result_rows`. */
+    ResultRowsLimitExceeded = 6015, "RESULT_ROWS_LIMIT_EXCEEDED";
 }
 
 impl ErrorCode {
@@ -838,6 +863,18 @@ mod tests {
         (1142, "INVALID_ACCESS_OPERATION"),
         (5013, "ACCOUNT_DISABLED"),
         (5014, "SEARCH_SNAPSHOT_EXPIRED"),
+        (1143, "ROW_POLICY_ALREADY_EXISTS"),
+        (1144, "UNKNOWN_ROW_POLICY"),
+        (1145, "SETTINGS_PROFILE_ALREADY_EXISTS"),
+        (1146, "UNKNOWN_SETTINGS_PROFILE"),
+        (1147, "SETTINGS_PROFILE_CYCLE"),
+        (1148, "QUOTA_ALREADY_EXISTS"),
+        (1149, "UNKNOWN_QUOTA"),
+        (4007, "ROW_POLICY_VIOLATION"),
+        (6012, "QUOTA_EXCEEDED"),
+        (6013, "TOO_MANY_CONCURRENT_QUERIES"),
+        (6014, "READ_ROWS_LIMIT_EXCEEDED"),
+        (6015, "RESULT_ROWS_LIMIT_EXCEEDED"),
     ];
 
     #[test]

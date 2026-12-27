@@ -2,7 +2,9 @@
 
 use coordinator_types::{Error, ErrorCode, Result};
 
-pub use coordinator_types::{ActiveRoleSet, GrantObjectKind, Privilege};
+pub use coordinator_types::{
+    ActiveRoleSet, GrantObjectKind, Privilege, RowPolicyDecision, RowPolicyOp, RowPolicyPhase,
+};
 
 /** A user's configured rights to read, modify, and administer named objects. */
 pub trait SelectAccess: Send + Sync {
@@ -127,6 +129,40 @@ pub trait SelectAccess: Send + Sync {
      */
     fn check_account_active(&self, _user: &str) -> Result<()> {
         Ok(())
+    }
+
+    /**
+     * Evaluate active `ROW POLICY` rules on `(database, table)` for `(user, roles, op, phase)`.
+     *
+     * Defaults to [`RowPolicyDecision::Bypass`] so embedded and mock policies remain
+     * unaffected unless they implement row-level security.
+     */
+    fn row_policy_decision(
+        &self,
+        _user: &str,
+        _roles: &ActiveRoleSet,
+        _database: &str,
+        _table: &str,
+        _op: RowPolicyOp,
+        _phase: RowPolicyPhase,
+    ) -> RowPolicyDecision {
+        RowPolicyDecision::Bypass
+    }
+
+    /**
+     * Whether row-level security is active on `(database, table)` for `(user, roles)`.
+     *
+     * Used by the engine to route `UPDATE`/`DELETE`/`INSERT` away from lightweight/async
+     * fast paths whenever policies must be enforced.
+     */
+    fn has_row_policies_for_user(
+        &self,
+        _user: &str,
+        _roles: &ActiveRoleSet,
+        _database: &str,
+        _table: &str,
+    ) -> bool {
+        false
     }
 }
 
@@ -307,6 +343,32 @@ impl SelectAccess for coordinator_catalog::access::AccessStore {
     fn check_account_active(&self, user: &str) -> Result<()> {
         coordinator_catalog::access::AccessStore::check_account_active(self, user)
     }
+
+    fn row_policy_decision(
+        &self,
+        user: &str,
+        roles: &ActiveRoleSet,
+        database: &str,
+        table: &str,
+        op: RowPolicyOp,
+        phase: RowPolicyPhase,
+    ) -> RowPolicyDecision {
+        coordinator_catalog::access::AccessStore::row_policy_decision(
+            self, user, roles, database, table, op, phase,
+        )
+    }
+
+    fn has_row_policies_for_user(
+        &self,
+        user: &str,
+        roles: &ActiveRoleSet,
+        database: &str,
+        table: &str,
+    ) -> bool {
+        coordinator_catalog::access::AccessStore::has_row_policies(
+            self, user, roles, database, table,
+        )
+    }
 }
 
 static ALL_ROLES: ActiveRoleSet = ActiveRoleSet::All;
@@ -452,6 +514,24 @@ impl<'a> StatementAccess<'a> {
             "*",
             "*",
         ))
+    }
+
+    /** Evaluate active `ROW POLICY` rules on `(database, table)` for `(op, phase)`. */
+    pub fn row_policy_decision(
+        self,
+        database: &str,
+        table: &str,
+        op: RowPolicyOp,
+        phase: RowPolicyPhase,
+    ) -> RowPolicyDecision {
+        self.policy
+            .row_policy_decision(self.user, self.active_roles, database, table, op, phase)
+    }
+
+    /** Return whether row-level security is active on `(database, table)` for this statement. */
+    pub fn has_row_policies(self, database: &str, table: &str) -> bool {
+        self.policy
+            .has_row_policies_for_user(self.user, self.active_roles, database, table)
     }
 }
 

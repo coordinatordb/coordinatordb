@@ -113,19 +113,28 @@ pub fn query_kind(statement: &Statement) -> &'static str {
         | Statement::CreateTrigger(_)
         | Statement::CreateProcedure(_)
         | Statement::CreateUser(_)
-        | Statement::CreateRole(_) => "Create",
+        | Statement::CreateRole(_)
+        | Statement::CreateRowPolicy(_)
+        | Statement::CreateSettingsProfile(_)
+        | Statement::CreateQuota(_) => "Create",
         Statement::Call(_) => "Call",
         Statement::Do(_) => "Do",
         Statement::RefreshMaterializedView(_) => "Refresh",
         Statement::DropDatabase(_)
         | Statement::Drop(_)
         | Statement::DropUser(_)
-        | Statement::DropRole(_) => "Drop",
+        | Statement::DropRole(_)
+        | Statement::DropRowPolicy(_)
+        | Statement::DropSettingsProfile(_)
+        | Statement::DropQuota(_) => "Drop",
         Statement::RenameTable { .. } => "Rename",
         Statement::AlterTable(_)
         | Statement::AlterSequence(_)
         | Statement::AlterUser(_)
-        | Statement::AlterRole(_) => "Alter",
+        | Statement::AlterRole(_)
+        | Statement::AlterRowPolicy(_)
+        | Statement::AlterSettingsProfile(_)
+        | Statement::AlterQuota(_) => "Alter",
         Statement::Grant(_) => "Grant",
         Statement::Revoke(_) => "Revoke",
         Statement::Optimize { .. } => "Optimize",
@@ -137,7 +146,14 @@ pub fn query_kind(statement: &Statement) -> &'static str {
         | Statement::ShowCreate(_)
         | Statement::ShowUsers
         | Statement::ShowRoles
-        | Statement::ShowGrants { .. } => "Show",
+        | Statement::ShowGrants { .. }
+        | Statement::ShowRowPolicies { .. }
+        | Statement::ShowCreateRowPolicy { .. }
+        | Statement::ShowSettingsProfiles
+        | Statement::ShowCreateSettingsProfile { .. }
+        | Statement::ShowQuotas
+        | Statement::ShowCreateQuota { .. }
+        | Statement::ShowQuotaCurrent => "Show",
         Statement::Describe(_) => "Describe",
         Statement::Exists(_) => "Exists",
         Statement::Explain { .. } => "Explain",
@@ -263,6 +279,28 @@ mod tests {
             ("SHOW USERS", "Show"),
             ("SHOW ROLES", "Show"),
             ("SHOW GRANTS", "Show"),
+            ("CREATE ROW POLICY p ON t USING (a = 1)", "Create"),
+            ("ALTER ROW POLICY p ON t USING (a = 2)", "Alter"),
+            ("DROP ROW POLICY p ON t", "Drop"),
+            ("SHOW ROW POLICIES", "Show"),
+            ("SHOW CREATE ROW POLICY p ON t", "Show"),
+            (
+                "CREATE SETTINGS PROFILE sp SETTINGS max_workers = 2",
+                "Create",
+            ),
+            ("ALTER SETTINGS PROFILE sp TO NONE", "Alter"),
+            ("DROP SETTINGS PROFILE sp", "Drop"),
+            ("SHOW SETTINGS PROFILES", "Show"),
+            ("SHOW CREATE SETTINGS PROFILE sp", "Show"),
+            (
+                "CREATE QUOTA q FOR INTERVAL 1 HOUR MAX queries = 10",
+                "Create",
+            ),
+            ("ALTER QUOTA q TO NONE", "Alter"),
+            ("DROP QUOTA q", "Drop"),
+            ("SHOW QUOTAS", "Show"),
+            ("SHOW CREATE QUOTA q", "Show"),
+            ("SHOW QUOTA CURRENT", "Show"),
         ] {
             let ast = crate::parse(sql).unwrap();
             assert_eq!(query_kind(&ast.statements[0]), kind, "{sql}");

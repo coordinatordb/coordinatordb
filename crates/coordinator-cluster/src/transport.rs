@@ -19,7 +19,10 @@ use coordinator_storage::{
     Bm25GlobalStats, Bm25TermStats, DistributedTableProvider, ExchangeSource, RowLocator,
     TableStatsSnapshot,
 };
-use coordinator_types::{Collation, DataType, Error, ErrorCode, QueryParams, QueryResult};
+use coordinator_types::{
+    ActiveRoleSet, Collation, DataType, Error, ErrorCode, ExecutionIdentity, QueryParams,
+    QueryResult,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, mpsc};
 
@@ -306,6 +309,8 @@ pub struct DagStageScatterRequest {
     pub settings: Vec<Setting>,
     /** Optional active distributed 2PC transaction ID (`ParticipantTxHub` context). */
     pub gtx_id: Option<u128>,
+    /** Optional end-user RBAC execution identity enforced on the remote shard. */
+    pub identity: Option<ExecutionIdentity>,
 }
 
 /**
@@ -330,6 +335,8 @@ pub struct DagStageStreamRequest {
     pub settings: Vec<Setting>,
     /** Optional active distributed 2PC transaction ID (`ParticipantTxHub` context). */
     pub gtx_id: Option<u128>,
+    /** Optional end-user RBAC execution identity enforced on the remote shard. */
+    pub identity: Option<ExecutionIdentity>,
 }
 
 /**
@@ -560,6 +567,8 @@ pub struct ShardFallbackRequest {
     pub settings: Vec<Setting>,
     /** Optional active distributed 2PC transaction ID (`ParticipantTxHub` context). */
     pub gtx_id: Option<u128>,
+    /** Optional end-user RBAC execution identity enforced on the remote shard. */
+    pub identity: Option<ExecutionIdentity>,
 }
 
 /** Detailed per-shard result returned by [`NodeTransport::start_query_fallback_many`]. */
@@ -654,6 +663,21 @@ pub trait NodeTransport: Send + Sync + 'static {
     ) -> Result<QueryResult, Error>;
 
     /**
+     * Execute a SQL statement on `endpoint` with optional end-user [`ExecutionIdentity`]
+     * so row policies and settings profiles apply on remote shards.
+     */
+    fn query_with_identity(
+        &self,
+        endpoint: &NodeEndpoint,
+        current_db: &str,
+        sql: &str,
+        settings: &[Setting],
+        _identity: Option<&ExecutionIdentity>,
+    ) -> Result<QueryResult, Error> {
+        self.query(endpoint, current_db, sql, settings)
+    }
+
+    /**
      * Execute a read-only SQL query on `endpoint` with `HELLO_FLAG_LOCAL_ONLY` and stream
      * its compressed columnar [`Block`] batches (`REQUEST_QUERY_STREAM`).
      */
@@ -668,6 +692,20 @@ pub trait NodeTransport: Send + Sync + 'static {
         Ok(Box::new(CollectedResultStream::new(res)))
     }
 
+    /**
+     * Stream a read-only SQL query on `endpoint` with optional end-user [`ExecutionIdentity`].
+     */
+    fn query_stream_with_identity(
+        &self,
+        endpoint: &NodeEndpoint,
+        current_db: &str,
+        sql: &str,
+        settings: &[Setting],
+        _identity: Option<&ExecutionIdentity>,
+    ) -> Result<Box<dyn RemoteResultStream>, Error> {
+        self.query_stream(endpoint, current_db, sql, settings)
+    }
+
     /** Begin a streaming formatted `INSERT` on `endpoint`. */
     fn begin_insert(
         &self,
@@ -677,6 +715,22 @@ pub trait NodeTransport: Send + Sync + 'static {
         format: &str,
         settings: &[Setting],
     ) -> Result<Box<dyn RemoteInsertStream>, Error>;
+
+    /**
+     * Begin a streaming formatted `INSERT` on `endpoint` with optional end-user
+     * [`ExecutionIdentity`] so remote shards enforce identical row policies and settings profiles.
+     */
+    fn begin_insert_with_identity(
+        &self,
+        endpoint: &NodeEndpoint,
+        current_db: &str,
+        prefix: &str,
+        format: &str,
+        settings: &[Setting],
+        _identity: Option<&ExecutionIdentity>,
+    ) -> Result<Box<dyn RemoteInsertStream>, Error> {
+        self.begin_insert(endpoint, current_db, prefix, format, settings)
+    }
 
     /** Fetch metadata-only row and byte totals for `db.table` on `endpoint` (`REQUEST_TABLE_STATS`). */
     fn table_stats(
@@ -1058,6 +1112,19 @@ pub trait NodeTransport: Send + Sync + 'static {
         ))
     }
 
+    /** Execute a SQL statement inside `gtx_id` with optional end-user [`ExecutionIdentity`]. */
+    fn tx_query_with_identity(
+        &self,
+        endpoint: &NodeEndpoint,
+        gtx_id: u128,
+        current_db: &str,
+        sql: &str,
+        settings: &[Setting],
+        _identity: Option<&ExecutionIdentity>,
+    ) -> Result<QueryResult, Error> {
+        self.tx_query(endpoint, gtx_id, current_db, sql, settings)
+    }
+
     /** Stream columnar blocks of a `SELECT` inside participant transaction `gtx_id` (`REQUEST_TX_QUERY_STREAM`). */
     fn tx_query_stream(
         &self,
@@ -1069,6 +1136,19 @@ pub trait NodeTransport: Send + Sync + 'static {
     ) -> Result<Box<dyn RemoteResultStream>, Error> {
         let res = self.tx_query(endpoint, gtx_id, current_db, sql, settings)?;
         Ok(Box::new(CollectedResultStream::new(res)))
+    }
+
+    /** Stream a `SELECT` inside `gtx_id` with optional end-user [`ExecutionIdentity`]. */
+    fn tx_query_stream_with_identity(
+        &self,
+        endpoint: &NodeEndpoint,
+        gtx_id: u128,
+        current_db: &str,
+        sql: &str,
+        settings: &[Setting],
+        _identity: Option<&ExecutionIdentity>,
+    ) -> Result<Box<dyn RemoteResultStream>, Error> {
+        self.tx_query_stream(endpoint, gtx_id, current_db, sql, settings)
     }
 
     /** Begin a streaming formatted `INSERT` inside participant transaction `gtx_id` (`REQUEST_TX_INSERT`). */
@@ -1085,6 +1165,24 @@ pub trait NodeTransport: Send + Sync + 'static {
             ErrorCode::UnsupportedFeature,
             "distributed transaction streaming INSERT is not supported by this transport",
         ))
+    }
+
+    /**
+     * Begin a streaming formatted `INSERT` inside participant transaction `gtx_id` with
+     * optional end-user [`ExecutionIdentity`] (`REQUEST_TX_INSERT`).
+     */
+    #[allow(clippy::too_many_arguments)]
+    fn tx_begin_insert_with_identity(
+        &self,
+        endpoint: &NodeEndpoint,
+        gtx_id: u128,
+        current_db: &str,
+        prefix: &str,
+        format: &str,
+        settings: &[Setting],
+        _identity: Option<&ExecutionIdentity>,
+    ) -> Result<Box<dyn RemoteInsertStream>, Error> {
+        self.tx_begin_insert(endpoint, gtx_id, current_db, prefix, format, settings)
     }
 
     /** Forward a `SAVEPOINT` / `ROLLBACK TO` / `RELEASE` operation inside `gtx_id` (`REQUEST_TX_SAVEPOINT`). */
@@ -1140,6 +1238,39 @@ pub trait NodeTransport: Send + Sync + 'static {
         let current_db = Arc::new(current_db);
         ClusterWorkerPool::global().run_batch(targets, move |ep| {
             transport.tx_begin(&ep, gtx_id, read_only, &current_db, idle_timeout_ms)
+        })
+    }
+
+    /** Launch concurrent `tx_query` RPCs inside `gtx_id` with optional end-user identity. */
+    fn start_tx_query_many_with_identity(
+        self: Arc<Self>,
+        tasks: Vec<(NodeEndpoint, u128, String, String, Vec<Setting>)>,
+        identity: Option<ExecutionIdentity>,
+    ) -> Box<dyn PendingBatch<Result<QueryResult, Error>>> {
+        let transport = self;
+        let identity = Arc::new(identity);
+        ClusterWorkerPool::global().run_batch(tasks, move |(ep, gtx_id, db, sql, settings)| {
+            transport.tx_query_with_identity(
+                &ep,
+                gtx_id,
+                &db,
+                &sql,
+                &settings,
+                identity.as_ref().as_ref(),
+            )
+        })
+    }
+
+    /** Launch concurrent `query` RPCs with optional end-user identity (e.g. DML broadcast). */
+    fn start_query_many_with_identity(
+        self: Arc<Self>,
+        tasks: Vec<(NodeEndpoint, String, String, Vec<Setting>)>,
+        identity: Option<ExecutionIdentity>,
+    ) -> Box<dyn PendingBatch<Result<QueryResult, Error>>> {
+        let transport = self;
+        let identity = Arc::new(identity);
+        ClusterWorkerPool::global().run_batch(tasks, move |(ep, db, sql, settings)| {
+            transport.query_with_identity(&ep, &db, &sql, &settings, identity.as_ref().as_ref())
         })
     }
 
@@ -1353,9 +1484,22 @@ pub trait NodeTransport: Send + Sync + 'static {
             let mut failed = Vec::new();
             for (idx, ep) in req.candidates.iter().enumerate() {
                 let open_res = if let Some(gtx_id) = req.gtx_id {
-                    transport.tx_query_stream(ep, gtx_id, &req.current_db, &req.sql, &req.settings)
+                    transport.tx_query_stream_with_identity(
+                        ep,
+                        gtx_id,
+                        &req.current_db,
+                        &req.sql,
+                        &req.settings,
+                        req.identity.as_ref(),
+                    )
                 } else {
-                    transport.query_stream(ep, &req.current_db, &req.sql, &req.settings)
+                    transport.query_stream_with_identity(
+                        ep,
+                        &req.current_db,
+                        &req.sql,
+                        &req.settings,
+                        req.identity.as_ref(),
+                    )
                 };
                 match open_res.and_then(collect_remote_stream) {
                     Ok(res) => {
@@ -1468,15 +1612,22 @@ pub trait NodeTransport: Send + Sync + 'static {
                 let mut failed = Vec::new();
                 for (idx, ep) in req.candidates.iter().enumerate() {
                     let open_res = if let Some(gtx_id) = req.gtx_id {
-                        transport.tx_query_stream(
+                        transport.tx_query_stream_with_identity(
                             ep,
                             gtx_id,
                             &req.current_db,
                             &req.sql,
                             &req.settings,
+                            req.identity.as_ref(),
                         )
                     } else {
-                        transport.query_stream(ep, &req.current_db, &req.sql, &req.settings)
+                        transport.query_stream_with_identity(
+                            ep,
+                            &req.current_db,
+                            &req.sql,
+                            &req.settings,
+                            req.identity.as_ref(),
+                        )
                     };
                     match open_res {
                         Ok(stream) => {
@@ -1540,15 +1691,22 @@ pub trait NodeTransport: Send + Sync + 'static {
                 let mut failed = Vec::new();
                 for (idx, ep) in req.candidates.iter().enumerate() {
                     let open_res = if let Some(gtx_id) = req.gtx_id {
-                        transport.tx_query_stream(
+                        transport.tx_query_stream_with_identity(
                             ep,
                             gtx_id,
                             &req.current_db,
                             &req.sql,
                             &req.settings,
+                            req.identity.as_ref(),
                         )
                     } else {
-                        transport.query_stream(ep, &req.current_db, &req.sql, &req.settings)
+                        transport.query_stream_with_identity(
+                            ep,
+                            &req.current_db,
+                            &req.sql,
+                            &req.settings,
+                            req.identity.as_ref(),
+                        )
                     };
                     match open_res {
                         Ok(stream) => {
@@ -1691,15 +1849,22 @@ pub trait NodeTransport: Send + Sync + 'static {
                     let mut last_err: Option<Error> = None;
                     for (idx, ep) in req.candidates.iter().enumerate() {
                         let open_res = if let Some(gtx_id) = req.gtx_id {
-                            transport.tx_query_stream(
+                            transport.tx_query_stream_with_identity(
                                 ep,
                                 gtx_id,
                                 &req.current_db,
                                 &req.sql,
                                 &req.settings,
+                                req.identity.as_ref(),
                             )
                         } else {
-                            transport.query_stream(ep, &req.current_db, &req.sql, &req.settings)
+                            transport.query_stream_with_identity(
+                                ep,
+                                &req.current_db,
+                                &req.sql,
+                                &req.settings,
+                                req.identity.as_ref(),
+                            )
                         };
                         match open_res {
                             Ok(stream) => {
@@ -1800,6 +1965,32 @@ pub trait LocalExecutor {
     /** Authenticated username bound to this SQL session. */
     fn current_user(&self) -> &str {
         "default"
+    }
+
+    /** Active session role set (`SET ROLE ...`, defaulting to [`ActiveRoleSet::All`]). */
+    fn active_roles(&self) -> ActiveRoleSet {
+        ActiveRoleSet::All
+    }
+
+    /** Current monotonic SQL RBAC version (`AccessStore::sql_version()`, `0` when unavailable). */
+    fn access_version(&self) -> u64 {
+        0
+    }
+
+    /**
+     * Build the end-user [`ExecutionIdentity`] forwarded to remote shards so RLS and settings
+     * profiles are enforced identically across the cluster.
+     */
+    fn execution_identity(&self) -> Option<ExecutionIdentity> {
+        let user = self.current_user();
+        if user.is_empty() || user == "__node__" {
+            return None;
+        }
+        Some(ExecutionIdentity {
+            user: user.to_owned(),
+            active_roles: self.active_roles(),
+            access_version: self.access_version(),
+        })
     }
 
     /** Whether this session user holds `Privilege::System` on `system.*`. */

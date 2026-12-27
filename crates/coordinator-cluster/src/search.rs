@@ -956,6 +956,7 @@ impl NodeCoordinator {
             pin_snapshot: resolved.two_phase,
             snapshot_ttl_ms,
             compression,
+            identity: local.execution_identity(),
         };
 
         for (r_idx, shard) in remote_shards.iter().enumerate() {

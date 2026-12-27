@@ -162,6 +162,7 @@ impl SqlEngine {
         let prefix = match parse_statement_prefix(sql) {
             Ok(prefix) => prefix,
             Err(error) => {
+                self.record_early_quota_error(&error);
                 self.record_immediate_query_log_error(sql, "Unknown", &error);
                 return Err(error);
             }
@@ -259,6 +260,13 @@ impl SqlEngine {
                     | Statement::ShowUsers
                     | Statement::ShowRoles
                     | Statement::ShowGrants { .. }
+                    | Statement::ShowRowPolicies { .. }
+                    | Statement::ShowCreateRowPolicy { .. }
+                    | Statement::ShowSettingsProfiles
+                    | Statement::ShowCreateSettingsProfile { .. }
+                    | Statement::ShowQuotas
+                    | Statement::ShowCreateQuota { .. }
+                    | Statement::ShowQuotaCurrent
                     | Statement::Describe(_)
                     | Statement::Exists(_)
             )
@@ -365,10 +373,11 @@ impl SqlEngine {
             return Err(error);
         }
         self.sync_sequence_write_guard(read_only);
-        let request_settings =
-            match crate::settings::with_settings(session_settings.clone(), &request) {
-                Ok(settings) => settings,
+        let (request_settings, effective_profile) =
+            match self.resolve_statement_base_settings(&session_settings, &request) {
+                Ok(pair) => pair,
                 Err(error) => {
+                    self.record_early_quota_error(&error);
                     self.session.clear_distributed_provider();
                     if let Some(log) = query_log.take() {
                         log.finish(
@@ -381,12 +390,13 @@ impl SqlEngine {
                     return Err(error);
                 }
             };
+        let restore_request = !request.is_empty() || !effective_profile.is_empty();
         self.flush_system_logs_if_read(statement, source);
         self.session.end_statement();
         self.session.pin_snapshot();
         self.refresh_snapshot();
         self.rt.set_current_database(&self.current_name);
-        if !request.is_empty() {
+        if restore_request {
             self.rt.set_query_settings(request_settings);
         }
         self.active_query_log = query_log;
@@ -395,7 +405,7 @@ impl SqlEngine {
             Err(error) => {
                 self.tx.mark_aborted(self.session.files());
                 let log = self.active_query_log.take();
-                self.finish_select_start(session_settings, !request.is_empty());
+                self.finish_select_start(session_settings, restore_request);
                 if let Some(log) = log {
                     log.finish(
                         self.system_logs.as_ref(),
@@ -428,8 +438,13 @@ impl SqlEngine {
                 if let Some(log) = query_log.as_mut() {
                     log.snapshot_runtime(&self.rt);
                 }
-                context.finish(&mut self.rt, &mut self.statement_input);
-                self.finish_select_start(session_settings, !request.is_empty());
+                context.finish(
+                    &mut self.rt,
+                    &mut self.statement_input,
+                    0,
+                    Some(error.error_code()),
+                );
+                self.finish_select_start(session_settings, restore_request);
                 if let Some(log) = query_log.take() {
                     log.finish(
                         self.system_logs.as_ref(),
@@ -478,8 +493,8 @@ impl SqlEngine {
                 if let Some(log) = query_log.as_mut() {
                     log.snapshot_runtime(rt);
                 }
-                context.finish(rt, statement_input);
-                if !request.is_empty() {
+                context.finish(rt, statement_input, 0, Some(error.error_code()));
+                if restore_request {
                     rt.set_query_settings(session_settings);
                 }
                 session.clear_distributed_provider();
@@ -500,7 +515,7 @@ impl SqlEngine {
             tx,
             context: Some(context),
             session_settings,
-            restore_request: !request.is_empty(),
+            restore_request,
             metadata,
             state: StreamState::Active,
             next_row: 0,
@@ -522,6 +537,7 @@ impl SqlEngine {
         let prefix = match parse_statement_prefix(sql) {
             Ok(prefix) => prefix,
             Err(error) => {
+                self.record_early_quota_error(&error);
                 self.record_immediate_query_log_error(sql, "Unknown", &error);
                 return Err(error);
             }
@@ -763,6 +779,20 @@ impl SqlEngine {
             .collect();
         let mut query_log =
             crate::query_log::PendingQueryLog::start_statement(self, statement, sql, &request);
+        self.sync_system_user_scope();
+        if !self.access.is_unrestricted()
+            && let Err(error) = self.statement_access().check_account_active()
+        {
+            if let Some(log) = query_log.take() {
+                log.finish(
+                    self.system_logs.as_ref(),
+                    &self.metrics,
+                    &self.rt,
+                    Err(&error),
+                );
+            }
+            return Err(error);
+        }
         if let Err(error) = self.tx_check_allowed(statement) {
             if let Some(log) = query_log.take() {
                 log.finish(
@@ -776,10 +806,11 @@ impl SqlEngine {
         }
         self.sync_sequence_write_guard(false);
         self.flush_system_logs_if_read(statement, sql);
-        let request_settings =
-            match crate::settings::with_settings(session_settings.clone(), &request) {
-                Ok(settings) => settings,
+        let (request_settings, effective_profile) =
+            match self.resolve_statement_base_settings(&session_settings, &request) {
+                Ok(pair) => pair,
                 Err(error) => {
+                    self.record_early_quota_error(&error);
                     if let Some(log) = query_log.take() {
                         log.finish(
                             self.system_logs.as_ref(),
@@ -791,12 +822,13 @@ impl SqlEngine {
                     return Err(error);
                 }
             };
+        let restore_request = !request.is_empty() || !effective_profile.is_empty();
         self.session.end_statement();
         self.session.pin_snapshot();
         self.session.set_exchange_source(exchange_source);
         self.refresh_snapshot();
         self.rt.set_current_database(&self.current_name);
-        if !request.is_empty() {
+        if restore_request {
             self.rt.set_query_settings(request_settings);
         }
         self.active_query_log = query_log;
@@ -805,7 +837,7 @@ impl SqlEngine {
             Err(error) => {
                 self.tx.mark_aborted(self.session.files());
                 let log = self.active_query_log.take();
-                self.finish_select_start(session_settings, !request.is_empty());
+                self.finish_select_start(session_settings, restore_request);
                 if let Some(log) = log {
                     log.finish(
                         self.system_logs.as_ref(),
@@ -833,8 +865,13 @@ impl SqlEngine {
                 if let Some(log) = query_log.as_mut() {
                     log.snapshot_runtime(&self.rt);
                 }
-                context.finish(&mut self.rt, &mut self.statement_input);
-                self.finish_select_start(session_settings, !request.is_empty());
+                context.finish(
+                    &mut self.rt,
+                    &mut self.statement_input,
+                    0,
+                    Some(error.error_code()),
+                );
+                self.finish_select_start(session_settings, restore_request);
                 if let Some(log) = query_log.take() {
                     log.finish(
                         self.system_logs.as_ref(),
@@ -855,8 +892,13 @@ impl SqlEngine {
             if let Some(log) = query_log.as_mut() {
                 log.snapshot_runtime(&self.rt);
             }
-            context.finish(&mut self.rt, &mut self.statement_input);
-            self.finish_select_start(session_settings, !request.is_empty());
+            context.finish(
+                &mut self.rt,
+                &mut self.statement_input,
+                0,
+                Some(error.error_code()),
+            );
+            self.finish_select_start(session_settings, restore_request);
             if let Some(log) = query_log.take() {
                 log.finish(
                     self.system_logs.as_ref(),
@@ -874,8 +916,13 @@ impl SqlEngine {
                 if let Some(log) = query_log.as_mut() {
                     log.snapshot_runtime(&self.rt);
                 }
-                context.finish(&mut self.rt, &mut self.statement_input);
-                self.finish_select_start(session_settings, !request.is_empty());
+                context.finish(
+                    &mut self.rt,
+                    &mut self.statement_input,
+                    0,
+                    Some(error.error_code()),
+                );
+                self.finish_select_start(session_settings, restore_request);
                 if let Some(log) = query_log.take() {
                     log.finish(
                         self.system_logs.as_ref(),
@@ -924,8 +971,8 @@ impl SqlEngine {
                 if let Some(log) = query_log.as_mut() {
                     log.snapshot_runtime(rt);
                 }
-                context.finish(rt, statement_input);
-                if !request.is_empty() {
+                context.finish(rt, statement_input, 0, Some(error.error_code()));
+                if restore_request {
                     rt.set_query_settings(session_settings);
                 }
                 session.clear_distributed_provider();
@@ -947,7 +994,7 @@ impl SqlEngine {
             tx,
             context: Some(context),
             session_settings,
-            restore_request: !request.is_empty(),
+            restore_request,
             metadata,
             state: StreamState::Active,
             next_row: 0,
@@ -1058,7 +1105,12 @@ impl SelectStream<'_> {
         self.context
             .take()
             .expect("active stream has settings")
-            .finish(self.rt, self.statement_input);
+            .finish(
+                self.rt,
+                self.statement_input,
+                self.next_row as u64,
+                error.map(Error::error_code),
+            );
         if self.restore_request {
             self.rt.set_query_settings(self.session_settings.clone());
         }
@@ -1155,6 +1207,10 @@ impl QueryStream for SelectStream<'_> {
                 },
                 Err(error) => return Err(self.fail(error)),
             };
+            let new_total = (self.next_row + batch.block.rows()) as u64;
+            if let Err(error) = self.rt.check_result_rows(new_total) {
+                return Err(self.fail(error));
+            }
             if let Some(log) = self.query_log.as_mut() {
                 log.add_result_block(&batch.block);
             }

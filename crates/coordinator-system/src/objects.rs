@@ -15,8 +15,9 @@ use coordinator_types::{
 use crate::context::{
     SystemAsyncInsert, SystemBackup, SystemConnection, SystemContext, SystemDisk,
     SystemDistributedTransaction, SystemGrant, SystemMetastore, SystemMvRefresh, SystemNode,
-    SystemProcedure, SystemReplicationStatus, SystemRole, SystemRoleGrant, SystemSequence,
-    SystemStorageCache, SystemStorageConnection, SystemTransaction, SystemTrigger, SystemUser,
+    SystemProcedure, SystemQuota, SystemQuotaUsage, SystemReplicationStatus, SystemRole,
+    SystemRoleGrant, SystemRowPolicy, SystemSequence, SystemSettingsProfile, SystemStorageCache,
+    SystemStorageConnection, SystemTransaction, SystemTrigger, SystemUser,
 };
 use crate::filter::SystemFilter;
 use crate::process_list::SystemProcess;
@@ -108,6 +109,10 @@ pub enum Object<'c> {
     Role(SystemRole),
     RoleGrant(SystemRoleGrant),
     Grant(SystemGrant),
+    RowPolicy(SystemRowPolicy),
+    SettingsProfile(SystemSettingsProfile),
+    Quota(SystemQuota),
+    QuotaUsage(SystemQuotaUsage),
     Connection(SystemConnection),
     Node(SystemNode),
     Metastore(SystemMetastore),
@@ -272,6 +277,10 @@ pub(crate) fn object_name<'a, 'c: 'a>(object: &'a Object<'c>) -> &'a str {
         Object::Role(role) => &role.role_name,
         Object::RoleGrant(grant) => &grant.grantee_name,
         Object::Grant(grant) => &grant.grantee_name,
+        Object::RowPolicy(policy) => &policy.name,
+        Object::SettingsProfile(profile) => &profile.name,
+        Object::Quota(quota) => &quota.name,
+        Object::QuotaUsage(usage) => &usage.quota_name,
         Object::Connection(_) => "client_connections",
         Object::Node(node) => &node.node_id,
         Object::Metastore(meta) => &meta.node_id,

@@ -1218,6 +1218,23 @@ pub struct CheckConstraint {
 }
 
 /**
+ * Compiled row-level security predicate evaluated against a single logical table row
+ * (`Column(0..column_count)`).
+ *
+ * Any row where `expr` evaluates to `false` (`0`) or `NULL` fails the write with
+ * `ErrorCode::RowPolicyViolation` (`4007`).
+ */
+#[derive(Debug, Clone)]
+pub struct RowPolicyCheck {
+    /** Bound boolean predicate over logical table columns `0..column_count`. */
+    pub expr: EvalExpr,
+    /** Target base table name (for diagnostics). */
+    pub table: String,
+    /** DML operation whose policy is being enforced (`INSERT`, `UPDATE`, or `DELETE`). */
+    pub operation: coordinator_types::RowPolicyOp,
+}
+
+/**
  * A `Nested` structure of the table a statement writes: the `Array` columns whose names
  * begin with `name.` (`TableDef::nested_groups`). The executor refuses a written row
  * whose arrays in these columns differ in length, with `SIZES_OF_ARRAYS_DONT_MATCH`.
@@ -1267,6 +1284,8 @@ pub struct Insert {
     pub source_width: usize,
 
     pub checks: Vec<CheckConstraint>,
+    /** Optional compiled `ROW POLICY` `WITH CHECK` predicate enforced on each inserted row. */
+    pub rls_check: Option<RowPolicyCheck>,
     /**
      * The table's `Nested` structures of more than one column, whose arrays every
      * inserted row holds at one length ([`NestedSizes`]); checked before `checks`.
@@ -1427,6 +1446,12 @@ pub enum ConflictActionPlan {
 pub struct ConflictPlan {
     pub mode: ConflictMode,
     pub action: ConflictActionPlan,
+    /** `ROW POLICY` `UPDATE USING` check enforced on existing conflicting rows (`DO UPDATE`). */
+    pub rls_update_using: Option<RowPolicyCheck>,
+    /** `ROW POLICY` `UPDATE WITH CHECK` enforced on updated conflicting rows (`DO UPDATE`). */
+    pub rls_update_check: Option<RowPolicyCheck>,
+    /** `ROW POLICY` `DELETE USING` check enforced on existing conflicting rows (`REPLACE INTO`). */
+    pub rls_delete_using: Option<RowPolicyCheck>,
 }
 
 /** Compiled row-addressed `UPDATE` plan supporting `WITH`, `FROM`, `CHECK`, and `RETURNING`. */
@@ -1451,6 +1476,8 @@ pub struct UpdatePlan {
     pub derived: Vec<RowFill>,
     /** Table `CHECK` constraints enforced on every updated row. */
     pub checks: Vec<CheckConstraint>,
+    /** Optional compiled `ROW POLICY` `UPDATE WITH CHECK` enforced on every updated row. */
+    pub rls_check: Option<RowPolicyCheck>,
     /** `Nested` array-length constraints enforced on every updated row. */
     pub nested: Vec<NestedSizes>,
     /** Optional `RETURNING` projection evaluated over `[outer..., updated_target, locator, from_cols]`. */
@@ -1500,6 +1527,14 @@ pub struct MergePlan {
     pub clauses: Vec<MergeClausePlan>,
     /** Table `CHECK` constraints enforced on every `UPDATE` and `INSERT` branch. */
     pub checks: Vec<CheckConstraint>,
+    /** Optional `ROW POLICY` `INSERT WITH CHECK` enforced on `WHEN NOT MATCHED THEN INSERT`. */
+    pub rls_insert_check: Option<RowPolicyCheck>,
+    /** Optional `ROW POLICY` `UPDATE USING` enforced on existing rows in `WHEN ... THEN UPDATE`. */
+    pub rls_update_using: Option<RowPolicyCheck>,
+    /** Optional `ROW POLICY` `UPDATE WITH CHECK` enforced on new rows in `WHEN ... THEN UPDATE`. */
+    pub rls_update_check: Option<RowPolicyCheck>,
+    /** Optional `ROW POLICY` `DELETE USING` enforced on existing rows in `WHEN ... THEN DELETE`. */
+    pub rls_delete_using: Option<RowPolicyCheck>,
     /** `Nested` array-length constraints enforced on every `UPDATE` and `INSERT` branch. */
     pub nested: Vec<NestedSizes>,
     /** Optional `RETURNING` projection evaluated over the post-action row `[outer..., target, locator, source, marker]`. */
@@ -1650,6 +1685,7 @@ mod tests {
             source_width: 1,
 
             checks: Vec::new(),
+            rls_check: None,
             nested: Vec::new(),
             nested_fills: Vec::new(),
             fills: Vec::new(),
@@ -1693,6 +1729,7 @@ mod tests {
             source_width: 0,
 
             checks: vec![check],
+            rls_check: None,
             nested: Vec::new(),
             nested_fills: Vec::new(),
             fills: Vec::new(),

@@ -782,6 +782,27 @@ impl QueryPlanner {
     }
 
     /**
+     * Validate a `ROW POLICY` `USING` or `WITH CHECK` expression against AST rules and,
+     * when the target table exists in `catalog`, trial-bind it against that table's columns.
+     *
+     * # Errors
+     *
+     * - `INVALID_ACCESS_OPERATION` (`1142`) - forbidden construct (subquery, aggregate,
+     *   window function, bind parameter, or `DEFAULT`).
+     * - Expression binding errors (`UNKNOWN_COLUMN`, `UNKNOWN_FUNCTION`, `TYPE_MISMATCH`, ...)
+     *   when `target` is `Some((db, td))` and binding fails.
+     */
+    pub fn validate_row_policy_expr(
+        &self,
+        catalog: &dyn Catalog,
+        expr: &coordinator_sql::Expr,
+        target: Option<(DatabaseId, &TableDef)>,
+    ) -> Result<()> {
+        let mut ctx = PlanCtx::new(&self.registry, catalog);
+        crate::compile::rls::validate_row_policy_expr(&mut ctx, expr, target)
+    }
+
+    /**
      * Validate a `CREATE TRIGGER` statement against `catalog` and target table `td`
      * using this planner's function registry and statement access policy.
      */
@@ -859,6 +880,7 @@ impl QueryPlanner {
             source: Box::new(crate::PlanNode::Values { rows: Vec::new() }),
             source_width: 0,
             checks: Vec::new(),
+            rls_check: None,
             nested: Vec::new(),
             nested_fills: Vec::new(),
             fills: Vec::new(),
@@ -956,5 +978,21 @@ fn stmt_kind(s: &Statement) -> &'static str {
         Statement::ShowUsers => "SHOW USERS",
         Statement::ShowRoles => "SHOW ROLES",
         Statement::ShowGrants { .. } => "SHOW GRANTS",
+        Statement::CreateRowPolicy(_) => "CREATE ROW POLICY",
+        Statement::AlterRowPolicy(_) => "ALTER ROW POLICY",
+        Statement::DropRowPolicy(_) => "DROP ROW POLICY",
+        Statement::ShowRowPolicies { .. } => "SHOW ROW POLICIES",
+        Statement::ShowCreateRowPolicy { .. } => "SHOW CREATE ROW POLICY",
+        Statement::CreateSettingsProfile(_) => "CREATE SETTINGS PROFILE",
+        Statement::AlterSettingsProfile(_) => "ALTER SETTINGS PROFILE",
+        Statement::DropSettingsProfile(_) => "DROP SETTINGS PROFILE",
+        Statement::ShowSettingsProfiles => "SHOW SETTINGS PROFILES",
+        Statement::ShowCreateSettingsProfile { .. } => "SHOW CREATE SETTINGS PROFILE",
+        Statement::CreateQuota(_) => "CREATE QUOTA",
+        Statement::AlterQuota(_) => "ALTER QUOTA",
+        Statement::DropQuota(_) => "DROP QUOTA",
+        Statement::ShowQuotas => "SHOW QUOTAS",
+        Statement::ShowCreateQuota { .. } => "SHOW CREATE QUOTA",
+        Statement::ShowQuotaCurrent => "SHOW QUOTA",
     }
 }

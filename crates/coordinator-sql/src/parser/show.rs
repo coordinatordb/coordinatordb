@@ -43,6 +43,29 @@ impl Parser<'_> {
     pub(crate) fn parse_show(&mut self) -> Result<Statement> {
         self.bump();
         if self.eat_kw(Keyword::Create) {
+            if self.check_kw(Keyword::Row) && self.peek_ident_eq(1, "policy") {
+                self.bump(); // ROW
+                self.mark_keyword(self.pos);
+                self.bump(); // POLICY
+                let name = self.parse_unqualified_access_ident("Row policy")?;
+                self.expect_kw(Keyword::On)?;
+                let target = self.parse_qualified_name()?;
+                return Ok(Statement::ShowCreateRowPolicy { name, target });
+            }
+            if self.peek_ident_eq(0, "settings") && self.peek_ident_eq(1, "profile") {
+                self.mark_keyword(self.pos);
+                self.bump(); // SETTINGS
+                self.mark_keyword(self.pos);
+                self.bump(); // PROFILE
+                let name = self.parse_unqualified_access_ident("Settings profile")?;
+                return Ok(Statement::ShowCreateSettingsProfile { name });
+            }
+            if self.peek_ident_eq(0, "quota") && self.name_follows() {
+                self.mark_keyword(self.pos);
+                self.bump(); // QUOTA
+                let name = self.parse_unqualified_access_ident("Quota")?;
+                return Ok(Statement::ShowCreateQuota { name });
+            }
             return Ok(Statement::ShowCreate(self.parse_object_ref()?));
         }
         let temporary = self.eat_kw(Keyword::Temporary);
@@ -94,11 +117,40 @@ impl Parser<'_> {
             };
             return Ok(Statement::ShowGrants { target });
         }
+        if !temporary && self.check_kw(Keyword::Row) && self.peek_ident_eq(1, "policies") {
+            self.bump(); // ROW
+            self.mark_keyword(self.pos);
+            self.bump(); // POLICIES
+            let target = if self.eat_kw(Keyword::On) {
+                Some(self.parse_qualified_name()?)
+            } else {
+                None
+            };
+            return Ok(Statement::ShowRowPolicies { target });
+        }
+        if !temporary && self.peek_ident_eq(0, "settings") && self.peek_ident_eq(1, "profiles") {
+            self.mark_keyword(self.pos);
+            self.bump(); // SETTINGS
+            self.mark_keyword(self.pos);
+            self.bump(); // PROFILES
+            return Ok(Statement::ShowSettingsProfiles);
+        }
+        if !temporary && self.peek_ident_eq(0, "quotas") {
+            self.mark_keyword(self.pos);
+            self.bump(); // QUOTAS
+            return Ok(Statement::ShowQuotas);
+        }
+        if !temporary && self.peek_ident_eq(0, "quota") {
+            self.mark_keyword(self.pos);
+            self.bump(); // QUOTA
+            let _ = self.eat_kw(Keyword::Current);
+            return Ok(Statement::ShowQuotaCurrent);
+        }
         match temporary {
             true => self.error("expected TABLES after SHOW TEMPORARY"),
-            false => {
-                self.error("expected TABLES, DATABASES, USERS, ROLES, GRANTS or CREATE after SHOW")
-            }
+            false => self.error(
+                "expected TABLES, DATABASES, USERS, ROLES, GRANTS, ROW POLICIES, SETTINGS PROFILES, QUOTAS, QUOTA or CREATE after SHOW",
+            ),
         }
     }
 

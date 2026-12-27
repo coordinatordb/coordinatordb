@@ -347,6 +347,13 @@ pub fn compile_insert_with_parent(
     };
 
     let checks = compile_checks(ctx, td)?;
+    let rls_check = crate::compile::rls::compile_rls_check(
+        ctx,
+        td,
+        db,
+        coordinator_types::RowPolicyOp::Insert,
+        coordinator_types::RowPolicyPhase::WithCheck,
+    )?;
     let nested = compile_nested_sizes(td, None);
     let (returning, result_columns, result_types) = if let Some(ret_cols) = &stmt.returning {
         let target_src = [crate::bind::Source::base_table(table.clone(), td, db, 0)];
@@ -431,6 +438,9 @@ pub fn compile_insert_with_parent(
             Vec::new()
         };
     let mut fill_extra_exprs = ret_exprs.to_vec();
+    if let Some(check) = &rls_check {
+        fill_extra_exprs.push(check.expr.clone());
+    }
     fill_extra_exprs.extend(mv_or_trigger_alias_refs);
     let fills = row_fills(
         ctx,
@@ -452,6 +462,7 @@ pub fn compile_insert_with_parent(
             source_width,
 
             checks,
+            rls_check,
             nested,
             nested_fills,
             fills,

@@ -58,6 +58,10 @@ const FIXTURE: &str = "
     CREATE ROLE _rbac_r1;
     CREATE ROLE _rbac_r2;
     GRANT _rbac_r1 TO _rbac_r2;
+    CREATE ROW POLICY _rbac_rp1 ON t USING (id > 0) TO _rbac_u1;
+    CREATE SETTINGS PROFILE _rbac_sp1 SETTINGS max_workers = 2;
+    CREATE SETTINGS PROFILE _rbac_sp2 INHERIT _rbac_sp1;
+    CREATE QUOTA _rbac_q1 FOR INTERVAL 1 MINUTE MAX queries = 10 TO _rbac_u1;
 ";
 
 const FIXTURE_ROWS: &[&str] = &[
@@ -716,6 +720,19 @@ fn cases() -> Vec<Case> {
         case(InvalidAccessOperation, "CREATE USER _rbac_bad WITH PASSWORD ''"),
         case(InvalidAccessOperation, "CREATE USER _rbac_bad WITH PASSWORD HASH 'not-a-valid-hash'"),
         case(InvalidAccessOperation, "GRANT SYSTEM ON default.t TO _rbac_u1"),
+        case(RowPolicyAlreadyExists, "CREATE ROW POLICY _rbac_rp1 ON t USING (id > 0) TO _rbac_u1"),
+        case(UnknownRowPolicy, "DROP ROW POLICY _rbac_rp_missing ON t"),
+        case(UnknownRowPolicy, "SHOW CREATE ROW POLICY _rbac_rp_missing ON t"),
+        case(SettingsProfileAlreadyExists, "CREATE SETTINGS PROFILE _rbac_sp1 SETTINGS max_workers = 1"),
+        case(UnknownSettingsProfile, "DROP SETTINGS PROFILE _rbac_sp_missing"),
+        case(UnknownSettingsProfile, "SHOW CREATE SETTINGS PROFILE _rbac_sp_missing"),
+        case(SettingsProfileCycle, "ALTER SETTINGS PROFILE _rbac_sp1 INHERIT _rbac_sp1"),
+        case(SettingsProfileCycle, "ALTER SETTINGS PROFILE _rbac_sp1 INHERIT _rbac_sp2"),
+        case(QuotaAlreadyExists, "CREATE QUOTA _rbac_q1 FOR INTERVAL 1 MINUTE MAX queries = 5"),
+        case(UnknownQuota, "DROP QUOTA _rbac_q_missing"),
+        case(UnknownQuota, "SHOW CREATE QUOTA _rbac_q_missing"),
+        case(ReadRowsLimitExceeded, "SELECT id FROM t SETTINGS max_read_rows = 1"),
+        case(ResultRowsLimitExceeded, "SELECT id FROM t SETTINGS max_result_rows = 1"),
     ]
 }
 
@@ -1124,6 +1141,18 @@ const NOT_REACHABLE_FROM_SQL: &[(ErrorCode, &str)] = &[
     (
         ErrorCode::SearchSnapshotExpired,
         "`lease_registry_expires_and_evicts_snapshots` in `coordinator-storage`: server-side pinned search snapshot lease expired or evicted before Phase-2 locator fetch",
+    ),
+    (
+        ErrorCode::RowPolicyViolation,
+        "`rbac_wave2_error_codes` below: requires a non-admin session inserting/updating a row that fails a ROW POLICY WITH CHECK predicate",
+    ),
+    (
+        ErrorCode::QuotaExceeded,
+        "`rbac_wave2_error_codes` below: requires a non-admin session exhausting an active QUOTA interval limit",
+    ),
+    (
+        ErrorCode::TooManyConcurrentQueries,
+        "`rbac_wave2_error_codes` below: requires two concurrent non-admin sessions exceeding max_concurrent_queries",
     ),
 ];
 
@@ -1604,4 +1633,66 @@ fn rbac_error_codes_disabled() {
     db.set_user("expired");
     let err = db.query("SELECT 1").unwrap_err();
     assert_eq!(err.error_code(), ErrorCode::AccountDisabled, "{err}");
+}
+
+#[test]
+fn rbac_wave2_error_codes() {
+    let mut admin = Connection::open_in_memory().expect("open in-memory db");
+    let ctx = admin.server_context().expect("server context");
+    admin
+        .execute(
+            "CREATE USER admin WITH PASSWORD 'admin-pass' ADMIN;
+             CREATE USER tenant_a WITH PASSWORD 'tenant-pass';
+             CREATE TABLE docs(id Int64, tenant String) ENGINE = MemoryStore;
+             GRANT SELECT, INSERT, UPDATE, DELETE ON default.docs TO tenant_a;
+             CREATE ROW POLICY tenant_a_only ON docs
+                 FOR ALL
+                 USING (tenant = 'a')
+                 WITH CHECK (tenant = 'a')
+                 TO tenant_a;
+             CREATE SETTINGS PROFILE single_slot
+                 SETTINGS max_concurrent_queries = 1 READONLY
+                 TO tenant_a;
+             CREATE QUOTA tiny_q
+                 KEYED BY USER_NAME
+                 FOR INTERVAL 1 MINUTE MAX queries = 2
+                 TO tenant_a;",
+        )
+        .expect("seed Wave 2 objects");
+
+    // 4007 ROW_POLICY_VIOLATION: inserting a row failing WITH CHECK as tenant_a.
+    let mut s1 = Connection::open_with_context(&ctx).expect("open tenant_a session 1");
+    s1.set_user("tenant_a");
+    let err = s1.execute("INSERT INTO docs VALUES (1, 'b')").unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::RowPolicyViolation, "{err}");
+
+    // 6013 TOO_MANY_CONCURRENT_QUERIES: hold one streaming SELECT open on s1, reject s2.
+    s1.execute("INSERT INTO docs VALUES (2, 'a')")
+        .expect("allowed insert consumes query #2");
+    admin.set_user("admin");
+    admin
+        .execute("ALTER QUOTA tiny_q FOR INTERVAL 1 MINUTE MAX queries = 10")
+        .expect("raise quota before concurrency check");
+    let stream = s1
+        .query_stream("SELECT id FROM docs")
+        .expect("open streaming query holding concurrency slot");
+    let mut s2 = Connection::open_with_context(&ctx).expect("open tenant_a session 2");
+    s2.set_user("tenant_a");
+    let err = s2.query("SELECT 1").unwrap_err();
+    assert_eq!(
+        err.error_code(),
+        ErrorCode::TooManyConcurrentQueries,
+        "{err}"
+    );
+    drop(stream);
+    // Slot is released immediately on drop.
+    assert!(s2.query("SELECT 1").is_ok());
+
+    // 6012 QUOTA_EXCEEDED: tighten quota to 1 query and exhaust it.
+    admin
+        .execute("ALTER QUOTA tiny_q FOR INTERVAL 1 MINUTE MAX queries = 1")
+        .expect("reset quota to 1 query");
+    assert!(s2.query("SELECT 1").is_ok());
+    let err = s2.query("SELECT 1").unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::QuotaExceeded, "{err}");
 }

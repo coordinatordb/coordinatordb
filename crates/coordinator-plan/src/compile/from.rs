@@ -2411,7 +2411,7 @@ fn check_table(ctx: &PlanCtx, db: DatabaseId, table: &TableDef) -> Result<()> {
 
 /** Resolve a dictionary and the current table definition of its persistent source. */
 fn dictionary_source<'a>(
-    ctx: &'a PlanCtx,
+    ctx: &PlanCtx<'a>,
     name: &QualifiedName,
 ) -> Result<(DatabaseId, &'a TableDef, &'a DictionaryDef)> {
     let catalog = ctx.catalog;
@@ -2489,7 +2489,7 @@ fn merge_columns(
 }
 
 fn matching_merge_tables<'a>(
-    ctx: &'a PlanCtx,
+    ctx: &PlanCtx<'a>,
     database: Option<&str>,
     pattern: &str,
 ) -> Result<Vec<(DatabaseId, &'a TableDef)>> {
@@ -2594,7 +2594,7 @@ fn compile_table_source(
                 )
             })?;
             check_table(ctx, db, table)?;
-            let scan = PlanNode::SeqScan(SeqScan {
+            let mut scan = PlanNode::SeqScan(SeqScan {
                 columns: None,
                 source: source_id,
                 table: table.name.clone(),
@@ -2603,6 +2603,20 @@ fn compile_table_source(
                 include_row_locator: false,
                 runtime_filters: Vec::new(),
             });
+            if let Some(predicate) = super::rls::compile_rls_predicate(
+                ctx,
+                table,
+                db,
+                0,
+                None,
+                coordinator_types::RowPolicyOp::Select,
+                coordinator_types::RowPolicyPhase::Using,
+            )? {
+                scan = PlanNode::Filter {
+                    input: Box::new(scan),
+                    predicate,
+                };
+            }
             Ok(if repeat {
                 PlanNode::Loop {
                     input: Box::new(scan),
@@ -2629,7 +2643,7 @@ fn compile_table_source(
         }
         TableFunctionSourceSpec::Dictionary { name } => {
             let (db, table, _) = dictionary_source(ctx, &name)?;
-            Ok(PlanNode::SeqScan(SeqScan {
+            let mut scan = PlanNode::SeqScan(SeqScan {
                 columns: None,
                 source: source_id,
                 table: table.name.clone(),
@@ -2637,7 +2651,22 @@ fn compile_table_source(
                 column_count: table.columns.len(),
                 include_row_locator: false,
                 runtime_filters: Vec::new(),
-            }))
+            });
+            if let Some(predicate) = super::rls::compile_rls_predicate(
+                ctx,
+                table,
+                db,
+                0,
+                None,
+                coordinator_types::RowPolicyOp::Select,
+                coordinator_types::RowPolicyPhase::Using,
+            )? {
+                scan = PlanNode::Filter {
+                    input: Box::new(scan),
+                    predicate,
+                };
+            }
+            Ok(scan)
         }
         TableFunctionSourceSpec::Input => Ok(PlanNode::Input {
             columns: bound.columns,
@@ -2659,7 +2688,7 @@ fn compile_merge(
     let column_collations = vec![Collation::Binary; columns.len()];
     let mut branches = Vec::with_capacity(tables.len());
     for (db, table) in tables {
-        let scan = PlanNode::SeqScan(SeqScan {
+        let mut scan = PlanNode::SeqScan(SeqScan {
             columns: None,
             source: None,
             table: table.name.clone(),
@@ -2668,6 +2697,20 @@ fn compile_merge(
             include_row_locator: false,
             runtime_filters: Vec::new(),
         });
+        if let Some(predicate) = super::rls::compile_rls_predicate(
+            ctx,
+            table,
+            db,
+            0,
+            None,
+            coordinator_types::RowPolicyOp::Select,
+            coordinator_types::RowPolicyPhase::Using,
+        )? {
+            scan = PlanNode::Filter {
+                input: Box::new(scan),
+                predicate,
+            };
+        }
         let mut expressions = Vec::with_capacity(columns.len());
         for column in columns {
             if column.name == "_table" {
@@ -3488,6 +3531,16 @@ fn build_source_leaf(
             used,
             ..
         } if takes_sorting_key_scan(table) => {
+            let rls = super::rls::compile_rls_predicate(
+                ctx,
+                table,
+                *db,
+                *base,
+                Some(used),
+                coordinator_types::RowPolicyOp::Select,
+                coordinator_types::RowPolicyPhase::Using,
+            )?;
+            let pred = super::rls::and_opt(pred, rls);
             let pred = apply_sample_predicate(ctx, tos, src, table, *db, pred)?;
             let indexes = super::skipping::filters(ctx, table, *base, pred.iter())?;
             let partition_filter = super::partition::filters(ctx, table, *base, pred.iter())?;
@@ -3508,6 +3561,16 @@ fn build_source_leaf(
             used,
             ..
         } => {
+            let rls = super::rls::compile_rls_predicate(
+                ctx,
+                table,
+                *db,
+                *base,
+                Some(used),
+                coordinator_types::RowPolicyOp::Select,
+                coordinator_types::RowPolicyPhase::Using,
+            )?;
+            let pred = super::rls::and_opt(pred, rls);
             let pred = apply_sample_predicate(ctx, tos, src, table, *db, pred)?;
             // This access planner expects table-local registers. A correlated table
             // starts after the outer prefix, so keep its predicate as a residual

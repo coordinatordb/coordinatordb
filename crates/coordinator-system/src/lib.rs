@@ -22,12 +22,16 @@ mod parts;
 mod procedures;
 mod process_list;
 mod processes;
+mod quota_usage;
+mod quotas;
 mod registry;
 mod replication_status;
 mod role_grants;
 mod roles;
+mod row_policies;
 mod scan;
 mod sequences;
+mod settings_profiles;
 mod storage_cache;
 mod storage_connections;
 mod storage_policies;
@@ -51,9 +55,10 @@ pub use context::{
     OnReadCounts, PartSizes, ReplicationSource, StorageConnectionSource, SystemAsyncInsert,
     SystemBackup, SystemConnection, SystemContext, SystemDisk, SystemDistributedTransaction,
     SystemGrant, SystemMetastore, SystemMutation, SystemMvRefresh, SystemNode, SystemPart,
-    SystemProcedure, SystemReplicationStatus, SystemRole, SystemRoleGrant, SystemSequence,
-    SystemStorageCache, SystemStorageConnection, SystemStoragePolicy, SystemTransaction,
-    SystemTrigger, SystemTtlPartInfo, SystemTtlRangeInfo, SystemUser, Totals, TransactionSource,
+    SystemProcedure, SystemQuota, SystemQuotaUsage, SystemReplicationStatus, SystemRole,
+    SystemRoleGrant, SystemRowPolicy, SystemSequence, SystemSettingsProfile, SystemStorageCache,
+    SystemStorageConnection, SystemStoragePolicy, SystemTransaction, SystemTrigger,
+    SystemTtlPartInfo, SystemTtlRangeInfo, SystemUser, Totals, TransactionSource,
 };
 /** A storage clause setting, as [`SystemContext::recorded_settings`] returns them. */
 pub use coordinator_sql::Setting;

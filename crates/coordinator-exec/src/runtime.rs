@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -1061,6 +1062,68 @@ impl RuntimeFilterRegistry {
     }
 }
 
+/**
+ * Live mid-query quota budgets shared between the owning statement's quota guard and
+ * [`Runtime`] (including parallel scan workers) so long-running scans abort promptly
+ * with `QUOTA_EXCEEDED` (`6012`) before finishing a full table scan.
+ *
+ * Every metric is optional: `None` means no active quota limit applies to that metric.
+ */
+#[derive(Debug, Clone, Default)]
+pub struct QuotaLiveBudget {
+    /** Display name of the quota owning the tightest `read_rows` budget. */
+    pub read_rows_quota: Option<String>,
+    /** Remaining physical rows this statement may read before triggering `QUOTA_EXCEEDED`. */
+    pub remaining_read_rows: Option<u64>,
+    /** Display name of the quota owning the tightest `result_rows` budget. */
+    pub result_rows_quota: Option<String>,
+    /** Remaining result rows this statement may emit before triggering `QUOTA_EXCEEDED`. */
+    pub remaining_result_rows: Option<u64>,
+    /** Display name of the quota owning the tightest `execution_time` budget. */
+    pub execution_time_quota: Option<String>,
+    /** Monotonic deadline after which `QUOTA_EXCEEDED` triggers mid-query. */
+    pub execution_deadline: Option<Instant>,
+}
+
+impl QuotaLiveBudget {
+    /** Check live `read_rows` and `execution_time` budgets against the running statement. */
+    pub(crate) fn check_read_and_time(&self, read_rows: u64) -> Result<()> {
+        if let Some(remaining) = self.remaining_read_rows
+            && read_rows > remaining
+        {
+            let name = self.read_rows_quota.as_deref().unwrap_or("active");
+            return Err(Error::new(
+                ErrorCode::QuotaExceeded,
+                format!("Quota '{name}' exceeded for read_rows (remaining budget: {remaining})"),
+            ));
+        }
+        if let Some(deadline) = self.execution_deadline
+            && Instant::now() >= deadline
+        {
+            let name = self.execution_time_quota.as_deref().unwrap_or("active");
+            return Err(Error::new(
+                ErrorCode::QuotaExceeded,
+                format!("Quota '{name}' exceeded for execution_time"),
+            ));
+        }
+        Ok(())
+    }
+
+    /** Check live `result_rows` budget against the running statement. */
+    pub(crate) fn check_result_rows(&self, emitted_rows: u64) -> Result<()> {
+        if let Some(remaining) = self.remaining_result_rows
+            && emitted_rows > remaining
+        {
+            let name = self.result_rows_quota.as_deref().unwrap_or("active");
+            return Err(Error::new(
+                ErrorCode::QuotaExceeded,
+                format!("Quota '{name}' exceeded for result_rows (remaining budget: {remaining})"),
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub struct Runtime {
     /** The selected database captured before executing the current statement. */
     current_database: String,
@@ -1116,6 +1179,12 @@ pub struct Runtime {
     server_memory: MemoryTracker,
     /** Monotonic deadline of the running statement, if `max_query_time` is nonzero. */
     deadline: Option<Instant>,
+    /** Statement-local atomic physical read-row counter (covers paths without `QueryStatus`). */
+    statement_read_rows: Arc<AtomicU64>,
+    /** Baseline `QueryStatus::read_rows()` captured at statement start. */
+    statement_read_rows_baseline: u64,
+    /** Active live quota budget for mid-query `read_rows`, `result_rows`, and `execution_time` checks. */
+    quota_budget: Option<Arc<QuotaLiveBudget>>,
     /** Base for this connection's temporary files, or the OS temporary directory. */
     spill_root: Option<PathBuf>,
     /** Files of the current statement, removed when it ends or another begins. */
@@ -1225,6 +1294,9 @@ impl Runtime {
             memory: MemoryTracker::unlimited(),
             server_memory,
             deadline: None,
+            statement_read_rows: Arc::new(AtomicU64::new(0)),
+            statement_read_rows_baseline: 0,
+            quota_budget: None,
             spill_root: None,
             spill: None,
             input_rows: Vec::new(),
@@ -1652,6 +1724,7 @@ impl Runtime {
 
     /** Account one physical source row and its uncompressed values. */
     pub(crate) fn process_read(&self, row: &[Value]) {
+        self.statement_read_rows.fetch_add(1, Ordering::Relaxed);
         if let Some(process) = &self.process {
             process.add_read(1, row.iter().map(value_bytes).sum::<usize>() as u64);
         }
@@ -1659,9 +1732,65 @@ impl Runtime {
 
     /** Account a block read from a physical source without materializing its rows. */
     pub(crate) fn process_block_read(&self, block: &Block) {
+        let rows = block.rows() as u64;
+        self.statement_read_rows.fetch_add(rows, Ordering::Relaxed);
         if let Some(process) = &self.process {
-            process.add_read(block.rows() as u64, block.estimated_bytes());
+            process.add_read(rows, block.estimated_bytes());
         }
+    }
+
+    /** Total physical source rows read by the current statement (across serial and parallel workers). */
+    pub fn current_read_rows(&self) -> u64 {
+        let local = self.statement_read_rows.load(Ordering::Relaxed);
+        let process_delta = self.process.as_ref().map_or(0, |process| {
+            process
+                .read_rows()
+                .saturating_sub(self.statement_read_rows_baseline)
+        });
+        local.max(process_delta)
+    }
+
+    /** Install or clear the live mid-query quota budget for the active statement. */
+    pub fn set_quota_budget(
+        &mut self,
+        budget: Option<Arc<QuotaLiveBudget>>,
+    ) -> Option<Arc<QuotaLiveBudget>> {
+        std::mem::replace(&mut self.quota_budget, budget)
+    }
+
+    /** Active live mid-query quota budget for this statement, if any. */
+    pub fn quota_budget(&self) -> Option<&Arc<QuotaLiveBudget>> {
+        self.quota_budget.as_ref()
+    }
+
+    /** Client-supplied quota bucket key (`ClientInfo::quota_key`), or empty if unset. */
+    pub fn client_quota_key(&self) -> &str {
+        &self.client.quota_key
+    }
+
+    /**
+     * Enforce `QuerySettings::max_result_rows` and any active [`QuotaLiveBudget`]
+     * `result_rows` cap against `emitted_rows`.
+     *
+     * # Errors
+     *
+     * - `RESULT_ROWS_LIMIT_EXCEEDED` (`6015`) - `max_result_rows > 0` and `emitted_rows > max_result_rows`.
+     * - `QUOTA_EXCEEDED` (`6012`) - active quota `result_rows` budget was exceeded.
+     */
+    pub fn check_result_rows(&self, emitted_rows: u64) -> Result<()> {
+        let limit = self.settings.max_result_rows;
+        if limit > 0 && emitted_rows > limit {
+            return Err(Error::new(
+                ErrorCode::ResultRowsLimitExceeded,
+                format!(
+                    "Result rows limit exceeded: emitted {emitted_rows} rows, max_result_rows = {limit}"
+                ),
+            ));
+        }
+        if let Some(budget) = &self.quota_budget {
+            budget.check_result_rows(emitted_rows)?;
+        }
+        Ok(())
     }
 
     /** Add a source's row estimate once when it opens. */
@@ -1701,6 +1830,9 @@ impl Runtime {
         self.client = self.base_client.clone();
         self.cancellation = QueryCancellation::default();
         self.statement_uptime_secs = None;
+        self.statement_read_rows.store(0, Ordering::Relaxed);
+        self.statement_read_rows_baseline = 0;
+        self.quota_budget = None;
     }
 
     /** Restore request-local state while preserving the process registries and spill root. */
@@ -1719,6 +1851,9 @@ impl Runtime {
         self.settings = settings;
         self.memory = MemoryTracker::unlimited();
         self.deadline = None;
+        self.statement_read_rows = Arc::new(AtomicU64::new(0));
+        self.statement_read_rows_baseline = 0;
+        self.quota_budget = None;
         self.spill = None;
         self.input_rows.clear();
         self.inserted_batches.clear();
@@ -1918,6 +2053,11 @@ impl Runtime {
             MemoryTracker::with_parent(self.settings.max_query_memory, &self.server_memory);
         self.deadline = (self.settings.max_query_time != 0)
             .then(|| Instant::now() + Duration::from_secs(self.settings.max_query_time));
+        self.statement_read_rows = Arc::new(AtomicU64::new(0));
+        self.statement_read_rows_baseline = self
+            .process
+            .as_ref()
+            .map_or(0, |process| process.read_rows());
     }
 
     /** The wall-clock timestamp shared by every evaluation of this statement. */
@@ -1926,11 +2066,15 @@ impl Runtime {
     }
 
     /**
-     * Check the running statement's monotonic deadline.
+     * Check the running statement's cancellation flag, monotonic deadline, `max_read_rows`,
+     * and live quota budget (`read_rows` / `execution_time`).
      *
      * # Errors
      *
-     * `TIMEOUT_EXCEEDED` when `max_query_time` is nonzero and has elapsed.
+     * - `QUERY_WAS_CANCELLED` (`6007`) when cancelled.
+     * - `TIMEOUT_EXCEEDED` (`6005`) when `max_query_time` is nonzero and has elapsed.
+     * - `READ_ROWS_LIMIT_EXCEEDED` (`6014`) when `max_read_rows` is nonzero and exceeded.
+     * - `QUOTA_EXCEEDED` (`6012`) when a live quota budget is exceeded mid-query.
      */
     pub fn check_deadline(&self) -> Result<()> {
         if self.cancellation.is_cancelled()
@@ -1953,14 +2097,31 @@ impl Runtime {
                 "Timeout exceeded: elapsed query execution time",
             ));
         }
+        let read_rows = self.current_read_rows();
+        if self.settings.max_read_rows > 0 && read_rows > self.settings.max_read_rows {
+            return Err(Error::new(
+                ErrorCode::ReadRowsLimitExceeded,
+                format!(
+                    "Read rows limit exceeded: read {read_rows} rows, max_read_rows = {}",
+                    self.settings.max_read_rows
+                ),
+            ));
+        }
+        if let Some(budget) = &self.quota_budget {
+            budget.check_read_and_time(read_rows)?;
+        }
         Ok(())
     }
 
-    /** Share this statement's cancellation flag and deadline with binding-time input probes. */
+    /** Share this statement's cancellation flag, deadline, read-row cap, and quota budget with binding-time input probes. */
     pub fn statement_check(&self) -> coordinator_functions::StatementCheck {
         let process = self.process.clone();
         let cancellation = self.cancellation.clone();
         let deadline = self.deadline;
+        let max_read_rows = self.settings.max_read_rows;
+        let read_rows_counter = Arc::clone(&self.statement_read_rows);
+        let read_rows_baseline = self.statement_read_rows_baseline;
+        let quota_budget = self.quota_budget.clone();
         coordinator_functions::StatementCheck::new(move || {
             if cancellation.is_cancelled()
                 || process
@@ -1978,8 +2139,36 @@ impl Runtime {
                     "Timeout exceeded: elapsed query execution time",
                 ));
             }
+            let local = read_rows_counter.load(Ordering::Relaxed);
+            let process_delta = process
+                .as_ref()
+                .map_or(0, |p| p.read_rows().saturating_sub(read_rows_baseline));
+            let read_rows = local.max(process_delta);
+            if max_read_rows > 0 && read_rows > max_read_rows {
+                return Err(Error::new(
+                    ErrorCode::ReadRowsLimitExceeded,
+                    format!(
+                        "Read rows limit exceeded: read {read_rows} rows, max_read_rows = {max_read_rows}"
+                    ),
+                ));
+            }
+            if let Some(budget) = &quota_budget {
+                budget.check_read_and_time(read_rows)?;
+            }
             Ok(())
         })
+    }
+
+    /** Shared read-row counter and baseline for parallel scan workers. */
+    pub(crate) fn parallel_read_limits(
+        &self,
+    ) -> (u64, u64, Arc<AtomicU64>, Option<Arc<QuotaLiveBudget>>) {
+        (
+            self.settings.max_read_rows,
+            self.statement_read_rows_baseline,
+            Arc::clone(&self.statement_read_rows),
+            self.quota_budget.clone(),
+        )
     }
 
     /** The running statement's monotonic deadline, shared with parallel workers. */

@@ -75,6 +75,14 @@ pub struct SqlEngine {
     pub(crate) metastore_admin: Option<Arc<crate::context::SharedMetastoreAdmin>>,
     /** Internal server session (`apply_replicated_ddl` / system logs): bypasses replica read-only guard and log emission. */
     pub(crate) bypass_replication_guards: bool,
+    /** Skip quota and per-user concurrency accounting on shard-forwarded inter-node requests. */
+    pub(crate) skip_quota_and_concurrency: bool,
+    /** When `true`, `run_with_statement_settings` transfers governance guards to `batch_governance`. */
+    pub(crate) defer_batch_governance: bool,
+    /** Governance guards held across chunks 1..N of an active multi-chunk streaming batch. */
+    pub(crate) batch_governance: Option<crate::settings::BatchGovernance>,
+    /** Cumulative local read rows observed while a `CoordinatorGovernance` guard is active. */
+    pub(crate) coordinator_read_rows: Option<u64>,
     /** Explicit multi-statement transaction state machine (`Idle` / `Active` / `Aborted` / `Prepared`). */
     pub(crate) tx: crate::tx::SessionTxState,
     /** Active distributed transaction identifier coordinated by `coordinator-cluster`, if any. */
@@ -387,6 +395,7 @@ impl SqlEngine {
         rt.set_backup_source(Some(backup_registry));
         rt.set_access_source(Some(crate::access::AccessStoreSystemSource::from_store(
             Arc::clone(&access_store),
+            crate::quota::QuotaTracker::of(&*files),
         )));
         rt.set_storage_connection_source(Some(
             Arc::clone(&object_storage) as Arc<dyn coordinator_system::StorageConnectionSource>
@@ -425,6 +434,10 @@ impl SqlEngine {
             replication_admin: Some(replication_admin),
             metastore_admin: None,
             bypass_replication_guards: false,
+            skip_quota_and_concurrency: false,
+            defer_batch_governance: false,
+            batch_governance: None,
+            coordinator_read_rows: None,
             tx: crate::tx::SessionTxState::Idle,
             active_dtx_id: None,
             prepared: HashMap::new(),
@@ -488,6 +501,7 @@ impl SqlEngine {
         rt.set_backup_source(Some(crate::backup::BackupRegistry::of(&*shared.files)));
         rt.set_access_source(Some(crate::access::AccessStoreSystemSource::from_store(
             Arc::clone(&access_store),
+            crate::quota::QuotaTracker::of(&*shared.files),
         )));
         rt.set_storage_connection_source(Some(Arc::clone(&shared.object_storage)
             as Arc<dyn coordinator_system::StorageConnectionSource>));
@@ -531,6 +545,10 @@ impl SqlEngine {
             replication_admin: Some(Arc::clone(&shared.replication_admin)),
             metastore_admin: Some(Arc::clone(&shared.metastore_admin)),
             bypass_replication_guards: false,
+            skip_quota_and_concurrency: false,
+            defer_batch_governance: false,
+            batch_governance: None,
+            coordinator_read_rows: None,
             tx: crate::tx::SessionTxState::Idle,
             active_dtx_id: None,
             prepared: HashMap::new(),
@@ -577,6 +595,7 @@ impl SqlEngine {
         rt.set_backup_source(Some(crate::backup::BackupRegistry::of(&*files)));
         rt.set_access_source(Some(crate::access::AccessStoreSystemSource::from_store(
             Arc::clone(&access_store),
+            crate::quota::QuotaTracker::of(&*files),
         )));
         rt.set_storage_connection_source(Some(
             Arc::clone(&object_storage) as Arc<dyn coordinator_system::StorageConnectionSource>
@@ -611,6 +630,10 @@ impl SqlEngine {
             replication_admin: None,
             metastore_admin: None,
             bypass_replication_guards: true,
+            skip_quota_and_concurrency: true,
+            defer_batch_governance: false,
+            batch_governance: None,
+            coordinator_read_rows: None,
             tx: crate::tx::SessionTxState::Idle,
             active_dtx_id: None,
             prepared: HashMap::new(),
@@ -988,6 +1011,11 @@ impl SqlEngine {
         client.user = user.to_owned();
         self.rt.set_base_client_info(client);
         self.active_roles = ActiveRoleSet::All;
+        self.overridden_settings.clear();
+        // Keep session base at server defaults; `resolve_statement_base_settings` overlays the
+        // live `EffectiveProfile` on every statement so role switches (`SET ROLE`) and profile
+        // edits take effect immediately without stale defaults lingering in session state.
+        self.rt.set_query_settings(self.request_defaults.clone());
         for entry in self.prepared.values_mut() {
             entry.cached_plan = None;
         }
@@ -1055,6 +1083,7 @@ impl SqlEngine {
         let ast = match parse(sql) {
             Ok(ast) => ast,
             Err(error) => {
+                self.record_early_quota_error(&error);
                 self.record_immediate_query_log_error(sql, "Unknown", &error);
                 return Err(error);
             }
@@ -1085,10 +1114,11 @@ impl SqlEngine {
             .collect();
         self.active_query_log =
             crate::query_log::PendingQueryLog::start_statement(self, statement, source, &request);
-        let request_settings =
-            match crate::settings::with_settings(session_settings.clone(), &request) {
-                Ok(settings) => settings,
+        let (request_settings, effective_profile) =
+            match self.resolve_statement_base_settings(&session_settings, &request) {
+                Ok(pair) => pair,
                 Err(error) => {
+                    self.record_early_quota_error(&error);
                     if let Some(log) = self.active_query_log.take() {
                         log.finish(
                             self.system_logs.as_ref(),
@@ -1100,12 +1130,13 @@ impl SqlEngine {
                     return Err(error);
                 }
             };
+        let apply_statement_base = !request.is_empty() || !effective_profile.is_empty();
         self.flush_system_logs_if_read(statement, source);
         self.session.end_statement();
         self.session.pin_snapshot();
         self.refresh_snapshot();
         self.rt.set_current_database(&self.current_name);
-        if !request.is_empty() {
+        if apply_statement_base {
             self.rt.set_query_settings(request_settings);
         }
         let ran = self.run_with_statement_settings(statement, source, &request, |engine| {
@@ -1114,7 +1145,7 @@ impl SqlEngine {
             Ok(result)
         });
         let mut settings_err = None;
-        if !settings.is_empty() {
+        if apply_statement_base {
             match statement {
                 coordinator_sql::Statement::Set(changes) if ran.is_ok() => {
                     match crate::settings::with_settings(session_settings, changes) {
@@ -1125,8 +1156,7 @@ impl SqlEngine {
                 coordinator_sql::Statement::Rollback
                 | coordinator_sql::Statement::RollbackToSavepoint(_)
                     if ran.is_ok() => {}
-                _ if !request.is_empty() => self.rt.set_query_settings(session_settings),
-                _ => {}
+                _ => self.rt.set_query_settings(session_settings),
             }
         }
         if let coordinator_sql::Statement::Set(changes) = statement
@@ -1211,10 +1241,11 @@ impl SqlEngine {
             return Err(error);
         }
         let session_settings = self.rt.query_settings().clone();
-        let request_settings =
-            match crate::settings::with_settings(session_settings.clone(), settings) {
-                Ok(settings) => settings,
+        let (request_settings, effective_profile) =
+            match self.resolve_statement_base_settings(&session_settings, settings) {
+                Ok(pair) => pair,
                 Err(error) => {
+                    self.record_early_quota_error(&error);
                     self.finish_batch_log_with_error(
                         source,
                         coordinator_sql::query_kind(statement),
@@ -1223,23 +1254,31 @@ impl SqlEngine {
                     return Err(error);
                 }
             };
+        let apply_statement_base = !settings.is_empty() || !effective_profile.is_empty();
         self.session.pin_snapshot();
         self.refresh_snapshot();
         self.rt.set_current_database(&self.current_name);
-        if !settings.is_empty() {
+        if apply_statement_base {
             self.rt.set_query_settings(request_settings);
         }
         self.rt.defer_query_completion(!finish);
+        self.defer_batch_governance = !finish;
         let ran = self.run_with_statement_settings(statement, source, settings, |engine| {
             engine.run_statement_with_finish(statement, source, finish)
         });
+        self.defer_batch_governance = false;
         if ran.is_err() {
             self.tx.mark_aborted(self.session.files());
         }
         if ran.is_err() || finish {
+            let extra_rows = match &ran {
+                Ok(Some(qr)) => qr.rows.len() as u64,
+                _ => 0,
+            };
+            self.finish_batch_governance(extra_rows, ran.as_ref().err().map(Error::error_code));
             self.rt.finish_batch_query();
         }
-        if !settings.is_empty() {
+        if apply_statement_base {
             self.rt.set_query_settings(session_settings);
         }
         if ran.is_err() || finish {
@@ -1586,10 +1625,11 @@ impl SqlEngine {
             return Err(error);
         }
         let session_settings = self.rt.query_settings().clone();
-        let request_settings =
-            match crate::settings::with_settings(session_settings.clone(), settings) {
-                Ok(settings) => settings,
+        let (request_settings, effective_profile) =
+            match self.resolve_statement_base_settings(&session_settings, settings) {
+                Ok(pair) => pair,
                 Err(error) => {
+                    self.record_early_quota_error(&error);
                     self.finish_batch_log_with_error(
                         &source,
                         coordinator_sql::query_kind(statement),
@@ -1598,14 +1638,16 @@ impl SqlEngine {
                     return Err(error);
                 }
             };
+        let apply_statement_base = !settings.is_empty() || !effective_profile.is_empty();
         self.session.pin_snapshot();
         self.refresh_snapshot();
         self.rt.set_current_database(&self.current_name);
-        if !settings.is_empty() {
+        if apply_statement_base {
             self.rt.set_query_settings(request_settings);
         }
         let mut batch = self.input_batch.take();
         self.rt.defer_query_completion(!finish);
+        self.defer_batch_governance = !finish;
         let ran = self.run_with_statement_settings(statement, &source, settings, |engine| {
             if !engine.access.is_unrestricted() {
                 engine.statement_access().check_account_active()?;
@@ -1903,7 +1945,8 @@ impl SqlEngine {
                 rows: output_rows,
             }))
         });
-        if !settings.is_empty() {
+        self.defer_batch_governance = false;
+        if apply_statement_base {
             self.rt.set_query_settings(session_settings);
         }
         if ran.is_ok() && !finish {
@@ -1913,6 +1956,11 @@ impl SqlEngine {
             self.tx.mark_aborted(self.session.files());
         }
         if ran.is_err() || finish {
+            let extra_rows = match &ran {
+                Ok(Some(qr)) => qr.rows.len() as u64,
+                _ => 0,
+            };
+            self.finish_batch_governance(extra_rows, ran.as_ref().err().map(Error::error_code));
             self.rt.finish_batch_query();
             self.session.abort_statement();
             if !self.tx.is_active() {
@@ -2034,6 +2082,7 @@ impl SqlEngine {
         if let Some(log) = self.batch_log.active_mut() {
             log.snapshot_runtime(&self.rt);
         }
+        self.finish_batch_governance(0, result.as_ref().err().map(Error::error_code));
         self.rt.finish_batch_query();
         if result.is_ok()
             && let Err(error) = self.wait_semi_sync_if_needed()
@@ -2071,6 +2120,7 @@ impl SqlEngine {
         if let Some(log) = self.batch_log.active_mut() {
             log.snapshot_runtime(&self.rt);
         }
+        self.finish_batch_governance(0, was_cancelled.then_some(ErrorCode::QueryWasCancelled));
         self.rt.finish_batch_query();
         self.tx.mark_aborted(self.session.files());
         self.session.abort_statement();
@@ -2095,6 +2145,7 @@ impl SqlEngine {
         if let Some(log) = self.batch_log.active_mut() {
             log.snapshot_runtime(&self.rt);
         }
+        self.finish_batch_governance(0, Some(error.error_code()));
         self.rt.finish_batch_query();
         self.tx.mark_aborted(self.session.files());
         self.session.abort_statement();
@@ -2149,6 +2200,7 @@ impl SqlEngine {
         while let Some(row) = cursor.next_row(&mut self.rt)? {
             held.grow(row_bytes(&row))?;
             rows.push(row);
+            self.rt.check_result_rows(rows.len() as u64)?;
         }
         Ok(rows)
     }
@@ -2243,6 +2295,10 @@ impl SqlEngine {
         }
         self.access = access;
         self.active_roles = ActiveRoleSet::All;
+        self.finish_batch_governance(0, None);
+        self.defer_batch_governance = false;
+        self.coordinator_read_rows = None;
+        self.skip_quota_and_concurrency = false;
         self.sync_system_user_scope();
         Ok(())
     }
@@ -2250,6 +2306,7 @@ impl SqlEngine {
 
 impl Drop for SqlEngine {
     fn drop(&mut self) {
+        self.finish_batch_governance(0, None);
         self.active_query_log = None;
         self.batch_log = crate::query_log::BatchLogState::Idle;
         self.suppress_query_log = false;
@@ -2335,6 +2392,7 @@ impl Engine for SqlEngine {
     }
 
     fn finish_query(&mut self) {
+        self.finish_batch_governance(0, None);
         self.batch_log = crate::query_log::BatchLogState::Idle;
         self.suppress_query_log = false;
         self.rt.finish_query();
@@ -3191,5 +3249,32 @@ impl Engine for SqlEngine {
         statement: &coordinator_sql::Statement,
     ) -> Result<coordinator_catalog::access::AccessMutation> {
         SqlEngine::prepare_access_mutation(self, statement)
+    }
+
+    fn set_skip_quota_and_concurrency(&mut self, skip: bool) {
+        self.skip_quota_and_concurrency = skip;
+    }
+
+    fn begin_coordinator_governance(
+        &mut self,
+        settings: &[coordinator_sql::Setting],
+        statement: Option<&coordinator_sql::Statement>,
+    ) -> Result<crate::settings::CoordinatorGovernance> {
+        SqlEngine::begin_coordinator_governance(self, settings, statement)
+    }
+
+    fn finish_coordinator_governance(
+        &mut self,
+        guard: crate::settings::CoordinatorGovernance,
+        result_rows: u64,
+        error_code: Option<ErrorCode>,
+    ) {
+        SqlEngine::finish_coordinator_governance(self, guard, result_rows, error_code);
+    }
+
+    fn set_quota_key(&mut self, quota_key: &str) {
+        let mut client = self.rt.client_info().clone();
+        client.quota_key = quota_key.to_owned();
+        self.rt.set_base_client_info(client);
     }
 }

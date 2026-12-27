@@ -21,10 +21,14 @@ use crate::nodes::Nodes;
 use crate::parts::Parts;
 use crate::procedures::Procedures;
 use crate::processes::Processes;
+use crate::quota_usage::QuotaUsage;
+use crate::quotas::Quotas;
 use crate::replication_status::ReplicationStatus;
 use crate::role_grants::RoleGrants;
 use crate::roles::Roles;
+use crate::row_policies::RowPolicies;
 use crate::sequences::Sequences;
+use crate::settings_profiles::SettingsProfiles;
 use crate::storage_cache::StorageCache;
 use crate::storage_connections::StorageConnections;
 use crate::storage_policies::StoragePolicies;
@@ -39,7 +43,7 @@ use crate::users::Users;
 pub const DATABASE: &str = "system";
 
 /** Every system table, by name (bytes), the order `system.table_catalog` lists them in. */
-static TABLES: [&dyn SystemTable; 30] = [
+static TABLES: [&dyn SystemTable; 34] = [
     &AsyncInserts,
     &Backups,
     &Connections,
@@ -55,11 +59,15 @@ static TABLES: [&dyn SystemTable; 30] = [
     &Nodes,
     &StoragePolicies,
     &Procedures,
+    &QuotaUsage,
+    &Quotas,
     &ReplicationStatus,
     &RoleGrants,
     &Roles,
+    &RowPolicies,
     &Processes,
     &Sequences,
+    &SettingsProfiles,
     &TableFunctions,
     &Functions,
     &StorageCache,

@@ -6,10 +6,11 @@
  * so both local persistence and Raft metastore replication are deterministic and secret-safe.
  */
 
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use coordinator_types::{GrantObjectKind, Privilege};
+use coordinator_types::{GrantObjectKind, Privilege, RowPolicyOp};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /** Reserved internal inter-node authentication username that cannot be created via SQL. */
@@ -249,6 +250,357 @@ pub struct RoleGrantKey {
     pub role_name: String,
 }
 
+// --- Wave 2: Row Policies, Settings Profiles, and Resource Quotas -------------
+
+/**
+ * Subject selector (`TO {ALL | <grantee>, ...} [EXCEPT <grantee>, ...]`) shared by
+ * [`RowPolicyRecord`], [`SettingsProfileRecord`], and [`QuotaRecord`].
+ *
+ * Exclusions (`except`) always take precedence over inclusions (`apply_to_all` or
+ * `roles_and_users`).
+ */
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubjectFilter {
+    /** Applies to every non-admin user (`TO ALL`). */
+    pub apply_to_all: bool,
+    /** Explicit included usernames and/or role names. */
+    pub roles_and_users: BTreeSet<String>,
+    /** Explicit excluded usernames and/or role names. */
+    pub except: BTreeSet<String>,
+}
+
+impl SubjectFilter {
+    /** Subject selector matching every non-admin user (`TO ALL`). */
+    pub fn all() -> Self {
+        Self {
+            apply_to_all: true,
+            roles_and_users: BTreeSet::new(),
+            except: BTreeSet::new(),
+        }
+    }
+
+    /** Whether this selector targets no users or roles (`TO NONE`). */
+    pub fn is_empty(&self) -> bool {
+        !self.apply_to_all && self.roles_and_users.is_empty()
+    }
+
+    /**
+     * Evaluate whether `(username, effective_roles)` is matched by this subject filter.
+     *
+     * Any match in `except` (either `username` or any role in `effective_roles`) overrides
+     * `apply_to_all` and `roles_and_users`.
+     */
+    pub fn matches(&self, username: &str, effective_roles: &[String]) -> bool {
+        if self.except.contains(username) || effective_roles.iter().any(|r| self.except.contains(r))
+        {
+            return false;
+        }
+        if self.apply_to_all || self.roles_and_users.contains(username) {
+            return true;
+        }
+        effective_roles
+            .iter()
+            .any(|r| self.roles_and_users.contains(r))
+    }
+
+    /** Replace `old_name` with `new_name` in both `roles_and_users` and `except`. */
+    pub fn rename_subject(&mut self, old_name: &str, new_name: &str) {
+        if self.roles_and_users.remove(old_name) {
+            self.roles_and_users.insert(new_name.to_owned());
+        }
+        if self.except.remove(old_name) {
+            self.except.insert(new_name.to_owned());
+        }
+    }
+
+    /** Remove `name` from both `roles_and_users` and `except`. */
+    pub fn remove_subject(&mut self, name: &str) {
+        self.roles_and_users.remove(name);
+        self.except.remove(name);
+    }
+
+    /** Convert into a deterministic SQL AST [`coordinator_sql::SubjectListSpec`]. */
+    pub fn to_ast(&self) -> coordinator_sql::SubjectListSpec {
+        coordinator_sql::SubjectListSpec {
+            apply_to_all: self.apply_to_all,
+            roles_and_users: self.roles_and_users.iter().cloned().collect(),
+            except: self.except.iter().cloned().collect(),
+        }
+    }
+}
+
+/** Combination mode of a persisted `ROW POLICY` (`PERMISSIVE` vs `RESTRICTIVE`). */
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum RowPolicyMode {
+    Permissive,
+    Restrictive,
+}
+
+impl RowPolicyMode {
+    /** Canonical uppercase SQL label. */
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Permissive => "PERMISSIVE",
+            Self::Restrictive => "RESTRICTIVE",
+        }
+    }
+}
+
+/** Statement command scope of a persisted `ROW POLICY`. */
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum RowPolicyCommand {
+    All,
+    Select,
+    Insert,
+    Update,
+    Delete,
+}
+
+impl RowPolicyCommand {
+    /** Canonical uppercase SQL label. */
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "ALL",
+            Self::Select => "SELECT",
+            Self::Insert => "INSERT",
+            Self::Update => "UPDATE",
+            Self::Delete => "DELETE",
+        }
+    }
+
+    /** Whether this command scope applies to `op`. */
+    pub const fn matches(self, op: RowPolicyOp) -> bool {
+        match self {
+            Self::All => true,
+            Self::Select => matches!(op, RowPolicyOp::Select),
+            Self::Insert => matches!(op, RowPolicyOp::Insert),
+            Self::Update => matches!(op, RowPolicyOp::Update),
+            Self::Delete => matches!(op, RowPolicyOp::Delete),
+        }
+    }
+}
+
+/** Composite map key uniquely identifying one `ROW POLICY` on `(database, table, name)`. */
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct RowPolicyKey {
+    pub database: String,
+    pub table: String,
+    pub name: String,
+}
+
+/** Persisted row-level security policy definition. */
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowPolicyRecord {
+    pub name: String,
+    pub database: String,
+    pub table: String,
+    pub mode: RowPolicyMode,
+    pub command: RowPolicyCommand,
+    /** Canonical SQL text of the `USING` predicate expression, if present. */
+    pub using_expr: Option<String>,
+    /** Canonical SQL text of the `WITH CHECK` predicate expression, if present. */
+    pub with_check_expr: Option<String>,
+    pub subjects: SubjectFilter,
+}
+
+/** Mutability constraint of one setting entry in a [`SettingsProfileRecord`]. */
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SettingWritability {
+    Writable,
+    Readonly,
+}
+
+impl SettingWritability {
+    /** Canonical uppercase SQL label. */
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Writable => "WRITABLE",
+            Self::Readonly => "READONLY",
+        }
+    }
+}
+
+/**
+ * Typed setting value stored inside a [`SettingsProfileRecord`].
+ *
+ * [`PartialEq`] and [`Eq`] compare `Float64` values via [`f64::to_bits`] so state equality,
+ * snapshots, and Raft replication remain strictly deterministic.
+ */
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ProfileSettingValue {
+    UInt64(u64),
+    Float64(f64),
+    Bool(bool),
+    String(String),
+}
+
+impl PartialEq for ProfileSettingValue {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::UInt64(a), Self::UInt64(b)) => a == b,
+            (Self::Float64(a), Self::Float64(b)) => a.to_bits() == b.to_bits(),
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::String(a), Self::String(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ProfileSettingValue {}
+
+impl ProfileSettingValue {
+    /** Whether this value is a finite numeric value (`UInt64` or finite `Float64`). */
+    pub fn is_finite_numeric(&self) -> bool {
+        match self {
+            Self::UInt64(_) => true,
+            Self::Float64(v) => v.is_finite(),
+            Self::Bool(_) | Self::String(_) => false,
+        }
+    }
+
+    /** Whether this value is numerically zero (`0` or `0.0`). */
+    pub fn is_zero_numeric(&self) -> bool {
+        match self {
+            Self::UInt64(v) => *v == 0,
+            Self::Float64(v) => *v == 0.0,
+            Self::Bool(_) | Self::String(_) => false,
+        }
+    }
+
+    /** Whether this value is strictly greater than zero. */
+    pub fn is_positive_numeric(&self) -> bool {
+        match self {
+            Self::UInt64(v) => *v > 0,
+            Self::Float64(v) => v.is_finite() && *v > 0.0,
+            Self::Bool(_) | Self::String(_) => false,
+        }
+    }
+
+    /**
+     * Compare two numeric setting values cleanly.
+     *
+     * Uses exact integer comparison for `(UInt64, UInt64)` to avoid `f64` rounding above
+     * `2^53`. Returns `None` if either operand is non-numeric or `NaN`.
+     */
+    pub fn compare_numeric(&self, other: &Self) -> Option<Ordering> {
+        match (self, other) {
+            (Self::UInt64(a), Self::UInt64(b)) => Some(a.cmp(b)),
+            (Self::Float64(a), Self::Float64(b)) => a.partial_cmp(b),
+            (Self::UInt64(a), Self::Float64(b)) => (*a as f64).partial_cmp(b),
+            (Self::Float64(a), Self::UInt64(b)) => a.partial_cmp(&(*b as f64)),
+            _ => None,
+        }
+    }
+
+    /** Convert into a SQL [`coordinator_sql::Literal`] for canonical `SHOW CREATE` rendering. */
+    pub fn to_literal(&self) -> coordinator_sql::Literal {
+        match self {
+            Self::UInt64(v) => coordinator_sql::Literal::Number(coordinator_sql::NumberLiteral {
+                text: v.to_string(),
+                value: coordinator_sql::NumberValue::UInt64(*v),
+            }),
+            Self::Float64(v) => coordinator_sql::Literal::Number(coordinator_sql::NumberLiteral {
+                text: v.to_string(),
+                value: coordinator_sql::NumberValue::Float64(*v),
+            }),
+            Self::Bool(true) => coordinator_sql::Literal::True,
+            Self::Bool(false) => coordinator_sql::Literal::False,
+            Self::String(s) => coordinator_sql::Literal::Text(s.clone()),
+        }
+    }
+}
+
+/** One setting default and/or constraint inside a [`SettingsProfileRecord`]. */
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileSettingEntry {
+    pub name: String,
+    pub value: Option<ProfileSettingValue>,
+    pub min: Option<ProfileSettingValue>,
+    pub max: Option<ProfileSettingValue>,
+    pub writability: Option<SettingWritability>,
+}
+
+/** Persisted named settings profile with optional inheritance and subject assignments. */
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsProfileRecord {
+    pub name: String,
+    pub settings: Vec<ProfileSettingEntry>,
+    pub inherit: Vec<String>,
+    pub subjects: SubjectFilter,
+}
+
+/** Accounting bucket key strategy for a persisted [`QuotaRecord`]. */
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum QuotaKeyType {
+    #[default]
+    None,
+    UserName,
+    ClientKey,
+}
+
+impl QuotaKeyType {
+    /** Canonical uppercase SQL label. */
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "NONE",
+            Self::UserName => "USER_NAME",
+            Self::ClientKey => "CLIENT_KEY",
+        }
+    }
+}
+
+/** Per-interval hard resource limits inside a [`QuotaInterval`]. */
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaLimits {
+    pub max_queries: Option<u64>,
+    pub max_errors: Option<u64>,
+    pub max_result_rows: Option<u64>,
+    pub max_read_rows: Option<u64>,
+    pub max_execution_time_ms: Option<u64>,
+}
+
+impl QuotaLimits {
+    /** Whether all five resource limit fields are `None`. */
+    pub const fn is_empty(&self) -> bool {
+        self.max_queries.is_none()
+            && self.max_errors.is_none()
+            && self.max_result_rows.is_none()
+            && self.max_read_rows.is_none()
+            && self.max_execution_time_ms.is_none()
+    }
+}
+
+/** Enforcement mode of a persisted [`QuotaInterval`]. */
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QuotaIntervalMode {
+    Limited(QuotaLimits),
+    NoLimits,
+    TrackingOnly,
+}
+
+/** One persisted time window of a [`QuotaRecord`]. */
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaInterval {
+    pub duration_secs: u64,
+    pub randomized: bool,
+    pub mode: QuotaIntervalMode,
+}
+
+/** Persisted resource quota definition. */
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaRecord {
+    pub name: String,
+    pub key_type: QuotaKeyType,
+    pub intervals: Vec<QuotaInterval>,
+    pub subjects: SubjectFilter,
+    /**
+     * Monotonic revision bumped on creation and whenever `name`, `key_type`, or `intervals`
+     * change so replicated nodes never reuse stale in-memory quota buckets.
+     */
+    #[serde(default)]
+    pub generation: u64,
+}
+
 /**
  * Canonical durable SQL-managed RBAC state persisted in `access/access.bin` and replicated
  * inside Raft metastore snapshots.
@@ -265,6 +617,15 @@ pub struct SqlAccessState {
     /** Value is `with_admin_option`. */
     #[serde(with = "serde_btree_pairs")]
     pub role_grants: BTreeMap<RoleGrantKey, bool>,
+    /** Row-level security policies keyed by `(database, table, name)`. */
+    #[serde(default, with = "serde_btree_pairs")]
+    pub row_policies: BTreeMap<RowPolicyKey, RowPolicyRecord>,
+    /** Named settings profiles keyed by profile name. */
+    #[serde(default)]
+    pub settings_profiles: BTreeMap<String, SettingsProfileRecord>,
+    /** Resource quotas keyed by quota name. */
+    #[serde(default)]
+    pub quotas: BTreeMap<String, QuotaRecord>,
 }
 
 /**
@@ -335,6 +696,58 @@ pub enum AccessMutation {
         grantees: Vec<String>,
         admin_option_only: bool,
     },
+    CreateRowPolicy {
+        record: RowPolicyRecord,
+        if_not_exists: bool,
+    },
+    AlterRowPolicy {
+        key: RowPolicyKey,
+        if_exists: bool,
+        rename_to: Option<String>,
+        mode: Option<RowPolicyMode>,
+        command: Option<RowPolicyCommand>,
+        /** `None` leaves `using_expr` unchanged; `Some(None)` clears it; `Some(Some(sql))` sets it. */
+        using_expr: Option<Option<String>>,
+        /** `None` leaves `with_check_expr` unchanged; `Some(None)` clears it; `Some(Some(sql))` sets it. */
+        with_check_expr: Option<Option<String>>,
+        subjects: Option<SubjectFilter>,
+    },
+    DropRowPolicy {
+        key: RowPolicyKey,
+        if_exists: bool,
+    },
+    CreateSettingsProfile {
+        record: SettingsProfileRecord,
+        if_not_exists: bool,
+    },
+    AlterSettingsProfile {
+        name: String,
+        if_exists: bool,
+        rename_to: Option<String>,
+        settings: Option<Vec<ProfileSettingEntry>>,
+        inherit: Option<Vec<String>>,
+        subjects: Option<SubjectFilter>,
+    },
+    DropSettingsProfile {
+        name: String,
+        if_exists: bool,
+    },
+    CreateQuota {
+        record: QuotaRecord,
+        if_not_exists: bool,
+    },
+    AlterQuota {
+        name: String,
+        if_exists: bool,
+        rename_to: Option<String>,
+        key_type: Option<QuotaKeyType>,
+        intervals: Option<Vec<QuotaInterval>>,
+        subjects: Option<SubjectFilter>,
+    },
+    DropQuota {
+        name: String,
+        if_exists: bool,
+    },
 }
 
 impl AccessMutation {
@@ -367,6 +780,32 @@ impl AccessMutation {
                 roles.len(),
                 grantees.len()
             ),
+            Self::CreateRowPolicy { record, .. } => {
+                format!(
+                    "CreateRowPolicy({} ON {}.{})",
+                    record.name, record.database, record.table
+                )
+            }
+            Self::AlterRowPolicy { key, .. } => {
+                format!(
+                    "AlterRowPolicy({} ON {}.{})",
+                    key.name, key.database, key.table
+                )
+            }
+            Self::DropRowPolicy { key, .. } => {
+                format!(
+                    "DropRowPolicy({} ON {}.{})",
+                    key.name, key.database, key.table
+                )
+            }
+            Self::CreateSettingsProfile { record, .. } => {
+                format!("CreateSettingsProfile({})", record.name)
+            }
+            Self::AlterSettingsProfile { name, .. } => format!("AlterSettingsProfile({name})"),
+            Self::DropSettingsProfile { name, .. } => format!("DropSettingsProfile({name})"),
+            Self::CreateQuota { record, .. } => format!("CreateQuota({})", record.name),
+            Self::AlterQuota { name, .. } => format!("AlterQuota({name})"),
+            Self::DropQuota { name, .. } => format!("DropQuota({name})"),
         }
     }
 }
@@ -479,6 +918,97 @@ impl fmt::Debug for AccessMutation {
                 .field("roles", roles)
                 .field("grantees", grantees)
                 .field("admin_option_only", admin_option_only)
+                .finish(),
+            Self::CreateRowPolicy {
+                record,
+                if_not_exists,
+            } => f
+                .debug_struct("CreateRowPolicy")
+                .field("record", record)
+                .field("if_not_exists", if_not_exists)
+                .finish(),
+            Self::AlterRowPolicy {
+                key,
+                if_exists,
+                rename_to,
+                mode,
+                command,
+                using_expr,
+                with_check_expr,
+                subjects,
+            } => f
+                .debug_struct("AlterRowPolicy")
+                .field("key", key)
+                .field("if_exists", if_exists)
+                .field("rename_to", rename_to)
+                .field("mode", mode)
+                .field("command", command)
+                .field("using_expr", using_expr)
+                .field("with_check_expr", with_check_expr)
+                .field("subjects", subjects)
+                .finish(),
+            Self::DropRowPolicy { key, if_exists } => f
+                .debug_struct("DropRowPolicy")
+                .field("key", key)
+                .field("if_exists", if_exists)
+                .finish(),
+            Self::CreateSettingsProfile {
+                record,
+                if_not_exists,
+            } => f
+                .debug_struct("CreateSettingsProfile")
+                .field("record", record)
+                .field("if_not_exists", if_not_exists)
+                .finish(),
+            Self::AlterSettingsProfile {
+                name,
+                if_exists,
+                rename_to,
+                settings,
+                inherit,
+                subjects,
+            } => f
+                .debug_struct("AlterSettingsProfile")
+                .field("name", name)
+                .field("if_exists", if_exists)
+                .field("rename_to", rename_to)
+                .field("settings", settings)
+                .field("inherit", inherit)
+                .field("subjects", subjects)
+                .finish(),
+            Self::DropSettingsProfile { name, if_exists } => f
+                .debug_struct("DropSettingsProfile")
+                .field("name", name)
+                .field("if_exists", if_exists)
+                .finish(),
+            Self::CreateQuota {
+                record,
+                if_not_exists,
+            } => f
+                .debug_struct("CreateQuota")
+                .field("record", record)
+                .field("if_not_exists", if_not_exists)
+                .finish(),
+            Self::AlterQuota {
+                name,
+                if_exists,
+                rename_to,
+                key_type,
+                intervals,
+                subjects,
+            } => f
+                .debug_struct("AlterQuota")
+                .field("name", name)
+                .field("if_exists", if_exists)
+                .field("rename_to", rename_to)
+                .field("key_type", key_type)
+                .field("intervals", intervals)
+                .field("subjects", subjects)
+                .finish(),
+            Self::DropQuota { name, if_exists } => f
+                .debug_struct("DropQuota")
+                .field("name", name)
+                .field("if_exists", if_exists)
                 .finish(),
         }
     }

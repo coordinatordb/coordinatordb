@@ -250,6 +250,13 @@ fn classify_statement_inner(
         | Statement::ShowUsers
         | Statement::ShowRoles
         | Statement::ShowGrants { .. }
+        | Statement::ShowRowPolicies { .. }
+        | Statement::ShowCreateRowPolicy { .. }
+        | Statement::ShowSettingsProfiles
+        | Statement::ShowCreateSettingsProfile { .. }
+        | Statement::ShowQuotas
+        | Statement::ShowCreateQuota { .. }
+        | Statement::ShowQuotaCurrent
         | Statement::SetRole(_)
         | Statement::Describe(_)
         | Statement::Exists(_)
@@ -264,7 +271,16 @@ fn classify_statement_inner(
         | Statement::AlterRole(_)
         | Statement::DropRole(_)
         | Statement::Grant(_)
-        | Statement::Revoke(_) => Ok(RoutePlan::AccessDdl),
+        | Statement::Revoke(_)
+        | Statement::CreateRowPolicy(_)
+        | Statement::AlterRowPolicy(_)
+        | Statement::DropRowPolicy(_)
+        | Statement::CreateSettingsProfile(_)
+        | Statement::AlterSettingsProfile(_)
+        | Statement::DropSettingsProfile(_)
+        | Statement::CreateQuota(_)
+        | Statement::AlterQuota(_)
+        | Statement::DropQuota(_) => Ok(RoutePlan::AccessDdl),
 
         Statement::KillBackup { id } => Ok(RoutePlan::KillBackup {
             id_expr: id.clone(),
@@ -2747,6 +2763,15 @@ mod tests {
             "REVOKE SELECT ON default.* FROM reader",
             "GRANT reader TO alice",
             "REVOKE reader FROM alice",
+            "CREATE ROW POLICY p1 ON default.t USING (id > 0) TO alice",
+            "ALTER ROW POLICY p1 ON default.t RENAME TO p2",
+            "DROP ROW POLICY IF EXISTS p2 ON default.t",
+            "CREATE SETTINGS PROFILE sp1 SETTINGS max_workers = 2 TO alice",
+            "ALTER SETTINGS PROFILE sp1 RENAME TO sp2",
+            "DROP SETTINGS PROFILE IF EXISTS sp2",
+            "CREATE QUOTA q1 FOR INTERVAL 1 MINUTE MAX queries = 10 TO alice",
+            "ALTER QUOTA q1 RENAME TO q2",
+            "DROP QUOTA IF EXISTS q2",
         ] {
             let stmt = parse(sql).unwrap();
             let route = classify_statement(&stmt.statements[0], "default", |_| false, |_, _| false)
@@ -2762,6 +2787,15 @@ mod tests {
             "SET ROLE reader",
             "SHOW USERS",
             "SHOW ROLES",
+            "SHOW ROW POLICIES",
+            "SHOW ROW POLICIES ON default.t",
+            "SHOW CREATE ROW POLICY p1 ON default.t",
+            "SHOW SETTINGS PROFILES",
+            "SHOW CREATE SETTINGS PROFILE sp1",
+            "SHOW QUOTAS",
+            "SHOW CREATE QUOTA q1",
+            "SHOW QUOTA",
+            "SHOW QUOTA CURRENT",
             "SHOW GRANTS",
             "SHOW GRANTS FOR alice",
             "SHOW CREATE USER alice",

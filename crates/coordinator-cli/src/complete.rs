@@ -800,6 +800,11 @@ impl<'p> Candidates<'p> {
                 .get(1)
                 .is_some_and(|t| t.text(src).eq_ignore_ascii_case(word))
         };
+        let third_is = |word: &str| {
+            before
+                .get(2)
+                .is_some_and(|t| t.text(src).eq_ignore_ascii_case(word))
+        };
         let words: &[&str] = if before.is_empty() {
             &["GRANT", "REVOKE"]
         } else if before.len() == 1
@@ -807,11 +812,45 @@ impl<'p> Candidates<'p> {
                 || is_keyword(before, 0, Keyword::Alter)
                 || is_keyword(before, 0, Keyword::Drop))
         {
-            &["USER", "ROLE"]
+            &["USER", "ROLE", "ROW", "SETTINGS", "QUOTA"]
+        } else if before.len() == 2
+            && (is_keyword(before, 0, Keyword::Create)
+                || is_keyword(before, 0, Keyword::Alter)
+                || is_keyword(before, 0, Keyword::Drop))
+            && second_is("row")
+        {
+            &["POLICY"]
+        } else if before.len() == 2
+            && (is_keyword(before, 0, Keyword::Create)
+                || is_keyword(before, 0, Keyword::Alter)
+                || is_keyword(before, 0, Keyword::Drop))
+            && second_is("settings")
+        {
+            &["PROFILE"]
         } else if before.len() == 1 && first_is("show") {
-            &["USERS", "ROLES", "GRANTS"]
+            &[
+                "USERS", "ROLES", "GRANTS", "ROW", "SETTINGS", "QUOTAS", "QUOTA",
+            ]
+        } else if before.len() == 2 && first_is("show") && second_is("row") {
+            &["POLICIES"]
+        } else if before.len() == 2 && first_is("show") && second_is("settings") {
+            &["PROFILES"]
+        } else if before.len() == 2 && first_is("show") && second_is("quota") {
+            &["CURRENT"]
         } else if before.len() == 2 && first_is("show") && is_keyword(before, 1, Keyword::Create) {
-            &["USER", "ROLE"]
+            &["USER", "ROLE", "ROW", "SETTINGS", "QUOTA"]
+        } else if before.len() == 3
+            && first_is("show")
+            && is_keyword(before, 1, Keyword::Create)
+            && third_is("row")
+        {
+            &["POLICY"]
+        } else if before.len() == 3
+            && first_is("show")
+            && is_keyword(before, 1, Keyword::Create)
+            && third_is("settings")
+        {
+            &["PROFILE"]
         } else if first_is("grant") || first_is("revoke") {
             &[
                 "PRIVILEGES",
@@ -845,6 +884,64 @@ impl<'p> Candidates<'p> {
                 "NONE",
                 "RENAME",
                 "CURRENT_USER",
+            ]
+        } else if (is_keyword(before, 0, Keyword::Create)
+            || is_keyword(before, 0, Keyword::Alter)
+            || is_keyword(before, 0, Keyword::Drop))
+            && second_is("row")
+            && third_is("policy")
+        {
+            &[
+                "ON",
+                "AS",
+                "PERMISSIVE",
+                "RESTRICTIVE",
+                "FOR",
+                "ALL",
+                "SELECT",
+                "INSERT",
+                "UPDATE",
+                "DELETE",
+                "USING",
+                "WITH",
+                "CHECK",
+                "TO",
+                "EXCEPT",
+                "NONE",
+                "RENAME",
+            ]
+        } else if (is_keyword(before, 0, Keyword::Create)
+            || is_keyword(before, 0, Keyword::Alter)
+            || is_keyword(before, 0, Keyword::Drop))
+            && second_is("settings")
+            && third_is("profile")
+        {
+            &[
+                "SETTINGS", "MIN", "MAX", "READONLY", "WRITABLE", "INHERIT", "TO", "EXCEPT",
+                "NONE", "RENAME",
+            ]
+        } else if (is_keyword(before, 0, Keyword::Create)
+            || is_keyword(before, 0, Keyword::Alter)
+            || is_keyword(before, 0, Keyword::Drop))
+            && second_is("quota")
+        {
+            &[
+                "KEYED",
+                "BY",
+                "NONE",
+                "USER_NAME",
+                "CLIENT_KEY",
+                "FOR",
+                "RANDOMIZED",
+                "INTERVAL",
+                "MAX",
+                "NO",
+                "LIMITS",
+                "TRACKING",
+                "ONLY",
+                "TO",
+                "EXCEPT",
+                "RENAME",
             ]
         } else if is_keyword(before, 0, Keyword::Set) && second_is("role") {
             &["ALL", "DEFAULT", "NONE"]

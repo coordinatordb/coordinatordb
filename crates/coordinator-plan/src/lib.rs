@@ -22,7 +22,8 @@ pub use access::{
     SystemKey, SystemTableScan, TableFunctionScan, TextProbe, VectorProbe,
 };
 pub use access_control::{
-    ActiveRoleSet, AllowAll, GrantObjectKind, Privilege, SelectAccess, StatementAccess,
+    ActiveRoleSet, AllowAll, GrantObjectKind, Privilege, RowPolicyDecision, RowPolicyOp,
+    RowPolicyPhase, SelectAccess, StatementAccess,
 };
 
 pub use distributed::{
@@ -38,9 +39,9 @@ pub use plan::{
     ExplainAnalyzePlan, Fill, FillInterpolate, FillKey, FillSpec, GeneratedProgram, GroupingSet,
     InSetKey, Insert, InsertFunction, Join, JoinStrategy, JoinType, LateralJoin, LateralRight,
     LateralTableArg, LimitBy, MaterializedViewPlan, MergeActionPlan, MergeClausePlan, MergePlan,
-    NestedFill, NestedSizes, Plan, PlanNode, ReturningPlan, RowFill, SetOp, SetOpKind, SortLimit,
-    SubPlan, TableGenerated, TriggerHooks, Unpivot, UnpivotItem, UpdatePlan, Window, WindowFunc,
-    walk_plan_nodes,
+    NestedFill, NestedSizes, Plan, PlanNode, ReturningPlan, RowFill, RowPolicyCheck, SetOp,
+    SetOpKind, SortLimit, SubPlan, TableGenerated, TriggerHooks, Unpivot, UnpivotItem, UpdatePlan,
+    Window, WindowFunc, walk_plan_nodes,
 };
 
 pub use window::{FrameBound, FrameExclude, FrameUnits, WindowFrame, WindowFuncKind};

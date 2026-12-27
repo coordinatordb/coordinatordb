@@ -42,7 +42,7 @@ struct SegmentFile {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum WalRecord {
-    Append(EntryOf<MetaTypeConfig>),
+    Append(Box<EntryOf<MetaTypeConfig>>),
     TruncateAfter(Option<LogIdOf<MetaTypeConfig>>),
 }
 
@@ -376,7 +376,7 @@ impl RaftLogStorage<MetaTypeConfig> for FileLogStore {
         let res = tokio::task::spawn_blocking(move || {
             let mut guard = inner.lock().unwrap_or_else(PoisonError::into_inner);
             for entry in &batch {
-                guard.write_record(&WalRecord::Append(entry.clone()))?;
+                guard.write_record(&WalRecord::Append(Box::new(entry.clone())))?;
             }
             guard.sync_active()?;
             for entry in batch {
@@ -475,7 +475,7 @@ fn replay_segment(
             WalRecord::Append(entry) => {
                 let idx = entry.index();
                 last_idx = Some(last_idx.map_or(idx, |prev: u64| prev.max(idx)));
-                entries.insert(idx, entry);
+                entries.insert(idx, *entry);
             }
             WalRecord::TruncateAfter(last_id) => match last_id {
                 Some(id) => entries.retain(|idx, _| *idx <= id.index()),

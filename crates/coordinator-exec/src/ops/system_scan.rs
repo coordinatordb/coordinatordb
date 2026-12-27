@@ -27,10 +27,10 @@ use coordinator_system::{
     Setting, StorageConnectionSource, SystemAsyncInsert, SystemBackup, SystemConnection,
     SystemContext, SystemDisk, SystemDistributedTransaction, SystemFilter, SystemGrant,
     SystemMetastore, SystemMutation, SystemMvRefresh, SystemNode, SystemPart, SystemProcedure,
-    SystemProcess, SystemReplicationStatus, SystemRole, SystemRoleGrant, SystemScan,
-    SystemSequence, SystemStorageCache, SystemStorageConnection, SystemStoragePolicy,
-    SystemTransaction, SystemTrigger, SystemTtlPartInfo, SystemTtlRangeInfo, SystemUser, Totals,
-    TransactionSource,
+    SystemProcess, SystemQuota, SystemQuotaUsage, SystemReplicationStatus, SystemRole,
+    SystemRoleGrant, SystemRowPolicy, SystemScan, SystemSequence, SystemSettingsProfile,
+    SystemStorageCache, SystemStorageConnection, SystemStoragePolicy, SystemTransaction,
+    SystemTrigger, SystemTtlPartInfo, SystemTtlRangeInfo, SystemUser, Totals, TransactionSource,
 };
 use coordinator_types::{DataType, DatabaseId, Result, Row, SystemError, Value};
 
@@ -99,6 +99,7 @@ impl RowCursor for SystemScanCursor<'_> {
             .with_process_list(rt.process_list())
             .with_user_scope(rt.system_user_scope())
             .with_access_user_scope(rt.access_user_scope())
+            .with_client_quota_key(rt.client_quota_key())
             .with_table_function_resources(rt.table_function_resources());
         let scan = self.scan.as_mut().expect("opened above");
         loop {
@@ -163,6 +164,7 @@ impl SystemScanCursor<'_> {
             .with_process_list(rt.process_list())
             .with_user_scope(rt.system_user_scope())
             .with_access_user_scope(rt.access_user_scope())
+            .with_client_quota_key(rt.client_quota_key())
             .with_table_function_resources(rt.table_function_resources());
         self.scan = Some(SystemScan::open(
             self.node.table,
@@ -210,8 +212,10 @@ pub struct StorageSystem<'e, 'c> {
     resources: std::sync::Arc<coordinator_functions::TableFunctionBindResources>,
     /** Optional authenticated-user filter applied to `client_connections` and `running_queries`. */
     user_scope: Option<&'c str>,
-    /** Optional authenticated-user filter applied to `system.{users, roles, role_grants, grants}`. */
+    /** Optional authenticated-user filter applied to RBAC system tables (`users`, `roles`, `row_policies`, `settings_profiles`, `quotas`, `quota_usage`, ...). */
     access_user_scope: Option<&'c str>,
+    /** Client-supplied quota key (`ClientInfo::quota_key`) used when scoping `system.quota_usage`. */
+    client_quota_key: &'c str,
 }
 
 impl<'e> StorageSystem<'e, 'static> {
@@ -239,6 +243,7 @@ impl<'e> StorageSystem<'e, 'static> {
             ),
             user_scope: None,
             access_user_scope: None,
+            client_quota_key: "",
         }
     }
 }
@@ -272,6 +277,7 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             access_source: self.access_source,
             user_scope: self.user_scope,
             access_user_scope: self.access_user_scope,
+            client_quota_key: self.client_quota_key,
         }
     }
 
@@ -303,6 +309,7 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             access_source: self.access_source,
             user_scope: self.user_scope,
             access_user_scope: self.access_user_scope,
+            client_quota_key: self.client_quota_key,
         }
     }
 
@@ -331,6 +338,7 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             access_source: self.access_source,
             user_scope: self.user_scope,
             access_user_scope: self.access_user_scope,
+            client_quota_key: self.client_quota_key,
         }
     }
 
@@ -362,6 +370,7 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             access_source: self.access_source,
             user_scope: self.user_scope,
             access_user_scope: self.access_user_scope,
+            client_quota_key: self.client_quota_key,
         }
     }
 
@@ -393,6 +402,7 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             access_source: self.access_source,
             user_scope: self.user_scope,
             access_user_scope: self.access_user_scope,
+            client_quota_key: self.client_quota_key,
         }
     }
 
@@ -424,6 +434,7 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             access_source: self.access_source,
             user_scope: self.user_scope,
             access_user_scope: self.access_user_scope,
+            client_quota_key: self.client_quota_key,
         }
     }
 
@@ -455,6 +466,7 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             access_source: self.access_source,
             user_scope: self.user_scope,
             access_user_scope: self.access_user_scope,
+            client_quota_key: self.client_quota_key,
         }
     }
 
@@ -486,6 +498,7 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             access_source: self.access_source,
             user_scope: self.user_scope,
             access_user_scope: self.access_user_scope,
+            client_quota_key: self.client_quota_key,
         }
     }
 
@@ -517,6 +530,7 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             access_source: self.access_source,
             user_scope: self.user_scope,
             access_user_scope: self.access_user_scope,
+            client_quota_key: self.client_quota_key,
         }
     }
 
@@ -548,6 +562,7 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             access_source: self.access_source,
             user_scope: self.user_scope,
             access_user_scope: self.access_user_scope,
+            client_quota_key: self.client_quota_key,
         }
     }
 
@@ -579,6 +594,7 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             access_source: self.access_source,
             user_scope: self.user_scope,
             access_user_scope: self.access_user_scope,
+            client_quota_key: self.client_quota_key,
         }
     }
 
@@ -631,6 +647,7 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             resources: self.resources,
             user_scope: self.user_scope,
             access_user_scope: self.access_user_scope,
+            client_quota_key: self.client_quota_key,
         }
     }
 
@@ -640,9 +657,15 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
         self
     }
 
-    /** Restrict `system.{users, roles, role_grants, grants}` to `user`, or `None` for full visibility. */
+    /** Restrict RBAC system tables (`users`, `roles`, `row_policies`, `settings_profiles`, `quotas`, `quota_usage`, ...) to `user`, or `None` for full visibility. */
     pub fn with_access_user_scope(mut self, user: Option<&'c str>) -> Self {
         self.access_user_scope = user;
+        self
+    }
+
+    /** Set the client quota key used when filtering `system.quota_usage` for a scoped user. */
+    pub fn with_client_quota_key(mut self, key: &'c str) -> Self {
+        self.client_quota_key = key;
         self
     }
 }
@@ -743,6 +766,30 @@ impl<'e, 'c> SystemContext<'e> for StorageSystem<'e, 'c> {
         self.access_source
             .as_ref()
             .map_or_else(Vec::new, |source| source.grants(self.access_user_scope))
+    }
+
+    fn row_policies(&self) -> Vec<SystemRowPolicy> {
+        self.access_source.as_ref().map_or_else(Vec::new, |source| {
+            source.row_policies(self.access_user_scope)
+        })
+    }
+
+    fn settings_profiles(&self) -> Vec<SystemSettingsProfile> {
+        self.access_source.as_ref().map_or_else(Vec::new, |source| {
+            source.settings_profiles(self.access_user_scope)
+        })
+    }
+
+    fn quotas(&self) -> Vec<SystemQuota> {
+        self.access_source
+            .as_ref()
+            .map_or_else(Vec::new, |source| source.quotas(self.access_user_scope))
+    }
+
+    fn quota_usage(&self) -> Vec<SystemQuotaUsage> {
+        self.access_source.as_ref().map_or_else(Vec::new, |source| {
+            source.quota_usage(self.access_user_scope, self.client_quota_key)
+        })
     }
 
     fn sequences(&self) -> Result<Vec<SystemSequence>> {

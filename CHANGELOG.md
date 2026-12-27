@@ -2,6 +2,68 @@
 
 ## [0.1.42] - 2026-12-27
 
+### Added
+
+- **Row-Level Security (`ROW POLICY`), Settings Profiles (`SETTINGS PROFILE`), and Resource Quotas (`QUOTA`) for SQL RBAC Wave 2 (`coordinator-types`, `coordinator-sql`, `coordinator-catalog`, `coordinator-plan`, `coordinator-exec`, `coordinator-engine`, `coordinator-system`, `coordinator-cluster`, `coordinator-cli`, `coordinator`):**
+  - Added live SQL statements with canonical formatting, CLI tab completion, `ACCESS`-privilege authorization, atomic `access/access.bin` persistence, and linearizable Raft metastore cluster replication:
+    - `CREATE ROW POLICY [IF NOT EXISTS] name ON [db.]table [AS PERMISSIVE | RESTRICTIVE] [FOR ALL | SELECT | INSERT | UPDATE | DELETE] [USING (expr)] [WITH CHECK (expr)] [TO ... [EXCEPT ...] | TO NONE]`
+    - `ALTER ROW POLICY [IF EXISTS] name ON [db.]table [RENAME TO new_name] [AS ...] [FOR ...] [USING (expr) | NONE] [WITH CHECK (expr) | NONE] [TO ... | TO NONE]`
+    - `DROP ROW POLICY [IF EXISTS] name ON [db.]table`
+    - `CREATE SETTINGS PROFILE [IF NOT EXISTS] name [SETTINGS ...] [INHERIT ...] [TO ...]`
+    - `ALTER SETTINGS PROFILE [IF EXISTS] name [RENAME TO new_name] [SETTINGS ... | NONE] [INHERIT ... | NONE] [TO ... | TO NONE]`
+    - `DROP SETTINGS PROFILE [IF EXISTS] name`
+    - `CREATE QUOTA [IF NOT EXISTS] name [KEYED BY NONE | USER_NAME | CLIENT_KEY] [FOR [RANDOMIZED] INTERVAL count unit { MAX ... | NO LIMITS | TRACKING ONLY }, ...] [TO ...]`
+    - `ALTER QUOTA [IF EXISTS] name [RENAME TO new_name] [KEYED BY ...] [FOR ...] [TO ... | TO NONE]`
+    - `DROP QUOTA [IF EXISTS] name`
+    - `SHOW ROW POLICIES [ON [db.]table]`
+    - `SHOW CREATE ROW POLICY name ON [db.]table`
+    - `SHOW SETTINGS PROFILES`
+    - `SHOW CREATE SETTINGS PROFILE name`
+    - `SHOW QUOTAS`
+    - `SHOW CREATE QUOTA name`
+    - `SHOW QUOTA [CURRENT]` (bypasses quota throttling so throttled users can inspect their active limits and reset timestamps)
+  - Added fail-closed Row-Level Security enforcement across `SELECT` (including views, CTEs, subqueries, and outer joins), `INSERT` (bypassing `async_insert` buffering whenever RLS is active), `UPDATE`, `ON CONFLICT`, `DELETE`, and `MERGE INTO` (and blocking bypassing `TRUNCATE TABLE` and `ALTER TABLE ... UPDATE|DELETE` mutations while policies apply), combining `(p_1 OR p_2 ...) AND r_1 AND r_2 ...` with `USING` fallback for `WITH CHECK`, dynamic `current_user()` / `current_roles()` / `SET ROLE` evaluation, and `ADMIN` bypass
+  - Added `SETTINGS PROFILE` default resolution and strict constraint tightening (`MIN`, `MAX`, `READONLY`, `WRITABLE`) across acyclic `INHERIT` hierarchies, multiple assigned profiles, `SET`, HTTP/native request parameters, and statement `SETTINGS`, rejecting `0` (unlimited) on `max_*` settings when `MAX > 0`, cascading renames to child profiles, and guarding inherited parents with `DEPENDENT_OBJECTS_EXIST`
+  - Added three resource-governance query settings:
+    - `max_read_rows` (integer `>= 0`, default `0`; caps physical source rows read per statement)
+    - `max_result_rows` (integer `>= 0`, default `0`; caps result rows emitted per statement)
+    - `max_concurrent_queries` (integer `>= 0`, default `0`; caps simultaneous queries per authenticated username with RAII slot release on completion, error, cancel, or stream drop)
+  - Added time-windowed `QUOTA` accounting (`QuotaTracker`, bounded to 16,384 active buckets) with pre-query validation, live mid-query budget enforcement, and generation-tracked bucket invalidation across replicated nodes:
+    - Tracked metrics:
+      - `queries`
+      - `errors`
+      - `result_rows`
+      - `read_rows`
+      - `execution_time`
+    - Interval modes and keying:
+      - `MAX`
+      - `NO LIMITS`
+      - `TRACKING ONLY`
+      - `RANDOMIZED INTERVAL`
+      - `KEYED BY NONE`
+      - `KEYED BY USER_NAME`
+      - `KEYED BY CLIENT_KEY`
+  - Added four row-scoped RBAC virtual system tables (bringing the total to 34 virtual system tables):
+    - `system.row_policies`
+    - `system.settings_profiles`
+    - `system.quotas`
+    - `system.quota_usage`
+  - Extended native wire protocol to `PROTOCOL_VERSION = 23` with `REQUEST_SHARD_QUERY` (`56`), `REQUEST_SHARD_QUERY_STREAM` (`57`), `REQUEST_SHARD_INSERT` (`58`), and end-user `ExecutionIdentity` (`user`, `active_roles`, `access_version`) propagation across inter-shard query, streaming insert, DAG stage, 2PC transaction, and search scatter RPCs so remote shards enforce identical row policies and settings profiles
+  - Mapped HTTP error statuses for governance rejections (`403 Forbidden` for `ROW_POLICY_VIOLATION` and `SETTING_CONSTRAINT_VIOLATION`; `429 Too Many Requests` for `QUOTA_EXCEEDED` and `TOO_MANY_CONCURRENT_QUERIES`)
+  - Added 12 new error codes (and expanded `SETTING_CONSTRAINT_VIOLATION` `1094` and `INVALID_ACCESS_OPERATION` `1142` for Wave 2 validation):
+    - `ROW_POLICY_ALREADY_EXISTS` (`1143`)
+    - `UNKNOWN_ROW_POLICY` (`1144`)
+    - `SETTINGS_PROFILE_ALREADY_EXISTS` (`1145`)
+    - `UNKNOWN_SETTINGS_PROFILE` (`1146`)
+    - `SETTINGS_PROFILE_CYCLE` (`1147`)
+    - `QUOTA_ALREADY_EXISTS` (`1148`)
+    - `UNKNOWN_QUOTA` (`1149`)
+    - `ROW_POLICY_VIOLATION` (`4007`)
+    - `QUOTA_EXCEEDED` (`6012`)
+    - `TOO_MANY_CONCURRENT_QUERIES` (`6013`)
+    - `READ_ROWS_LIMIT_EXCEEDED` (`6014`)
+    - `RESULT_ROWS_LIMIT_EXCEEDED` (`6015`)
+
 ### Changed
 
 - **Unified `*Store` table engine names (`coordinator-storage-columnstore`, `coordinator-storage-memorystore`, `coordinator-engine`, `coordinator-replication`, `coordinator-cli`, `coordinator-catalog`, `coordinator-functions`, `docs`):**

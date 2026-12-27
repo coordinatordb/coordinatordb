@@ -8,18 +8,24 @@
  * nothing, as a statement that fails leaves the session as it was.
  */
 
+use coordinator_catalog::access::{EffectiveProfile, ProfileSettingValue};
 use coordinator_exec::{
-    MAX_DISTRIBUTED_SEARCH_OVERSAMPLE, QuerySettings, Runtime, VectorFilterStrategy,
+    MAX_DISTRIBUTED_SEARCH_OVERSAMPLE, QuerySettings, QuotaLiveBudget, Runtime,
+    VectorFilterStrategy,
 };
 use coordinator_fileformat::options::{
     ArrowCompression, ChartColor, ChartKind, ChartRender, FormatOptions, MessagePackUuidFormat,
     ParquetCompression, RegexpValueFormat,
 };
 use coordinator_sql::{Literal, NumberLiteral, NumberValue, Setting, Statement};
-use coordinator_types::{Error, ErrorCode, Result};
+use coordinator_types::{Error, ErrorCode, QueryResult, Result};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::engine::SqlEngine;
+use crate::quota::{
+    QuotaStatementGuard, QuotaTracker, UserConcurrencyGuard, UserConcurrencyTracker, now_utc_ms,
+};
 
 /** Return statement-level `SETTINGS (...)` clauses attached directly to `stmt`. */
 pub(crate) fn statement_own_settings(stmt: &Statement) -> &[Setting] {
@@ -83,6 +89,18 @@ pub const QUERY_SETTINGS: &[QuerySettingDescriptor] = &[
     },
     QuerySettingDescriptor {
         name: "max_group_by_memory",
+        kind: INTEGER,
+    },
+    QuerySettingDescriptor {
+        name: "max_read_rows",
+        kind: INTEGER,
+    },
+    QuerySettingDescriptor {
+        name: "max_result_rows",
+        kind: INTEGER,
+    },
+    QuerySettingDescriptor {
+        name: "max_concurrent_queries",
         kind: INTEGER,
     },
     QuerySettingDescriptor {
@@ -437,14 +455,462 @@ fn invalid_setting(name: &str, domain: &str, value: &str) -> Error {
     )
 }
 
+/** Whether `name` is a numeric query setting that supports `MIN` / `MAX` profile bounds. */
+pub(crate) fn is_numeric_query_setting(name: &str) -> bool {
+    QUERY_SETTINGS
+        .iter()
+        .find(|d| d.name == name)
+        .is_some_and(|d| {
+            matches!(
+                d.kind,
+                QuerySettingKind::Integer { .. } | QuerySettingKind::Float { .. }
+            )
+        })
+}
+
+/**
+ * Validate `literal` against the domain of query setting `name` and convert it into a
+ * typed [`ProfileSettingValue`].
+ *
+ * # Errors
+ *
+ * - `UNKNOWN_SETTING` (`1073`) - `name` is not in [`QUERY_SETTINGS`].
+ * - `INVALID_SETTING_VALUE` (`1074`) - `literal` is outside the setting's domain.
+ */
+pub(crate) fn literal_to_profile_setting_value(
+    name: &str,
+    literal: &Literal,
+) -> Result<ProfileSettingValue> {
+    let Some(descriptor) = QUERY_SETTINGS.iter().find(|d| d.name == name) else {
+        return Err(Error::new(
+            ErrorCode::UnknownSetting,
+            format!("unknown setting {name}"),
+        ));
+    };
+    let setting = Setting {
+        name: name.to_owned(),
+        value: literal.clone(),
+    };
+    // Reuse `with_settings` so every enum, range, and format-option domain check stays singular.
+    let _ = with_settings(QuerySettings::default(), std::slice::from_ref(&setting))?;
+    match descriptor.kind {
+        QuerySettingKind::Integer { minimum } => {
+            Ok(ProfileSettingValue::UInt64(integer(&setting, minimum)?))
+        }
+        QuerySettingKind::Float { minimum, maximum } => Ok(ProfileSettingValue::Float64(
+            finite_float(&setting, minimum, maximum)?,
+        )),
+        QuerySettingKind::Boolean => Ok(ProfileSettingValue::Bool(boolean(&setting)?)),
+        QuerySettingKind::String | QuerySettingKind::Enum(_) => {
+            Ok(ProfileSettingValue::String(text(&setting)?.to_owned()))
+        }
+    }
+}
+
+/**
+ * Validate every user-supplied `Setting` against the active [`EffectiveProfile`].
+ *
+ * # Errors
+ *
+ * - `UNKNOWN_SETTING` (`1073`) / `INVALID_SETTING_VALUE` (`1074`) - invalid setting or value.
+ * - `SETTING_CONSTRAINT_VIOLATION` (`1094`) - setting is `READONLY` or violates `MIN`/`MAX`.
+ */
+pub(crate) fn validate_settings_against_profile(
+    profile: &EffectiveProfile,
+    settings: &[Setting],
+) -> Result<()> {
+    if profile.is_empty() || settings.is_empty() {
+        return Ok(());
+    }
+    for setting in settings {
+        let value = literal_to_profile_setting_value(&setting.name, &setting.value)?;
+        coordinator_exec::validate_profile_setting(profile, &setting.name, &value)?;
+    }
+    Ok(())
+}
+
+/** Extract the current value of any known query setting from `qs` as a [`ProfileSettingValue`]. */
+fn extract_setting_value(qs: &QuerySettings, name: &str) -> Option<ProfileSettingValue> {
+    match name {
+        "max_workers" => Some(ProfileSettingValue::UInt64(qs.max_workers)),
+        "max_query_memory" => Some(ProfileSettingValue::UInt64(qs.max_query_memory)),
+        "max_query_time" => Some(ProfileSettingValue::UInt64(qs.max_query_time)),
+        "max_sort_memory" => Some(ProfileSettingValue::UInt64(qs.max_sort_memory)),
+        "max_group_by_memory" => Some(ProfileSettingValue::UInt64(qs.max_group_by_memory)),
+        "max_read_rows" => Some(ProfileSettingValue::UInt64(qs.max_read_rows)),
+        "max_result_rows" => Some(ProfileSettingValue::UInt64(qs.max_result_rows)),
+        "max_concurrent_queries" => Some(ProfileSettingValue::UInt64(qs.max_concurrent_queries)),
+        "merge_min_rows_per_task" => Some(ProfileSettingValue::UInt64(qs.merge_min_rows_per_task)),
+        "wait_for_mutations" => Some(ProfileSettingValue::UInt64(qs.wait_for_mutations)),
+        "wait_for_deletes" => Some(ProfileSettingValue::UInt64(qs.wait_for_deletes)),
+        "wait_for_alter" => Some(ProfileSettingValue::UInt64(qs.wait_for_alter)),
+        "hnsw_candidate_list_size_for_search" => Some(ProfileSettingValue::UInt64(
+            qs.hnsw_candidate_list_size_for_search,
+        )),
+        "vector_search_index_fetch_multiplier" => Some(ProfileSettingValue::Float64(
+            qs.vector_search_index_fetch_multiplier,
+        )),
+        "max_limit_for_vector_search_queries" => Some(ProfileSettingValue::UInt64(
+            qs.max_limit_for_vector_search_queries,
+        )),
+        "vector_search_filter_strategy" => Some(ProfileSettingValue::String(
+            qs.vector_search_filter_strategy.name().to_owned(),
+        )),
+        "distributed_search_oversample" => Some(ProfileSettingValue::UInt64(
+            qs.distributed_search_oversample,
+        )),
+        "bm25_global_idf" => Some(ProfileSettingValue::Bool(qs.bm25_global_idf)),
+        "distributed_search_two_phase" => {
+            Some(ProfileSettingValue::Bool(qs.distributed_search_two_phase))
+        }
+        "system_events_show_zero_values" => {
+            Some(ProfileSettingValue::Bool(qs.system_events_show_zero_values))
+        }
+        "allow_unfiltered_mutations" => {
+            Some(ProfileSettingValue::Bool(qs.allow_unfiltered_mutations))
+        }
+        "distributed_execution_mode" => qs
+            .distributed_execution_mode
+            .clone()
+            .map(ProfileSettingValue::String),
+        "distributed_join_mode" => qs
+            .distributed_join_mode
+            .clone()
+            .map(ProfileSettingValue::String),
+        "distributed_group_by_mode" => qs
+            .distributed_group_by_mode
+            .clone()
+            .map(ProfileSettingValue::String),
+        "cluster_compression" => qs
+            .cluster_compression
+            .clone()
+            .map(ProfileSettingValue::String),
+        "shuffle_broadcast_threshold_bytes" => qs
+            .shuffle_broadcast_threshold_bytes
+            .map(ProfileSettingValue::UInt64),
+        "enable_cbo" => Some(ProfileSettingValue::Bool(qs.enable_cbo)),
+        "enable_join_reordering" => Some(ProfileSettingValue::Bool(qs.enable_join_reordering)),
+        "enable_runtime_bloom_filters" => {
+            Some(ProfileSettingValue::Bool(qs.enable_runtime_bloom_filters))
+        }
+        "runtime_filter_max_bytes" => {
+            Some(ProfileSettingValue::UInt64(qs.runtime_filter_max_bytes))
+        }
+        "async_insert" => Some(ProfileSettingValue::Bool(qs.async_insert)),
+        "wait_for_async_insert" => Some(ProfileSettingValue::Bool(qs.wait_for_async_insert)),
+        "wait_for_async_insert_timeout" => Some(ProfileSettingValue::UInt64(
+            qs.wait_for_async_insert_timeout,
+        )),
+        "async_insert_max_data_size" => {
+            Some(ProfileSettingValue::UInt64(qs.async_insert_max_data_size))
+        }
+        "async_insert_busy_timeout_ms" => {
+            Some(ProfileSettingValue::UInt64(qs.async_insert_busy_timeout_ms))
+        }
+        "async_insert_stale_timeout_ms" => Some(ProfileSettingValue::UInt64(
+            qs.async_insert_stale_timeout_ms,
+        )),
+        "regexp_pattern" => Some(ProfileSettingValue::String(
+            qs.format_options.regexp_pattern.clone(),
+        )),
+        "regexp_value_format" => Some(ProfileSettingValue::String(
+            qs.format_options.regexp_value_format.name().to_owned(),
+        )),
+        "regexp_skip_unmatched_lines" => Some(ProfileSettingValue::Bool(
+            qs.format_options.regexp_skip_unmatched_lines,
+        )),
+        "protobuf_schema" => Some(ProfileSettingValue::String(
+            qs.format_options.protobuf_schema.clone(),
+        )),
+        "protobuf_schema_directory" => Some(ProfileSettingValue::String(
+            qs.format_options.protobuf_schema_directory.clone(),
+        )),
+        "protobuf_generate_schema" => Some(ProfileSettingValue::Bool(
+            qs.format_options.protobuf_generate_schema,
+        )),
+        "messagepack_columns_per_row" => Some(ProfileSettingValue::UInt64(
+            qs.format_options.messagepack_columns_per_row,
+        )),
+        "messagepack_uuid_format" => Some(ProfileSettingValue::String(
+            qs.format_options.messagepack_uuid_format.name().to_owned(),
+        )),
+        "arrow_compression" => Some(ProfileSettingValue::String(
+            qs.format_options.arrow_compression.name().to_owned(),
+        )),
+        "parquet_compression" => Some(ProfileSettingValue::String(
+            qs.format_options.parquet_compression.name().to_owned(),
+        )),
+        "parquet_rows_per_group" => Some(ProfileSettingValue::UInt64(
+            qs.format_options.parquet_rows_per_group,
+        )),
+        "parquet_bytes_per_group" => Some(ProfileSettingValue::UInt64(
+            qs.format_options.parquet_bytes_per_group,
+        )),
+        "max_input_temp_file_bytes" => Some(ProfileSettingValue::UInt64(
+            qs.format_options.max_input_temp_file_bytes,
+        )),
+        "xlsx_sheet" => Some(ProfileSettingValue::String(
+            qs.format_options.xlsx_sheet.clone(),
+        )),
+        "xlsx_range" => Some(ProfileSettingValue::String(
+            qs.format_options.xlsx_range.clone(),
+        )),
+        "xlsx_header" => Some(ProfileSettingValue::Bool(qs.format_options.xlsx_header)),
+        "xlsx_skip_empty_rows" => Some(ProfileSettingValue::Bool(
+            qs.format_options.xlsx_skip_empty_rows,
+        )),
+        "chart_kind" => Some(ProfileSettingValue::String(
+            qs.format_options.chart_kind.name().to_owned(),
+        )),
+        "chart_render" => Some(ProfileSettingValue::String(
+            qs.format_options.chart_render.name().to_owned(),
+        )),
+        "chart_x_column" => Some(ProfileSettingValue::String(
+            qs.format_options.chart_x_column.clone(),
+        )),
+        "chart_y_columns" => Some(ProfileSettingValue::String(
+            qs.format_options.chart_y_columns.clone(),
+        )),
+        "chart_series_column" => Some(ProfileSettingValue::String(
+            qs.format_options.chart_series_column.clone(),
+        )),
+        "chart_value_columns" => Some(ProfileSettingValue::String(
+            qs.format_options.chart_value_columns.clone(),
+        )),
+        "chart_heading" => Some(ProfileSettingValue::String(
+            qs.format_options.chart_heading.clone(),
+        )),
+        "chart_text_cols" => Some(ProfileSettingValue::UInt64(
+            qs.format_options.chart_text_cols,
+        )),
+        "chart_text_rows" => Some(ProfileSettingValue::UInt64(
+            qs.format_options.chart_text_rows,
+        )),
+        "chart_svg_width" => Some(ProfileSettingValue::UInt64(
+            qs.format_options.chart_svg_width,
+        )),
+        "chart_svg_height" => Some(ProfileSettingValue::UInt64(
+            qs.format_options.chart_svg_height,
+        )),
+        "chart_bins" => Some(ProfileSettingValue::UInt64(qs.format_options.chart_bins)),
+        "max_chart_rows" => Some(ProfileSettingValue::UInt64(
+            qs.format_options.max_chart_rows,
+        )),
+        "chart_color" => Some(ProfileSettingValue::String(
+            qs.format_options.chart_color.name().to_owned(),
+        )),
+        _ => None,
+    }
+}
+
+/**
+ * Reset one query setting on `out` back to `server_defaults`, including optional fields
+ * whose server default is `None` (such as `distributed_execution_mode`).
+ */
+fn reset_setting_from_defaults(
+    out: &mut QuerySettings,
+    server_defaults: &QuerySettings,
+    name: &str,
+) {
+    match name {
+        "distributed_execution_mode" => {
+            out.distributed_execution_mode = server_defaults.distributed_execution_mode.clone();
+        }
+        "distributed_join_mode" => {
+            out.distributed_join_mode = server_defaults.distributed_join_mode.clone();
+        }
+        "distributed_group_by_mode" => {
+            out.distributed_group_by_mode = server_defaults.distributed_group_by_mode.clone();
+        }
+        "cluster_compression" => {
+            out.cluster_compression = server_defaults.cluster_compression.clone();
+        }
+        "shuffle_broadcast_threshold_bytes" => {
+            out.shuffle_broadcast_threshold_bytes =
+                server_defaults.shuffle_broadcast_threshold_bytes;
+        }
+        _ => {
+            if let Some(val) = extract_setting_value(server_defaults, name) {
+                *out = apply_one_profile_value(out.clone(), name, &val);
+            }
+        }
+    }
+}
+
+fn apply_one_profile_value(
+    qs: QuerySettings,
+    name: &str,
+    val: &ProfileSettingValue,
+) -> QuerySettings {
+    let setting = Setting {
+        name: name.to_owned(),
+        value: val.to_literal(),
+    };
+    with_settings(qs.clone(), &[setting]).unwrap_or(qs)
+}
+
+/**
+ * Overlay effective profile defaults and enforce live `READONLY`/`MIN`/`MAX` bounds over
+ * `session_base` without losing valid session-level `SET` overrides.
+ *
+ * Enforces `MIN`/`MAX` bounds (and fails closed on contradictory `MIN > MAX` constraints)
+ * regardless of whether the setting was previously `SET` in the session.
+ *
+ * # Errors
+ *
+ * - `SETTING_CONSTRAINT_VIOLATION` (`1094`) - an active profile rule has contradictory
+ *   `MIN > MAX` bounds.
+ */
+pub(crate) fn apply_profile_defaults_full(
+    session_base: QuerySettings,
+    profile: &EffectiveProfile,
+    overridden: &HashSet<String>,
+    server_defaults: &QuerySettings,
+) -> Result<QuerySettings> {
+    if profile.is_empty() {
+        return Ok(session_base);
+    }
+    let mut out = session_base;
+    for (name, rule) in &profile.rules {
+        if rule.is_contradictory() {
+            return Err(Error::new(
+                ErrorCode::SettingConstraintViolation,
+                format!(
+                    "Setting '{name}' has contradictory MIN/MAX constraints in the active settings profiles"
+                ),
+            ));
+        }
+        if !overridden.contains(name) {
+            if let Some(val) = &rule.default_value {
+                out = apply_one_profile_value(out, name, val);
+            }
+        } else if rule.readonly {
+            // Previously SET in this session: if the active profile marks the setting
+            // READONLY (e.g., via SET ROLE or live ALTER SETTINGS PROFILE), discard the
+            // session override and revert to the profile default or server default.
+            if let Some(val) = &rule.default_value {
+                out = apply_one_profile_value(out, name, val);
+            } else {
+                reset_setting_from_defaults(&mut out, server_defaults, name);
+            }
+        }
+        if let Some(current) = extract_setting_value(&out, name)
+            && rule.check_bounds(name, &current).is_err()
+        {
+            if let Some(val) = &rule.default_value
+                && rule.check_bounds(name, val).is_ok()
+            {
+                out = apply_one_profile_value(out, name, val);
+            } else if let Some(hi) = &rule.max
+                && ((name.starts_with("max_")
+                    && hi.is_positive_numeric()
+                    && current.is_zero_numeric())
+                    || current.compare_numeric(hi) == Some(std::cmp::Ordering::Greater))
+            {
+                out = apply_one_profile_value(out, name, hi);
+            } else if let Some(lo) = &rule.min
+                && current.compare_numeric(lo) == Some(std::cmp::Ordering::Less)
+            {
+                out = apply_one_profile_value(out, name, lo);
+            }
+        }
+    }
+    Ok(out)
+}
+
 impl SqlEngine {
+    /**
+     * Resolve the active [`EffectiveProfile`] for the session user and active roles.
+     *
+     * Returns an empty profile for unrestricted/internal/admin sessions.
+     */
+    pub(crate) fn effective_profile(&self) -> EffectiveProfile {
+        if self.access.is_unrestricted()
+            || self.bypass_replication_guards
+            || self.rt.client_info().is_internal
+        {
+            return EffectiveProfile::default();
+        }
+        self.access_store
+            .effective_profile(self.rt.user(), &self.active_roles)
+    }
+
+    /**
+     * Compute the effective [`QuerySettings`] for a statement by layering:
+     * `session_base` -> active [`EffectiveProfile`] defaults/constraints -> `request` settings.
+     *
+     * # Errors
+     *
+     * - `UNKNOWN_SETTING` (`1073`) / `INVALID_SETTING_VALUE` (`1074`)
+     * - `SETTING_CONSTRAINT_VIOLATION` (`1094`) - `request` violates `READONLY`/`MIN`/`MAX`
+     *   or active profiles define contradictory `MIN > MAX` bounds.
+     */
+    pub(crate) fn resolve_statement_base_settings(
+        &self,
+        session_base: &QuerySettings,
+        request: &[Setting],
+    ) -> Result<(QuerySettings, EffectiveProfile)> {
+        let profile = self.effective_profile();
+        if !request.is_empty() {
+            // Validate domain first so unknown/invalid settings report their exact error codes.
+            let _ = with_settings(session_base.clone(), request)?;
+            validate_settings_against_profile(&profile, request)?;
+        }
+        let baseline = apply_profile_defaults_full(
+            session_base.clone(),
+            &profile,
+            &self.overridden_settings,
+            &self.request_defaults,
+        )?;
+        let applied = if request.is_empty() {
+            baseline
+        } else {
+            with_settings(baseline, request)?
+        };
+        Ok((applied, profile))
+    }
+
+    /** Whether per-user concurrency and resource quotas apply to this session right now. */
+    pub(crate) fn should_enforce_quotas(&self) -> bool {
+        !self.access.is_unrestricted()
+            && !self.bypass_replication_guards
+            && !self.rt.client_info().is_internal
+            && !self.skip_quota_and_concurrency
+            && !self.access_store.is_anonymous_mode()
+            && !self.access_store.is_admin(self.rt.user())
+    }
+
+    /**
+     * Record an early error (occurring before [`Self::begin_statement_settings`]) against
+     * active resource quotas for this session.
+     */
+    pub(crate) fn record_early_quota_error(&self, error: &Error) {
+        if !self.should_enforce_quotas() {
+            return;
+        }
+        let quotas = self
+            .access_store
+            .matching_quotas(self.rt.user(), &self.active_roles);
+        if quotas.is_empty() {
+            return;
+        }
+        QuotaTracker::of(self.session.files()).record_early_error(
+            &quotas,
+            self.rt.user(),
+            self.rt.client_quota_key(),
+            error.error_code(),
+            now_utc_ms(),
+        );
+    }
+
     /**
      * Run `SET settings`: the connection's query settings take the values, in order (a
      * name given twice keeps its last value).
      *
      * # Errors
      *
-     * The errors of [`with_settings`]; the connection's settings are unchanged then.
+     * The errors of [`with_settings`] and [`validate_settings_against_profile`]; the
+     * connection's settings are unchanged on failure.
      *
      * # Examples
      *
@@ -455,6 +921,8 @@ impl SqlEngine {
      */
     pub(crate) fn exec_set(&mut self, settings: &[Setting]) -> Result<()> {
         let next = with_settings(self.rt.query_settings().clone(), settings)?;
+        let profile = self.effective_profile();
+        validate_settings_against_profile(&profile, settings)?;
         self.rt.set_query_settings(next);
         Ok(())
     }
@@ -469,13 +937,13 @@ impl SqlEngine {
      * The errors of [`with_settings`] for the statement's `SETTINGS`, before anything
      * runs, and those of `run`.
      */
-    pub(crate) fn run_with_statement_settings<T>(
+    pub(crate) fn run_with_statement_settings(
         &mut self,
         stmt: &Statement,
         source: &str,
         request: &[Setting],
-        run: impl FnOnce(&mut SqlEngine) -> Result<T>,
-    ) -> Result<T> {
+        run: impl FnOnce(&mut SqlEngine) -> Result<Option<QueryResult>>,
+    ) -> Result<Option<QueryResult>> {
         let context = self.begin_statement_settings(stmt, source, request)?;
         if self.bypass_replication_guards
             && let Some(io) = coordinator_files::QueryIo::current()
@@ -483,6 +951,11 @@ impl SqlEngine {
             io.set_suppress_replication(true);
         }
         let mut ran = run(self);
+        if let Ok(Some(ref qr)) = ran
+            && let Err(err) = self.rt.check_result_rows(qr.rows.len() as u64)
+        {
+            ran = Err(err);
+        }
         let deferred = self.rt.query_completion_deferred();
         if let Some(status) = self.rt.query_status() {
             let group = status.recovery_group();
@@ -529,7 +1002,30 @@ impl SqlEngine {
         if let Some(log) = self.batch_log.active_mut() {
             log.snapshot_runtime(&self.rt);
         }
-        context.finish(&mut self.rt, &mut self.statement_input);
+        let result_rows = match &ran {
+            Ok(Some(qr)) => qr.rows.len() as u64,
+            _ => 0,
+        };
+        let error_code = ran.as_ref().err().map(Error::error_code);
+        if let Some(acc) = self.coordinator_read_rows.as_mut() {
+            *acc = acc.saturating_add(self.rt.current_read_rows());
+        }
+        if self.defer_batch_governance && ran.is_ok() {
+            if let Some(deferred_gov) =
+                context.finish_deferred(&mut self.rt, &mut self.statement_input, result_rows)
+            {
+                self.batch_governance = Some(deferred_gov);
+            } else if let Some(gov) = self.batch_governance.as_mut() {
+                gov.result_rows = gov.result_rows.saturating_add(result_rows);
+            }
+        } else {
+            context.finish(
+                &mut self.rt,
+                &mut self.statement_input,
+                result_rows,
+                error_code,
+            );
+        }
         if wait_lsn > 0
             && let Some(admin) = self.replication_admin.as_ref().and_then(|a| a.upgrade())
         {
@@ -538,7 +1034,171 @@ impl SqlEngine {
         ran
     }
 
-    /** Start process, memory, settings, and input state for one statement. */
+    /**
+     * Begin coordinator-level per-user concurrency and resource quota enforcement for a
+     * client statement routed through `coordinator-cluster` (including remote `INSERT`,
+     * remote streaming `INSERT`, and distributed search/DAG queries).
+     *
+     * While the returned [`CoordinatorGovernance`] token is active, `skip_quota_and_concurrency`
+     * is set to `true` on this session so any local shard work executed as part of the same
+     * client query does not double-count concurrency slots or `queries` quota ticks while still
+     * sharing the live `QuotaLiveBudget`.
+     *
+     * Call [`Self::finish_coordinator_governance`] on completion or error. Dropping the token
+     * early still releases the concurrency slot and records elapsed execution time.
+     *
+     * # Errors
+     *
+     * - `ACCOUNT_DISABLED` / `ACCOUNT_EXPIRED` when the user account is inactive.
+     * - `UNKNOWN_SETTING` (`1073`) / `INVALID_SETTING_VALUE` (`1074`) /
+     *   `SETTING_CONSTRAINT_VIOLATION` (`1094`) on invalid or disallowed settings.
+     * - `TOO_MANY_CONCURRENT_QUERIES` (`6013`) or `QUOTA_EXCEEDED` (`6012`).
+     */
+    pub(crate) fn begin_coordinator_governance(
+        &mut self,
+        settings: &[Setting],
+        statement: Option<&Statement>,
+    ) -> Result<CoordinatorGovernance> {
+        self.sync_system_user_scope();
+        if !self.access.is_unrestricted() {
+            self.statement_access().check_account_active()?;
+        }
+        let session_settings = self.rt.query_settings().clone();
+        let request: Vec<_> = settings
+            .iter()
+            .filter(|setting| !self.overridden_settings.contains(&setting.name))
+            .cloned()
+            .collect();
+        let (mut effective_settings, effective_profile) =
+            match self.resolve_statement_base_settings(&session_settings, &request) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    self.record_early_quota_error(&error);
+                    return Err(error);
+                }
+            };
+        if let Some(stmt) = statement {
+            let own = statement_own_settings(stmt);
+            if !own.is_empty() {
+                effective_settings = match with_settings(effective_settings, own) {
+                    Ok(applied) => applied,
+                    Err(error) => {
+                        self.record_early_quota_error(&error);
+                        return Err(error);
+                    }
+                };
+                if let Err(error) = validate_settings_against_profile(&effective_profile, own) {
+                    self.record_early_quota_error(&error);
+                    return Err(error);
+                }
+            }
+        }
+        if !self.should_enforce_quotas() {
+            return Ok(CoordinatorGovernance {
+                previous_skip: self.skip_quota_and_concurrency,
+                previous_read_rows: self.coordinator_read_rows,
+                previous_quota_budget: None,
+                quota_guard: None,
+                _concurrency_guard: None,
+                active: false,
+            });
+        }
+
+        let limit = effective_settings.max_concurrent_queries;
+        let concurrency_guard =
+            UserConcurrencyTracker::of(self.session.files()).try_acquire(self.rt.user(), limit)?;
+
+        let skip_quota = matches!(statement, Some(Statement::ShowQuotaCurrent));
+        let (quota_guard, live_budget) = if !skip_quota {
+            let quotas = self
+                .access_store
+                .matching_quotas(self.rt.user(), &self.active_roles);
+            match QuotaTracker::of(self.session.files()).begin_query(
+                &quotas,
+                self.rt.user(),
+                self.rt.client_quota_key(),
+                now_utc_ms(),
+            ) {
+                Ok(Some((guard, budget))) => (Some(guard), budget),
+                Ok(None) => (None, None),
+                Err(error) => {
+                    drop(concurrency_guard);
+                    return Err(error);
+                }
+            }
+        } else {
+            (None, None)
+        };
+
+        let previous_quota_budget = if live_budget.is_some() {
+            Some(self.rt.set_quota_budget(live_budget))
+        } else {
+            None
+        };
+        let previous_skip = self.skip_quota_and_concurrency;
+        let previous_read_rows = self.coordinator_read_rows.replace(0);
+        self.skip_quota_and_concurrency = true;
+
+        Ok(CoordinatorGovernance {
+            previous_skip,
+            previous_read_rows,
+            previous_quota_budget,
+            quota_guard,
+            _concurrency_guard: concurrency_guard,
+            active: true,
+        })
+    }
+
+    /**
+     * Finalize a [`CoordinatorGovernance`] acquired by [`Self::begin_coordinator_governance`],
+     * restoring session governance flags, recording quota deltas, and releasing the concurrency slot.
+     */
+    pub(crate) fn finish_coordinator_governance(
+        &mut self,
+        mut guard: CoordinatorGovernance,
+        result_rows: u64,
+        error_code: Option<ErrorCode>,
+    ) {
+        if !guard.active {
+            return;
+        }
+        guard.active = false;
+        let read_rows = self.coordinator_read_rows.take().unwrap_or(0);
+        self.coordinator_read_rows = guard.previous_read_rows;
+        self.skip_quota_and_concurrency = guard.previous_skip;
+        if let Some(prev) = guard.previous_quota_budget.take() {
+            self.rt.set_quota_budget(prev);
+        }
+        if let Some(mut qg) = guard.quota_guard.take() {
+            qg.finish(read_rows, result_rows, error_code);
+        }
+        drop(guard._concurrency_guard.take());
+    }
+
+    /**
+     * Finalize deferred multi-chunk streaming batch governance (releasing the per-user
+     * concurrency slot, restoring `QuotaLiveBudget`, and recording full-batch quota deltas).
+     */
+    pub(crate) fn finish_batch_governance(
+        &mut self,
+        extra_result_rows: u64,
+        error_code: Option<ErrorCode>,
+    ) {
+        let Some(mut gov) = self.batch_governance.take() else {
+            return;
+        };
+        let read_rows = self.rt.current_read_rows();
+        if let Some(prev) = gov.previous_quota_budget.take() {
+            self.rt.set_quota_budget(prev);
+        }
+        if let Some(mut qg) = gov.quota_guard.take() {
+            let total_result_rows = gov.result_rows.saturating_add(extra_result_rows);
+            qg.finish(read_rows, total_result_rows, error_code);
+        }
+        drop(gov._concurrency_guard.take());
+    }
+
+    /** Start process, memory, concurrency, quota, settings, and input state for one statement. */
     pub(crate) fn begin_statement_settings(
         &mut self,
         stmt: &Statement,
@@ -548,12 +1208,80 @@ impl SqlEngine {
         let own = statement_own_settings(stmt);
         let session = self.rt.query_settings().clone();
         if !own.is_empty() {
-            self.rt
-                .set_query_settings(with_settings(session.clone(), own)?);
+            let applied = with_settings(session.clone(), own)?;
+            let profile = self.effective_profile();
+            validate_settings_against_profile(&profile, own)?;
+            self.rt.set_query_settings(applied);
         }
+        let is_top_level = self.rt.query_status().is_none();
+        let enforce_quotas = is_top_level && self.should_enforce_quotas();
+
+        let concurrency_guard = if enforce_quotas {
+            let limit = self.rt.query_settings().max_concurrent_queries;
+            match UserConcurrencyTracker::of(self.session.files())
+                .try_acquire(self.rt.user(), limit)
+            {
+                Ok(guard) => guard,
+                Err(error) => {
+                    if !own.is_empty() {
+                        self.rt.set_query_settings(session);
+                    }
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
+
+        let (quota_guard, live_budget) =
+            if enforce_quotas && !matches!(stmt, Statement::ShowQuotaCurrent) {
+                let quotas = self
+                    .access_store
+                    .matching_quotas(self.rt.user(), &self.active_roles);
+                match QuotaTracker::of(self.session.files()).begin_query(
+                    &quotas,
+                    self.rt.user(),
+                    self.rt.client_quota_key(),
+                    now_utc_ms(),
+                ) {
+                    Ok(Some((guard, budget))) => (Some(guard), budget),
+                    Ok(None) => (None, None),
+                    Err(error) => {
+                        drop(concurrency_guard);
+                        if !own.is_empty() {
+                            self.rt.set_query_settings(session);
+                        }
+                        return Err(error);
+                    }
+                }
+            } else {
+                (None, None)
+            };
+
+        let previous_quota_budget = if live_budget.is_some() {
+            Some(self.rt.set_quota_budget(live_budget))
+        } else {
+            None
+        };
+
         self.rt.start_statement_memory();
         let query = process_query(stmt, source);
-        let normalized = coordinator_sql::normalized_query_hash(&query)?;
+        let normalized = match coordinator_sql::normalized_query_hash(&query) {
+            Ok(h) => h,
+            Err(error) => {
+                if let Some(prev) = previous_quota_budget {
+                    self.rt.set_quota_budget(prev);
+                }
+                if let Some(mut qg) = quota_guard {
+                    qg.finish(0, 0, Some(error.error_code()));
+                }
+                drop(concurrency_guard);
+                if !own.is_empty() {
+                    self.rt.set_query_settings(session);
+                }
+                return Err(error);
+            }
+        };
         let settings = self.changed_process_settings(request, own);
         if let Some(log) = self.active_query_log.as_mut() {
             if log.has_log_payload() {
@@ -570,7 +1298,16 @@ impl SqlEngine {
             coordinator_sql::query_kind(stmt),
             settings,
         ) {
-            self.rt.set_query_settings(session);
+            if let Some(prev) = previous_quota_budget {
+                self.rt.set_quota_budget(prev);
+            }
+            if let Some(mut qg) = quota_guard {
+                qg.finish(0, 0, Some(error.error_code()));
+            }
+            drop(concurrency_guard);
+            if !own.is_empty() {
+                self.rt.set_query_settings(session);
+            }
             return Err(error);
         }
         let thread_guard = self.rt.query_status().map(|status| status.enter_thread());
@@ -611,6 +1348,9 @@ impl SqlEngine {
             restore_session: !own.is_empty(),
             previous_input: Some(previous_input),
             previous_runtime_input: Some(previous_runtime_input),
+            previous_quota_budget,
+            quota_guard,
+            _concurrency_guard: concurrency_guard,
             _thread: thread_guard,
         })
     }
@@ -640,6 +1380,9 @@ impl SqlEngine {
         changed!(max_query_time);
         changed!(max_sort_memory);
         changed!(max_group_by_memory);
+        changed!(max_read_rows);
+        changed!(max_result_rows);
+        changed!(max_concurrent_queries);
         changed!(merge_min_rows_per_task);
         changed!(wait_for_mutations);
         changed!(wait_for_deletes);
@@ -784,22 +1527,103 @@ fn statement_may_write_async(stmt: &Statement) -> bool {
     )
 }
 
+/**
+ * Deferred governance guards held across chunks 1..N of a multi-chunk streaming `INSERT`
+ * until the batch finishes, fails, or is aborted.
+ */
+pub(crate) struct BatchGovernance {
+    previous_quota_budget: Option<Option<Arc<QuotaLiveBudget>>>,
+    quota_guard: Option<QuotaStatementGuard>,
+    _concurrency_guard: Option<UserConcurrencyGuard>,
+    result_rows: u64,
+}
+
+/**
+ * Opaque RAII governance guard acquired once at the coordinator entry point for cluster-routed
+ * statements (`execute_query`, `execute_query_stream`, remote streaming `INSERT`).
+ *
+ * Dropping without calling [`SqlEngine::finish_coordinator_governance`] still releases the
+ * concurrency slot and records elapsed quota execution time.
+ */
+pub struct CoordinatorGovernance {
+    previous_skip: bool,
+    previous_read_rows: Option<u64>,
+    previous_quota_budget: Option<Option<Arc<QuotaLiveBudget>>>,
+    quota_guard: Option<QuotaStatementGuard>,
+    _concurrency_guard: Option<UserConcurrencyGuard>,
+    active: bool,
+}
+
 /** Runtime state owned by one active statement, including a streamed statement. */
 pub(crate) struct StatementSettings {
     session: Option<QuerySettings>,
     restore_session: bool,
     previous_input: Option<Option<Arc<coordinator_functions::TableFunctionBindResources>>>,
     previous_runtime_input: Option<Option<Arc<coordinator_functions::TableFunctionBindResources>>>,
+    previous_quota_budget: Option<Option<Arc<QuotaLiveBudget>>>,
+    quota_guard: Option<QuotaStatementGuard>,
+    _concurrency_guard: Option<UserConcurrencyGuard>,
     _thread: Option<coordinator_system::QueryThreadGuard>,
 }
 
 impl StatementSettings {
-    /** Close automatic process registration and restore the state borrowed during execution. */
+    /**
+     * Finish one non-final chunk of a deferred multi-chunk streaming batch while transferring
+     * ownership of the active concurrency slot, quota guard, and live budget to [`BatchGovernance`].
+     */
+    pub(crate) fn finish_deferred(
+        mut self,
+        rt: &mut Runtime,
+        statement_input: &mut Option<Arc<coordinator_functions::TableFunctionBindResources>>,
+        result_rows: u64,
+    ) -> Option<BatchGovernance> {
+        let prev_budget = self.previous_quota_budget.take();
+        let quota_guard = self.quota_guard.take();
+        let concurrency_guard = self._concurrency_guard.take();
+        rt.finish_automatic_query();
+        *statement_input = self
+            .previous_input
+            .take()
+            .expect("statement settings finish once");
+        rt.set_table_function_resources(
+            self.previous_runtime_input
+                .take()
+                .expect("statement settings finish once"),
+        );
+        if self.restore_session {
+            rt.set_query_settings(
+                self.session
+                    .take()
+                    .expect("statement session settings finish once"),
+            );
+        }
+        if prev_budget.is_some() || quota_guard.is_some() || concurrency_guard.is_some() {
+            Some(BatchGovernance {
+                previous_quota_budget: prev_budget,
+                quota_guard,
+                _concurrency_guard: concurrency_guard,
+                result_rows,
+            })
+        } else {
+            None
+        }
+    }
+
+    /** Close automatic process registration, record quota usage, and restore statement state. */
     pub(crate) fn finish(
         mut self,
         rt: &mut Runtime,
         statement_input: &mut Option<Arc<coordinator_functions::TableFunctionBindResources>>,
+        result_rows: u64,
+        error_code: Option<ErrorCode>,
     ) {
+        let read_rows = rt.current_read_rows();
+        if let Some(prev) = self.previous_quota_budget.take() {
+            rt.set_quota_budget(prev);
+        }
+        if let Some(mut guard) = self.quota_guard.take() {
+            guard.finish(read_rows, result_rows, error_code);
+        }
         rt.finish_automatic_query();
         *statement_input = self
             .previous_input
@@ -963,6 +1787,9 @@ pub(crate) fn with_settings(base: QuerySettings, settings: &[Setting]) -> Result
             "max_query_time" => out.max_query_time = value,
             "max_sort_memory" => out.max_sort_memory = value,
             "max_group_by_memory" => out.max_group_by_memory = value,
+            "max_read_rows" => out.max_read_rows = value,
+            "max_result_rows" => out.max_result_rows = value,
+            "max_concurrent_queries" => out.max_concurrent_queries = value,
             "merge_min_rows_per_task" => out.merge_min_rows_per_task = value,
             "wait_for_mutations" => out.wait_for_mutations = value,
             "wait_for_deletes" => out.wait_for_deletes = value,
@@ -1810,5 +2637,94 @@ mod tests {
                 "missing forwarded setting {expected}"
             );
         }
+    }
+
+    #[test]
+    fn extract_setting_value_covers_all_non_optional_query_settings() {
+        let qs = QuerySettings {
+            distributed_execution_mode: Some("auto".to_owned()),
+            distributed_join_mode: Some("auto".to_owned()),
+            distributed_group_by_mode: Some("auto".to_owned()),
+            cluster_compression: Some("lz4".to_owned()),
+            shuffle_broadcast_threshold_bytes: Some(1024),
+            ..QuerySettings::default()
+        };
+
+        for descriptor in QUERY_SETTINGS {
+            assert!(
+                extract_setting_value(&qs, descriptor.name).is_some(),
+                "extract_setting_value missing coverage for setting '{}'",
+                descriptor.name
+            );
+        }
+    }
+
+    #[test]
+    fn apply_profile_defaults_enforces_bounds_without_default_and_readonly_booleans() {
+        use coordinator_catalog::access::EffectiveSettingRule;
+
+        let defaults = QuerySettings::default();
+        let mut session = defaults.clone();
+        session.allow_unfiltered_mutations = true;
+        session.distributed_execution_mode = Some("coordinator".to_owned());
+
+        let mut profile = EffectiveProfile::default();
+        profile.rules.insert(
+            "max_read_rows".to_owned(),
+            EffectiveSettingRule {
+                default_value: None,
+                min: None,
+                max: Some(ProfileSettingValue::UInt64(1000)),
+                readonly: false,
+            },
+        );
+        profile.rules.insert(
+            "allow_unfiltered_mutations".to_owned(),
+            EffectiveSettingRule {
+                default_value: None,
+                min: None,
+                max: None,
+                readonly: true,
+            },
+        );
+        profile.rules.insert(
+            "distributed_execution_mode".to_owned(),
+            EffectiveSettingRule {
+                default_value: None,
+                min: None,
+                max: None,
+                readonly: true,
+            },
+        );
+
+        let overridden = HashSet::from([
+            "allow_unfiltered_mutations".to_owned(),
+            "distributed_execution_mode".to_owned(),
+        ]);
+        let effective =
+            apply_profile_defaults_full(session, &profile, &overridden, &defaults).unwrap();
+        assert_eq!(effective.max_read_rows, 1000);
+        assert!(!effective.allow_unfiltered_mutations);
+        assert_eq!(effective.distributed_execution_mode, None);
+
+        // Contradictory MIN > MAX fails closed even when the user never ran SET.
+        let mut contradictory = EffectiveProfile::default();
+        contradictory.rules.insert(
+            "max_workers".to_owned(),
+            EffectiveSettingRule {
+                default_value: None,
+                min: Some(ProfileSettingValue::UInt64(8)),
+                max: Some(ProfileSettingValue::UInt64(2)),
+                readonly: false,
+            },
+        );
+        let err = apply_profile_defaults_full(
+            defaults.clone(),
+            &contradictory,
+            &HashSet::new(),
+            &defaults,
+        )
+        .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::SettingConstraintViolation);
     }
 }

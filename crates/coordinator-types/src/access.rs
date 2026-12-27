@@ -1,8 +1,11 @@
 /*!
- * Shared SQL RBAC vocabulary: [`Privilege`], [`GrantObjectKind`], and [`ActiveRoleSet`].
+ * Shared SQL RBAC vocabulary: [`Privilege`], [`GrantObjectKind`], [`ActiveRoleSet`],
+ * row-policy evaluation descriptors ([`RowPolicyOp`], [`RowPolicyPhase`],
+ * [`RowPolicyDecision`]), and [`ExecutionIdentity`].
  *
  * Kept in the leaf `coordinator-types` crate so the SQL parser, catalog access store,
- * planner, engine, and metastore share one canonical representation without dependency cycles.
+ * planner, engine, cluster transport, and metastore share one canonical representation
+ * without dependency cycles or `serde` dependencies.
  */
 
 use std::fmt;
@@ -281,6 +284,124 @@ pub enum ActiveRoleSet {
     Named(Vec<String>),
 }
 
+/**
+ * Statement operation evaluated against table-level `ROW POLICY` rules.
+ *
+ * # Examples
+ *
+ * ```
+ * use coordinator_types::RowPolicyOp;
+ *
+ * assert_eq!(RowPolicyOp::Select.as_str(), "SELECT");
+ * assert_eq!(RowPolicyOp::Insert.to_string(), "INSERT");
+ * ```
+ */
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RowPolicyOp {
+    /** Row visibility check for `SELECT`, views, CTEs, subqueries, and join reads. */
+    Select,
+    /** Newly written row validation for `INSERT` and `MERGE ... INSERT`. */
+    Insert,
+    /** Existing-row visibility and new-row validation for `UPDATE`, `ON CONFLICT DO UPDATE`, and `MERGE ... UPDATE`. */
+    Update,
+    /** Existing-row visibility for `DELETE` and `MERGE ... DELETE`. */
+    Delete,
+}
+
+impl RowPolicyOp {
+    /** Canonical uppercase SQL spelling of this row-policy operation. */
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Select => "SELECT",
+            Self::Insert => "INSERT",
+            Self::Update => "UPDATE",
+            Self::Delete => "DELETE",
+        }
+    }
+}
+
+impl fmt::Display for RowPolicyOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/**
+ * Predicate evaluation phase of a `ROW POLICY`.
+ *
+ * - [`Self::Using`] filters existing rows visible to `SELECT`, `UPDATE`, and `DELETE`.
+ * - [`Self::WithCheck`] validates newly written rows in `INSERT`, `UPDATE`, and `MERGE`
+ *   (falling back to a policy's `USING` expression when `WITH CHECK` is omitted).
+ */
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RowPolicyPhase {
+    /** Existing-row filter (`USING`). */
+    Using,
+    /** Written-row check (`WITH CHECK`, with fallback to `USING`). */
+    WithCheck,
+}
+
+impl RowPolicyPhase {
+    /** Canonical uppercase SQL spelling of this phase. */
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Using => "USING",
+            Self::WithCheck => "WITH CHECK",
+        }
+    }
+}
+
+impl fmt::Display for RowPolicyPhase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/**
+ * Explicit outcome of evaluating active `ROW POLICY` definitions on one table for a
+ * subject, operation, and phase.
+ *
+ * # Semantics
+ *
+ * - [`Self::Bypass`] — no policies exist on the table, or the subject bypasses RLS
+ *   (`ADMIN`, anonymous mode, or internal session).
+ * - [`Self::DenyAll`] — at least one policy exists on the table, so RLS is active, but
+ *   zero `PERMISSIVE` policies matched the subject and operation (fail-closed `FALSE`).
+ * - [`Self::Filter`] — at least one `PERMISSIVE` policy matched; rows pass iff
+ *   `(p_1 OR p_2 OR ...) AND r_1 AND r_2 ...` holds.
+ */
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowPolicyDecision {
+    /** RLS does not apply to this access. */
+    Bypass,
+    /** RLS is active on the table, and no permissive policy grants access (always false). */
+    DenyAll,
+    /** Combined permissive (OR) and restrictive (AND) SQL predicate expressions. */
+    Filter {
+        /** Non-empty list of permissive predicate SQL texts combined with `OR`. */
+        permissive: Vec<String>,
+        /** Zero or more restrictive predicate SQL texts combined with `AND`. */
+        restrictive: Vec<String>,
+    },
+}
+
+/**
+ * End-user authentication and RBAC context forwarded from a cluster coordinator to a
+ * remote shard so row-level security evaluates against the calling client's identity.
+ *
+ * `access_version` lets the receiving shard detect stale local RBAC snapshots and catch
+ * up from the metastore before planning.
+ */
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExecutionIdentity {
+    /** Authenticated client username (empty when no client identity is forwarded). */
+    pub user: String,
+    /** Active session roles (`SET ROLE`) for `user`. */
+    pub active_roles: ActiveRoleSet,
+    /** Minimum SQL RBAC state version observed by the coordinator. */
+    pub access_version: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,5 +445,21 @@ mod tests {
             assert_eq!(GrantObjectKind::from_name(kind.as_str()), Some(kind));
             assert_eq!(kind.to_string(), kind.as_str());
         }
+    }
+
+    #[test]
+    fn row_policy_vocab_and_execution_identity_defaults() {
+        assert_eq!(RowPolicyOp::Select.as_str(), "SELECT");
+        assert_eq!(RowPolicyOp::Insert.to_string(), "INSERT");
+        assert_eq!(RowPolicyOp::Update.as_str(), "UPDATE");
+        assert_eq!(RowPolicyOp::Delete.to_string(), "DELETE");
+
+        assert_eq!(RowPolicyPhase::Using.as_str(), "USING");
+        assert_eq!(RowPolicyPhase::WithCheck.to_string(), "WITH CHECK");
+
+        let id = ExecutionIdentity::default();
+        assert!(id.user.is_empty());
+        assert_eq!(id.active_roles, ActiveRoleSet::All);
+        assert_eq!(id.access_version, 0);
     }
 }

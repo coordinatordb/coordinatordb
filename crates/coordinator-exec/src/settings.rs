@@ -6,7 +6,9 @@
  * into the value the [`Runtime`](crate::Runtime) holds while the statement runs.
  */
 
+use coordinator_catalog::access::{EffectiveProfile, ProfileSettingValue};
 use coordinator_fileformat::options::FormatOptions;
+use coordinator_types::Result;
 use std::num::NonZeroUsize;
 use std::sync::OnceLock;
 
@@ -71,6 +73,22 @@ pub struct QuerySettings {
     pub max_sort_memory: u64,
     /** Bytes GROUP BY may buffer before spilling; 0 disables external aggregation. */
     pub max_group_by_memory: u64,
+    /**
+     * Maximum physical source rows one statement may read (`0` disables the limit).
+     * Exceeding this fails the statement with `READ_ROWS_LIMIT_EXCEEDED` (`6014`).
+     */
+    pub max_read_rows: u64,
+    /**
+     * Maximum result rows one statement may return (`0` disables the limit).
+     * Exceeding this fails the statement with `RESULT_ROWS_LIMIT_EXCEEDED` (`6015`).
+     */
+    pub max_result_rows: u64,
+    /**
+     * Maximum number of simultaneously executing queries for one authenticated user
+     * (`0` disables the per-user limit). Exceeding this rejects new queries with
+     * `TOO_MANY_CONCURRENT_QUERIES` (`6013`, HTTP `429`).
+     */
+    pub max_concurrent_queries: u64,
     /**
      * The fewest rows one part of a parallel scan (a morsel) holds: a table of no more
      * rows is read by one thread.
@@ -175,6 +193,9 @@ impl Default for QuerySettings {
             max_query_time: 0,
             max_sort_memory: 0,
             max_group_by_memory: 0,
+            max_read_rows: 0,
+            max_result_rows: 0,
+            max_concurrent_queries: 0,
             merge_min_rows_per_task: DEFAULT_MERGE_MIN_ROWS_PER_TASK,
             wait_for_mutations: 0,
             wait_for_deletes: 2,
@@ -222,4 +243,354 @@ impl QuerySettings {
             n => usize::try_from(n).unwrap_or(usize::MAX),
         }
     }
+
+    /** Maximum physical source rows one statement may read (`0` = unlimited). */
+    pub const fn max_read_rows(&self) -> u64 {
+        self.max_read_rows
+    }
+
+    /** Set the per-statement physical read-row limit (`0` = unlimited). */
+    pub fn set_max_read_rows(&mut self, limit: u64) {
+        self.max_read_rows = limit;
+    }
+
+    /** Maximum result rows one statement may emit (`0` = unlimited). */
+    pub const fn max_result_rows(&self) -> u64 {
+        self.max_result_rows
+    }
+
+    /** Set the per-statement result-row limit (`0` = unlimited). */
+    pub fn set_max_result_rows(&mut self, limit: u64) {
+        self.max_result_rows = limit;
+    }
+
+    /** Maximum simultaneously executing queries per authenticated user (`0` = unlimited). */
+    pub const fn max_concurrent_queries(&self) -> u64 {
+        self.max_concurrent_queries
+    }
+
+    /** Set the per-user concurrent-query limit (`0` = unlimited). */
+    pub fn set_max_concurrent_queries(&mut self, limit: u64) {
+        self.max_concurrent_queries = limit;
+    }
+
+    /**
+     * Apply default setting values from a resolved [`EffectiveProfile`] onto `self`.
+     *
+     * Only settings recognized as core [`QuerySettings`] fields are modified here; format
+     * or engine-specific settings are left untouched for the engine settings layer.
+     */
+    pub fn apply_profile_defaults(&mut self, profile: &EffectiveProfile) {
+        for (name, rule) in &profile.rules {
+            if let Some(value) = &rule.default_value {
+                let _ = self.apply_core_profile_value(name, value);
+            }
+        }
+    }
+
+    /**
+     * Validate `value` for `name` against `profile` (`READONLY`, `MIN`, `MAX`, including
+     * rejecting `0` unlimited for `max_*` settings when `MAX > 0`) and apply it onto `self`
+     * when `name` maps to a core [`QuerySettings`] field.
+     *
+     * # Returns
+     *
+     * `Ok(true)` if `name` was applied to `self`, or `Ok(false)` if `name` passed profile
+     * validation but belongs to another setting group (such as `FormatOptions`).
+     *
+     * # Errors
+     *
+     * - `SETTING_CONSTRAINT_VIOLATION` (`1094`) - `name` is `READONLY` or `value` violates
+     *   the active profile's `MIN`/`MAX` bounds.
+     */
+    pub fn apply_setting_with_profile(
+        &mut self,
+        name: &str,
+        value: &ProfileSettingValue,
+        profile: &EffectiveProfile,
+    ) -> Result<bool> {
+        validate_profile_setting(profile, name, value)?;
+        Ok(self.apply_core_profile_value(name, value))
+    }
+
+    fn apply_core_profile_value(&mut self, name: &str, value: &ProfileSettingValue) -> bool {
+        let as_u64 = |v: &ProfileSettingValue| match v {
+            ProfileSettingValue::UInt64(n) => Some(*n),
+            ProfileSettingValue::Bool(b) => Some(u64::from(*b)),
+            _ => None,
+        };
+        let as_bool = |v: &ProfileSettingValue| match v {
+            ProfileSettingValue::Bool(b) => Some(*b),
+            ProfileSettingValue::UInt64(0) => Some(false),
+            ProfileSettingValue::UInt64(1) => Some(true),
+            _ => None,
+        };
+        let as_f64 = |v: &ProfileSettingValue| match v {
+            ProfileSettingValue::Float64(f) => Some(*f),
+            ProfileSettingValue::UInt64(n) => Some(*n as f64),
+            _ => None,
+        };
+        fn as_str(v: &ProfileSettingValue) -> Option<&str> {
+            match v {
+                ProfileSettingValue::String(s) => Some(s.as_str()),
+                _ => None,
+            }
+        }
+
+        match name {
+            "max_workers" => {
+                if let Some(v) = as_u64(value) {
+                    self.max_workers = v;
+                    return true;
+                }
+            }
+            "max_query_memory" => {
+                if let Some(v) = as_u64(value) {
+                    self.max_query_memory = v;
+                    return true;
+                }
+            }
+            "max_query_time" => {
+                if let Some(v) = as_u64(value) {
+                    self.max_query_time = v;
+                    return true;
+                }
+            }
+            "max_sort_memory" => {
+                if let Some(v) = as_u64(value) {
+                    self.max_sort_memory = v;
+                    return true;
+                }
+            }
+            "max_group_by_memory" => {
+                if let Some(v) = as_u64(value) {
+                    self.max_group_by_memory = v;
+                    return true;
+                }
+            }
+            "max_read_rows" => {
+                if let Some(v) = as_u64(value) {
+                    self.max_read_rows = v;
+                    return true;
+                }
+            }
+            "max_result_rows" => {
+                if let Some(v) = as_u64(value) {
+                    self.max_result_rows = v;
+                    return true;
+                }
+            }
+            "max_concurrent_queries" => {
+                if let Some(v) = as_u64(value) {
+                    self.max_concurrent_queries = v;
+                    return true;
+                }
+            }
+            "merge_min_rows_per_task" => {
+                if let Some(v) = as_u64(value)
+                    && v >= 1
+                {
+                    self.merge_min_rows_per_task = v;
+                    return true;
+                }
+            }
+            "wait_for_mutations" => {
+                if let Some(v) = as_u64(value) {
+                    self.wait_for_mutations = v;
+                    return true;
+                }
+            }
+            "wait_for_deletes" => {
+                if let Some(v) = as_u64(value) {
+                    self.wait_for_deletes = v;
+                    return true;
+                }
+            }
+            "wait_for_alter" => {
+                if let Some(v) = as_u64(value) {
+                    self.wait_for_alter = v;
+                    return true;
+                }
+            }
+            "allow_unfiltered_mutations" => {
+                if let Some(v) = as_bool(value) {
+                    self.allow_unfiltered_mutations = v;
+                    return true;
+                }
+            }
+            "system_events_show_zero_values" => {
+                if let Some(v) = as_bool(value) {
+                    self.system_events_show_zero_values = v;
+                    return true;
+                }
+            }
+            "hnsw_candidate_list_size_for_search" => {
+                if let Some(v) = as_u64(value)
+                    && v >= 1
+                {
+                    self.hnsw_candidate_list_size_for_search = v;
+                    return true;
+                }
+            }
+            "vector_search_index_fetch_multiplier" => {
+                if let Some(v) = as_f64(value)
+                    && v.is_finite()
+                    && v >= 1.0
+                {
+                    self.vector_search_index_fetch_multiplier = v;
+                    return true;
+                }
+            }
+            "max_limit_for_vector_search_queries" => {
+                if let Some(v) = as_u64(value)
+                    && v >= 1
+                {
+                    self.max_limit_for_vector_search_queries = v;
+                    return true;
+                }
+            }
+            "vector_search_filter_strategy" => {
+                if let Some(s) = as_str(value)
+                    && let Some(strategy) = VectorFilterStrategy::from_name(s)
+                {
+                    self.vector_search_filter_strategy = strategy;
+                    return true;
+                }
+            }
+            "distributed_search_oversample" => {
+                if let Some(v) = as_u64(value)
+                    && (1..=MAX_DISTRIBUTED_SEARCH_OVERSAMPLE).contains(&v)
+                {
+                    self.distributed_search_oversample = v;
+                    return true;
+                }
+            }
+            "bm25_global_idf" => {
+                if let Some(v) = as_bool(value) {
+                    self.bm25_global_idf = v;
+                    return true;
+                }
+            }
+            "distributed_search_two_phase" => {
+                if let Some(v) = as_bool(value) {
+                    self.distributed_search_two_phase = v;
+                    return true;
+                }
+            }
+            "distributed_execution_mode" => {
+                if let Some(s) = as_str(value) {
+                    self.distributed_execution_mode = Some(s.to_owned());
+                    return true;
+                }
+            }
+            "distributed_join_mode" => {
+                if let Some(s) = as_str(value) {
+                    self.distributed_join_mode = Some(s.to_owned());
+                    return true;
+                }
+            }
+            "distributed_group_by_mode" => {
+                if let Some(s) = as_str(value) {
+                    self.distributed_group_by_mode = Some(s.to_owned());
+                    return true;
+                }
+            }
+            "cluster_compression" => {
+                if let Some(s) = as_str(value) {
+                    self.cluster_compression = Some(s.to_owned());
+                    return true;
+                }
+            }
+            "shuffle_broadcast_threshold_bytes" => {
+                if let Some(v) = as_u64(value) {
+                    self.shuffle_broadcast_threshold_bytes = Some(v);
+                    return true;
+                }
+            }
+            "enable_cbo" => {
+                if let Some(v) = as_bool(value) {
+                    self.enable_cbo = v;
+                    return true;
+                }
+            }
+            "enable_join_reordering" => {
+                if let Some(v) = as_bool(value) {
+                    self.enable_join_reordering = v;
+                    return true;
+                }
+            }
+            "enable_runtime_bloom_filters" => {
+                if let Some(v) = as_bool(value) {
+                    self.enable_runtime_bloom_filters = v;
+                    return true;
+                }
+            }
+            "runtime_filter_max_bytes" => {
+                if let Some(v) = as_u64(value) {
+                    self.runtime_filter_max_bytes = v;
+                    return true;
+                }
+            }
+            "async_insert" => {
+                if let Some(v) = as_bool(value) {
+                    self.async_insert = v;
+                    return true;
+                }
+            }
+            "wait_for_async_insert" => {
+                if let Some(v) = as_bool(value) {
+                    self.wait_for_async_insert = v;
+                    return true;
+                }
+            }
+            "wait_for_async_insert_timeout" => {
+                if let Some(v) = as_u64(value) {
+                    self.wait_for_async_insert_timeout = v;
+                    return true;
+                }
+            }
+            "async_insert_max_data_size" => {
+                if let Some(v) = as_u64(value)
+                    && v >= 1
+                {
+                    self.async_insert_max_data_size = v;
+                    return true;
+                }
+            }
+            "async_insert_busy_timeout_ms" => {
+                if let Some(v) = as_u64(value) {
+                    self.async_insert_busy_timeout_ms = v;
+                    return true;
+                }
+            }
+            "async_insert_stale_timeout_ms" => {
+                if let Some(v) = as_u64(value) {
+                    self.async_insert_stale_timeout_ms = v;
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
+/**
+ * Validate a user-supplied setting change against `profile`.
+ *
+ * # Errors
+ *
+ * - `SETTING_CONSTRAINT_VIOLATION` (`1094`) - setting is `READONLY`, has contradictory
+ *   merged `MIN`/`MAX` bounds, or `value` violates `MIN`/`MAX` (including `0` unlimited on
+ *   a `max_*` setting when `MAX > 0`).
+ */
+pub fn validate_profile_setting(
+    profile: &EffectiveProfile,
+    name: &str,
+    value: &ProfileSettingValue,
+) -> Result<()> {
+    if let Some(rule) = profile.rules.get(name) {
+        rule.validate_change(name, value)?;
+    }
+    Ok(())
 }

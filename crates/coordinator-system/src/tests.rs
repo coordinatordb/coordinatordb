@@ -180,6 +180,10 @@ struct CountingContext<'c> {
     roles: Vec<crate::SystemRole>,
     role_grants: Vec<crate::SystemRoleGrant>,
     grants: Vec<crate::SystemGrant>,
+    row_policies: Vec<crate::SystemRowPolicy>,
+    settings_profiles: Vec<crate::SystemSettingsProfile>,
+    quotas: Vec<crate::SystemQuota>,
+    quota_usage: Vec<crate::SystemQuotaUsage>,
     disks: Vec<crate::SystemDisk>,
     errors: Vec<coordinator_types::SystemError>,
     nodes: Vec<crate::SystemNode>,
@@ -256,6 +260,51 @@ impl<'c> CountingContext<'c> {
                 database_name: "default".into(),
                 object_name: "events".into(),
                 with_grant_option: true,
+            }],
+            row_policies: vec![crate::SystemRowPolicy {
+                name: "tenant_isolation".into(),
+                database: "default".into(),
+                table: "events".into(),
+                mode: "PERMISSIVE".into(),
+                command: "ALL".into(),
+                using_expression: Some("tenant_id = 1".into()),
+                with_check_expression: Some("tenant_id = 1".into()),
+                apply_to_all: false,
+                apply_to_list: vec!["analyst".into()],
+                apply_to_except: Vec::new(),
+            }],
+            settings_profiles: vec![crate::SystemSettingsProfile {
+                name: "limited".into(),
+                settings: "max_read_rows = 10000 MAX 50000".into(),
+                inherit: vec!["base".into()],
+                apply_to_all: false,
+                apply_to_list: vec!["alice".into()],
+                apply_to_except: Vec::new(),
+            }],
+            quotas: vec![crate::SystemQuota {
+                name: "hourly_limit".into(),
+                key_type: "USER_NAME".into(),
+                intervals: "FOR INTERVAL 1 HOUR MAX queries = 100".into(),
+                apply_to_all: true,
+                apply_to_list: Vec::new(),
+                apply_to_except: vec!["admin".into()],
+            }],
+            quota_usage: vec![crate::SystemQuotaUsage {
+                quota_name: "hourly_limit".into(),
+                quota_key: "alice".into(),
+                start_time_ms: 1_700_000_000_000,
+                end_time_ms: 1_700_003_600_000,
+                duration_seconds: 3_600,
+                queries: 5,
+                max_queries: Some(100),
+                errors: 1,
+                max_errors: None,
+                result_rows: 42,
+                max_result_rows: Some(10_000),
+                read_rows: 100,
+                max_read_rows: None,
+                execution_time_ms: 250,
+                max_execution_time_ms: Some(60_000),
             }],
             disks: vec![crate::SystemDisk {
                 name: "default".into(),
@@ -350,6 +399,18 @@ impl<'c> SystemContext<'c> for CountingContext<'c> {
     }
     fn grants(&self) -> Vec<crate::SystemGrant> {
         self.grants.clone()
+    }
+    fn row_policies(&self) -> Vec<crate::SystemRowPolicy> {
+        self.row_policies.clone()
+    }
+    fn settings_profiles(&self) -> Vec<crate::SystemSettingsProfile> {
+        self.settings_profiles.clone()
+    }
+    fn quotas(&self) -> Vec<crate::SystemQuota> {
+        self.quotas.clone()
+    }
+    fn quota_usage(&self) -> Vec<crate::SystemQuotaUsage> {
+        self.quota_usage.clone()
     }
     fn nodes(&self) -> Vec<crate::SystemNode> {
         self.nodes.clone()
@@ -516,11 +577,15 @@ fn schemas_parse_and_aliases_resolve() {
             "nodes",
             "placement_policies",
             "procedures",
+            "quota_usage",
+            "quotas",
             "replication_status",
             "role_grants",
             "roles",
+            "row_policies",
             "running_queries",
             "sequences",
+            "settings_profiles",
             "source_functions",
             "sql_functions",
             "storage_cache",
@@ -537,8 +602,8 @@ fn schemas_parse_and_aliases_resolve() {
     assert_eq!(
         widths,
         [
-            15, 19, 14, 26, 17, 70, 9, 9, 11, 7, 14, 13, 22, 3, 6, 14, 4, 1, 48, 16, 3, 16, 14, 14,
-            15, 44, 18, 10, 11, 5
+            15, 19, 14, 26, 17, 70, 9, 9, 11, 7, 14, 13, 22, 3, 6, 15, 6, 14, 4, 1, 10, 48, 16, 6,
+            3, 16, 14, 14, 15, 44, 18, 10, 11, 5
         ]
     );
     for t in all() {
@@ -734,11 +799,15 @@ fn objects_come_by_database_then_name() {
         ("system", "nodes"),
         ("system", "placement_policies"),
         ("system", "procedures"),
+        ("system", "quota_usage"),
+        ("system", "quotas"),
         ("system", "replication_status"),
         ("system", "role_grants"),
         ("system", "roles"),
+        ("system", "row_policies"),
         ("system", "running_queries"),
         ("system", "sequences"),
+        ("system", "settings_profiles"),
         ("system", "source_functions"),
         ("system", "sql_functions"),
         ("system", "storage_cache"),
@@ -1302,6 +1371,89 @@ fn rbac_system_tables_expose_columns_and_key_filters() {
             &ctx,
             "grants",
             &filter(&[(position("grants", "object_name"), &["other"])]),
+            None
+        )
+        .is_empty()
+    );
+
+    let policies = scan(&ctx, "row_policies", &SystemFilter::all(), None);
+    assert_eq!(
+        policies,
+        [vec![
+            Value::string("tenant_isolation"),
+            Value::string("default"),
+            Value::string("events"),
+            Value::string("PERMISSIVE"),
+            Value::string("ALL"),
+            Value::string("tenant_id = 1"),
+            Value::string("tenant_id = 1"),
+            Value::UInt64(0),
+            Value::Array(Box::new([Value::string("analyst")])),
+            Value::Array(Box::new([])),
+        ]]
+    );
+    assert!(
+        scan(
+            &ctx,
+            "row_policies",
+            &filter(&[(position("row_policies", "table"), &["other"])]),
+            None
+        )
+        .is_empty()
+    );
+
+    let profiles = scan(&ctx, "settings_profiles", &SystemFilter::all(), None);
+    assert_eq!(
+        profiles,
+        [vec![
+            Value::string("limited"),
+            Value::string("max_read_rows = 10000 MAX 50000"),
+            Value::Array(Box::new([Value::string("base")])),
+            Value::UInt64(0),
+            Value::Array(Box::new([Value::string("alice")])),
+            Value::Array(Box::new([])),
+        ]]
+    );
+
+    let quotas = scan(&ctx, "quotas", &SystemFilter::all(), None);
+    assert_eq!(
+        quotas,
+        [vec![
+            Value::string("hourly_limit"),
+            Value::string("USER_NAME"),
+            Value::string("FOR INTERVAL 1 HOUR MAX queries = 100"),
+            Value::UInt64(1),
+            Value::Array(Box::new([])),
+            Value::Array(Box::new([Value::string("admin")])),
+        ]]
+    );
+
+    let usage = scan(&ctx, "quota_usage", &SystemFilter::all(), None);
+    assert_eq!(
+        usage,
+        [vec![
+            Value::string("hourly_limit"),
+            Value::string("alice"),
+            Value::Int64(1_700_000_000_000),
+            Value::Int64(1_700_003_600_000),
+            Value::UInt64(3_600),
+            Value::UInt64(5),
+            Value::UInt64(100),
+            Value::UInt64(1),
+            Value::Null,
+            Value::UInt64(42),
+            Value::UInt64(10_000),
+            Value::UInt64(100),
+            Value::Null,
+            Value::UInt64(250),
+            Value::UInt64(60_000),
+        ]]
+    );
+    assert!(
+        scan(
+            &ctx,
+            "quota_usage",
+            &filter(&[(position("quota_usage", "quota_key"), &["bob"])]),
             None
         )
         .is_empty()

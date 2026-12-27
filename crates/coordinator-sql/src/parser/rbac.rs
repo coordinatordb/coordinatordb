@@ -1,18 +1,29 @@
 /*!
- * Parser for Wave 1 SQL RBAC statements:
- * `CREATE/ALTER/DROP USER`, `CREATE/ALTER/DROP ROLE`, `GRANT`, `REVOKE`, and `SET ROLE`.
+ * Parser for SQL RBAC statements:
+ * - Wave 1: `CREATE/ALTER/DROP USER`, `CREATE/ALTER/DROP ROLE`, `GRANT`, `REVOKE`, and `SET ROLE`.
+ * - Wave 2: `CREATE/ALTER/DROP ROW POLICY`, `CREATE/ALTER/DROP SETTINGS PROFILE`,
+ *   and `CREATE/ALTER/DROP QUOTA`.
  *
  * All RBAC words remain context-sensitive (never added to reserved keywords) so existing
  * tables, columns, and aliases named `user`, `role`, `password`, `hash`, `valid`, `until`,
  * `enable`, `disable`, `grant`, `revoke`, `grants`, `option`, `access`, `admin`, `none`,
- * or `current_user` keep parsing cleanly as ordinary identifiers.
+ * `current_user`, `policy`, `policies`, `permissive`, `restrictive`, `settings`, `profile`,
+ * `profiles`, `inherit`, `min`, `max`, `readonly`, `writable`, `quota`, `quotas`, `keyed`,
+ * `user_name`, `client_key`, `randomized`, `limits`, `tracking`, `queries`, `errors`,
+ * `result_rows`, `read_rows`, or `execution_time` keep parsing cleanly as ordinary identifiers.
  */
 
 use coordinator_types::{Error, ErrorCode, GrantObjectKind, Privilege, Result};
 
+use crate::ast_expr::{Literal, NumberValue};
 use crate::ast_rbac::{
-    AlterRoleStmt, AlterUserStmt, CreateRoleStmt, CreateUserStmt, DropRoleStmt, DropUserStmt,
-    GrantPrivilegeSpec, GrantStmt, GrantTargetSpec, PasswordSpec, RevokeStmt, SetRoleStmt,
+    AlterQuotaStmt, AlterRoleStmt, AlterRowPolicyStmt, AlterSettingsProfileStmt, AlterUserStmt,
+    CreateQuotaStmt, CreateRoleStmt, CreateRowPolicyStmt, CreateSettingsProfileStmt,
+    CreateUserStmt, DropQuotaStmt, DropRoleStmt, DropRowPolicyStmt, DropSettingsProfileStmt,
+    DropUserStmt, GrantPrivilegeSpec, GrantStmt, GrantTargetSpec, PasswordSpec, ProfileSettingSpec,
+    QuotaIntervalModeSpec, QuotaIntervalSpec, QuotaIntervalUnitSpec, QuotaKeyTypeSpec,
+    QuotaLimitMetricSpec, QuotaLimitSpec, RevokeStmt, RowPolicyCommandSpec, RowPolicyExprUpdate,
+    RowPolicyModeSpec, SetRoleStmt, SettingWritabilitySpec, SubjectListSpec, SubjectUpdateSpec,
     UserTarget, ValidUntilAction,
 };
 use crate::ast_stmt::Statement;
@@ -29,20 +40,8 @@ struct GrantListItem {
 }
 
 impl Parser<'_> {
-    /**
-     * Whether token `pos + off` is an unquoted identifier or keyword equal
-     * (ASCII case-insensitively) to `word`, without mutating highlight marks.
-     */
-    fn peek_ident_eq(&self, off: usize, word: &str) -> bool {
-        let idx = (self.pos + off).min(self.tokens.len() - 1);
-        matches!(
-            self.tokens[idx].kind,
-            TokenKind::Ident | TokenKind::Keyword(_)
-        ) && self.tokens[idx].text(self.src).eq_ignore_ascii_case(word)
-    }
-
-    /** Parse an unqualified user or role identifier, rejecting `db.name` qualification. */
-    fn parse_unqualified_access_ident(&mut self, entity: &str) -> Result<String> {
+    /** Parse an unqualified access-control object identifier, rejecting `db.name` qualification. */
+    pub(crate) fn parse_unqualified_access_ident(&mut self, entity: &str) -> Result<String> {
         let name = self.parse_ident()?;
         if self.check(&TokenKind::Dot) {
             return self.error(&format!("{entity} names cannot be qualified"));
@@ -610,6 +609,821 @@ impl Parser<'_> {
         }
         Ok(Statement::SetRole(SetRoleStmt::Roles(roles)))
     }
+
+    // --- Wave 2: Shared Subject & Literal Helpers -----------------------------
+
+    /** Parse `{ALL | NONE | <grantee>, ...} [EXCEPT <grantee>, ...]` after `TO`. */
+    fn parse_subject_update(&mut self) -> Result<SubjectUpdateSpec> {
+        if self.eat_kw(Keyword::All) {
+            let except = if self.eat_kw(Keyword::Except) {
+                self.parse_grantee_list()?
+            } else {
+                Vec::new()
+            };
+            return Ok(SubjectUpdateSpec::Set(SubjectListSpec {
+                apply_to_all: true,
+                roles_and_users: Vec::new(),
+                except,
+            }));
+        }
+        if self.peek_ident_eq(0, "none") && !matches!(self.kind_at(1), TokenKind::Comma) {
+            self.mark_keyword(self.pos);
+            self.bump();
+            if self.check_kw(Keyword::Except) {
+                return self.error("EXCEPT cannot be used with TO NONE");
+            }
+            return Ok(SubjectUpdateSpec::Clear);
+        }
+        let roles_and_users = self.parse_grantee_list()?;
+        let except = if self.eat_kw(Keyword::Except) {
+            self.parse_grantee_list()?
+        } else {
+            Vec::new()
+        };
+        Ok(SubjectUpdateSpec::Set(SubjectListSpec {
+            apply_to_all: false,
+            roles_and_users,
+            except,
+        }))
+    }
+
+    /** Parse one literal value used in `SETTINGS PROFILE` (`= <lit>`, `MIN <lit>`, `MAX <lit>`). */
+    fn parse_profile_setting_literal(&mut self) -> Result<Literal> {
+        let negative = self.eat(&TokenKind::Minus);
+        if !negative {
+            self.eat(&TokenKind::Plus);
+        }
+        if let Some(number) = self.take_number(negative) {
+            return Ok(Literal::Number(number));
+        }
+        if negative {
+            return self.error("expected a number after sign in profile setting value");
+        }
+        let value = match self.kind().clone() {
+            TokenKind::Str(s) => Literal::Text(s),
+            TokenKind::Keyword(Keyword::Null) => Literal::Null,
+            _ if self.at_ident_eq("true") => Literal::True,
+            _ if self.at_ident_eq("false") => Literal::False,
+            _ => return self.error("expected a literal value in SETTINGS PROFILE"),
+        };
+        self.bump();
+        Ok(value)
+    }
+
+    // --- Wave 2: Row Policies -------------------------------------------------
+
+    /** Parse `PERMISSIVE | RESTRICTIVE` after `AS`. */
+    fn parse_row_policy_mode(&mut self) -> Result<RowPolicyModeSpec> {
+        if self.at_ident_eq("permissive") {
+            self.bump();
+            Ok(RowPolicyModeSpec::Permissive)
+        } else if self.at_ident_eq("restrictive") {
+            self.bump();
+            Ok(RowPolicyModeSpec::Restrictive)
+        } else {
+            self.error("expected PERMISSIVE or RESTRICTIVE after AS")
+        }
+    }
+
+    /** Parse `ALL | SELECT | INSERT | UPDATE | DELETE` after `FOR`. */
+    fn parse_row_policy_command(&mut self) -> Result<RowPolicyCommandSpec> {
+        if self.eat_kw(Keyword::All) {
+            Ok(RowPolicyCommandSpec::All)
+        } else if self.eat_kw(Keyword::Select) {
+            Ok(RowPolicyCommandSpec::Select)
+        } else if self.eat_kw(Keyword::Insert) {
+            Ok(RowPolicyCommandSpec::Insert)
+        } else if self.eat_kw(Keyword::Update) {
+            Ok(RowPolicyCommandSpec::Update)
+        } else if self.eat_kw(Keyword::Delete) {
+            Ok(RowPolicyCommandSpec::Delete)
+        } else {
+            self.error("expected ALL, SELECT, INSERT, UPDATE, or DELETE after FOR")
+        }
+    }
+
+    /** Whether token `pos + off` terminates a `ROW POLICY` clause (`USING NONE` / `WITH CHECK NONE`). */
+    fn at_row_policy_clause_boundary(&self, off: usize) -> bool {
+        matches!(
+            self.kind_at(off),
+            TokenKind::Eof
+                | TokenKind::Semicolon
+                | TokenKind::Keyword(
+                    Keyword::As
+                        | Keyword::For
+                        | Keyword::Using
+                        | Keyword::With
+                        | Keyword::To
+                        | Keyword::Rename
+                )
+        )
+    }
+
+    /** Parse `(<expr>) | <expr> | NONE | (NONE)` after `USING` or `WITH CHECK` in `ALTER ROW POLICY`. */
+    fn parse_row_policy_expr_update(&mut self) -> Result<RowPolicyExprUpdate> {
+        if self.peek_ident_eq(0, "none") && self.at_row_policy_clause_boundary(1) {
+            self.mark_keyword(self.pos);
+            self.bump();
+            return Ok(RowPolicyExprUpdate::Clear);
+        }
+        if self.check(&TokenKind::LParen)
+            && self.peek_ident_eq(1, "none")
+            && self.kind_at(2) == &TokenKind::RParen
+            && self.at_row_policy_clause_boundary(3)
+        {
+            self.bump(); // (
+            self.mark_keyword(self.pos);
+            self.bump(); // NONE
+            self.bump(); // )
+            return Ok(RowPolicyExprUpdate::Clear);
+        }
+        Ok(RowPolicyExprUpdate::Set(Box::new(self.parse_expr()?)))
+    }
+
+    /**
+     * `CREATE ROW POLICY [IF NOT EXISTS] <name> ON [db.]<table> [AS ...] [FOR ...] [USING ...] [WITH CHECK ...] [TO ...]`,
+     * cursor on `ROW`.
+     */
+    pub(crate) fn parse_create_row_policy(&mut self) -> Result<Statement> {
+        self.bump(); // ROW
+        self.mark_keyword(self.pos);
+        self.bump(); // POLICY
+        let if_not_exists = self.parse_if_not_exists()?;
+        let name = self.parse_unqualified_access_ident("Row policy")?;
+        self.expect_kw(Keyword::On)?;
+        let table = self.parse_qualified_name()?;
+
+        let mut mode: Option<RowPolicyModeSpec> = None;
+        let mut command: Option<RowPolicyCommandSpec> = None;
+        let mut using_expr = None;
+        let mut with_check_expr = None;
+        let mut subjects: Option<SubjectListSpec> = None;
+
+        loop {
+            if self.eat_kw(Keyword::As) {
+                if mode.is_some() {
+                    return self.error("duplicate AS clause in CREATE ROW POLICY");
+                }
+                mode = Some(self.parse_row_policy_mode()?);
+            } else if self.eat_kw(Keyword::For) {
+                if command.is_some() {
+                    return self.error("duplicate FOR clause in CREATE ROW POLICY");
+                }
+                command = Some(self.parse_row_policy_command()?);
+            } else if self.eat_kw(Keyword::Using) {
+                if using_expr.is_some() {
+                    return self.error("duplicate USING clause in CREATE ROW POLICY");
+                }
+                using_expr = Some(self.parse_expr()?);
+            } else if self.eat_kw(Keyword::With) {
+                self.expect_kw(Keyword::Check)?;
+                if with_check_expr.is_some() {
+                    return self.error("duplicate WITH CHECK clause in CREATE ROW POLICY");
+                }
+                with_check_expr = Some(self.parse_expr()?);
+            } else if self.eat_kw(Keyword::To) {
+                if subjects.is_some() {
+                    return self.error("duplicate TO clause in CREATE ROW POLICY");
+                }
+                subjects = Some(match self.parse_subject_update()? {
+                    SubjectUpdateSpec::Set(spec) => spec,
+                    SubjectUpdateSpec::Clear => SubjectListSpec::default(),
+                });
+            } else {
+                break;
+            }
+        }
+
+        Ok(Statement::CreateRowPolicy(Box::new(CreateRowPolicyStmt {
+            if_not_exists,
+            name,
+            table,
+            mode: mode.unwrap_or_default(),
+            command: command.unwrap_or_default(),
+            using_expr,
+            with_check_expr,
+            subjects: subjects.unwrap_or_else(SubjectListSpec::all),
+        })))
+    }
+
+    /**
+     * `ALTER ROW POLICY [IF EXISTS] <name> ON [db.]<table> <actions...>`, cursor on `ROW`.
+     */
+    pub(crate) fn parse_alter_row_policy(&mut self) -> Result<Statement> {
+        self.bump(); // ROW
+        self.mark_keyword(self.pos);
+        self.bump(); // POLICY
+        let if_exists = self.parse_alter_if_exists()?;
+        let name = self.parse_unqualified_access_ident("Row policy")?;
+        self.expect_kw(Keyword::On)?;
+        let table = self.parse_qualified_name()?;
+
+        let mut rename_to: Option<String> = None;
+        let mut mode: Option<RowPolicyModeSpec> = None;
+        let mut command: Option<RowPolicyCommandSpec> = None;
+        let mut using_expr: Option<RowPolicyExprUpdate> = None;
+        let mut with_check_expr: Option<RowPolicyExprUpdate> = None;
+        let mut subjects: Option<SubjectUpdateSpec> = None;
+
+        loop {
+            if self.eat_kw(Keyword::Rename) {
+                if rename_to.is_some() {
+                    return self.error("duplicate RENAME TO clause in ALTER ROW POLICY");
+                }
+                self.expect_kw(Keyword::To)?;
+                rename_to = Some(self.parse_unqualified_access_ident("Row policy")?);
+            } else if self.eat_kw(Keyword::As) {
+                if mode.is_some() {
+                    return self.error("duplicate AS clause in ALTER ROW POLICY");
+                }
+                mode = Some(self.parse_row_policy_mode()?);
+            } else if self.eat_kw(Keyword::For) {
+                if command.is_some() {
+                    return self.error("duplicate FOR clause in ALTER ROW POLICY");
+                }
+                command = Some(self.parse_row_policy_command()?);
+            } else if self.eat_kw(Keyword::Using) {
+                if using_expr.is_some() {
+                    return self.error("duplicate USING clause in ALTER ROW POLICY");
+                }
+                using_expr = Some(self.parse_row_policy_expr_update()?);
+            } else if self.eat_kw(Keyword::With) {
+                self.expect_kw(Keyword::Check)?;
+                if with_check_expr.is_some() {
+                    return self.error("duplicate WITH CHECK clause in ALTER ROW POLICY");
+                }
+                with_check_expr = Some(self.parse_row_policy_expr_update()?);
+            } else if self.eat_kw(Keyword::To) {
+                if subjects.is_some() {
+                    return self.error("duplicate TO clause in ALTER ROW POLICY");
+                }
+                subjects = Some(self.parse_subject_update()?);
+            } else {
+                break;
+            }
+        }
+
+        if rename_to.is_none()
+            && mode.is_none()
+            && command.is_none()
+            && using_expr.is_none()
+            && with_check_expr.is_none()
+            && subjects.is_none()
+        {
+            return self.error("ALTER ROW POLICY requires at least one action");
+        }
+
+        Ok(Statement::AlterRowPolicy(Box::new(AlterRowPolicyStmt {
+            if_exists,
+            name,
+            table,
+            rename_to,
+            mode,
+            command,
+            using_expr,
+            with_check_expr,
+            subjects,
+        })))
+    }
+
+    /** `DROP ROW POLICY [IF EXISTS] <name> ON [db.]<table>`, cursor on `ROW`. */
+    pub(crate) fn parse_drop_row_policy(&mut self) -> Result<Statement> {
+        self.bump(); // ROW
+        self.mark_keyword(self.pos);
+        self.bump(); // POLICY
+        let if_exists = self.parse_alter_if_exists()?;
+        let name = self.parse_unqualified_access_ident("Row policy")?;
+        self.expect_kw(Keyword::On)?;
+        let table = self.parse_qualified_name()?;
+        Ok(Statement::DropRowPolicy(DropRowPolicyStmt {
+            if_exists,
+            name,
+            table,
+        }))
+    }
+
+    // --- Wave 2: Settings Profiles --------------------------------------------
+
+    /** Parse `<name> [= <lit>] [MIN <lit>] [MAX <lit>] [READONLY | WRITABLE]`. */
+    fn parse_profile_setting_item(&mut self) -> Result<ProfileSettingSpec> {
+        let name = self.parse_unqualified_access_ident("Setting")?;
+        let mut value: Option<Literal> = None;
+        let mut min: Option<Literal> = None;
+        let mut max: Option<Literal> = None;
+        let mut writability: Option<SettingWritabilitySpec> = None;
+
+        loop {
+            if self.eat(&TokenKind::Eq) {
+                if value.is_some() {
+                    return self.error("duplicate '=' value for profile setting");
+                }
+                value = Some(self.parse_profile_setting_literal()?);
+            } else if self.peek_ident_eq(0, "min") {
+                if min.is_some() {
+                    return self.error("duplicate MIN bound for profile setting");
+                }
+                self.mark_keyword(self.pos);
+                self.bump();
+                min = Some(self.parse_profile_setting_literal()?);
+            } else if self.peek_ident_eq(0, "max") {
+                if max.is_some() {
+                    return self.error("duplicate MAX bound for profile setting");
+                }
+                self.mark_keyword(self.pos);
+                self.bump();
+                max = Some(self.parse_profile_setting_literal()?);
+            } else if self.peek_ident_eq(0, "readonly") {
+                if writability.is_some() {
+                    return self.error("duplicate READONLY/WRITABLE modifier for profile setting");
+                }
+                self.mark_keyword(self.pos);
+                self.bump();
+                writability = Some(SettingWritabilitySpec::Readonly);
+            } else if self.peek_ident_eq(0, "writable") {
+                if writability.is_some() {
+                    return self.error("duplicate READONLY/WRITABLE modifier for profile setting");
+                }
+                self.mark_keyword(self.pos);
+                self.bump();
+                writability = Some(SettingWritabilitySpec::Writable);
+            } else {
+                break;
+            }
+        }
+
+        if value.is_none() && min.is_none() && max.is_none() && writability.is_none() {
+            return self
+                .error("expected '= <value>', MIN, MAX, READONLY, or WRITABLE after setting name");
+        }
+
+        Ok(ProfileSettingSpec {
+            name,
+            value,
+            min,
+            max,
+            writability,
+        })
+    }
+
+    /** Parse a comma-separated list of profile setting items. */
+    fn parse_profile_setting_list(&mut self) -> Result<Vec<ProfileSettingSpec>> {
+        let mut items = Vec::new();
+        loop {
+            items.push(self.parse_profile_setting_item()?);
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        Ok(items)
+    }
+
+    /** Parse a comma-separated list of parent profile names after `INHERIT`. */
+    fn parse_profile_name_list(&mut self) -> Result<Vec<String>> {
+        let mut profiles = Vec::new();
+        loop {
+            profiles.push(self.parse_unqualified_access_ident("Settings profile")?);
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        Ok(profiles)
+    }
+
+    /**
+     * `CREATE SETTINGS PROFILE [IF NOT EXISTS] <name> [SETTINGS ...] [INHERIT ...] [TO ...]`,
+     * cursor on `SETTINGS`.
+     */
+    pub(crate) fn parse_create_settings_profile(&mut self) -> Result<Statement> {
+        self.mark_keyword(self.pos);
+        self.bump(); // SETTINGS
+        self.mark_keyword(self.pos);
+        self.bump(); // PROFILE
+        let if_not_exists = self.parse_if_not_exists()?;
+        let name = self.parse_unqualified_access_ident("Settings profile")?;
+
+        let mut settings: Option<Vec<ProfileSettingSpec>> = None;
+        let mut inherit: Option<Vec<String>> = None;
+        let mut subjects: Option<SubjectListSpec> = None;
+
+        loop {
+            if self.peek_ident_eq(0, "settings") {
+                if settings.is_some() {
+                    return self.error("duplicate SETTINGS clause in CREATE SETTINGS PROFILE");
+                }
+                self.mark_keyword(self.pos);
+                self.bump();
+                settings = Some(self.parse_profile_setting_list()?);
+            } else if self.peek_ident_eq(0, "inherit") {
+                if inherit.is_some() {
+                    return self.error("duplicate INHERIT clause in CREATE SETTINGS PROFILE");
+                }
+                self.mark_keyword(self.pos);
+                self.bump();
+                inherit = Some(self.parse_profile_name_list()?);
+            } else if self.eat_kw(Keyword::To) {
+                if subjects.is_some() {
+                    return self.error("duplicate TO clause in CREATE SETTINGS PROFILE");
+                }
+                subjects = Some(match self.parse_subject_update()? {
+                    SubjectUpdateSpec::Set(spec) => spec,
+                    SubjectUpdateSpec::Clear => SubjectListSpec::default(),
+                });
+            } else {
+                break;
+            }
+        }
+
+        Ok(Statement::CreateSettingsProfile(Box::new(
+            CreateSettingsProfileStmt {
+                if_not_exists,
+                name,
+                settings: settings.unwrap_or_default(),
+                inherit: inherit.unwrap_or_default(),
+                subjects: subjects.unwrap_or_default(),
+            },
+        )))
+    }
+
+    /**
+     * `ALTER SETTINGS PROFILE [IF EXISTS] <name> [RENAME TO ...] [SETTINGS ... | NONE] [INHERIT ... | NONE] [TO ... | NONE]`,
+     * cursor on `SETTINGS`.
+     */
+    pub(crate) fn parse_alter_settings_profile(&mut self) -> Result<Statement> {
+        self.mark_keyword(self.pos);
+        self.bump(); // SETTINGS
+        self.mark_keyword(self.pos);
+        self.bump(); // PROFILE
+        let if_exists = self.parse_alter_if_exists()?;
+        let name = self.parse_unqualified_access_ident("Settings profile")?;
+
+        let mut rename_to: Option<String> = None;
+        let mut settings: Option<Vec<ProfileSettingSpec>> = None;
+        let mut inherit: Option<Vec<String>> = None;
+        let mut subjects: Option<SubjectUpdateSpec> = None;
+
+        loop {
+            if self.eat_kw(Keyword::Rename) {
+                if rename_to.is_some() {
+                    return self.error("duplicate RENAME TO clause in ALTER SETTINGS PROFILE");
+                }
+                self.expect_kw(Keyword::To)?;
+                rename_to = Some(self.parse_unqualified_access_ident("Settings profile")?);
+            } else if self.peek_ident_eq(0, "settings") {
+                if settings.is_some() {
+                    return self.error("duplicate SETTINGS clause in ALTER SETTINGS PROFILE");
+                }
+                self.mark_keyword(self.pos);
+                self.bump();
+                let is_settings_none = self.peek_ident_eq(0, "none")
+                    && !matches!(self.kind_at(1), TokenKind::Eq)
+                    && !self.peek_ident_eq(1, "min")
+                    && !self.peek_ident_eq(1, "max")
+                    && !self.peek_ident_eq(1, "readonly")
+                    && !self.peek_ident_eq(1, "writable");
+                if is_settings_none {
+                    self.mark_keyword(self.pos);
+                    self.bump();
+                    settings = Some(Vec::new());
+                } else {
+                    settings = Some(self.parse_profile_setting_list()?);
+                }
+            } else if self.peek_ident_eq(0, "inherit") {
+                if inherit.is_some() {
+                    return self.error("duplicate INHERIT clause in ALTER SETTINGS PROFILE");
+                }
+                self.mark_keyword(self.pos);
+                self.bump();
+                if self.peek_ident_eq(0, "none") && !matches!(self.kind_at(1), TokenKind::Comma) {
+                    self.mark_keyword(self.pos);
+                    self.bump();
+                    inherit = Some(Vec::new());
+                } else {
+                    inherit = Some(self.parse_profile_name_list()?);
+                }
+            } else if self.eat_kw(Keyword::To) {
+                if subjects.is_some() {
+                    return self.error("duplicate TO clause in ALTER SETTINGS PROFILE");
+                }
+                subjects = Some(self.parse_subject_update()?);
+            } else {
+                break;
+            }
+        }
+
+        if rename_to.is_none() && settings.is_none() && inherit.is_none() && subjects.is_none() {
+            return self.error("ALTER SETTINGS PROFILE requires at least one action");
+        }
+
+        Ok(Statement::AlterSettingsProfile(Box::new(
+            AlterSettingsProfileStmt {
+                if_exists,
+                name,
+                rename_to,
+                settings,
+                inherit,
+                subjects,
+            },
+        )))
+    }
+
+    /** `DROP SETTINGS PROFILE [IF EXISTS] <name>`, cursor on `SETTINGS`. */
+    pub(crate) fn parse_drop_settings_profile(&mut self) -> Result<Statement> {
+        self.mark_keyword(self.pos);
+        self.bump(); // SETTINGS
+        self.mark_keyword(self.pos);
+        self.bump(); // PROFILE
+        let if_exists = self.parse_alter_if_exists()?;
+        let name = self.parse_unqualified_access_ident("Settings profile")?;
+        Ok(Statement::DropSettingsProfile(DropSettingsProfileStmt {
+            if_exists,
+            name,
+        }))
+    }
+
+    // --- Wave 2: Resource Quotas ----------------------------------------------
+
+    /** Parse `KEYED BY {NONE | USER_NAME | CLIENT_KEY}`, cursor on `KEYED`. */
+    fn parse_quota_key_type(&mut self) -> Result<QuotaKeyTypeSpec> {
+        self.mark_keyword(self.pos);
+        self.bump(); // KEYED
+        self.expect_kw(Keyword::By)?;
+        if self.at_ident_eq("none") {
+            self.bump();
+            Ok(QuotaKeyTypeSpec::None)
+        } else if self.at_ident_eq("user_name") {
+            self.bump();
+            Ok(QuotaKeyTypeSpec::UserName)
+        } else if self.at_ident_eq("client_key") {
+            self.bump();
+            Ok(QuotaKeyTypeSpec::ClientKey)
+        } else {
+            self.error("expected NONE, USER_NAME, or CLIENT_KEY after KEYED BY")
+        }
+    }
+
+    /** Parse `{SECOND[S] | MINUTE[S] | HOUR[S] | DAY[S]}`. */
+    fn parse_quota_interval_unit(&mut self) -> Result<QuotaIntervalUnitSpec> {
+        if self.at_ident_eq("second") || self.at_ident_eq("seconds") {
+            self.bump();
+            Ok(QuotaIntervalUnitSpec::Second)
+        } else if self.at_ident_eq("minute") || self.at_ident_eq("minutes") {
+            self.bump();
+            Ok(QuotaIntervalUnitSpec::Minute)
+        } else if self.at_ident_eq("hour") || self.at_ident_eq("hours") {
+            self.bump();
+            Ok(QuotaIntervalUnitSpec::Hour)
+        } else if self.at_ident_eq("day") || self.at_ident_eq("days") {
+            self.bump();
+            Ok(QuotaIntervalUnitSpec::Day)
+        } else {
+            self.error("expected SECOND, MINUTE, HOUR, or DAY in QUOTA INTERVAL")
+        }
+    }
+
+    /** Parse one `<metric> = <number>` inside a `QUOTA` interval's `MAX` clause. */
+    fn parse_quota_limit_item(&mut self) -> Result<QuotaLimitSpec> {
+        let metric = if self.at_ident_eq("queries") {
+            self.bump();
+            QuotaLimitMetricSpec::Queries
+        } else if self.at_ident_eq("errors") {
+            self.bump();
+            QuotaLimitMetricSpec::Errors
+        } else if self.at_ident_eq("result_rows") {
+            self.bump();
+            QuotaLimitMetricSpec::ResultRows
+        } else if self.at_ident_eq("read_rows") {
+            self.bump();
+            QuotaLimitMetricSpec::ReadRows
+        } else if self.at_ident_eq("execution_time") {
+            self.bump();
+            QuotaLimitMetricSpec::ExecutionTime
+        } else {
+            return self.error(
+                "expected queries, errors, result_rows, read_rows, or execution_time after MAX",
+            );
+        };
+        self.expect(&TokenKind::Eq, "'=' after quota metric name")?;
+        if self.check(&TokenKind::Minus) {
+            return self.error("quota limit must be a non-negative number");
+        }
+        let _ = self.eat(&TokenKind::Plus);
+        let Some(value) = self.take_number(false) else {
+            return self.error("expected a non-negative number for quota limit");
+        };
+        match (metric, value.value) {
+            (
+                QuotaLimitMetricSpec::Queries
+                | QuotaLimitMetricSpec::Errors
+                | QuotaLimitMetricSpec::ResultRows
+                | QuotaLimitMetricSpec::ReadRows,
+                NumberValue::UInt64(_),
+            ) => {}
+            (
+                QuotaLimitMetricSpec::Queries
+                | QuotaLimitMetricSpec::Errors
+                | QuotaLimitMetricSpec::ResultRows
+                | QuotaLimitMetricSpec::ReadRows,
+                _,
+            ) => {
+                return self.error("count quota limit must be a non-negative integer");
+            }
+            (QuotaLimitMetricSpec::ExecutionTime, NumberValue::UInt64(_)) => {}
+            (QuotaLimitMetricSpec::ExecutionTime, NumberValue::Float64(v))
+                if v.is_finite() && v >= 0.0 => {}
+            (QuotaLimitMetricSpec::ExecutionTime, _) => {
+                return self.error("execution_time quota limit must be a non-negative number");
+            }
+        }
+        Ok(QuotaLimitSpec { metric, value })
+    }
+
+    /** Parse one `[RANDOMIZED] INTERVAL <N> <UNIT> {MAX ... | NO LIMITS | TRACKING ONLY}`. */
+    fn parse_quota_interval(&mut self) -> Result<QuotaIntervalSpec> {
+        let randomized = if self.peek_ident_eq(0, "randomized") {
+            self.mark_keyword(self.pos);
+            self.bump();
+            true
+        } else {
+            false
+        };
+        if !self.at_ident_eq("interval") {
+            return self.error("expected INTERVAL in QUOTA definition");
+        }
+        self.bump();
+        let Some(num) = self.take_number(false) else {
+            return self.error("expected a positive integer duration after INTERVAL");
+        };
+        let NumberValue::UInt64(duration) = num.value else {
+            return self.error("INTERVAL duration must be a positive integer");
+        };
+        if duration == 0 {
+            return self.error("INTERVAL duration must be greater than zero");
+        }
+        let unit = self.parse_quota_interval_unit()?;
+        if unit.to_seconds(duration).is_none() {
+            return self.error("INTERVAL duration overflows maximum supported seconds");
+        }
+
+        let mode = if self.eat_kw(Keyword::No) {
+            if !self.at_ident_eq("limits") {
+                return self.error("expected LIMITS after NO in QUOTA interval");
+            }
+            self.bump();
+            QuotaIntervalModeSpec::NoLimits
+        } else if self.peek_ident_eq(0, "tracking") {
+            self.mark_keyword(self.pos);
+            self.bump();
+            self.expect_kw(Keyword::Only)?;
+            QuotaIntervalModeSpec::TrackingOnly
+        } else if self.peek_ident_eq(0, "max") {
+            self.mark_keyword(self.pos);
+            self.bump();
+            let mut limits = Vec::new();
+            loop {
+                limits.push(self.parse_quota_limit_item()?);
+                if self.check(&TokenKind::Comma)
+                    && !(self.kw_at(1) == Some(Keyword::For)
+                        || self.peek_ident_eq(1, "randomized")
+                        || self.peek_ident_eq(1, "interval"))
+                {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            QuotaIntervalModeSpec::Max(limits)
+        } else {
+            return self.error("expected MAX, NO LIMITS, or TRACKING ONLY in QUOTA interval");
+        };
+
+        Ok(QuotaIntervalSpec {
+            duration,
+            unit,
+            randomized,
+            mode,
+        })
+    }
+
+    /** Parse one or more comma-separated intervals starting at `FOR`. */
+    fn parse_quota_for_intervals(&mut self, out: &mut Vec<QuotaIntervalSpec>) -> Result<()> {
+        self.expect_kw(Keyword::For)?;
+        loop {
+            out.push(self.parse_quota_interval()?);
+            if self.eat(&TokenKind::Comma) {
+                let _ = self.eat_kw(Keyword::For);
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /**
+     * `CREATE QUOTA [IF NOT EXISTS] <name> [KEYED BY ...] [FOR [RANDOMIZED] INTERVAL ...] [TO ...]`,
+     * cursor on `QUOTA`.
+     */
+    pub(crate) fn parse_create_quota(&mut self) -> Result<Statement> {
+        self.mark_keyword(self.pos);
+        self.bump(); // QUOTA
+        let if_not_exists = self.parse_if_not_exists()?;
+        let name = self.parse_unqualified_access_ident("Quota")?;
+
+        let mut key_type: Option<QuotaKeyTypeSpec> = None;
+        let mut intervals: Vec<QuotaIntervalSpec> = Vec::new();
+        let mut subjects: Option<SubjectListSpec> = None;
+
+        loop {
+            if self.peek_ident_eq(0, "keyed") {
+                if key_type.is_some() {
+                    return self.error("duplicate KEYED BY clause in CREATE QUOTA");
+                }
+                key_type = Some(self.parse_quota_key_type()?);
+            } else if self.check_kw(Keyword::For) {
+                self.parse_quota_for_intervals(&mut intervals)?;
+            } else if self.eat_kw(Keyword::To) {
+                if subjects.is_some() {
+                    return self.error("duplicate TO clause in CREATE QUOTA");
+                }
+                subjects = Some(match self.parse_subject_update()? {
+                    SubjectUpdateSpec::Set(spec) => spec,
+                    SubjectUpdateSpec::Clear => SubjectListSpec::default(),
+                });
+            } else {
+                break;
+            }
+        }
+
+        Ok(Statement::CreateQuota(Box::new(CreateQuotaStmt {
+            if_not_exists,
+            name,
+            key_type: key_type.unwrap_or_default(),
+            intervals,
+            subjects: subjects.unwrap_or_default(),
+        })))
+    }
+
+    /**
+     * `ALTER QUOTA [IF EXISTS] <name> [RENAME TO ...] [KEYED BY ...] [FOR ...] [TO ... | NONE]`,
+     * cursor on `QUOTA`.
+     */
+    pub(crate) fn parse_alter_quota(&mut self) -> Result<Statement> {
+        self.mark_keyword(self.pos);
+        self.bump(); // QUOTA
+        let if_exists = self.parse_alter_if_exists()?;
+        let name = self.parse_unqualified_access_ident("Quota")?;
+
+        let mut rename_to: Option<String> = None;
+        let mut key_type: Option<QuotaKeyTypeSpec> = None;
+        let mut intervals: Option<Vec<QuotaIntervalSpec>> = None;
+        let mut subjects: Option<SubjectUpdateSpec> = None;
+
+        loop {
+            if self.eat_kw(Keyword::Rename) {
+                if rename_to.is_some() {
+                    return self.error("duplicate RENAME TO clause in ALTER QUOTA");
+                }
+                self.expect_kw(Keyword::To)?;
+                rename_to = Some(self.parse_unqualified_access_ident("Quota")?);
+            } else if self.peek_ident_eq(0, "keyed") {
+                if key_type.is_some() {
+                    return self.error("duplicate KEYED BY clause in ALTER QUOTA");
+                }
+                key_type = Some(self.parse_quota_key_type()?);
+            } else if self.check_kw(Keyword::For) {
+                let target = intervals.get_or_insert_with(Vec::new);
+                self.parse_quota_for_intervals(target)?;
+            } else if self.eat_kw(Keyword::To) {
+                if subjects.is_some() {
+                    return self.error("duplicate TO clause in ALTER QUOTA");
+                }
+                subjects = Some(self.parse_subject_update()?);
+            } else {
+                break;
+            }
+        }
+
+        if rename_to.is_none() && key_type.is_none() && intervals.is_none() && subjects.is_none() {
+            return self.error("ALTER QUOTA requires at least one action");
+        }
+
+        Ok(Statement::AlterQuota(Box::new(AlterQuotaStmt {
+            if_exists,
+            name,
+            rename_to,
+            key_type,
+            intervals,
+            subjects,
+        })))
+    }
+
+    /** `DROP QUOTA [IF EXISTS] <name>`, cursor on `QUOTA`. */
+    pub(crate) fn parse_drop_quota(&mut self) -> Result<Statement> {
+        self.mark_keyword(self.pos);
+        self.bump(); // QUOTA
+        let if_exists = self.parse_alter_if_exists()?;
+        let name = self.parse_unqualified_access_ident("Quota")?;
+        Ok(Statement::DropQuota(DropQuotaStmt { if_exists, name }))
+    }
 }
 
 #[cfg(test)]
@@ -859,6 +1673,193 @@ mod tests {
             "CREATE USER alice WITH PASSWORD 'a' WITH PASSWORD 'b'",
             "ALTER USER alice ENABLE DISABLE",
             "ALTER USER alice ADMIN NOADMIN",
+        ] {
+            let err = parse(bad_sql).unwrap_err();
+            assert_eq!(
+                err.error_code(),
+                ErrorCode::SyntaxError,
+                "sql={bad_sql}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_and_formats_row_policy_ddl_and_show() {
+        let cases = [
+            (
+                "CREATE ROW POLICY tenant_isolation ON analytics.events USING (tenant_id = 1)",
+                "CREATE ROW POLICY tenant_isolation ON analytics.events AS PERMISSIVE FOR ALL USING (tenant_id = 1) TO ALL",
+            ),
+            (
+                "CREATE ROW POLICY IF NOT EXISTS deny_archived ON t AS RESTRICTIVE FOR SELECT USING archived = 0 TO analyst, viewer EXCEPT auditor",
+                "CREATE ROW POLICY IF NOT EXISTS deny_archived ON t AS RESTRICTIVE FOR SELECT USING (archived = 0) TO analyst, viewer EXCEPT auditor",
+            ),
+            (
+                "CREATE ROW POLICY write_guard ON db.items FOR INSERT WITH CHECK (owner = current_user()) TO ALL EXCEPT service_bot",
+                "CREATE ROW POLICY write_guard ON db.items AS PERMISSIVE FOR INSERT WITH CHECK (owner = current_user()) TO ALL EXCEPT service_bot",
+            ),
+            (
+                "CREATE ROW POLICY inactive_p ON db.items USING (1 = 1) TO NONE",
+                "CREATE ROW POLICY inactive_p ON db.items AS PERMISSIVE FOR ALL USING (1 = 1) TO NONE",
+            ),
+            (
+                "ALTER ROW POLICY IF EXISTS p ON db.t RENAME TO p2 AS RESTRICTIVE FOR UPDATE USING (a > 0) WITH CHECK (a > 10) TO role1",
+                "ALTER ROW POLICY IF EXISTS p ON db.t RENAME TO p2 AS RESTRICTIVE FOR UPDATE USING (a > 0) WITH CHECK (a > 10) TO role1",
+            ),
+            (
+                "ALTER ROW POLICY p ON t USING NONE WITH CHECK (NONE) TO NONE",
+                "ALTER ROW POLICY p ON t USING NONE WITH CHECK NONE TO NONE",
+            ),
+            (
+                "DROP ROW POLICY IF EXISTS p ON db.t",
+                "DROP ROW POLICY IF EXISTS p ON db.t",
+            ),
+            ("SHOW ROW POLICIES", "SHOW ROW POLICIES"),
+            (
+                "SHOW ROW POLICIES ON analytics.events",
+                "SHOW ROW POLICIES ON analytics.events",
+            ),
+            (
+                "SHOW CREATE ROW POLICY p ON analytics.events",
+                "SHOW CREATE ROW POLICY p ON analytics.events",
+            ),
+        ];
+
+        for (sql, expected) in cases {
+            let ast = parse(sql).unwrap_or_else(|e| panic!("failed to parse `{sql}`: {e}"));
+            assert_eq!(ast.statements.len(), 1);
+            let formatted = format_statement(&ast.statements[0], Layout::OneLine).unwrap();
+            assert_eq!(formatted, expected, "sql={sql}");
+            let reparsed = parse(&formatted).unwrap();
+            assert_eq!(reparsed.statements[0], ast.statements[0], "roundtrip={sql}");
+        }
+    }
+
+    #[test]
+    fn parses_and_formats_settings_profile_ddl_and_show() {
+        let cases = [
+            (
+                "CREATE SETTINGS PROFILE IF NOT EXISTS limited SETTINGS max_workers = 4 MIN 1 MAX 8 READONLY, max_read_rows = 100000 MAX 500000 WRITABLE INHERIT base_profile, team_profile TO analyst, bob EXCEPT admin_helper",
+                "CREATE SETTINGS PROFILE IF NOT EXISTS limited SETTINGS max_workers = 4 MIN 1 MAX 8 READONLY, max_read_rows = 100000 MAX 500000 WRITABLE INHERIT base_profile, team_profile TO analyst, bob EXCEPT admin_helper",
+            ),
+            (
+                "CREATE SETTINGS PROFILE base_only SETTINGS max_query_time = 30",
+                "CREATE SETTINGS PROFILE base_only SETTINGS max_query_time = 30",
+            ),
+            (
+                "ALTER SETTINGS PROFILE IF EXISTS limited RENAME TO strict_limited SETTINGS max_result_rows = 1000 READONLY INHERIT base_only TO ALL EXCEPT ops",
+                "ALTER SETTINGS PROFILE IF EXISTS limited RENAME TO strict_limited SETTINGS max_result_rows = 1000 READONLY INHERIT base_only TO ALL EXCEPT ops",
+            ),
+            (
+                "ALTER SETTINGS PROFILE limited SETTINGS NONE INHERIT NONE TO NONE",
+                "ALTER SETTINGS PROFILE limited SETTINGS NONE INHERIT NONE TO NONE",
+            ),
+            (
+                "DROP SETTINGS PROFILE IF EXISTS limited",
+                "DROP SETTINGS PROFILE IF EXISTS limited",
+            ),
+            ("SHOW SETTINGS PROFILES", "SHOW SETTINGS PROFILES"),
+            (
+                "SHOW CREATE SETTINGS PROFILE limited",
+                "SHOW CREATE SETTINGS PROFILE limited",
+            ),
+        ];
+
+        for (sql, expected) in cases {
+            let ast = parse(sql).unwrap_or_else(|e| panic!("failed to parse `{sql}`: {e}"));
+            assert_eq!(ast.statements.len(), 1);
+            let formatted = format_statement(&ast.statements[0], Layout::OneLine).unwrap();
+            assert_eq!(formatted, expected, "sql={sql}");
+            let reparsed = parse(&formatted).unwrap();
+            assert_eq!(reparsed.statements[0], ast.statements[0], "roundtrip={sql}");
+        }
+    }
+
+    #[test]
+    fn parses_and_formats_quota_ddl_and_show() {
+        let cases = [
+            (
+                "CREATE QUOTA IF NOT EXISTS api_quota KEYED BY USER_NAME FOR INTERVAL 1 HOUR MAX queries = 100, errors = 10, execution_time = 30.5, FOR RANDOMIZED INTERVAL 1 DAY MAX read_rows = 1000000, result_rows = 50000 TO api_role EXCEPT internal_svc",
+                "CREATE QUOTA IF NOT EXISTS api_quota KEYED BY USER_NAME FOR INTERVAL 1 HOUR MAX queries = 100, errors = 10, execution_time = 30.5, FOR RANDOMIZED INTERVAL 1 DAY MAX read_rows = 1000000, result_rows = 50000 TO api_role EXCEPT internal_svc",
+            ),
+            (
+                "CREATE QUOTA tracker FOR INTERVAL 5 MINUTES TRACKING ONLY, INTERVAL 10 SECONDS NO LIMITS",
+                "CREATE QUOTA tracker KEYED BY NONE FOR INTERVAL 5 MINUTES TRACKING ONLY, FOR INTERVAL 10 SECONDS NO LIMITS",
+            ),
+            (
+                "ALTER QUOTA IF EXISTS api_quota RENAME TO v2_quota KEYED BY CLIENT_KEY FOR INTERVAL 1 MINUTE MAX queries = 20 TO ALL",
+                "ALTER QUOTA IF EXISTS api_quota RENAME TO v2_quota KEYED BY CLIENT_KEY FOR INTERVAL 1 MINUTE MAX queries = 20 TO ALL",
+            ),
+            (
+                "ALTER QUOTA v2_quota TO NONE",
+                "ALTER QUOTA v2_quota TO NONE",
+            ),
+            (
+                "DROP QUOTA IF EXISTS v2_quota",
+                "DROP QUOTA IF EXISTS v2_quota",
+            ),
+            ("SHOW QUOTAS", "SHOW QUOTAS"),
+            ("SHOW CREATE QUOTA v2_quota", "SHOW CREATE QUOTA v2_quota"),
+            ("SHOW QUOTA", "SHOW QUOTA CURRENT"),
+            ("SHOW QUOTA CURRENT", "SHOW QUOTA CURRENT"),
+        ];
+
+        for (sql, expected) in cases {
+            let ast = parse(sql).unwrap_or_else(|e| panic!("failed to parse `{sql}`: {e}"));
+            assert_eq!(ast.statements.len(), 1);
+            let formatted = format_statement(&ast.statements[0], Layout::OneLine).unwrap();
+            assert_eq!(formatted, expected, "sql={sql}");
+            let reparsed = parse(&formatted).unwrap();
+            assert_eq!(reparsed.statements[0], ast.statements[0], "roundtrip={sql}");
+        }
+    }
+
+    #[test]
+    fn wave2_rbac_words_remain_valid_unquoted_identifiers() {
+        let sql = "SELECT policy, policies, permissive, restrictive, settings, profile, profiles, inherit, min, max, readonly, writable, quota, quotas, keyed, user_name, client_key, randomized, limits, tracking, queries, errors, result_rows, read_rows, execution_time FROM quota";
+        let ast = parse(sql).unwrap();
+        assert!(matches!(ast.statements[0], Statement::Select(_)));
+
+        let tbl = parse(
+            "CREATE TABLE policy (quota UInt64, profile String, limits UInt64, errors UInt64, min Int64, max Int64, readonly Bool)",
+        )
+        .unwrap();
+        assert!(matches!(tbl.statements[0], Statement::CreateTable(_)));
+
+        // `SHOW CREATE quota` (no name after `quota`) still means `SHOW CREATE TABLE quota`.
+        let show_tbl = parse("SHOW CREATE quota").unwrap();
+        assert!(matches!(
+            &show_tbl.statements[0],
+            Statement::ShowCreate(obj) if obj.kind == ObjectKind::Table && obj.name.name == "quota"
+        ));
+
+        // Standalone `parse_expr` parses row policy predicates cleanly.
+        let expr = crate::parse_expr("tenant_id = 42 AND owner = current_user()").unwrap();
+        assert_eq!(
+            crate::format_expr(&expr),
+            "(tenant_id = 42) AND (owner = current_user())"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_wave2_rbac_syntax() {
+        for bad_sql in [
+            "CREATE OR REPLACE ROW POLICY p ON t USING (1 = 1)",
+            "CREATE TEMPORARY ROW POLICY p ON t USING (1 = 1)",
+            "CREATE OR REPLACE SETTINGS PROFILE p SETTINGS max_workers = 1",
+            "CREATE TEMPORARY SETTINGS PROFILE p SETTINGS max_workers = 1",
+            "CREATE OR REPLACE QUOTA q KEYED BY NONE",
+            "CREATE TEMPORARY QUOTA q KEYED BY NONE",
+            "ALTER ROW POLICY p ON t;",
+            "ALTER SETTINGS PROFILE p;",
+            "ALTER QUOTA q;",
+            "CREATE ROW POLICY db.p ON t USING (1 = 1)",
+            "CREATE SETTINGS PROFILE p SETTINGS max_workers",
+            "CREATE SETTINGS PROFILE p TO NONE EXCEPT alice",
+            "CREATE QUOTA q FOR INTERVAL 0 SECONDS MAX queries = 1",
+            "CREATE QUOTA q FOR INTERVAL 1 HOUR MAX queries = -5",
+            "CREATE QUOTA q FOR INTERVAL 1 HOUR MAX queries = 1.5",
+            "CREATE QUOTA q FOR INTERVAL 1 HOUR MAX unknown_metric = 10",
         ] {
             let err = parse(bad_sql).unwrap_err();
             assert_eq!(

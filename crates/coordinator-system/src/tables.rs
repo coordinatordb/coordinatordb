@@ -319,6 +319,10 @@ impl SystemTable for Tables {
             | Object::Role(_)
             | Object::RoleGrant(_)
             | Object::Grant(_)
+            | Object::RowPolicy(_)
+            | Object::SettingsProfile(_)
+            | Object::Quota(_)
+            | Object::QuotaUsage(_)
             | Object::Connection(_)
             | Object::Node(_)
             | Object::Metastore(_)
@@ -812,9 +816,16 @@ pub fn create_query_of<'c>(
         Object::Backup(_) => Err(Error::internal(
             "backup metadata has no CREATE TABLE statement",
         )),
-        Object::User(_) | Object::Role(_) | Object::RoleGrant(_) | Object::Grant(_) => Err(
-            Error::internal("access-control metadata has no CREATE TABLE statement"),
-        ),
+        Object::User(_)
+        | Object::Role(_)
+        | Object::RoleGrant(_)
+        | Object::Grant(_)
+        | Object::RowPolicy(_)
+        | Object::SettingsProfile(_)
+        | Object::Quota(_)
+        | Object::QuotaUsage(_) => Err(Error::internal(
+            "access-control metadata has no CREATE TABLE statement",
+        )),
         Object::DistributedTransaction(_) => Err(Error::internal(
             "distributed transaction metadata has no CREATE TABLE statement",
         )),

@@ -21,9 +21,9 @@ Applications and scripts should match errors by numeric code or symbolic name ra
 | `1000`–`1999` | SQL | Query syntax, binding, type, schema, transaction, or cluster topology errors |
 | `2000`–`2999` | Format | Corrupt metadata, checksum mismatch, or decompression failures |
 | `3000`–`3999` | I/O | Storage, lock, or network I/O errors |
-| `4000`–`4999` | Constraint | `CHECK`, `UNIQUE`, or `FOREIGN KEY` violations |
+| `4000`–`4999` | Constraint | `CHECK`, `UNIQUE`, `FOREIGN KEY`, or `ROW POLICY` violations |
 | `5000`–`5999` | Server | Protocol, configuration, authentication, Raft consensus, or internal faults |
-| `6000`–`6999` | Resource Limit | Memory caps, connection/query limits, timeouts, or cancellation |
+| `6000`–`6999` | Resource Limit | Memory caps, connection/query limits, quotas, row caps, timeouts, or cancellation |
 
 Query live error counts since server start with `SELECT * FROM system.errors;` (set `SET system_events_show_zero_values = 1;` to include codes with zero occurrences).
 
@@ -107,7 +107,7 @@ Query live error counts since server start with `SELECT * FROM system.errors;` (
 | `1091` | `TOO_MANY_PARTS` | Table/partition active part count reached `part_limit`. |
 | `1092` | `ALTER_SETTINGS_NOT_SUPPORTED_BY_ENGINE` | Engine does not support `ALTER TABLE ... MODIFY SETTING`. |
 | `1093` | `READONLY_SETTING` | Attempted to change a creation-time-only setting (such as `index_step`). |
-| `1094` | `SETTING_CONSTRAINT_VIOLATION` | Contradictory settings (such as `min_rows > max_rows`). |
+| `1094` | `SETTING_CONSTRAINT_VIOLATION` | Contradictory settings (such as `min_rows > max_rows`), or an attempt to violate an active `SETTINGS PROFILE` `MIN`/`MAX`/`READONLY` constraint. |
 | `1095` | `MERGES_STOPPED` | `OPTIMIZE TABLE` rejected because merges are stopped (`SYSTEM STOP MERGES`). |
 | `1096` | `ALTER_OF_COLUMN_IS_FORBIDDEN` | Forbidden drop, rename, or incompatible type change of a key column. |
 | `1097` | `CANNOT_UPDATE_COLUMN` | `ALTER TABLE ... UPDATE` assigned a key or `REALIZED` column. |
@@ -154,7 +154,14 @@ Query live error counts since server start with `SELECT * FROM system.errors;` (
 | `1138` | `ROLE_ALREADY_EXISTS` | `CREATE ROLE` (without `IF NOT EXISTS`) or `ALTER ROLE ... RENAME TO` targets an existing role name. |
 | `1139` | `UNKNOWN_ROLE` | `ALTER ROLE`, `DROP ROLE`, `SHOW CREATE ROLE`, `GRANT`/`REVOKE` role, or `SET ROLE` references a nonexistent role. |
 | `1140` | `ROLE_CYCLE` | `GRANT <role> TO <role>` would introduce a self-reference or cycle in the role hierarchy. |
-| `1142` | `INVALID_ACCESS_OPERATION` | Invalid RBAC operation (empty password, malformed Argon2id hash, invalid `VALID UNTIL`, user/role name collision, reserved `__node__` name, incompatible privilege/target, self-drop/rename, or anti-lockout violation). |
+| `1142` | `INVALID_ACCESS_OPERATION` | Invalid RBAC operation (empty password, malformed Argon2id hash, invalid `VALID UNTIL`, user/role name collision, reserved `__node__` name, incompatible privilege/target, self-drop/rename, anti-lockout violation, or invalid `ROW POLICY`/`SETTINGS PROFILE`/`QUOTA` definition). |
+| `1143` | `ROW_POLICY_ALREADY_EXISTS` | `CREATE ROW POLICY` (without `IF NOT EXISTS`) or `ALTER ROW POLICY ... RENAME TO` conflicts with an existing policy on the same table. |
+| `1144` | `UNKNOWN_ROW_POLICY` | `ALTER ROW POLICY`, `DROP ROW POLICY` (without `IF EXISTS`), or `SHOW CREATE ROW POLICY` references a nonexistent policy. |
+| `1145` | `SETTINGS_PROFILE_ALREADY_EXISTS` | `CREATE SETTINGS PROFILE` (without `IF NOT EXISTS`) or `ALTER SETTINGS PROFILE ... RENAME TO` conflicts with an existing profile. |
+| `1146` | `UNKNOWN_SETTINGS_PROFILE` | `ALTER SETTINGS PROFILE`, `DROP SETTINGS PROFILE`, `SHOW CREATE SETTINGS PROFILE`, or `INHERIT` references a nonexistent profile. |
+| `1147` | `SETTINGS_PROFILE_CYCLE` | `INHERIT` in `CREATE SETTINGS PROFILE` or `ALTER SETTINGS PROFILE` would introduce a self-reference or inheritance cycle. |
+| `1148` | `QUOTA_ALREADY_EXISTS` | `CREATE QUOTA` (without `IF NOT EXISTS`) or `ALTER QUOTA ... RENAME TO` conflicts with an existing quota. |
+| `1149` | `UNKNOWN_QUOTA` | `ALTER QUOTA`, `DROP QUOTA` (without `IF EXISTS`), or `SHOW CREATE QUOTA` references a nonexistent quota. |
 
 ## Format and Storage Corruption Errors (`2000`–`2999`)
 
@@ -184,6 +191,7 @@ Query live error counts since server start with `SELECT * FROM system.errors;` (
 | `4004` | `CHECK_VIOLATION` | Inserted or updated row evaluated a `CHECK` expression to false. |
 | `4005` | `UNIQUE_VIOLATION` | Write duplicated a `UNIQUE` key on a `MemoryStore` table. |
 | `4006` | `FOREIGN_KEY_VIOLATION` | Write broke a `FOREIGN KEY` parent/child relationship on a `MemoryStore` table. |
+| `4007` | `ROW_POLICY_VIOLATION` | Inserted, updated, or merged row violated an active `ROW POLICY` `WITH CHECK` (or `USING`) predicate. |
 
 ## Server, Protocol, Auth, and Consensus Errors (`5000`–`5999`)
 
@@ -219,6 +227,10 @@ Query live error counts since server start with `SELECT * FROM system.errors;` (
 | `6009` | `ASYNC_INSERT_TIMEOUT` | Caller with `wait_for_async_insert = 1` exceeded `wait_for_async_insert_timeout` while waiting for queue memory headroom or flush completion. |
 | `6010` | `BACKUP_WAS_CANCELLED` | Active `BACKUP` or `RESTORE` job was cancelled via `KILL BACKUP`, query cancellation, or cluster abort. |
 | `6011` | `TOO_MANY_BACKUPS` | Concurrent backup/restore jobs reached the configured `<backups><max_concurrent_jobs>` limit. |
+| `6012` | `QUOTA_EXCEEDED` | An active `QUOTA` interval limit (`queries`, `errors`, `result_rows`, `read_rows`, or `execution_time`) was exceeded. |
+| `6013` | `TOO_MANY_CONCURRENT_QUERIES` | User exceeded the active `max_concurrent_queries` concurrency limit. |
+| `6014` | `READ_ROWS_LIMIT_EXCEEDED` | Query read more physical source rows than permitted by `max_read_rows`. |
+| `6015` | `RESULT_ROWS_LIMIT_EXCEEDED` | Query emitted more result rows than permitted by `max_result_rows`. |
 
 ## See Also
 

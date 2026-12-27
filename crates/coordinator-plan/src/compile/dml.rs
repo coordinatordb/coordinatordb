@@ -413,7 +413,18 @@ pub(crate) fn compile_conflict(
         }
     };
 
+    let mut rls_update_using = None;
+    let mut rls_update_check = None;
+    let mut rls_delete_using = None;
+
     let action = if replace {
+        rls_delete_using = crate::compile::rls::compile_rls_check(
+            ctx,
+            td,
+            db,
+            coordinator_types::RowPolicyOp::Delete,
+            coordinator_types::RowPolicyPhase::Using,
+        )?;
         ConflictActionPlan::Replace
     } else {
         match &on_conflict.as_ref().expect("checked above").action {
@@ -437,8 +448,26 @@ pub(crate) fn compile_conflict(
                         bind_condition(&scope, ctx, cond, "ON CONFLICT WHERE")
                     })
                     .transpose()?;
+                rls_update_using = crate::compile::rls::compile_rls_check(
+                    ctx,
+                    td,
+                    db,
+                    coordinator_types::RowPolicyOp::Update,
+                    coordinator_types::RowPolicyPhase::Using,
+                )?;
+                rls_update_check = crate::compile::rls::compile_rls_check(
+                    ctx,
+                    td,
+                    db,
+                    coordinator_types::RowPolicyOp::Update,
+                    coordinator_types::RowPolicyPhase::WithCheck,
+                )?;
+                let mut extra_ret_exprs = returning_exprs.to_vec();
+                if let Some(check) = &rls_update_check {
+                    extra_ret_exprs.push(check.expr.clone());
+                }
                 let (derived, updated_columns) =
-                    compile_update_derived(ctx, td, &bound_assignments, checks, returning_exprs)?;
+                    compile_update_derived(ctx, td, &bound_assignments, checks, &extra_ret_exprs)?;
                 ConflictActionPlan::DoUpdate {
                     assignments: bound_assignments,
                     updated_columns,
@@ -449,7 +478,13 @@ pub(crate) fn compile_conflict(
         }
     };
 
-    Ok(Some(ConflictPlan { mode, action }))
+    Ok(Some(ConflictPlan {
+        mode,
+        action,
+        rls_update_using,
+        rls_update_check,
+        rls_delete_using,
+    }))
 }
 
 /**
@@ -538,11 +573,53 @@ pub(crate) fn compile_update_with_parent(
             bind_condition(&scope, ctx, sel, "WHERE")
         })
         .transpose()?;
-
     let defaults = bind_defaults(ctx, db, td)?;
     let assignments =
         bind_update_assignments(ctx, td, &defaults, &scope, target_base, &stmt.assignments)?;
+
+    // Standard SQL RLS: when UPDATE reads target rows/columns (via WHERE, SET expressions,
+    // or RETURNING), SELECT USING policies apply alongside UPDATE USING policies so
+    // RESTRICTIVE FOR SELECT policies cannot be bypassed or probed.
+    let reads_target = stmt.returning.is_some()
+        || bound_where
+            .as_ref()
+            .is_some_and(|e| expr_reads_column_range(e, target_base, target_base + n))
+        || assignments
+            .iter()
+            .any(|(_, e)| expr_reads_column_range(e, target_base, target_base + n));
+    let rls_select = if reads_target {
+        crate::compile::rls::compile_rls_predicate(
+            ctx,
+            td,
+            db,
+            target_base,
+            None,
+            coordinator_types::RowPolicyOp::Select,
+            coordinator_types::RowPolicyPhase::Using,
+        )?
+    } else {
+        None
+    };
+    let rls_using = crate::compile::rls::compile_rls_predicate(
+        ctx,
+        td,
+        db,
+        target_base,
+        None,
+        coordinator_types::RowPolicyOp::Update,
+        coordinator_types::RowPolicyPhase::Using,
+    )?;
+    let bound_where = crate::compile::rls::and_opt(bound_where, rls_select);
+    let bound_where = crate::compile::rls::and_opt(bound_where, rls_using);
+
     let checks = compile_checks(ctx, td)?;
+    let rls_check = crate::compile::rls::compile_rls_check(
+        ctx,
+        td,
+        db,
+        coordinator_types::RowPolicyOp::Update,
+        coordinator_types::RowPolicyPhase::WithCheck,
+    )?;
     let nested = compile_nested_sizes(td, None);
 
     let (returning, result_columns, result_types) = if let Some(ret_cols) = &stmt.returning {
@@ -552,8 +629,12 @@ pub(crate) fn compile_update_with_parent(
         (None, Vec::new(), Vec::new())
     };
     let ret_exprs = returning.as_ref().map_or(&[][..], |r| r.exprs.as_slice());
+    let mut derived_extra = ret_exprs.to_vec();
+    if let Some(check) = &rls_check {
+        derived_extra.push(check.expr.clone());
+    }
     let (mut derived, mut updated_columns) =
-        compile_update_derived(ctx, td, &assignments, &checks, ret_exprs)?;
+        compile_update_derived(ctx, td, &assignments, &checks, &derived_extra)?;
 
     let updated_col_names: Vec<&str> = updated_columns
         .iter()
@@ -573,7 +654,7 @@ pub(crate) fn compile_update_with_parent(
             &assignments,
             &extra_cols,
             &checks,
-            ret_exprs,
+            &derived_extra,
             true,
         )?;
         derived = new_derived;
@@ -602,6 +683,7 @@ pub(crate) fn compile_update_with_parent(
             updated_columns,
             derived,
             checks,
+            rls_check,
             nested,
             returning,
             triggers,
@@ -697,6 +779,37 @@ pub(crate) fn compile_delete_with_parent(
             bind_condition(&scope, ctx, sel, "WHERE")
         })
         .transpose()?;
+    // Standard SQL RLS: when DELETE reads target rows/columns (via WHERE or RETURNING),
+    // SELECT USING policies apply alongside DELETE USING policies so RESTRICTIVE FOR SELECT
+    // policies cannot be bypassed or probed.
+    let reads_target = stmt.returning.is_some()
+        || bound_where
+            .as_ref()
+            .is_some_and(|e| expr_reads_column_range(e, target_base, target_base + n));
+    let rls_select = if reads_target {
+        crate::compile::rls::compile_rls_predicate(
+            ctx,
+            td,
+            db,
+            target_base,
+            None,
+            coordinator_types::RowPolicyOp::Select,
+            coordinator_types::RowPolicyPhase::Using,
+        )?
+    } else {
+        None
+    };
+    let rls_using = crate::compile::rls::compile_rls_predicate(
+        ctx,
+        td,
+        db,
+        target_base,
+        None,
+        coordinator_types::RowPolicyOp::Delete,
+        coordinator_types::RowPolicyPhase::Using,
+    )?;
+    let bound_where = crate::compile::rls::and_opt(bound_where, rls_select);
+    let bound_where = crate::compile::rls::and_opt(bound_where, rls_using);
 
     let (returning, result_columns, result_types) = if let Some(ret_cols) = &stmt.returning {
         let (plan, names, types) = compile_returning(ctx, &scope, ret_cols)?;
@@ -919,6 +1032,50 @@ pub(crate) fn compile_merge_with_parent(
 
     let defaults = bind_defaults(ctx, db, td)?;
     let checks = compile_checks(ctx, td)?;
+    let rls_insert_check = if needs_insert {
+        crate::compile::rls::compile_rls_check(
+            ctx,
+            td,
+            db,
+            coordinator_types::RowPolicyOp::Insert,
+            coordinator_types::RowPolicyPhase::WithCheck,
+        )?
+    } else {
+        None
+    };
+    let rls_update_using = if needs_update {
+        crate::compile::rls::compile_rls_check(
+            ctx,
+            td,
+            db,
+            coordinator_types::RowPolicyOp::Update,
+            coordinator_types::RowPolicyPhase::Using,
+        )?
+    } else {
+        None
+    };
+    let rls_update_check = if needs_update {
+        crate::compile::rls::compile_rls_check(
+            ctx,
+            td,
+            db,
+            coordinator_types::RowPolicyOp::Update,
+            coordinator_types::RowPolicyPhase::WithCheck,
+        )?
+    } else {
+        None
+    };
+    let rls_delete_using = if needs_delete {
+        crate::compile::rls::compile_rls_check(
+            ctx,
+            td,
+            db,
+            coordinator_types::RowPolicyOp::Delete,
+            coordinator_types::RowPolicyPhase::Using,
+        )?
+    } else {
+        None
+    };
     let nested = compile_nested_sizes(td, None);
 
     // Target columns are always populated before RETURNING runs (INSERT fills `row[base..base+n]`
@@ -978,8 +1135,12 @@ pub(crate) fn compile_merge_with_parent(
                     target_base,
                     assignments,
                 )?;
+                let mut update_extra = ret_exprs.to_vec();
+                if let Some(check) = &rls_update_check {
+                    update_extra.push(check.expr.clone());
+                }
                 let (mut derived, mut updated_columns) =
-                    compile_update_derived(ctx, td, &bound, &checks, ret_exprs)?;
+                    compile_update_derived(ctx, td, &bound, &checks, &update_extra)?;
                 let col_names: Vec<&str> = updated_columns
                     .iter()
                     .map(|&i| td.columns[i].name.as_str())
@@ -1000,7 +1161,7 @@ pub(crate) fn compile_merge_with_parent(
                         &bound,
                         &extra_cols,
                         &checks,
-                        ret_exprs,
+                        &update_extra,
                         true,
                     )?;
                     derived = new_derived;
@@ -1030,6 +1191,10 @@ pub(crate) fn compile_merge_with_parent(
                     .incremental_mvs_for_source(td.storage.table_id)
                     .is_empty()
                     || !insert_triggers.is_empty();
+                let mut insert_extra = ret_exprs.to_vec();
+                if let Some(check) = &rls_insert_check {
+                    insert_extra.push(check.expr.clone());
+                }
                 compile_merge_insert(
                     ctx,
                     td,
@@ -1039,7 +1204,7 @@ pub(crate) fn compile_merge_with_parent(
                     columns,
                     *overriding,
                     values,
-                    ret_exprs,
+                    &insert_extra,
                     has_incremental_mvs,
                 )?
             }
@@ -1088,7 +1253,16 @@ pub(crate) fn compile_merge_with_parent(
         JoinType::Inner
     };
 
-    let target_scan = build_target_locator_scan(ctx, td, db, None)?;
+    let rls_select_using = crate::compile::rls::compile_rls_predicate(
+        ctx,
+        td,
+        db,
+        target_base,
+        None,
+        coordinator_types::RowPolicyOp::Select,
+        coordinator_types::RowPolicyPhase::Using,
+    )?;
+    let target_scan = build_target_locator_scan(ctx, td, db, target_base, rls_select_using)?;
     let left_width = n + 1;
     let right_width = source_width + 1;
     let (strategy, residual_on) =
@@ -1146,6 +1320,10 @@ pub(crate) fn compile_merge_with_parent(
             source_marker_col,
             clauses: compiled_clauses,
             checks,
+            rls_insert_check,
+            rls_update_using,
+            rls_update_check,
+            rls_delete_using,
             nested,
             returning,
             capture_batch_id,
@@ -1393,7 +1571,7 @@ fn build_dml_input(
         }
         Some((mut extra_node, right_width, _)) => {
             finalize_scan_columns(&mut extra_node, extra_sources);
-            let target_scan = build_target_locator_scan(ctx, td, db, None)?;
+            let target_scan = build_target_locator_scan(ctx, td, db, target_base, None)?;
             let (strategy, residual_on) =
                 choose_join_strategy(bound_where, target_base, left_width, right_width);
             let join_type =
@@ -1422,11 +1600,29 @@ fn build_target_locator_scan(
     ctx: &PlanCtx,
     td: &TableDef,
     db: DatabaseId,
+    target_base: usize,
     pred: Option<EvalExpr>,
 ) -> Result<PlanNode> {
+    if target_base > 0 {
+        let mut access = plan_table_access(ctx.catalog, td, db, None)?;
+        enable_locator_on_scan(&mut access.node);
+        return Ok(match pred {
+            Some(predicate) => PlanNode::Filter {
+                input: Box::new(access.node),
+                predicate,
+            },
+            None => access.node,
+        });
+    }
     let mut access = plan_table_access(ctx.catalog, td, db, pred)?;
     enable_locator_on_scan(&mut access.node);
-    Ok(access.node)
+    Ok(match access.residual {
+        Some(predicate) => PlanNode::Filter {
+            input: Box::new(access.node),
+            predicate,
+        },
+        None => access.node,
+    })
 }
 
 fn enable_locator_on_scan(node: &mut PlanNode) {
@@ -1628,4 +1824,11 @@ pub(crate) fn compile_update_derived_with_extra(
     updated.sort_unstable();
     updated.dedup();
     Ok((derived, updated))
+}
+
+/** Whether `expr` references any column slot in `[start, end)`. */
+fn expr_reads_column_range(expr: &EvalExpr, start: usize, end: usize) -> bool {
+    let mut cols = Vec::new();
+    collect_column_refs(expr, &mut cols);
+    cols.into_iter().any(|col| col >= start && col < end)
 }

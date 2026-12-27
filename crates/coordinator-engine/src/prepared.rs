@@ -42,6 +42,7 @@ pub(crate) struct PreparedStmt {
 #[derive(Clone)]
 pub(crate) struct CachedPlan {
     pub catalog_version: u64,
+    pub access_version: u64,
     pub database_id: DatabaseId,
     pub planner_settings: coordinator_plan::PlannerSettings,
     pub plan: Plan,
@@ -309,6 +310,10 @@ impl SqlEngine {
         source: &str,
         params: &QueryParams,
     ) -> Result<Option<QueryResult>> {
+        let session_settings = self.rt.query_settings().clone();
+        let (effective_settings, profile) =
+            self.resolve_statement_base_settings(&session_settings, &[])?;
+        let restore_settings = !profile.is_empty();
         self.active_query_log =
             crate::query_log::PendingQueryLog::start_statement(self, statement, source, &[]);
         self.flush_system_logs_if_read(statement, source);
@@ -316,11 +321,17 @@ impl SqlEngine {
         self.session.pin_snapshot();
         self.refresh_snapshot();
         self.rt.set_current_database(&self.current_name);
+        if restore_settings {
+            self.rt.set_query_settings(effective_settings);
+        }
         let ran = self.run_with_statement_settings(statement, source, &[], |engine| {
             let result = engine.run_prepared_inner(name, params)?;
             engine.rt.check_deadline()?;
             Ok(result)
         });
+        if restore_settings {
+            self.rt.set_query_settings(session_settings);
+        }
         if ran.is_err() {
             self.tx.mark_aborted(self.session.files());
         }
@@ -387,6 +398,8 @@ impl SqlEngine {
         if !own_settings.is_empty() {
             let prev_settings = self.rt.query_settings().clone();
             let applied = crate::settings::with_settings(prev_settings.clone(), own_settings)?;
+            let profile = self.effective_profile();
+            crate::settings::validate_settings_against_profile(&profile, own_settings)?;
             self.rt.set_query_settings(applied);
             let resources =
                 std::sync::Arc::new(coordinator_functions::TableFunctionBindResources {
@@ -436,9 +449,11 @@ impl SqlEngine {
 
         if can_cache {
             let version = self.catalog.version();
+            let access_version = self.access_store.sql_version();
             let planner_settings = self.planner_settings();
             if let Some(hit) = cached
                 && hit.catalog_version == version
+                && hit.access_version == access_version
                 && hit.database_id == self.current
                 && hit.planner_settings == planner_settings
             {
@@ -474,6 +489,7 @@ impl SqlEngine {
             {
                 entry.cached_plan = Some(CachedPlan {
                     catalog_version: version,
+                    access_version,
                     database_id: self.current,
                     planner_settings,
                     plan,

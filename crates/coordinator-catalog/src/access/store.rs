@@ -14,10 +14,14 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 
 use coordinator_files::FileStore;
 use coordinator_types::time::{TimeZone, parse_date_time64, write_date_time64};
-use coordinator_types::{ActiveRoleSet, Error, ErrorCode, GrantObjectKind, Privilege, Result};
+use coordinator_types::{
+    ActiveRoleSet, Error, ErrorCode, GrantObjectKind, Privilege, Result, RowPolicyDecision,
+    RowPolicyOp, RowPolicyPhase,
+};
 
 use crate::access::eval::{AccessSnapshot, apply_mutation_to_state, now_utc_ms};
-use crate::access::model::{AccessMutation, AuthMode, SqlAccessState};
+use crate::access::model::{AccessMutation, AuthMode, QuotaRecord, SqlAccessState};
+use crate::access::wave2::EffectiveProfile;
 
 const ACCESS_DIR: &str = "access";
 const ACCESS_FILE: &str = "access/access.bin";
@@ -151,6 +155,54 @@ impl AccessStore {
         self.snapshot().expand_active_roles(username, active)
     }
 
+    /** Evaluate active `ROW POLICY` rules on `(database, table)` for `(username, active, op, phase)`. */
+    pub fn row_policy_decision(
+        &self,
+        username: &str,
+        active: &ActiveRoleSet,
+        database: &str,
+        table: &str,
+        op: RowPolicyOp,
+        phase: RowPolicyPhase,
+    ) -> RowPolicyDecision {
+        self.snapshot().row_policy_decision(
+            username,
+            active,
+            database,
+            table,
+            op,
+            phase,
+            now_utc_ms(),
+        )
+    }
+
+    /** Return whether RLS is active on `(database, table)` for `username`. */
+    pub fn has_row_policies(
+        &self,
+        username: &str,
+        active: &ActiveRoleSet,
+        database: &str,
+        table: &str,
+    ) -> bool {
+        self.snapshot()
+            .has_row_policies(username, active, database, table, now_utc_ms())
+    }
+
+    /** Resolve the effective [`EffectiveProfile`] for `(username, active)`. */
+    pub fn effective_profile(&self, username: &str, active: &ActiveRoleSet) -> EffectiveProfile {
+        self.snapshot()
+            .effective_profile(username, active, now_utc_ms())
+    }
+
+    /** Clone all [`QuotaRecord`]s applicable to `(username, active)` in deterministic name order. */
+    pub fn matching_quotas(&self, username: &str, active: &ActiveRoleSet) -> Vec<QuotaRecord> {
+        self.snapshot()
+            .matching_quotas(username, active, now_utc_ms())
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
     /**
      * Validate `SET ROLE r1, r2, ...` for `username`.
      *
@@ -232,7 +284,16 @@ impl AccessStore {
             | AccessMutation::DropUser { .. }
             | AccessMutation::CreateRole { .. }
             | AccessMutation::AlterRole { .. }
-            | AccessMutation::DropRole { .. } => require_access(),
+            | AccessMutation::DropRole { .. }
+            | AccessMutation::CreateRowPolicy { .. }
+            | AccessMutation::AlterRowPolicy { .. }
+            | AccessMutation::DropRowPolicy { .. }
+            | AccessMutation::CreateSettingsProfile { .. }
+            | AccessMutation::AlterSettingsProfile { .. }
+            | AccessMutation::DropSettingsProfile { .. }
+            | AccessMutation::CreateQuota { .. }
+            | AccessMutation::AlterQuota { .. }
+            | AccessMutation::DropQuota { .. } => require_access(),
 
             AccessMutation::AlterUser {
                 name,

@@ -41,20 +41,24 @@ pub use ast_select::*;
 pub use ast_stmt::*;
 pub use format::{
     Layout, TypedColumn, back_quote, can_format_proc_embedded_sql, format_alter_command,
-    format_alter_role, format_alter_sequence, format_alter_user, format_backup,
-    format_backup_destination, format_call, format_column_def, format_create_dictionary,
-    format_create_function, format_create_materialized_view, format_create_procedure,
-    format_create_role, format_create_sequence, format_create_table, format_create_trigger,
-    format_create_user, format_create_view, format_do, format_drop_role, format_drop_user,
-    format_expr, format_grant, format_number, format_refresh_materialized_view, format_restore,
-    format_revoke, format_select, format_set_role, format_statement, format_storage_clause,
-    quote_identifier, quote_string,
+    format_alter_quota, format_alter_role, format_alter_row_policy, format_alter_sequence,
+    format_alter_settings_profile, format_alter_user, format_backup, format_backup_destination,
+    format_call, format_column_def, format_create_dictionary, format_create_function,
+    format_create_materialized_view, format_create_procedure, format_create_quota,
+    format_create_role, format_create_row_policy, format_create_sequence,
+    format_create_settings_profile, format_create_table, format_create_trigger, format_create_user,
+    format_create_view, format_do, format_drop_quota, format_drop_role, format_drop_row_policy,
+    format_drop_settings_profile, format_drop_user, format_expr, format_grant, format_number,
+    format_refresh_materialized_view, format_restore, format_revoke, format_select,
+    format_set_role, format_statement, format_storage_clause, quote_identifier, quote_string,
 };
 pub use keyword::Keyword;
 pub use normalized::{
     normalized_query_hash, normalized_query_hash_with_names, query_kind, sip_hash64,
 };
-pub use parser::{highlight_keywords, parse_backup_destination_text, parse_qualified_name_text};
+pub use parser::{
+    highlight_keywords, parse_backup_destination_text, parse_expr, parse_qualified_name_text,
+};
 pub use redact::{redact_backup_destination, redact_sql_secrets};
 pub use rewrite::{
     collect_select_table_refs, rewrite_expr_database, rewrite_proc_block_database,

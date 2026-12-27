@@ -42,6 +42,10 @@ navigation:
 | Process-wide tracked RAM | `0` (unlimited) | `<limits><max_server_memory>` |
 | Per-query tracked RAM | `0` (unlimited) | `max_query_memory` |
 | Per-query timeout (seconds) | `0` (unlimited) | `<limits><max_query_time_sec>` / `max_query_time` |
+| Per-query physical rows read | `0` (unlimited) | `max_read_rows` (`READ_ROWS_LIMIT_EXCEEDED` `6014`) |
+| Per-query result rows emitted | `0` (unlimited) | `max_result_rows` (`RESULT_ROWS_LIMIT_EXCEEDED` `6015`) |
+| Per-user concurrent queries | `0` (unlimited) | `max_concurrent_queries` (`TOO_MANY_CONCURRENT_QUERIES` `6013`) |
+| In-memory active quota buckets | `16,384` buckets | Evicts expired windows first (`QUOTA`) |
 | Shared async I/O runtime threads | `0` (auto: `min(cpus, 8).max(2)`) | `<limits><io_threads>` |
 | Shared SQL execution worker pool | `0` (auto: `(cpus * 2).clamp(8, 128)`) | `<limits><query_workers>` |
 | Async insert queue memory budget | `256 MiB` | `<async_insert><max_queue_memory>` |

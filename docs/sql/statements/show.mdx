@@ -58,15 +58,22 @@ SHOW CREATE PROCEDURE [database.]procedure_name;
 SHOW CREATE DATABASE name;
 SHOW CREATE USER name;
 SHOW CREATE ROLE name;
+SHOW CREATE ROW POLICY name ON [database.]table_name;
+SHOW CREATE SETTINGS PROFILE name;
+SHOW CREATE QUOTA name;
 SHOW USERS;
 SHOW ROLES;
 SHOW GRANTS [FOR { name | CURRENT_USER }];
+SHOW ROW POLICIES [ON [database.]table_name];
+SHOW SETTINGS PROFILES;
+SHOW QUOTAS;
+SHOW QUOTA [CURRENT];
 ```
 
 ## Notes
 
 - `SHOW TABLES` lists tables, views, and materialized views in the current database (excluding hidden `.inner_id.<uuid>` backing tables).
 - `SHOW TEMPORARY TABLES` lists only session-local temporary tables and temporary views.
-- `SHOW USERS`, `SHOW ROLES`, `SHOW GRANTS`, `SHOW CREATE USER`, and `SHOW CREATE ROLE` inspect SQL RBAC accounts and privileges — see [Access Control](./access-control.mdx) for output columns and required permissions.
+- `SHOW USERS`, `SHOW ROLES`, `SHOW GRANTS`, `SHOW ROW POLICIES`, `SHOW SETTINGS PROFILES`, `SHOW QUOTAS`, `SHOW QUOTA [CURRENT]`, and `SHOW CREATE USER | ROLE | ROW POLICY | SETTINGS PROFILE | QUOTA` inspect SQL RBAC accounts, privileges, policies, profiles, and quotas — see [Access Control](./access-control.mdx) for output columns and required permissions.
 - Use [`EXISTS`](./exists.mdx) (`EXISTS [TEMPORARY] [TABLE | VIEW | SEQUENCE | FUNCTION] name`, `EXISTS MATERIALIZED VIEW name`, `EXISTS DICTIONARY name`, `EXISTS TRIGGER name [ON table]`, `EXISTS PROCEDURE [db.]name`, or `EXISTS DATABASE name`) to check existence (`1` or `0`).
 - See [DESCRIBE](./describe.mdx) to list the columns and types of a single table, view, or materialized view.

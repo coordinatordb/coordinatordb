@@ -1,0 +1,221 @@
+---
+title: "Row-Level Security, Settings Profiles, and Quotas"
+description: "Isolate multi-tenant data with ROW POLICY, govern per-user query limits with SETTINGS PROFILE, and enforce windowed resource budgets with QUOTA."
+language: en
+navigation:
+  label: "Isolation & Quotas"
+---
+
+# Row-Level Security, Settings Profiles, and Quotas
+
+Beyond table- and database-level grants, CoordinatorDB lets you enforce fine-grained multi-tenant isolation and workload governance directly in SQL — live, with zero restarts, and replicated automatically across cluster nodes via the embedded Raft metastore:
+
+- **`ROW POLICY`**: Filter which rows a user or role can read, update, or delete (`USING`), and validate which rows they are allowed to write (`WITH CHECK`).
+- **`SETTINGS PROFILE`**: Assign default query settings, lock them (`READONLY`), or bound them (`MIN` / `MAX`) per user or role — including `max_read_rows`, `max_result_rows`, `max_concurrent_queries`, `max_workers`, `max_query_memory`, and `max_query_time`.
+- **`QUOTA`**: Cap cumulative resource consumption (`queries`, `errors`, `result_rows`, `read_rows`, and `execution_time`) across rolling time intervals (`SECOND`, `MINUTE`, `HOUR`, `DAY`).
+
+All three mechanisms apply to non-`ADMIN` users in enforced mode (once at least one SQL user exists). Active `ADMIN` accounts and anonymous mode bypass row policies, settings profiles, and quotas.
+
+## Row-Level Security (`ROW POLICY`)
+
+Row policies attach SQL predicates directly to a persistent base table. Whenever a non-`ADMIN` user reads or writes that table — whether directly, through a `VIEW`, inside a CTE or subquery, in a `JOIN`, or through `INSERT`, `UPDATE`, `DELETE`, `ON CONFLICT`, or `MERGE INTO` — the planner compiles the active policies into the plan before any outer filter or projection runs.
+
+### Quick Example: Multi-Tenant Isolation
+
+Suppose a shared `orders` table stores data for multiple tenants:
+
+```sql
+CREATE TABLE orders (
+    id Int64,
+    tenant String,
+    region String,
+    amount Int64
+) ORDER BY (tenant, id);
+
+-- Allow each user to read and write only their own tenant's rows
+CREATE ROW POLICY tenant_isolation ON orders
+    AS PERMISSIVE FOR ALL
+    USING (tenant = current_user())
+    WITH CHECK (tenant = current_user() AND amount > 0)
+    TO ALL;
+
+-- Additionally restrict the us_analysts role to the 'us' region on SELECT
+CREATE ROW POLICY us_region_only ON orders
+    AS RESTRICTIVE FOR SELECT
+    USING (region = 'us')
+    TO us_analysts;
+```
+
+### How Policies Combine (Fail-Closed)
+
+Once **at least one** `ROW POLICY` exists on a table, row-level security is active for every non-`ADMIN` user on that table:
+
+1. **Collect matching policies**: CoordinatorDB selects every policy on the table whose `FOR` command matches the operation (`ALL`, `SELECT`, `INSERT`, `UPDATE`, or `DELETE`) and whose `TO ... [EXCEPT ...]` selector matches the user or any of their currently active roles (`SET ROLE`).
+2. **Fail closed when zero permissive policies match**: If no `PERMISSIVE` policy applies for that operation and phase, access evaluates to `FALSE` — `SELECT`/`UPDATE`/`DELETE` see zero rows, and `INSERT`/`UPDATE`/`MERGE` fail with `ROW_POLICY_VIOLATION` (`4007`, HTTP `403 Forbidden`).
+3. **Combine `PERMISSIVE` and `RESTRICTIVE`**: When at least one `PERMISSIVE` policy matches, rows must satisfy:
+
+```text
+(permissive_1 OR permissive_2 OR ...) AND restrictive_1 AND restrictive_2 ...
+```
+
+### `USING` vs `WITH CHECK`
+
+| Statement | Existing-Row Filter (`USING`) | New-Row Check (`WITH CHECK`) |
+| --- | --- | --- |
+| `SELECT` (including views, CTEs, subqueries, joins) | Applied to every scan of the base table | Not used |
+| `INSERT` (and `MERGE ... INSERT`) | Not used | Evaluated on every inserted row; violations fail with `ROW_POLICY_VIOLATION` (`4007`) |
+| `UPDATE` (and `ON CONFLICT DO UPDATE`, `MERGE ... UPDATE`) | Hides rows that do not satisfy `USING` so they are never modified | Evaluated on every post-update row; violations fail with `ROW_POLICY_VIOLATION` (`4007`) |
+| `DELETE` (and `MERGE ... DELETE`) | Restricts deletion to rows that satisfy `USING` | Not used |
+
+If a policy for `ALL` or `UPDATE` omits `WITH CHECK`, its `USING` expression is automatically reused as the `WITH CHECK` predicate.
+
+### Dynamic Predicates, Joins, `async_insert`, and Clusters
+
+- **Dynamic session functions**: Use `current_user()` and `current_roles()` inside policy expressions so one policy serves all users and responds immediately to `SET ROLE`.
+- **Views and `LEFT JOIN` safety**: Policies bind against the base table's real columns before outer aliases, views, or joins run. Rows hidden on the right side of a `LEFT JOIN` produce `NULL` rather than leaking hidden data.
+- **No `async_insert` bypass**: Tables with active row policies for the calling user automatically bypass the async insert buffer so every row is checked synchronously against `WITH CHECK`.
+- **Distributed cluster enforcement**: On clustered queries (scatter-gather, multi-stage DAG, distributed transactions, and distributed hybrid search), the coordinator forwards the client's `ExecutionIdentity` (username, active roles, and `access_version`) to every shard over native protocol v23. Shards catch up their local RBAC snapshot if needed and compile the exact same row policies locally.
+- **Predicate restrictions**: Policies target persistent base tables only (not views or `system.*` tables). Policy expressions cannot contain subqueries, aggregate functions, window functions, bind parameters, or `DEFAULT` (`INVALID_ACCESS_OPERATION` `1142`).
+
+### Inspecting Row Policies
+
+```sql
+SHOW ROW POLICIES;
+SHOW ROW POLICIES ON orders;
+SHOW CREATE ROW POLICY tenant_isolation ON default.orders;
+SELECT name, mode, command, using_expression, with_check_expression
+FROM system.row_policies
+WHERE table = 'orders';
+```
+
+## Settings Profiles (`SETTINGS PROFILE`)
+
+Settings profiles let administrators assign default query settings to users or roles and prevent them from raising resource caps beyond safe boundaries.
+
+### Quick Example: Tiered Workload Governance
+
+```sql
+-- Base guardrails shared by all analytical workloads
+CREATE SETTINGS PROFILE base_limits
+    SETTINGS
+        max_workers = 4 MIN 1 MAX 8,
+        max_query_memory = 1073741824 MAX 2147483648,
+        max_query_time = 60 MAX 300,
+        max_read_rows = 50000000 MAX 100000000,
+        max_result_rows = 100000 READONLY;
+
+-- Stricter profile for BI dashboards inheriting from base_limits
+CREATE SETTINGS PROFILE dashboard_profile
+    SETTINGS
+        max_workers = 2 MAX 4,
+        max_concurrent_queries = 4 READONLY
+    INHERIT base_limits
+    TO bi_analysts;
+```
+
+### Resource-Governance Query Settings
+
+In addition to all existing query settings (`max_workers`, `max_query_memory`, `max_query_time`, `max_sort_memory`, `max_group_by_memory`, etc.), three dedicated governance settings integrate directly with profiles and runtime enforcement:
+
+| Setting | Default | Limit Behavior | Error Code |
+| --- | --- | --- | --- |
+| `max_read_rows` | `0` (unlimited) | Caps physical source rows read by one statement | `READ_ROWS_LIMIT_EXCEEDED` (`6014`) |
+| `max_result_rows` | `0` (unlimited) | Caps result rows emitted by one statement | `RESULT_ROWS_LIMIT_EXCEEDED` (`6015`) |
+| `max_concurrent_queries` | `0` (unlimited) | Caps simultaneously executing queries (including open streams) per authenticated username | `TOO_MANY_CONCURRENT_QUERIES` (`6013`, HTTP `429`) |
+
+Slots for `max_concurrent_queries` are tracked per username and released automatically by an RAII guard on query completion, error, cancellation, or stream drop.
+
+### Inheritance and Constraint Tightening
+
+Settings profiles form an acyclic directed graph via `INHERIT`:
+
+- **Child defaults override parent defaults** within a single profile hierarchy.
+- **Constraints only tighten — never relax**:
+  - `MIN` takes the largest lower bound across all inherited and assigned profiles.
+  - `MAX` takes the smallest upper bound across all inherited and assigned profiles.
+  - `READONLY` is sticky: once any inherited or assigned profile marks a setting `READONLY`, the user cannot modify it via `SET`, HTTP/native request parameters, or statement `SETTINGS (...)`.
+- **No `0` bypass on `max_*` caps**: Whenever an active profile sets a positive `MAX` bound on a `max_*` setting (such as `max_workers`, `max_query_memory`, `max_read_rows`, or `max_concurrent_queries`), attempting to set that setting to `0` (unlimited) fails with `SETTING_CONSTRAINT_VIOLATION` (`1094`, HTTP `403 Forbidden`).
+- **Multiple assigned profiles**: When a user matches multiple root profiles (for example via two active roles), constraints tighten across all of them; for `max_*` defaults, the strictest positive default wins (any positive value beats `0`).
+- **Safety checks**: Inheritance cycles are rejected with `SETTINGS_PROFILE_CYCLE` (`1147`). Dropping a profile that another profile inherits is rejected with `DEPENDENT_OBJECTS_EXIST` (`1035`). Renaming a parent profile (`ALTER SETTINGS PROFILE ... RENAME TO`) automatically updates every child's `INHERIT` list.
+
+### Inspecting Settings Profiles
+
+```sql
+SHOW SETTINGS PROFILES;
+SHOW CREATE SETTINGS PROFILE dashboard_profile;
+SELECT name, settings, inherit, apply_to_list
+FROM system.settings_profiles;
+```
+
+## Resource Quotas (`QUOTA`)
+
+Quotas limit cumulative resource usage over sliding/windowed intervals rather than individual queries. One quota can define multiple intervals at once (for example, a short burst cap per minute and a larger daily budget).
+
+### Quick Example: Per-User Burst and Hourly Quotas
+
+```sql
+CREATE QUOTA api_tier
+    KEYED BY USER_NAME
+    FOR INTERVAL 1 MINUTE MAX queries = 60, errors = 15, result_rows = 100000,
+    FOR INTERVAL 1 HOUR MAX read_rows = 500000000, execution_time = 600
+    TO api_users;
+```
+
+### Supported Metrics and Interval Modes
+
+Each `FOR [RANDOMIZED] INTERVAL <N> <SECOND|MINUTE|HOUR|DAY>` clause uses one of three modes:
+
+- **`MAX metric = value [, ...]`**: Enforces hard caps on any combination of:
+  - `queries` — total started queries in the interval (integer).
+  - `errors` — total failed queries in the interval (integer). Rejections due to `QUOTA_EXCEEDED` or `TOO_MANY_CONCURRENT_QUERIES` are never charged to `errors`.
+  - `result_rows` — cumulative result rows produced (integer).
+  - `read_rows` — cumulative physical source rows read (integer).
+  - `execution_time` — cumulative query execution time in seconds (integer or decimal, e.g. `0.5` or `120`, tracked at millisecond precision).
+- **`TRACKING ONLY`**: Records all usage counters in `system.quota_usage` and `SHOW QUOTA` without rejecting queries — useful for baselining before enforcing limits.
+- **`NO LIMITS`**: Explicitly disables limits for that interval.
+
+Add **`RANDOMIZED`** (`FOR RANDOMIZED INTERVAL ...`) to stagger interval reset boundaries per bucket so large client fleets do not synchronize traffic spikes at the top of the minute or hour.
+
+### Accounting Bucket Keys (`KEYED BY`)
+
+| Key Type | How Usage Is Grouped |
+| --- | --- |
+| `KEYED BY NONE` (default) | One shared bucket across every user and role matched by the quota. |
+| `KEYED BY USER_NAME` | One independent bucket per authenticated username. |
+| `KEYED BY CLIENT_KEY` | One independent bucket per client-supplied `quota_key` (falling back to the authenticated username when empty). |
+
+### Enforcement and Live Inspection
+
+- **Pre-query and mid-query checks**: CoordinatorDB validates every matching `MAX` interval before starting a query (atomically incrementing `queries` only if all intervals allow it) and attaches remaining `read_rows`, `result_rows`, and `execution_time` budgets to the query runtime so runaway queries are stopped mid-flight with `QUOTA_EXCEEDED` (`6012`, HTTP `429 Too Many Requests`).
+- **Always inspectable when throttled**: `SHOW QUOTA` (or `SHOW QUOTA CURRENT`) bypasses quota throttling so a throttled user can always see their current usage, limits, and exact `end_time` reset timestamp.
+- **Bounded memory**: Active quota buckets are capped in memory (`16,384` buckets), evicting expired windows first. Altering a quota's key type or intervals resets its in-memory counters cleanly.
+
+```sql
+-- Check your own live quota consumption and reset timestamps
+SHOW QUOTA;
+SHOW QUOTA CURRENT;
+
+-- Inspect quota definitions and active buckets
+SHOW QUOTAS;
+SHOW CREATE QUOTA api_tier;
+SELECT quota_name, quota_key, start_time, end_time, queries, max_queries, read_rows, max_read_rows
+FROM system.quota_usage;
+```
+
+## Operational Notes
+
+- **Required privileges**: Creating, altering, or dropping any `ROW POLICY`, `SETTINGS PROFILE`, or `QUOTA` requires `ADMIN` or global `ACCESS` privilege.
+- **Scoped visibility**: Non-privileged users querying `SHOW ROW POLICIES`, `SHOW SETTINGS PROFILES`, `SHOW QUOTAS`, `system.row_policies`, `system.settings_profiles`, `system.quotas`, or `system.quota_usage` see only the objects applicable to themselves and their granted roles (including transitively inherited parent settings profiles). Users with `ADMIN`, `ACCESS`, or `SYSTEM` see all rows.
+- **Transactions and replicas**: Mutating `ROW POLICY`, `SETTINGS PROFILE`, and `QUOTA` statements cannot run inside an open `BEGIN ... COMMIT` transaction (`INVALID_TRANSACTION_STATE` `1014`) or on a read-only replica (`READ_ONLY` `1017`).
+- **Durability and cluster sync**: All definitions persist atomically inside `access/access.bin` (CRC32C-verified) and replicate linearizably through the embedded Raft metastore (`MetaCommand::ApplyAccessChange`).
+- **HTTP status mapping**:
+  - `ROW_POLICY_VIOLATION` (`4007`) and `SETTING_CONSTRAINT_VIOLATION` (`1094`) return **`403 Forbidden`**.
+  - `QUOTA_EXCEEDED` (`6012`) and `TOO_MANY_CONCURRENT_QUERIES` (`6013`) return **`429 Too Many Requests`**.
+
+## See Also
+
+- [Security Overview](./overview.mdx)
+- [Access Control Statements (SQL RBAC)](../../sql/statements/access-control.mdx)
+- [Configuration Overview](../configuration/overview.mdx)
+- [System Tables and Metadata](../../sql/meta/overview.mdx)
+- [Error Codes Reference](../error-codes.mdx)

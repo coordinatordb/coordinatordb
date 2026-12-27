@@ -8,7 +8,7 @@ navigation:
 
 # System Tables and Metadata
 
-CoordinatorDB exposes live metadata and server state through 30 read-only virtual tables plus two persistent `ColumnStore` log tables (`system.client_history` and `system.query_log`) in the `system` database.
+CoordinatorDB exposes live metadata and server state through 34 read-only virtual tables plus two persistent `ColumnStore` log tables (`system.client_history` and `system.query_log`) in the `system` database.
 
 ## Examples
 
@@ -125,8 +125,12 @@ LIMIT 4;
 | `system.roles` | SQL RBAC roles (`role_name`). |
 | `system.role_grants` | Role memberships granted to users and other roles (`grantee_name`, `grantee_kind`, `role_name`, `with_admin_option`). |
 | `system.grants` | Explicit object and server privileges granted to users and roles (`grantee_name`, `grantee_kind`, `privilege`, `object_kind`, `database_name`, `object_name`, `with_grant_option`). |
+| `system.row_policies` | Configured SQL row-level security policies (`name`, `database`, `table`, `mode`, `command`, `using_expression`, `with_check_expression`, `apply_to_*`). |
+| `system.settings_profiles` | Configured SQL settings profiles, defaults/bounds summary, `inherit` parents, and target subjects. |
+| `system.quotas` | Configured SQL resource quotas, bucket `key_type`, interval summaries, and target subjects. |
+| `system.quota_usage` | Live per-interval quota usage counters and limits (`queries`, `errors`, `result_rows`, `read_rows`, `execution_time_ms`) with UTC `start_time` and `end_time`. |
 
-Without `ADMIN`, `ACCESS`, or `SYSTEM` privilege, the four RBAC tables above automatically filter rows to the current user and their granted roles. See [Access Control](../statements/access-control.mdx).
+Without `ADMIN`, `ACCESS`, or `SYSTEM` privilege, the eight RBAC tables above automatically filter rows to the current user and their granted roles (plus inherited parent profiles in `system.settings_profiles`). See [Access Control](../statements/access-control.mdx) and [Row-Level Security, Settings Profiles, and Quotas](../../operations/security/isolation-and-quotas.mdx).
 
 ## Notes
 

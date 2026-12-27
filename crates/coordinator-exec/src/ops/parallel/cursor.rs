@@ -393,6 +393,8 @@ impl<'e> ParallelCursor<'e> {
             _ => None,
         };
         let worker_space = budget.saturating_sub(strings.as_deref().map_or(0, ShortStrings::bytes));
+        let (max_read_rows, read_rows_baseline, statement_read_rows, quota_budget) =
+            rt.parallel_read_limits();
         let mut shared = Arc::new(Shared {
             strings,
             session: rt.worker_session(),
@@ -410,6 +412,10 @@ impl<'e> ParallelCursor<'e> {
             profile_node: rt.profiler().and_then(|p| p.current_node()),
             total_rows,
             deadline: rt.deadline(),
+            max_read_rows,
+            read_rows_baseline,
+            statement_read_rows,
+            quota_budget,
             ordered: matches!(self.input, PlanNode::Aggregate(a) if crate::ops::aggregate::ordered_input(a, self.env)),
             ordered_morsels,
             routing: Default::default(),

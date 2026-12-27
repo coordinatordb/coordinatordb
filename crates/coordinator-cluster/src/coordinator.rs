@@ -370,6 +370,8 @@ struct CoordinatorShardOpener {
     pub(crate) read_rr: Arc<AtomicUsize>,
     /** Active distributed transaction ID, if executing inside `BEGIN ... COMMIT`. */
     gtx_id: Option<u128>,
+    /** Optional end-user RBAC identity forwarded to remote shards. */
+    identity: Option<coordinator_types::ExecutionIdentity>,
 }
 
 impl ShardStreamOpener for CoordinatorShardOpener {
@@ -396,12 +398,13 @@ impl ShardStreamOpener for CoordinatorShardOpener {
                 std::slice::from_ref(&shard.primary),
                 current_db,
             )?;
-            match self.transport.tx_query_stream(
+            match self.transport.tx_query_stream_with_identity(
                 &shard.primary.endpoint,
                 gtx_id,
                 current_db,
                 sql,
                 settings,
+                self.identity.as_ref(),
             ) {
                 Ok(stream) => return Ok(Some(stream)),
                 Err(err) if is_missing_object_error(&err) => return Ok(None),
@@ -417,6 +420,7 @@ impl ShardStreamOpener for CoordinatorShardOpener {
             current_db,
             sql,
             settings,
+            self.identity.as_ref(),
         )
     }
 
@@ -484,6 +488,7 @@ impl ShardStreamOpener for CoordinatorShardOpener {
                 sql: sql.to_owned(),
                 settings: settings.to_vec(),
                 gtx_id: self.gtx_id,
+                identity: self.identity.clone(),
             });
         }
 
@@ -979,15 +984,26 @@ impl NodeCoordinator {
         current_db: &str,
         settings: &[Setting],
     ) -> Arc<dyn DistributedTableProvider> {
-        self.distributed_table_provider_for_tx(current_db, settings, None)
+        self.distributed_table_provider_for_tx_with_identity(current_db, settings, None, None)
+    }
+
+    /** Identity-aware variant of [`Self::distributed_table_provider`] enforcing RLS on remote shards. */
+    pub fn distributed_table_provider_with_identity(
+        &self,
+        current_db: &str,
+        settings: &[Setting],
+        identity: Option<coordinator_types::ExecutionIdentity>,
+    ) -> Arc<dyn DistributedTableProvider> {
+        self.distributed_table_provider_for_tx_with_identity(current_db, settings, None, identity)
     }
 
     /** Transaction-aware variant of [`Self::distributed_table_provider`]. */
-    pub(crate) fn distributed_table_provider_for_tx(
+    pub(crate) fn distributed_table_provider_for_tx_with_identity(
         &self,
         current_db: &str,
         settings: &[Setting],
         gtx_id: Option<u128>,
+        identity: Option<coordinator_types::ExecutionIdentity>,
     ) -> Arc<dyn DistributedTableProvider> {
         let snapshot = gtx_id
             .and_then(|gtx| self.dtx_manager.get(gtx))
@@ -1001,6 +1017,7 @@ impl NodeCoordinator {
             log_hook: Arc::clone(&self.log_hook),
             read_rr: Arc::clone(&self.read_rr),
             gtx_id,
+            identity,
         });
         Arc::new(ClusterTableProvider::new(
             opener,
@@ -1791,13 +1808,14 @@ impl NodeCoordinator {
                             self.mark_dtx_aborted(local, gtx);
                             return Err(err);
                         }
-                        match self.transport.tx_begin_insert(
+                        match self.transport.tx_begin_insert_with_identity(
                             &pinned.endpoint,
                             gtx,
                             &current_db,
                             prefix,
                             format,
                             &effective_settings,
+                            local.execution_identity().as_ref(),
                         ) {
                             Ok(stream) => {
                                 self.dtx_manager.mark_remote_dirty(gtx, &pinned.endpoint.id);
@@ -1834,12 +1852,13 @@ impl NodeCoordinator {
                         return Err(err);
                     }
 
-                    match self.transport.begin_insert(
+                    match self.transport.begin_insert_with_identity(
                         &member.endpoint,
                         &current_db,
                         prefix,
                         format,
                         &effective_settings,
+                        local.execution_identity().as_ref(),
                     ) {
                         Ok(stream) => {
                             return Ok(StreamingInsertTarget::Remote { member, stream });
@@ -2152,7 +2171,8 @@ impl NodeCoordinator {
             active_members.push(member);
         }
 
-        let pending = Arc::clone(&self.transport).start_query_many(tasks);
+        let pending = Arc::clone(&self.transport)
+            .start_query_many_with_identity(tasks, local.execution_identity());
         let local_res = local.query_local(sql, settings);
         let remote_results = pending.wait();
 
@@ -2257,12 +2277,13 @@ impl NodeCoordinator {
                             }
                             return Err(err);
                         }
-                        let res = self.transport.tx_query(
+                        let res = self.transport.tx_query_with_identity(
                             &pinned.endpoint,
                             gtx,
                             current_db,
                             sql,
                             &effective_settings,
+                            local.execution_identity().as_ref(),
                         )?;
                         self.dtx_manager.mark_remote_dirty(gtx, &pinned.endpoint.id);
                         self.note_remote_written_bytes(&pinned, est_bytes);
@@ -2290,11 +2311,12 @@ impl NodeCoordinator {
                         return Err(err);
                     }
 
-                    match self.transport.query(
+                    match self.transport.query_with_identity(
                         &member.endpoint,
                         current_db,
                         sql,
                         &effective_settings,
+                        local.execution_identity().as_ref(),
                     ) {
                         Ok(res) => {
                             self.note_remote_written_bytes(&member, est_bytes);
@@ -2346,8 +2368,12 @@ impl NodeCoordinator {
                 // Inside an active distributed transaction, run INSERT ... SELECT directly on
                 // `local` via the transaction-aware provider so both read and write participate
                 // in the local MVCC transaction without opening a sibling connection.
-                let provider =
-                    self.distributed_table_provider_for_tx(current_db, settings, Some(gtx));
+                let provider = self.distributed_table_provider_for_tx_with_identity(
+                    current_db,
+                    settings,
+                    Some(gtx),
+                    local.execution_identity(),
+                );
                 let res = local.query_distributed(orig_sql, settings, provider)?;
                 self.dtx_manager.mark_local_dirty(gtx);
                 self.note_local_written_bytes(MIN_INSERT_BYTES_ESTIMATE);
@@ -2372,7 +2398,11 @@ impl NodeCoordinator {
                         && eff.group_by_mode != DistributedGroupByMode::Coordinator
                 };
             if matches!(source_route, RoutePlan::SelectDistributed { .. }) && !uses_dag {
-                let provider = self.distributed_table_provider(current_db, settings);
+                let provider = self.distributed_table_provider_with_identity(
+                    current_db,
+                    settings,
+                    local.execution_identity(),
+                );
                 let res = local.query_distributed(orig_sql, settings, provider)?;
                 self.note_local_written_bytes(MIN_INSERT_BYTES_ESTIMATE);
                 return Ok(res);
@@ -2428,7 +2458,11 @@ impl NodeCoordinator {
         }
 
         let select_sql = format_select(source_select, Layout::OneLine);
-        let provider = self.distributed_table_provider(current_db, settings);
+        let provider = self.distributed_table_provider_with_identity(
+            current_db,
+            settings,
+            local.execution_identity(),
+        );
 
         // Prefer zero-row schema inference via the query planner; fall back to evaluating
         // the source only on mock executors that do not implement `infer_select_schema`.
@@ -3024,6 +3058,7 @@ impl NodeCoordinator {
                 sql: plan.node_sql.clone(),
                 settings: settings.to_vec(),
                 gtx_id: active_gtx,
+                identity: local.execution_identity(),
             });
             shard_meta.push(ShardMeta {
                 shard,
@@ -3224,6 +3259,7 @@ impl NodeCoordinator {
             log_hook: Arc::clone(&self.log_hook),
             read_rr: Arc::clone(&self.read_rr),
             gtx_id,
+            identity: local.execution_identity(),
         });
         let (profiled_opener, shard_counters) =
             ProfiledShardOpener::new(base_opener, remote_shard_ids);
@@ -3311,8 +3347,12 @@ impl NodeCoordinator {
         sql: &str,
         settings: &[Setting],
     ) -> Result<QueryResult, Error> {
-        let provider =
-            self.distributed_table_provider_for_tx(current_db, settings, local.active_dtx_id());
+        let provider = self.distributed_table_provider_for_tx_with_identity(
+            current_db,
+            settings,
+            local.active_dtx_id(),
+            local.execution_identity(),
+        );
         local.query_distributed(sql, settings, provider)
     }
 
@@ -3324,8 +3364,12 @@ impl NodeCoordinator {
         sql: &str,
         settings: &[Setting],
     ) -> Result<Box<dyn LocalBlockStream + 'a>, Error> {
-        let provider =
-            self.distributed_table_provider_for_tx(current_db, settings, local.active_dtx_id());
+        let provider = self.distributed_table_provider_for_tx_with_identity(
+            current_db,
+            settings,
+            local.active_dtx_id(),
+            local.execution_identity(),
+        );
         local.query_distributed_stream(sql, settings, provider)
     }
 
@@ -3426,6 +3470,7 @@ impl NodeCoordinator {
                 sql: format_shard_select(&rewritten),
                 settings: settings.to_vec(),
                 gtx_id: None,
+                identity: local.execution_identity(),
             });
         }
 
@@ -3499,6 +3544,7 @@ impl NodeCoordinator {
 
         // Dispatch remote shard exports before running local export so all shards upload in parallel.
         let pending = if !remote_jobs.is_empty() {
+            let identity = local.execution_identity();
             let requests: Vec<ShardFallbackRequest> = remote_jobs
                 .into_iter()
                 .map(|(shard_id, endpoint, sql)| ShardFallbackRequest {
@@ -3509,6 +3555,7 @@ impl NodeCoordinator {
                     sql,
                     settings: settings.to_vec(),
                     gtx_id: None,
+                    identity: identity.clone(),
                 })
                 .collect();
             Some(Arc::clone(&self.transport).start_query_fallback_many(requests))
@@ -3698,6 +3745,7 @@ impl NodeCoordinator {
                 sql: plan.node_sql.clone(),
                 settings: settings.to_vec(),
                 gtx_id: active_gtx,
+                identity: local.execution_identity(),
             });
             shard_meta.push(ShardMeta {
                 shard,
@@ -4748,7 +4796,8 @@ impl NodeCoordinator {
                 )
             })
             .collect();
-        let pending = Arc::clone(&self.transport).start_tx_query_many(tasks);
+        let pending = Arc::clone(&self.transport)
+            .start_tx_query_many_with_identity(tasks, local.execution_identity());
         let local_res = local.query_local(sql, settings);
         let remote_results = pending.wait();
 
@@ -4786,13 +4835,18 @@ fn empty_query_result() -> QueryResult {
  * using `WITH PASSWORD HASH` so plaintext credentials never cross inter-node RPC boundaries.
  */
 fn format_prehashed_access_sql(mutation: &coordinator_catalog::access::AccessMutation) -> String {
-    use coordinator_catalog::access::{AccessMutation, format_valid_until};
+    use coordinator_catalog::access::{
+        AccessMutation, format_valid_until, format_wave2_mutation_sql,
+    };
     use coordinator_sql::{
         AlterRoleStmt, AlterUserStmt, CreateRoleStmt, CreateUserStmt, DropRoleStmt, DropUserStmt,
         GrantPrivilegeSpec, GrantStmt, GrantTargetSpec, PasswordSpec, RevokeStmt, UserTarget,
         ValidUntilAction, format_alter_role, format_alter_user, format_create_role,
         format_create_user, format_drop_role, format_drop_user, format_grant, format_revoke,
     };
+    if let Some(sql) = format_wave2_mutation_sql(mutation) {
+        return sql;
+    }
     match mutation {
         AccessMutation::CreateUser {
             name,
@@ -4927,6 +4981,17 @@ fn format_prehashed_access_sql(mutation: &coordinator_catalog::access::AccessMut
             },
             Layout::OneLine,
         ),
+        AccessMutation::CreateRowPolicy { .. }
+        | AccessMutation::AlterRowPolicy { .. }
+        | AccessMutation::DropRowPolicy { .. }
+        | AccessMutation::CreateSettingsProfile { .. }
+        | AccessMutation::AlterSettingsProfile { .. }
+        | AccessMutation::DropSettingsProfile { .. }
+        | AccessMutation::CreateQuota { .. }
+        | AccessMutation::AlterQuota { .. }
+        | AccessMutation::DropQuota { .. } => {
+            unreachable!("Wave 2 mutations handled by format_wave2_mutation_sql above")
+        }
     }
 }
 
@@ -4958,7 +5023,16 @@ fn is_forbidden_in_dtx(stmt: &Statement) -> bool {
         | Statement::AlterRole(_)
         | Statement::DropRole(_)
         | Statement::Grant(_)
-        | Statement::Revoke(_) => true,
+        | Statement::Revoke(_)
+        | Statement::CreateRowPolicy(_)
+        | Statement::AlterRowPolicy(_)
+        | Statement::DropRowPolicy(_)
+        | Statement::CreateSettingsProfile(_)
+        | Statement::AlterSettingsProfile(_)
+        | Statement::DropSettingsProfile(_)
+        | Statement::CreateQuota(_)
+        | Statement::AlterQuota(_)
+        | Statement::DropQuota(_) => true,
         Statement::AlterTable(alter) => alter.commands.iter().any(|cmd| {
             cmd.is_partition_command()
                 || matches!(
@@ -5137,6 +5211,7 @@ fn open_shard_stream_with_replica_fallback(
     current_db: &str,
     sql: &str,
     settings: &[Setting],
+    identity: Option<&coordinator_types::ExecutionIdentity>,
 ) -> Result<Option<Box<dyn RemoteResultStream>>, Error> {
     let max_lag = config.replication.max_replication_lag_ms;
     let replica_fresh = |rep: &Arc<RemoteMember>| -> bool {
@@ -5229,7 +5304,13 @@ fn open_shard_stream_with_replica_fallback(
             continue;
         }
 
-        match transport.query_stream(&member.endpoint, current_db, sql, settings) {
+        match transport.query_stream_with_identity(
+            &member.endpoint,
+            current_db,
+            sql,
+            settings,
+            identity,
+        ) {
             Ok(stream) => {
                 if idx > 0 {
                     (log_hook)(

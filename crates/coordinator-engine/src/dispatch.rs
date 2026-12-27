@@ -539,11 +539,31 @@ impl SqlEngine {
             | Statement::AlterRole(_)
             | Statement::DropRole(_)
             | Statement::Grant(_)
-            | Statement::Revoke(_) => self.exec_access_mutation(statement),
+            | Statement::Revoke(_)
+            | Statement::CreateRowPolicy(_)
+            | Statement::AlterRowPolicy(_)
+            | Statement::DropRowPolicy(_)
+            | Statement::CreateSettingsProfile(_)
+            | Statement::AlterSettingsProfile(_)
+            | Statement::DropSettingsProfile(_)
+            | Statement::CreateQuota(_)
+            | Statement::AlterQuota(_)
+            | Statement::DropQuota(_) => self.exec_access_mutation(statement),
             Statement::SetRole(set_role) => self.exec_set_role(set_role),
             Statement::ShowUsers => self.exec_show_users(),
             Statement::ShowRoles => self.exec_show_roles(),
             Statement::ShowGrants { target } => self.exec_show_grants(target.as_ref()),
+            Statement::ShowRowPolicies { target } => self.exec_show_row_policies(target.as_ref()),
+            Statement::ShowCreateRowPolicy { name, target } => {
+                self.exec_show_create_row_policy(name, target)
+            }
+            Statement::ShowSettingsProfiles => self.exec_show_settings_profiles(),
+            Statement::ShowCreateSettingsProfile { name } => {
+                self.exec_show_create_settings_profile(name)
+            }
+            Statement::ShowQuotas => self.exec_show_quotas(),
+            Statement::ShowCreateQuota { name } => self.exec_show_create_quota(name),
+            Statement::ShowQuotaCurrent => self.exec_show_quota_current(),
         }
     }
     /** Reject user writes when this server is a read-only replica or a fenced primary. */
@@ -600,7 +620,14 @@ impl SqlEngine {
             | Statement::SetRole(_)
             | Statement::ShowUsers
             | Statement::ShowRoles
-            | Statement::ShowGrants { .. } => true,
+            | Statement::ShowGrants { .. }
+            | Statement::ShowRowPolicies { .. }
+            | Statement::ShowCreateRowPolicy { .. }
+            | Statement::ShowSettingsProfiles
+            | Statement::ShowCreateSettingsProfile { .. }
+            | Statement::ShowQuotas
+            | Statement::ShowCreateQuota { .. }
+            | Statement::ShowQuotaCurrent => true,
             Statement::CreateTable(ct) => ct.temp || is_temp_or_system(&ct.name),
             Statement::CreateView(cv) => cv.temp || is_temp_or_system(&cv.name),
             Statement::CreateMaterializedView(mv) => is_temp_or_system(&mv.name),
@@ -646,7 +673,16 @@ impl SqlEngine {
             | Statement::AlterRole(_)
             | Statement::DropRole(_)
             | Statement::Grant(_)
-            | Statement::Revoke(_) => false,
+            | Statement::Revoke(_)
+            | Statement::CreateRowPolicy(_)
+            | Statement::AlterRowPolicy(_)
+            | Statement::DropRowPolicy(_)
+            | Statement::CreateSettingsProfile(_)
+            | Statement::AlterSettingsProfile(_)
+            | Statement::DropSettingsProfile(_)
+            | Statement::CreateQuota(_)
+            | Statement::AlterQuota(_)
+            | Statement::DropQuota(_) => false,
         };
         if !allowed {
             return Err(Error::new(
@@ -716,7 +752,24 @@ impl SqlEngine {
                     check(Privilege::Select, &merge.target)?;
                 }
             }
-            Statement::Truncate { table, .. } => check(Privilege::Delete, table)?,
+            Statement::Truncate { table, .. } => {
+                check(Privilege::Delete, table)?;
+                if table.schema.is_some() || !self.temporary.contains_object(&table.name) {
+                    let db_name = target_database(&self.current_name, table);
+                    if self
+                        .statement_access()
+                        .has_row_policies(db_name, &table.name)
+                    {
+                        return Err(Error::new(
+                            ErrorCode::RowPolicyViolation,
+                            format!(
+                                "TRUNCATE TABLE is not permitted on table '{}' while row-level security policies apply; use DELETE FROM instead",
+                                table.name
+                            ),
+                        ));
+                    }
+                }
+            }
             Statement::CreateTable(create) => check(Privilege::Create, &create.name)?,
             Statement::CreateView(create) => {
                 if !create.temp {
@@ -829,7 +882,34 @@ impl SqlEngine {
                 check(Privilege::Alter, from)?;
                 check(Privilege::Create, to)?;
             }
-            Statement::AlterTable(alter) => check(Privilege::Alter, &alter.name)?,
+            Statement::AlterTable(alter) => {
+                check(Privilege::Alter, &alter.name)?;
+                let has_row_mutation = alter.commands.iter().any(|cmd| {
+                    matches!(
+                        cmd,
+                        coordinator_sql::AlterCommand::Delete { .. }
+                            | coordinator_sql::AlterCommand::Update { .. }
+                    )
+                });
+                if has_row_mutation
+                    && (alter.name.schema.is_some()
+                        || !self.temporary.contains_object(&alter.name.name))
+                {
+                    let db_name = target_database(&self.current_name, &alter.name);
+                    if self
+                        .statement_access()
+                        .has_row_policies(db_name, &alter.name.name)
+                    {
+                        return Err(Error::new(
+                            ErrorCode::RowPolicyViolation,
+                            format!(
+                                "ALTER TABLE row mutations are not permitted on table '{}' while row-level security policies apply; use UPDATE or DELETE instead",
+                                alter.name.name
+                            ),
+                        ));
+                    }
+                }
+            }
             Statement::Optimize { table, .. } => check(Privilege::Optimize, table)?,
             Statement::System { action, table } => match action {
                 coordinator_sql::SystemAction::FlushAsyncInsertQueue => {
@@ -942,7 +1022,16 @@ impl SqlEngine {
             | Statement::DropUser(_)
             | Statement::CreateRole(_)
             | Statement::AlterRole(_)
-            | Statement::DropRole(_) => {
+            | Statement::DropRole(_)
+            | Statement::CreateRowPolicy(_)
+            | Statement::AlterRowPolicy(_)
+            | Statement::DropRowPolicy(_)
+            | Statement::CreateSettingsProfile(_)
+            | Statement::AlterSettingsProfile(_)
+            | Statement::DropSettingsProfile(_)
+            | Statement::CreateQuota(_)
+            | Statement::AlterQuota(_)
+            | Statement::DropQuota(_) => {
                 if !self.access.is_unrestricted() {
                     self.statement_access().check_access()?;
                 }
@@ -1141,6 +1230,69 @@ impl SqlEngine {
                     ));
                 }
             }
+            Statement::ShowCreateRowPolicy { name, target } => {
+                if !self.can_view_all_access() {
+                    let db = target_database(&self.current_name, target);
+                    let snap = self.access_store.snapshot();
+                    let key = coordinator_catalog::access::RowPolicyKey {
+                        database: db.to_owned(),
+                        table: target.name.clone(),
+                        name: name.clone(),
+                    };
+                    let granted: Vec<String> =
+                        snap.all_granted_roles(self.rt.user()).into_iter().collect();
+                    let visible = snap
+                        .row_policies
+                        .get(&key)
+                        .is_some_and(|p| p.subjects.matches(self.rt.user(), &granted));
+                    if !visible {
+                        return Err(Error::new(
+                            ErrorCode::AccessDenied,
+                            format!(
+                                "User {} has no ACCESS or SYSTEM right to inspect row policy '{name}' on {db}.{}",
+                                self.rt.user(),
+                                target.name
+                            ),
+                        ));
+                    }
+                }
+            }
+            Statement::ShowCreateSettingsProfile { name } => {
+                if !self.can_view_all_access() {
+                    let snap = self.access_store.snapshot();
+                    let roles = snap.all_granted_roles(self.rt.user());
+                    let visible = snap
+                        .all_applicable_profile_names(self.rt.user(), &roles)
+                        .contains(name);
+                    if !visible {
+                        return Err(Error::new(
+                            ErrorCode::AccessDenied,
+                            format!(
+                                "User {} has no ACCESS or SYSTEM right to inspect settings profile '{name}'",
+                                self.rt.user()
+                            ),
+                        ));
+                    }
+                }
+            }
+            Statement::ShowCreateQuota { name } if !self.can_view_all_access() => {
+                let snap = self.access_store.snapshot();
+                let granted: Vec<String> =
+                    snap.all_granted_roles(self.rt.user()).into_iter().collect();
+                let visible = snap
+                    .quotas
+                    .get(name)
+                    .is_some_and(|q| q.subjects.matches(self.rt.user(), &granted));
+                if !visible {
+                    return Err(Error::new(
+                        ErrorCode::AccessDenied,
+                        format!(
+                            "User {} has no ACCESS or SYSTEM right to inspect quota '{name}'",
+                            self.rt.user()
+                        ),
+                    ));
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -1225,7 +1377,7 @@ impl SqlEngine {
         if insert.returning.is_some() || plan_insert.returning.is_some() {
             return None;
         }
-        if !plan_insert.triggers.is_empty() {
+        if !plan_insert.triggers.is_empty() || plan_insert.rls_check.is_some() {
             return None;
         }
         let db_id = plan_insert.db;
@@ -1233,16 +1385,22 @@ impl SqlEngine {
             return None;
         }
         let def = self.snapshot.table_in(db_id, &plan_insert.table).ok()??;
-        if def.storage.relational_constraints
-            && (!def.constraints.uniques.is_empty() || !def.constraints.foreign_keys.is_empty())
-        {
-            return None;
-        }
         let db_name = self
             .snapshot
             .database(db_id)
             .map(|d| d.name.clone())
             .unwrap_or_else(|| self.current_name.to_string());
+        if self
+            .statement_access()
+            .has_row_policies(&db_name, &def.name)
+        {
+            return None;
+        }
+        if def.storage.relational_constraints
+            && (!def.constraints.uniques.is_empty() || !def.constraints.foreign_keys.is_empty())
+        {
+            return None;
+        }
         let types: Vec<DataType> = def.columns.iter().map(|c| c.data_type.clone()).collect();
         Some(AsyncInsertTarget {
             db_id,
@@ -1543,6 +1701,14 @@ impl SqlEngine {
         if let Ok(db) = self.alter_target_db(&update.table)
             && let Ok(Some(def)) = self.snapshot.table_in(db, &update.table.name)
         {
+            let db_name = self
+                .snapshot
+                .database(db)
+                .map(|d| d.name.as_str())
+                .unwrap_or(&self.current_name);
+            if self.statement_access().has_row_policies(db_name, &def.name) {
+                return true;
+            }
             if !def.checks.is_empty() {
                 return true;
             }
@@ -1596,13 +1762,23 @@ impl SqlEngine {
         }
         if let Ok(db) = self.alter_target_db(&delete.table)
             && let Ok(Some(def)) = self.snapshot.table_in(db, &delete.table.name)
-            && self
+        {
+            let db_name = self
+                .snapshot
+                .database(db)
+                .map(|d| d.name.as_str())
+                .unwrap_or(&self.current_name);
+            if self.statement_access().has_row_policies(db_name, &def.name) {
+                return true;
+            }
+            if self
                 .snapshot
                 .triggers_on_table(def.storage.table_id)
                 .iter()
                 .any(|t| t.enabled && t.matches_delete())
-        {
-            return true;
+            {
+                return true;
+            }
         }
         false
     }

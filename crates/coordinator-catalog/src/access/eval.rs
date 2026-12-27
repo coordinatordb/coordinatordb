@@ -15,10 +15,14 @@ use coordinator_types::{ActiveRoleSet, Error, ErrorCode, GrantObjectKind, Privil
 
 use crate::access::model::{
     AccessMutation, AccountStatus, AuthMode, GrantKey, GrantTarget, GranteeKind,
-    PasswordCredential, RESERVED_NODE_USER, RoleGrantKey, RoleRecord, SqlAccessState, UserRecord,
+    PasswordCredential, QuotaRecord, RESERVED_NODE_USER, RoleGrantKey, RoleRecord, RowPolicyKey,
+    RowPolicyRecord, SettingsProfileRecord, SqlAccessState, UserRecord,
 };
 use crate::access::password::{dummy_verify, validate_argon2id_hash, verify_password};
 use crate::access::store::format_valid_until;
+use crate::access::wave2::{
+    apply_wave2_mutation, remove_subject_from_wave2_objects, rename_subject_in_wave2_objects,
+};
 
 /** Return current wall-clock UTC time in milliseconds since the Unix epoch. */
 pub fn now_utc_ms() -> i64 {
@@ -46,6 +50,12 @@ pub struct AccessSnapshot {
     pub grants: BTreeMap<GrantKey, bool>,
     /** Role memberships keyed by [`RoleGrantKey`], storing `with_admin_option`. */
     pub role_grants: BTreeMap<RoleGrantKey, bool>,
+    /** Row-level security policies keyed by `(database, table, name)`. */
+    pub row_policies: BTreeMap<RowPolicyKey, RowPolicyRecord>,
+    /** Named settings profiles keyed by profile name. */
+    pub settings_profiles: BTreeMap<String, SettingsProfileRecord>,
+    /** Resource quotas keyed by quota name. */
+    pub quotas: BTreeMap<String, QuotaRecord>,
 }
 
 impl AccessSnapshot {
@@ -57,6 +67,9 @@ impl AccessSnapshot {
             roles: sql_state.roles.clone(),
             grants: sql_state.grants.clone(),
             role_grants: sql_state.role_grants.clone(),
+            row_policies: sql_state.row_policies.clone(),
+            settings_profiles: sql_state.settings_profiles.clone(),
+            quotas: sql_state.quotas.clone(),
         }
     }
 
@@ -796,6 +809,7 @@ pub fn apply_mutation_to_state(
                             (k, v)
                         })
                         .collect();
+                    rename_subject_in_wave2_objects(&mut next, name, new_name);
                     new_name.clone()
                 }
                 _ => name.clone(),
@@ -829,6 +843,7 @@ pub fn apply_mutation_to_state(
                 .retain(|k, _| !(k.grantee_kind == GranteeKind::User && k.grantee_name == *name));
             next.role_grants
                 .retain(|k, _| !(k.grantee_kind == GranteeKind::User && k.grantee_name == *name));
+            remove_subject_from_wave2_objects(&mut next, name);
             check_anti_lockout(&next, now_ms)?;
         }
 
@@ -905,6 +920,7 @@ pub fn apply_mutation_to_state(
                         (k, v)
                     })
                     .collect();
+                rename_subject_in_wave2_objects(&mut next, name, rename_to);
             }
         }
 
@@ -925,6 +941,7 @@ pub fn apply_mutation_to_state(
                 !(k.grantee_kind == GranteeKind::Role && k.grantee_name == *name)
                     && k.role_name != *name
             });
+            remove_subject_from_wave2_objects(&mut next, name);
             check_anti_lockout(&next, now_ms)?;
         }
 
@@ -1089,6 +1106,20 @@ pub fn apply_mutation_to_state(
                 }
             }
             check_anti_lockout(&next, now_ms)?;
+        }
+
+        AccessMutation::CreateRowPolicy { .. }
+        | AccessMutation::AlterRowPolicy { .. }
+        | AccessMutation::DropRowPolicy { .. }
+        | AccessMutation::CreateSettingsProfile { .. }
+        | AccessMutation::AlterSettingsProfile { .. }
+        | AccessMutation::DropSettingsProfile { .. }
+        | AccessMutation::CreateQuota { .. }
+        | AccessMutation::AlterQuota { .. }
+        | AccessMutation::DropQuota { .. } => {
+            if !apply_wave2_mutation(&mut next, mutation)? {
+                return Ok((next, false));
+            }
         }
     }
 

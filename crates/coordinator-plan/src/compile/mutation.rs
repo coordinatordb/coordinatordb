@@ -124,6 +124,18 @@ pub(crate) fn compile_mutation_commands(
     def: &TableDef,
     commands: &[AlterCommand],
 ) -> Result<Vec<MutationCommandPlan>> {
+    if db != DatabaseId::TEMPORARY && db != DatabaseId::SYSTEM {
+        let db_name = ctx.catalog.database_name(db).unwrap_or("default");
+        if ctx.access.has_row_policies(db_name, &def.name) {
+            return Err(Error::new(
+                ErrorCode::RowPolicyViolation,
+                format!(
+                    "ALTER TABLE row mutations are not permitted on table '{}' while row-level security policies apply; use UPDATE or DELETE instead",
+                    def.name
+                ),
+            ));
+        }
+    }
     let sources = [Source::base_table(def.name.clone(), def, db, 0)];
     let scope = Scope::new(&sources);
     let mut out = Vec::with_capacity(commands.len());

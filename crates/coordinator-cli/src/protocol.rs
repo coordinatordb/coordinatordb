@@ -128,11 +128,18 @@ pub const MIN_FRAME: usize = 1024;
  * [`REQUEST_FETCH_BY_LOCATOR`], [`REQUEST_SEARCH_RELEASE_SNAPSHOT`]) and `Float64`
  * query setting wire encoding.
  *
+ * Version 23 adds end-user [`coordinator::ExecutionIdentity`] propagation across
+ * inter-node shard RPCs ([`REQUEST_SHARD_QUERY`], [`REQUEST_SHARD_QUERY_STREAM`],
+ * [`REQUEST_SHARD_INSERT`], [`REQUEST_DAG_STAGE_SCATTER`], [`REQUEST_DAG_STAGE_STREAM`],
+ * [`REQUEST_TX_QUERY`], [`REQUEST_TX_QUERY_STREAM`], [`REQUEST_TX_INSERT`],
+ * [`REQUEST_SEARCH_SCATTER`]) so row policies and settings profiles are enforced
+ * identically on remote shards.
+ *
  * Keep the error response layout (see [`error_response`]) in every later version:
  * a server refuses a hello of another version with an error response, and the
  * client can print that refusal only if it can still read it.
  */
-pub const PROTOCOL_VERSION: u32 = 22;
+pub const PROTOCOL_VERSION: u32 = 23;
 
 /** Maximum allowed byte length of one full-text query string in `REQUEST_SEARCH_TERM_STATS`. */
 pub const MAX_SEARCH_PROBE_QUERY_BYTES: usize = 64 * 1024;
@@ -300,6 +307,12 @@ pub const REQUEST_SEARCH_SCATTER: u8 = 53;
 pub const REQUEST_FETCH_BY_LOCATOR: u8 = 54;
 /** Request kind: idempotently release a pinned server-side search snapshot lease (`HELLO_FLAG_LOCAL_ONLY`). */
 pub const REQUEST_SEARCH_RELEASE_SNAPSHOT: u8 = 55;
+/** Request kind: execute one SQL statement on a shard with forwarded end-user [`ExecutionIdentity`] (`HELLO_FLAG_LOCAL_ONLY`). */
+pub const REQUEST_SHARD_QUERY: u8 = 56;
+/** Request kind: stream one SQL query on a shard with forwarded end-user [`ExecutionIdentity`] (`HELLO_FLAG_LOCAL_ONLY`). */
+pub const REQUEST_SHARD_QUERY_STREAM: u8 = 57;
+/** Request kind: begin a streaming formatted `INSERT` on a shard with forwarded end-user [`ExecutionIdentity`] (`HELLO_FLAG_LOCAL_ONLY`). */
+pub const REQUEST_SHARD_INSERT: u8 = 58;
 
 /** Response status: the request succeeded; the rest is its result. */
 pub const STATUS_OK: u8 = 0;
@@ -500,6 +513,7 @@ pub enum Request<'a> {
         current_db: &'a str,
         sql: &'a str,
         settings: Vec<coordinator_sql::Setting>,
+        identity: Option<coordinator::ExecutionIdentity>,
     },
     /** Execute a streaming `SELECT` inside enlisted participant transaction `gtx_id`. */
     TxQueryStream {
@@ -507,6 +521,7 @@ pub enum Request<'a> {
         current_db: &'a str,
         sql: &'a str,
         settings: Vec<coordinator_sql::Setting>,
+        identity: Option<coordinator::ExecutionIdentity>,
     },
     /** Start a streaming formatted `INSERT` inside enlisted participant transaction `gtx_id`. */
     TxInsert {
@@ -515,6 +530,7 @@ pub enum Request<'a> {
         prefix: &'a str,
         format: &'a str,
         settings: Vec<coordinator_sql::Setting>,
+        identity: Option<coordinator::ExecutionIdentity>,
     },
     /** Forward `SAVEPOINT` / `ROLLBACK TO` / `RELEASE` inside `gtx_id`. */
     TxSavepoint {
@@ -552,6 +568,25 @@ pub enum Request<'a> {
     /** Idempotently release a pinned server-side search snapshot lease (`REQUEST_SEARCH_RELEASE_SNAPSHOT`). */
     SearchReleaseSnapshot {
         snapshot_token: u64,
+    },
+    /** Execute a shard-forwarded SQL query under optional end-user [`ExecutionIdentity`]. */
+    ShardQuery {
+        sql: &'a str,
+        settings: Vec<coordinator_sql::Setting>,
+        identity: Option<coordinator::ExecutionIdentity>,
+    },
+    /** Stream a shard-forwarded SQL query under optional end-user [`ExecutionIdentity`]. */
+    ShardQueryStream {
+        sql: &'a str,
+        settings: Vec<coordinator_sql::Setting>,
+        identity: Option<coordinator::ExecutionIdentity>,
+    },
+    /** Begin a shard-forwarded streaming `INSERT` under optional end-user [`ExecutionIdentity`]. */
+    ShardInsert {
+        prefix: &'a str,
+        format: &'a str,
+        settings: Vec<coordinator_sql::Setting>,
+        identity: Option<coordinator::ExecutionIdentity>,
     },
     /**
      * Open the session: the client speaks protocol version `protocol`, `flags` carries
@@ -666,6 +701,103 @@ pub fn write_query_with_limit(
         ErrorCode::RequestTooLarge,
         max_message,
     )
+}
+
+/** Append an optional [`coordinator::ExecutionIdentity`] to a wire payload. */
+fn append_execution_identity(
+    payload: &mut Vec<u8>,
+    identity: Option<&coordinator::ExecutionIdentity>,
+) {
+    match identity {
+        None => payload.push(0),
+        Some(id) => {
+            payload.push(1);
+            push_short_str(payload, &id.user);
+            match &id.active_roles {
+                coordinator::ActiveRoleSet::All => payload.push(0),
+                coordinator::ActiveRoleSet::None => payload.push(1),
+                coordinator::ActiveRoleSet::Named(roles) => {
+                    payload.push(2);
+                    payload.extend_from_slice(&(roles.len() as u32).to_be_bytes());
+                    for role in roles {
+                        push_short_str(payload, role);
+                    }
+                }
+            }
+            payload.extend_from_slice(&id.access_version.to_be_bytes());
+        }
+    }
+}
+
+/** Decode an optional [`coordinator::ExecutionIdentity`] from the head of `r` (empty = `None`). */
+fn decode_optional_execution_identity(
+    r: &mut &[u8],
+) -> Result<Option<coordinator::ExecutionIdentity>, Error> {
+    let invalid = || Error::new(ErrorCode::ProtocolError, "invalid execution identity");
+    if r.is_empty() {
+        return Ok(None);
+    }
+    match take_u8(r) {
+        Some(0) => Ok(None),
+        Some(1) => {
+            let user = take_str_ref(r).ok_or_else(invalid)?.to_owned();
+            let active_roles = match take_u8(r) {
+                Some(0) => coordinator::ActiveRoleSet::All,
+                Some(1) => coordinator::ActiveRoleSet::None,
+                Some(2) => {
+                    let count = take_be_u32(r).ok_or_else(invalid)? as usize;
+                    if count > 4096 {
+                        return Err(invalid());
+                    }
+                    let mut roles = Vec::with_capacity(count.min(64));
+                    for _ in 0..count {
+                        roles.push(take_str_ref(r).ok_or_else(invalid)?.to_owned());
+                    }
+                    coordinator::ActiveRoleSet::Named(roles)
+                }
+                _ => return Err(invalid()),
+            };
+            let access_version = take_be_u64(r).ok_or_else(invalid)?;
+            Ok(Some(coordinator::ExecutionIdentity {
+                user,
+                active_roles,
+                access_version,
+            }))
+        }
+        _ => Err(invalid()),
+    }
+}
+
+/** Send a [`REQUEST_SHARD_QUERY`] frame executing `sql` under `identity` on a remote shard. */
+pub fn write_shard_query_with_limit(
+    writer: &mut impl Write,
+    sql: &str,
+    settings: &[coordinator_sql::Setting],
+    identity: Option<&coordinator::ExecutionIdentity>,
+    max_message: usize,
+) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(sql.len() + settings.len() * 24 + 32);
+    payload.push(REQUEST_SHARD_QUERY);
+    append_execution_identity(&mut payload, identity);
+    append_settings(&mut payload, settings)?;
+    payload.extend_from_slice(sql.as_bytes());
+    write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
+}
+
+/** Send a [`REQUEST_SHARD_QUERY_STREAM`] frame streaming `sql` under `identity` on a remote shard. */
+pub fn write_shard_query_stream_with_limit(
+    writer: &mut impl Write,
+    sql: &str,
+    settings: &[coordinator_sql::Setting],
+    identity: Option<&coordinator::ExecutionIdentity>,
+    max_message: usize,
+) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(sql.len() + settings.len() * 24 + 32);
+    payload.push(REQUEST_SHARD_QUERY_STREAM);
+    append_execution_identity(&mut payload, identity);
+    append_settings(&mut payload, settings)?;
+    payload.extend_from_slice(sql.as_bytes());
+    write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
 }
 
 /** Send one statement and its typed request-level settings. */
@@ -931,6 +1063,30 @@ pub fn write_insert_with_limit(
 ) -> io::Result<()> {
     let mut payload = Vec::with_capacity(prefix.len() + format.len() + settings.len() * 24 + 5);
     payload.push(REQUEST_INSERT);
+    append_settings(&mut payload, settings)?;
+    let length = u16::try_from(format.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "format name is too long"))?;
+    payload.extend_from_slice(&length.to_be_bytes());
+    payload.extend_from_slice(format.as_bytes());
+    payload.extend_from_slice(prefix.as_bytes());
+    write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
+}
+
+/**
+ * Begin a shard-forwarded streaming `INSERT` (`REQUEST_SHARD_INSERT`) carrying optional
+ * end-user [`coordinator::ExecutionIdentity`], then send `write_insert_data` and `write_insert_end`.
+ */
+pub fn write_shard_insert_with_limit(
+    writer: &mut impl Write,
+    prefix: &str,
+    format: &str,
+    settings: &[coordinator_sql::Setting],
+    identity: Option<&coordinator::ExecutionIdentity>,
+    max_message: usize,
+) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(prefix.len() + format.len() + settings.len() * 24 + 32);
+    payload.push(REQUEST_SHARD_INSERT);
+    append_execution_identity(&mut payload, identity);
     append_settings(&mut payload, settings)?;
     let length = u16::try_from(format.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "format name is too long"))?;
@@ -1656,6 +1812,7 @@ pub fn write_dag_stage_scatter_with_limit(
         }
         None => payload.push(0),
     }
+    append_execution_identity(&mut payload, req.identity.as_ref());
     write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
 }
 
@@ -1724,6 +1881,7 @@ pub fn write_dag_stage_stream_with_limit(
         }
         None => payload.push(0),
     }
+    append_execution_identity(&mut payload, req.identity.as_ref());
     write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
 }
 
@@ -1752,14 +1910,16 @@ pub fn write_tx_query_with_limit(
     current_db: &str,
     sql: &str,
     settings: &[coordinator_sql::Setting],
+    identity: Option<&coordinator::ExecutionIdentity>,
     max_message: usize,
 ) -> io::Result<()> {
-    let mut payload = Vec::with_capacity(24 + current_db.len() + sql.len());
+    let mut payload = Vec::with_capacity(48 + current_db.len() + sql.len());
     payload.push(REQUEST_TX_QUERY);
     payload.extend_from_slice(&gtx_id.to_be_bytes());
     push_short_str(&mut payload, current_db);
     push_long_str(&mut payload, sql);
     append_settings(&mut payload, settings)?;
+    append_execution_identity(&mut payload, identity);
     write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
 }
 
@@ -1770,18 +1930,21 @@ pub fn write_tx_query_stream_with_limit(
     current_db: &str,
     sql: &str,
     settings: &[coordinator_sql::Setting],
+    identity: Option<&coordinator::ExecutionIdentity>,
     max_message: usize,
 ) -> io::Result<()> {
-    let mut payload = Vec::with_capacity(24 + current_db.len() + sql.len());
+    let mut payload = Vec::with_capacity(48 + current_db.len() + sql.len());
     payload.push(REQUEST_TX_QUERY_STREAM);
     payload.extend_from_slice(&gtx_id.to_be_bytes());
     push_short_str(&mut payload, current_db);
     push_long_str(&mut payload, sql);
     append_settings(&mut payload, settings)?;
+    append_execution_identity(&mut payload, identity);
     write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
 }
 
 /** Send a [`REQUEST_TX_INSERT`] frame starting a streaming `INSERT` inside `gtx_id`. */
+#[allow(clippy::too_many_arguments)]
 pub fn write_tx_insert_with_limit(
     writer: &mut impl Write,
     gtx_id: u128,
@@ -1789,15 +1952,17 @@ pub fn write_tx_insert_with_limit(
     prefix: &str,
     format: &str,
     settings: &[coordinator_sql::Setting],
+    identity: Option<&coordinator::ExecutionIdentity>,
     max_message: usize,
 ) -> io::Result<()> {
-    let mut payload = Vec::with_capacity(28 + current_db.len() + prefix.len() + format.len());
+    let mut payload = Vec::with_capacity(48 + current_db.len() + prefix.len() + format.len());
     payload.push(REQUEST_TX_INSERT);
     payload.extend_from_slice(&gtx_id.to_be_bytes());
     push_short_str(&mut payload, current_db);
     push_long_str(&mut payload, prefix);
     push_short_str(&mut payload, format);
     append_settings(&mut payload, settings)?;
+    append_execution_identity(&mut payload, identity);
     write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
 }
 
@@ -2274,11 +2439,12 @@ pub fn write_search_scatter_with_limit(
             "search scatter header too large",
         )
     })?;
-    let mut payload = Vec::with_capacity(1 + 4 + header_json.len() + 32);
+    let mut payload = Vec::with_capacity(1 + 4 + header_json.len() + 48);
     payload.push(REQUEST_SEARCH_SCATTER);
     payload.extend_from_slice(&header_len.to_be_bytes());
     payload.extend_from_slice(&header_json);
     append_settings(&mut payload, &req.settings)?;
+    append_execution_identity(&mut payload, req.identity.as_ref());
     write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
 }
 
@@ -2816,6 +2982,26 @@ pub fn decode_request(payload: &[u8]) -> Result<Request<'_>, Error> {
                 settings,
             })
         }
+        REQUEST_SHARD_QUERY => {
+            let mut r = body;
+            let identity = decode_optional_execution_identity(&mut r)?;
+            let (settings, sql_bytes) = decode_query_settings(r)?;
+            Ok(Request::ShardQuery {
+                sql: text(sql_bytes)?,
+                settings,
+                identity,
+            })
+        }
+        REQUEST_SHARD_QUERY_STREAM => {
+            let mut r = body;
+            let identity = decode_optional_execution_identity(&mut r)?;
+            let (settings, sql_bytes) = decode_query_settings(r)?;
+            Ok(Request::ShardQueryStream {
+                sql: text(sql_bytes)?,
+                settings,
+                identity,
+            })
+        }
         REQUEST_QUERY_PARAMS => {
             let (settings, mut rest) = decode_query_settings(body)?;
             let params = decode_query_params(&mut rest)?;
@@ -2887,6 +3073,23 @@ pub fn decode_request(payload: &[u8]) -> Result<Request<'_>, Error> {
                 prefix: text(prefix)?,
                 format: text(format)?,
                 settings,
+            })
+        }
+        REQUEST_SHARD_INSERT => {
+            let mut r = body;
+            let identity = decode_optional_execution_identity(&mut r)?;
+            let (settings, body) = decode_query_settings(r)?;
+            let (length, body) = body
+                .split_first_chunk::<2>()
+                .ok_or_else(|| invalid("invalid shard insert request"))?;
+            let (format, prefix) = body
+                .split_at_checked(u16::from_be_bytes(*length) as usize)
+                .ok_or_else(|| invalid("invalid shard insert request"))?;
+            Ok(Request::ShardInsert {
+                prefix: text(prefix)?,
+                format: text(format)?,
+                settings,
+                identity,
             })
         }
         REQUEST_INSERT_DATA => Ok(Request::InsertData(body)),
@@ -3225,6 +3428,7 @@ pub fn decode_request(payload: &[u8]) -> Result<Request<'_>, Error> {
                 ),
                 _ => return Err(invalid("invalid DAG stage scatter")),
             };
+            let identity = decode_optional_execution_identity(&mut tail)?;
             if !tail.is_empty() {
                 return Err(invalid("invalid DAG stage scatter"));
             }
@@ -3244,6 +3448,7 @@ pub fn decode_request(payload: &[u8]) -> Result<Request<'_>, Error> {
                 compression,
                 settings,
                 gtx_id,
+                identity,
             }))
         }
         REQUEST_SHUFFLE_PUSH => {
@@ -3305,6 +3510,7 @@ pub fn decode_request(payload: &[u8]) -> Result<Request<'_>, Error> {
                 ),
                 _ => return Err(invalid("invalid DAG stage stream")),
             };
+            let identity = decode_optional_execution_identity(&mut tail)?;
             if !tail.is_empty() {
                 return Err(invalid("invalid DAG stage stream"));
             }
@@ -3321,6 +3527,7 @@ pub fn decode_request(payload: &[u8]) -> Result<Request<'_>, Error> {
                 consumed_inputs,
                 settings,
                 gtx_id,
+                identity,
             }))
         }
         REQUEST_SHUFFLE_ABORT => {
@@ -3371,7 +3578,8 @@ pub fn decode_request(payload: &[u8]) -> Result<Request<'_>, Error> {
             let gtx_id = take_be_u128(&mut r).ok_or_else(|| invalid("invalid tx query"))?;
             let current_db = take_str_ref(&mut r).ok_or_else(|| invalid("invalid tx query"))?;
             let sql = take_long_str(&mut r).ok_or_else(|| invalid("invalid tx query"))?;
-            let (settings, tail) = decode_query_settings(r)?;
+            let (settings, mut tail) = decode_query_settings(r)?;
+            let identity = decode_optional_execution_identity(&mut tail)?;
             if !tail.is_empty() {
                 return Err(invalid("invalid tx query"));
             }
@@ -3380,6 +3588,7 @@ pub fn decode_request(payload: &[u8]) -> Result<Request<'_>, Error> {
                 current_db,
                 sql,
                 settings,
+                identity,
             })
         }
         REQUEST_TX_QUERY_STREAM => {
@@ -3388,7 +3597,8 @@ pub fn decode_request(payload: &[u8]) -> Result<Request<'_>, Error> {
             let current_db =
                 take_str_ref(&mut r).ok_or_else(|| invalid("invalid tx query stream"))?;
             let sql = take_long_str(&mut r).ok_or_else(|| invalid("invalid tx query stream"))?;
-            let (settings, tail) = decode_query_settings(r)?;
+            let (settings, mut tail) = decode_query_settings(r)?;
+            let identity = decode_optional_execution_identity(&mut tail)?;
             if !tail.is_empty() {
                 return Err(invalid("invalid tx query stream"));
             }
@@ -3397,6 +3607,7 @@ pub fn decode_request(payload: &[u8]) -> Result<Request<'_>, Error> {
                 current_db,
                 sql,
                 settings,
+                identity,
             })
         }
         REQUEST_TX_INSERT => {
@@ -3405,16 +3616,23 @@ pub fn decode_request(payload: &[u8]) -> Result<Request<'_>, Error> {
             let current_db = take_str_ref(&mut r).ok_or_else(|| invalid("invalid tx insert"))?;
             let prefix = take_long_str(&mut r).ok_or_else(|| invalid("invalid tx insert"))?;
             let format = take_str_ref(&mut r).ok_or_else(|| invalid("invalid tx insert"))?;
-            let (settings, tail) = decode_query_settings(r)?;
-            if !tail.is_empty() {
-                return Err(invalid("invalid tx insert"));
-            }
+            let (settings, mut tail) = decode_query_settings(r)?;
+            let identity = if tail.is_empty() {
+                None
+            } else {
+                let id = decode_optional_execution_identity(&mut tail)?;
+                if !tail.is_empty() {
+                    return Err(invalid("invalid tx insert"));
+                }
+                id
+            };
             Ok(Request::TxInsert {
                 gtx_id,
                 current_db,
                 prefix,
                 format,
                 settings,
+                identity,
             })
         }
         REQUEST_TX_SAVEPOINT => {
@@ -3524,7 +3742,8 @@ pub fn decode_request(payload: &[u8]) -> Result<Request<'_>, Error> {
             } else {
                 None
             };
-            let (settings, tail) = decode_query_settings(rest)?;
+            let (settings, mut tail) = decode_query_settings(rest)?;
+            let identity = decode_optional_execution_identity(&mut tail)?;
             if !tail.is_empty() {
                 return Err(invalid("invalid search scatter trailing bytes"));
             }
@@ -3539,6 +3758,7 @@ pub fn decode_request(payload: &[u8]) -> Result<Request<'_>, Error> {
                 pin_snapshot: header.pin_snapshot,
                 snapshot_ttl_ms: header.snapshot_ttl_ms,
                 compression,
+                identity,
             })))
         }
         REQUEST_FETCH_BY_LOCATOR => {
@@ -5479,6 +5699,7 @@ mod tests {
             compression: WireCompression::Zstd,
             settings: Vec::new(),
             gtx_id: Some(0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00),
+            identity: None,
         };
         wire.clear();
         write_dag_stage_scatter_with_limit(&mut wire, &scatter, MAX_FRAME).unwrap();
@@ -5501,6 +5722,7 @@ mod tests {
             consumed_inputs: vec![0],
             settings: Vec::new(),
             gtx_id: None,
+            identity: None,
         };
         wire.clear();
         write_dag_stage_stream_with_limit(&mut wire, &stage, MAX_FRAME).unwrap();
@@ -5559,6 +5781,7 @@ mod tests {
             "shop",
             "INSERT INTO t VALUES (1)",
             &[],
+            None,
             MAX_FRAME,
         )
         .unwrap();
@@ -5570,6 +5793,7 @@ mod tests {
                 current_db: "shop",
                 sql: "INSERT INTO t VALUES (1)",
                 settings: Vec::new(),
+                identity: None,
             }
         );
 
@@ -5580,6 +5804,7 @@ mod tests {
             "shop",
             "SELECT id FROM t",
             &[],
+            None,
             MAX_FRAME,
         )
         .unwrap();
@@ -5591,10 +5816,16 @@ mod tests {
                 current_db: "shop",
                 sql: "SELECT id FROM t",
                 settings: Vec::new(),
+                identity: None,
             }
         );
 
         wire.clear();
+        let shard_identity = coordinator::ExecutionIdentity {
+            user: "alice".to_owned(),
+            active_roles: coordinator::ActiveRoleSet::Named(vec!["analyst".to_owned()]),
+            access_version: 42,
+        };
         write_tx_insert_with_limit(
             &mut wire,
             gtx_id,
@@ -5602,6 +5833,7 @@ mod tests {
             "INSERT INTO t",
             "TSV",
             &[],
+            Some(&shard_identity),
             MAX_FRAME,
         )
         .unwrap();
@@ -5614,6 +5846,28 @@ mod tests {
                 prefix: "INSERT INTO t",
                 format: "TSV",
                 settings: Vec::new(),
+                identity: Some(shard_identity.clone()),
+            }
+        );
+
+        wire.clear();
+        write_shard_insert_with_limit(
+            &mut wire,
+            "INSERT INTO t",
+            "TSV",
+            &[],
+            Some(&shard_identity),
+            MAX_FRAME,
+        )
+        .unwrap();
+        let frame = read_frame(&mut wire.as_slice()).unwrap().unwrap();
+        assert_eq!(
+            decode_request(&frame).unwrap(),
+            Request::ShardInsert {
+                prefix: "INSERT INTO t",
+                format: "TSV",
+                settings: Vec::new(),
+                identity: Some(shard_identity),
             }
         );
 
@@ -5911,6 +6165,7 @@ mod tests {
             pin_snapshot: true,
             snapshot_ttl_ms: 15_000,
             compression: WireCompression::Zstd,
+            identity: None,
         };
         wire.clear();
         write_search_scatter_with_limit(&mut wire, &scatter_req, MAX_FRAME).unwrap();
