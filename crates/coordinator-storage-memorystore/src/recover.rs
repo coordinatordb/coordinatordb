@@ -600,6 +600,7 @@ mod tests {
                 capabilities: Capabilities::EMPTY,
                 own_files: true,
                 relational_constraints: true,
+                merges_rows: false,
                 table_id: 77,
                 clause: None,
                 partition_key: None,

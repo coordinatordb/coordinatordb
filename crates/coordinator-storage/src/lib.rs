@@ -47,6 +47,7 @@ pub use search::{
 };
 pub use session::StorageSession;
 pub use set::{StorageSet, StorageTarget, StorageView};
+pub use sorting_key::resolve_sorting_key;
 pub use table::{
     AddressedRows, ColumnSizes, ColumnStats, DistributedTableProvider, ExchangeSource, Extremum,
     IndexPruning, JoinKeyStats, KeyPrefix, KeyRange, OnReadCounts, OwnedTextScan, OwnedVectorScan,

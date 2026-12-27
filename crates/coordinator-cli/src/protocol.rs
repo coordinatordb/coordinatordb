@@ -1699,6 +1699,9 @@ fn append_dag_config(payload: &mut Vec<u8>, cfg: &DagPlanConfig) {
     if cfg.optimizer.enable_runtime_bloom_filters {
         opt_flags |= 1 << 2;
     }
+    if cfg.optimizer.read_merged_final {
+        opt_flags |= 1 << 3;
+    }
     payload.push(opt_flags);
     payload.extend_from_slice(&cfg.optimizer.runtime_filter_max_bytes.to_be_bytes());
 }
@@ -1731,6 +1734,7 @@ fn decode_dag_config(r: &mut &[u8]) -> Result<DagPlanConfig, Error> {
             enable_join_reordering: (opt_flags & (1 << 1)) != 0,
             enable_runtime_bloom_filters: (opt_flags & (1 << 2)) != 0,
             runtime_filter_max_bytes,
+            read_merged_final: (opt_flags & (1 << 3)) != 0,
         },
     })
 }
@@ -5672,7 +5676,10 @@ mod tests {
             broadcast_threshold_bytes: 16 * 1024 * 1024,
             join_mode: DagJoinMode::Auto,
             group_by_mode: DagGroupByMode::Auto,
-            optimizer: PlannerSettings::default(),
+            optimizer: PlannerSettings {
+                read_merged_final: true,
+                ..PlannerSettings::default()
+            },
         };
         let scatter = DagStageScatterRequest {
             exchange_id: 0xDEAD_BEEF_1234,
@@ -6273,5 +6280,28 @@ mod tests {
                 .error_code(),
             ErrorCode::ProtocolError
         );
+    }
+
+    #[test]
+    fn dag_config_round_trips_read_merged_final_flag() {
+        for flag in [false, true] {
+            let cfg = DagPlanConfig {
+                shard_count: 4,
+                broadcast_threshold_bytes: 8 * 1024 * 1024,
+                join_mode: DagJoinMode::Auto,
+                group_by_mode: DagGroupByMode::Auto,
+                optimizer: PlannerSettings {
+                    read_merged_final: flag,
+                    ..PlannerSettings::default()
+                },
+            };
+            let mut buf = Vec::new();
+            append_dag_config(&mut buf, &cfg);
+            let mut cursor = buf.as_slice();
+            let decoded = decode_dag_config(&mut cursor).unwrap();
+            assert!(cursor.is_empty());
+            assert_eq!(decoded, cfg);
+            assert_eq!(decoded.optimizer.read_merged_final, flag);
+        }
     }
 }

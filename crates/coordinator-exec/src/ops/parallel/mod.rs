@@ -259,7 +259,7 @@ fn counts_without_reading(node: &PlanNode) -> bool {
         PlanNode::Project { input, .. } => counts_without_reading(input),
         PlanNode::SeqScan(scan) => scan.runtime_filters.is_empty(),
         PlanNode::SortingKeyScan(scan) => {
-            scan.prewhere.is_none() && scan.runtime_filters.is_empty()
+            !scan.final_merge && scan.prewhere.is_none() && scan.runtime_filters.is_empty()
         }
         _ => false,
     }

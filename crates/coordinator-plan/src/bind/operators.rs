@@ -883,6 +883,7 @@ fn in_table_select_star(name: &QualifiedName, args: &[Expr]) -> Select {
             name: name.clone(),
             alias: None,
             sample: None,
+            final_: false,
         }
     } else {
         TableOrSubquery::TableFunction {

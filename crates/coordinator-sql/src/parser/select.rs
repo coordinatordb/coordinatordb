@@ -991,6 +991,7 @@ impl<'a> Parser<'a> {
         if self.at_settings_clause()
             || self.at_ident_eq("format")
             || (self.stop_at_loop && self.at_ident_eq("loop"))
+            || (exclude_indexed && self.peek_ident_eq(0, "final"))
         {
             return false;
         }
@@ -1364,15 +1365,31 @@ impl<'a> Parser<'a> {
                 }
             } else {
                 let mut alias = self.parse_opt_alias(true)?;
-                let sample = if self.eat_kw(Keyword::Sample) {
-                    let s = self.parse_sample_clause()?;
-                    if alias.is_none() {
-                        alias = self.parse_opt_alias(true)?;
+                let mut final_ = false;
+                let mut sample: Option<SampleClause> = None;
+                loop {
+                    if !final_ && self.eat_contextual_kw("final") {
+                        final_ = true;
+                        if alias.is_none() {
+                            alias = self.parse_opt_alias(true)?;
+                        }
+                        continue;
                     }
-                    Some(s)
-                } else {
-                    None
-                };
+                    if sample.is_none() && self.eat_kw(Keyword::Sample) {
+                        sample = Some(self.parse_sample_clause()?);
+                        if alias.is_none() {
+                            alias = self.parse_opt_alias(true)?;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                if self.peek_ident_eq(0, "final") {
+                    return self.error("duplicate FINAL modifier");
+                }
+                if self.check_kw(Keyword::Sample) {
+                    return self.error("duplicate SAMPLE clause");
+                }
                 if self.check_kw(Keyword::Indexed)
                     || (self.check_kw(Keyword::Not) && self.kw_at(1) == Some(Keyword::Indexed))
                 {
@@ -1382,6 +1399,7 @@ impl<'a> Parser<'a> {
                     name,
                     alias,
                     sample,
+                    final_,
                 }
             }
         };

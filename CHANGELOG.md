@@ -4,6 +4,22 @@
 
 ### Added
 
+- **`ColumnStore` merge modes (`replace` and `sum`), `SELECT ... FINAL`, and `read_merged_final` (`coordinator-sql`, `coordinator-catalog`, `coordinator-storage`, `coordinator-storage-columnstore`, `coordinator-plan`, `coordinator-exec`, `coordinator-engine`, `coordinator-cluster`, `coordinator-cli`, `coordinator`):**
+  - Added four immutable `ColumnStore` table settings (fixed at `CREATE TABLE`, enforced readonly on `ALTER TABLE ... MODIFY SETTING`, and protected against column `DROP`, `RENAME`, or incompatible `MODIFY`):
+    - `merge_mode` (`'standard'`, `'replace'`, or `'sum'`, default `'standard'`; canonicalized to lowercase in `SHOW CREATE TABLE`)
+    - `merge_version_column` (optional version column for `merge_mode = 'replace'`; higher version wins with `NULL` sorting below non-`NULL` and newer rows breaking ties)
+    - `merge_delete_column` (optional integer or `Bool` soft-delete flag column for `merge_mode = 'replace'`)
+    - `merge_sum_columns` (optional comma-separated list of summed numeric or `Decimal` columns for `merge_mode = 'sum'`; when omitted, sums all stored numeric and `Decimal` columns outside the sorting key and partition key)
+  - Added shared O(1)-memory streaming key-group folding (`MergeFolder`) across background merges, `OPTIMIZE TABLE ... FINAL` (including single-part duplicate compaction), and on-demand `FinalMergeCursor` scans:
+    - Preserves winning soft-delete tombstones across all partial merges (and exempts retained tombstones from TTL deletion), dropping them strictly during `FINAL` reads and full-partition merges covering every active part in the partition
+    - Sums consecutive equal-key rows in `sum` mode with `NULL + x = x`, `NULL + NULL = NULL`, wrapping integer addition at the declared bit width, IEEE-754 float addition, checked `Decimal` addition (`DECIMAL_OVERFLOW`), latest-row-wins for non-key non-sum columns, and preservation of zero-sum rows
+    - Preserves MVCC snapshot part recency ordering so uncommitted staged transaction parts fold as newest during `FINAL` reads
+  - Added contextual `FINAL` table modifier syntax in `FROM` and `JOIN` (compatible with aliases and `SAMPLE` in any order, canonicalized in SQL formatting and CLI tab completion, zero-overhead no-op on `standard` `ColumnStore` tables, and returning `UNSUPPORTED_FEATURE` on engines without `Capability::FinalRead`, views, CTEs, subqueries, table functions, and system tables)
+  - Added the `read_merged_final` query setting (boolean `0`/`1`, default `0`) to apply `FINAL` folding automatically to all active `replace`/`sum` `ColumnStore` tables in `SELECT` queries (including views, CTEs, and distributed cluster queries via `DagPlanConfig` bit 3 and remote scan `FINAL` pushdown) without affecting row-addressed `UPDATE`, `DELETE`, or `MERGE` statements
+  - Added planner and executor soundness guards for `FINAL` scans:
+    - Bypasses pre-fold metadata `count()` and `min`/`max` extrema fast paths, ordered and aggregate projections, `RankedScan`, and `Weighted` join raw-scan bypasses
+    - Restricts `PREWHERE`, `stage_filter`, skipping-index pruning, inline filter hints, and `RuntimeFilter` pushdown to sorting-key and partition-key columns while keeping non-key predicates and `ALIAS` expressions post-fold
+    - Mixes `final_merge` into distributed DAG plan fingerprints and surfaces `(FINAL)` / `final` tags in `EXPLAIN` and `EXPLAIN ANALYZE`
 - **Row-Level Security (`ROW POLICY`), Settings Profiles (`SETTINGS PROFILE`), and Resource Quotas (`QUOTA`) for SQL RBAC Wave 2 (`coordinator-types`, `coordinator-sql`, `coordinator-catalog`, `coordinator-plan`, `coordinator-exec`, `coordinator-engine`, `coordinator-system`, `coordinator-cluster`, `coordinator-cli`, `coordinator`):**
   - Added live SQL statements with canonical formatting, CLI tab completion, `ACCESS`-privilege authorization, atomic `access/access.bin` persistence, and linearizable Raft metastore cluster replication:
     - `CREATE ROW POLICY [IF NOT EXISTS] name ON [db.]table [AS PERMISSIVE | RESTRICTIVE] [FOR ALL | SELECT | INSERT | UPDATE | DELETE] [USING (expr)] [WITH CHECK (expr)] [TO ... [EXCEPT ...] | TO NONE]`

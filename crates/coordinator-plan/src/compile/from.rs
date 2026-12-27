@@ -425,6 +425,7 @@ fn resolve_table<'a>(
             name,
             alias,
             sample,
+            final_,
         } => {
             // A common table expression from an enclosing `WITH` shadows a base table of
             // the same name and is matched ONLY by an unqualified reference (a
@@ -436,6 +437,12 @@ fn resolve_table<'a>(
             if name.schema.is_none()
                 && let Some(cte) = crate::compile::cte::lookup_cte(&name.name)
             {
+                if *final_ {
+                    return Err(Error::new(
+                        ErrorCode::UnsupportedFeature,
+                        "FINAL is only supported on base tables whose engine supports FINAL",
+                    ));
+                }
                 if sample.is_some() {
                     return Err(Error::new(
                         ErrorCode::UnsupportedFeature,
@@ -457,6 +464,12 @@ fn resolve_table<'a>(
             if (explicit_system || current_system)
                 && let Some(id) = coordinator_system::lookup(&name.name)
             {
+                if *final_ {
+                    return Err(Error::new(
+                        ErrorCode::UnsupportedFeature,
+                        "FINAL is not supported on system tables",
+                    ));
+                }
                 if sample.is_some() {
                     return Err(Error::new(
                         ErrorCode::UnsupportedFeature,
@@ -482,6 +495,11 @@ fn resolve_table<'a>(
             if let Some(table) = catalog.table_in(db, &name.name)? {
                 if let Some(ctx) = ctx.as_deref() {
                     check_table(ctx, db, table)?;
+                }
+                if *final_ {
+                    table
+                        .storage
+                        .require(coordinator_catalog::Capability::FinalRead, &table.name)?;
                 }
                 let exposed_name = alias.clone().unwrap_or_else(|| name.name.clone());
                 if let Some(ctx) = ctx.as_deref_mut()
@@ -534,6 +552,11 @@ fn resolve_table<'a>(
                         format!("Materialized view {} backing table is missing", mv.name),
                     )
                 })?;
+                if *final_ {
+                    target
+                        .storage
+                        .require(coordinator_catalog::Capability::FinalRead, &target.name)?;
+                }
                 let exposed_name = alias.clone().unwrap_or_else(|| name.name.clone());
                 if let Some(ctx) = ctx.as_deref_mut()
                     && !ctx.schema_only
@@ -579,6 +602,12 @@ fn resolve_table<'a>(
             // guards against a circular definition rather than recursing forever. `columns`
             // is owned, so the borrowed `view` does not escape into the returned `Source`.
             if let Some(view) = catalog.view_in(db, &name.name)? {
+                if *final_ {
+                    return Err(Error::new(
+                        ErrorCode::UnsupportedFeature,
+                        "FINAL is not supported on views",
+                    ));
+                }
                 if sample.is_some() {
                     return Err(Error::new(
                         ErrorCode::UnsupportedFeature,
@@ -3542,9 +3571,21 @@ fn build_source_leaf(
             )?;
             let pred = super::rls::and_opt(pred, rls);
             let pred = apply_sample_predicate(ctx, tos, src, table, *db, pred)?;
-            let indexes = super::skipping::filters(ctx, table, *base, pred.iter())?;
-            let partition_filter = super::partition::filters(ctx, table, *base, pred.iter())?;
-            let mut access = sorting_key_access(table, *db, pred, *base, Some(used.id()));
+            let explicit_final = matches!(tos, TableOrSubquery::Table { final_: true, .. });
+            let effective_final =
+                (explicit_final || ctx.settings.read_merged_final) && table.storage.merges_rows;
+            // Data-skipping indexes summarize unmerged per-granule values and could drop
+            // newer superseding or deleting rows; suppress them under FINAL while keeping
+            // partition pruning (merges are strictly intra-partition).
+            let indexes = if effective_final {
+                Vec::new()
+            } else {
+                super::skipping::filters(ctx, table, *base, pred.iter())?
+            };
+            let partition_filter =
+                super::partition::filters(ctx, table, *base, effective_final, pred.iter())?;
+            let mut access =
+                sorting_key_access(table, *db, pred, *base, Some(used.id()), effective_final);
             if let PlanNode::SortingKeyScan(scan) = &mut access.node {
                 scan.indexes = indexes
                     .into_iter()
@@ -3806,10 +3847,17 @@ fn inline_derived_filter(
                     })?;
                     let existing_prewhere = scan.prewhere;
                     let mut existing_partition_filter = scan.partition_filter;
-                    let extra_partition = super::partition::filters(ctx, table, 0, [&predicate])?;
+                    let extra_partition =
+                        super::partition::filters(ctx, table, 0, scan.final_merge, [&predicate])?;
                     existing_partition_filter.extend(extra_partition);
-                    let access =
-                        sorting_key_access(table, scan.db, Some(predicate), 0, scan.source);
+                    let access = sorting_key_access(
+                        table,
+                        scan.db,
+                        Some(predicate),
+                        0,
+                        scan.source,
+                        scan.final_merge,
+                    );
                     let PlanNode::SortingKeyScan(mut rewritten) = access.node else {
                         unreachable!("sorting_key_access returns a sorting-key scan")
                     };
@@ -3866,9 +3914,17 @@ fn inline_derived_filter(
             let existing_key = scan.key;
             let existing_prewhere = scan.prewhere;
             let mut existing_partition_filter = scan.partition_filter;
-            let extra_partition = super::partition::filters(ctx, table, 0, [&predicate])?;
+            let extra_partition =
+                super::partition::filters(ctx, table, 0, scan.final_merge, [&predicate])?;
             existing_partition_filter.extend(extra_partition);
-            let access = sorting_key_access(table, scan.db, Some(predicate), 0, scan.source);
+            let access = sorting_key_access(
+                table,
+                scan.db,
+                Some(predicate),
+                0,
+                scan.source,
+                scan.final_merge,
+            );
             let PlanNode::SortingKeyScan(mut rewritten) = access.node else {
                 unreachable!("sorting_key_access returns a sorting-key scan")
             };
@@ -5000,11 +5056,12 @@ fn add_key_terms<'e>(
         return Ok(());
     };
     let conjuncts = conjuncts.into_iter();
-    if scan.indexes.is_empty() {
+    if !scan.final_merge && scan.indexes.is_empty() {
         scan.indexes = super::skipping::filters(ctx, td, base, conjuncts.clone())?;
     }
     if scan.partition_filter.is_empty() {
-        scan.partition_filter = super::partition::filters(ctx, td, base, conjuncts.clone())?;
+        scan.partition_filter =
+            super::partition::filters(ctx, td, base, scan.final_merge, conjuncts.clone())?;
     }
     if !scan.key.is_empty() {
         return Ok(());

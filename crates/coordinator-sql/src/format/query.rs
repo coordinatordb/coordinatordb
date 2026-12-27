@@ -577,9 +577,13 @@ impl Writer {
                 name,
                 alias,
                 sample,
+                final_,
             } => {
                 self.push(" ");
                 self.qualified(name.schema.as_deref(), &name.name);
+                if *final_ {
+                    self.push(" FINAL");
+                }
                 self.alias(alias.as_deref());
                 if let Some(sample) = sample {
                     self.sample_clause(sample);

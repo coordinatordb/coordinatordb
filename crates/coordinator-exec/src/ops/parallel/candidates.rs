@@ -361,6 +361,7 @@ impl<'e> ParallelCursor<'e> {
                 include_row_locator: false,
                 runtime_filters: &runtime_filters,
                 metrics: None,
+                final_merge: scan.final_merge,
             };
             selectivity = table.sample_filter(env.storage.read(scan.db)?, &request)?;
             if let Some(fraction) = selectivity {
@@ -406,6 +407,7 @@ impl<'e> ParallelCursor<'e> {
                 include_row_locator: scan.include_row_locator,
                 runtime_filters: &runtime_filters,
                 metrics: scan_metrics.as_ref(),
+                final_merge: scan.final_merge,
             };
             let Some(morsels) = table.parallel_vector_scan(
                 env.storage.read(scan.db)?,

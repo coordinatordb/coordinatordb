@@ -351,7 +351,15 @@ fn write_static_node_json(
     let (op, detail, children): (&str, String, Vec<&PlanNode>) = match node {
         PlanNode::SingleRow => ("ReadFromSystemOne", String::new(), vec![]),
         PlanNode::TableFunctionScan(_) => ("ReadFromTableFunction", String::new(), vec![]),
-        PlanNode::SortingKeyScan(scan) => ("SortingKeyScan", scan.table.clone(), vec![]),
+        PlanNode::SortingKeyScan(scan) => (
+            "SortingKeyScan",
+            if scan.final_merge {
+                format!("{} (FINAL)", scan.table)
+            } else {
+                scan.table.clone()
+            },
+            vec![],
+        ),
         PlanNode::SeqScan(scan) => ("SeqScan", scan.table.clone(), vec![]),
         PlanNode::SystemTableScan(scan) => (
             "SystemTableScan",
@@ -513,7 +521,11 @@ impl Description<'_> {
             PlanNode::SingleRow => self.text.push_str("ReadFromSystemOne\n"),
             PlanNode::TableFunctionScan(_) => self.text.push_str("ReadFromTableFunction\n"),
             PlanNode::SortingKeyScan(scan) => {
-                writeln!(self.text, "Read from {}", scan.table).unwrap();
+                if scan.final_merge {
+                    writeln!(self.text, "Read from {} (FINAL)", scan.table).unwrap();
+                } else {
+                    writeln!(self.text, "Read from {}", scan.table).unwrap();
+                }
                 self.write_estimated_rows(node);
                 self.write_scan_runtime_filters(scan.db, &scan.table, &scan.runtime_filters);
                 if !scan.indexes.is_empty()
@@ -552,6 +564,7 @@ impl Description<'_> {
                     leaf = input;
                 }
                 if let PlanNode::SortingKeyScan(scan) = leaf
+                    && !scan.final_merge
                     && scan.prewhere.is_none()
                     && scan.key.is_empty()
                     && scan.indexes.is_empty()

@@ -196,7 +196,9 @@ where
     if let Some(prepared) = &scalar_subqueries {
         inline_prepared_scalars(&mut segment, prepared);
     }
-    let inlined_prewhere = if scalar_subqueries.is_some() {
+    let inlined_prewhere = if scalar_subqueries.is_some()
+        && !matches!(leaf, PlanNode::SortingKeyScan(s) if s.final_merge)
+    {
         helper.extract_inlined_prewhere(&segment, leaf)?
     } else {
         None

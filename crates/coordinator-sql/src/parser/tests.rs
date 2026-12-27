@@ -2972,6 +2972,7 @@ fn deep_compound_and_join_trees_drop_without_overflowing_the_stack() {
         },
         alias: None,
         sample: None,
+        final_: false,
     };
     let mut tree = JoinTree::Table(leaf());
     for _ in 0..100_000 {
@@ -4616,5 +4617,134 @@ fn table_function_column_aliases_parse_and_round_trip() {
             format_statement(&reparsed, Layout::OneLine),
             Some(formatted)
         );
+    }
+}
+
+#[test]
+fn final_table_modifier_parses_and_round_trips() {
+    use crate::{Layout, format_statement};
+
+    // Canonical formatting and round-tripping across all valid orders of FINAL, alias, and SAMPLE.
+    for (input, expected) in [
+        ("SELECT * FROM t FINAL", "SELECT * FROM t FINAL"),
+        ("SELECT * FROM db.t FINAL", "SELECT * FROM db.t FINAL"),
+        ("SELECT * FROM t FINAL AS a", "SELECT * FROM t FINAL AS a"),
+        ("SELECT * FROM t FINAL a", "SELECT * FROM t FINAL AS a"),
+        ("SELECT * FROM t AS a FINAL", "SELECT * FROM t FINAL AS a"),
+        ("SELECT * FROM t a FINAL", "SELECT * FROM t FINAL AS a"),
+        (
+            "SELECT * FROM t FINAL SAMPLE 0.1",
+            "SELECT * FROM t FINAL SAMPLE 0.1",
+        ),
+        (
+            "SELECT * FROM t SAMPLE 0.1 FINAL",
+            "SELECT * FROM t FINAL SAMPLE 0.1",
+        ),
+        (
+            "SELECT * FROM t FINAL AS a JOIN u FINAL AS b ON a.id = b.id",
+            "SELECT * FROM t FINAL AS a INNER JOIN u FINAL AS b ON a.id = b.id",
+        ),
+        (
+            "SELECT * FROM t AS final FINAL",
+            "SELECT * FROM t FINAL AS final",
+        ),
+    ] {
+        let stmt = one(input);
+        let formatted = format_statement(&stmt, Layout::OneLine).unwrap();
+        assert_eq!(formatted, expected, "{input}");
+        let reparsed = one(&formatted);
+        assert_eq!(
+            format_statement(&reparsed, Layout::OneLine),
+            Some(formatted),
+            "{input}"
+        );
+    }
+
+    // Verify AST fields directly for FINAL + alias + SAMPLE.
+    let Statement::Select(sel) = one("SELECT * FROM db.t AS a SAMPLE 0.25 FINAL") else {
+        panic!("expected Select");
+    };
+    let SelectBody::Select(SelectCore::Query {
+        from:
+            Some(JoinTree::Table(TableOrSubquery::Table {
+                name,
+                alias,
+                sample,
+                final_,
+            })),
+        ..
+    }) = &sel.body
+    else {
+        panic!("expected Table in FROM");
+    };
+    assert_eq!(name.schema.as_deref(), Some("db"));
+    assert_eq!(name.name, "t");
+    assert_eq!(alias.as_deref(), Some("a"));
+    assert!(sample.is_some());
+    assert!(*final_);
+
+    // Regression checks: `final` stays a non-reserved identifier in DDL, SELECT list, and aliases.
+    let Statement::CreateTable(ct) = one("CREATE TABLE t (final Int64)") else {
+        panic!("expected CreateTable");
+    };
+    let CreateTableBody::Columns { columns, .. } = &ct.body else {
+        panic!("expected Columns body");
+    };
+    assert_eq!(columns[0].name, "final");
+
+    let Statement::Select(sel) = one("SELECT final FROM t") else {
+        panic!("expected Select");
+    };
+    let SelectBody::Select(SelectCore::Query { columns, .. }) = &sel.body else {
+        panic!("expected Query");
+    };
+    assert!(matches!(
+        &columns[0],
+        ResultColumn::Expr {
+            expr: Expr::Column {
+                schema: None,
+                table: None,
+                name,
+            },
+            alias: None,
+        } if name == "final"
+    ));
+
+    let Statement::Select(sel) = one("SELECT a final FROM t") else {
+        panic!("expected Select");
+    };
+    let SelectBody::Select(SelectCore::Query { columns, .. }) = &sel.body else {
+        panic!("expected Query");
+    };
+    assert!(matches!(
+        &columns[0],
+        ResultColumn::Expr {
+            expr: Expr::Column { name, .. },
+            alias: Some(al),
+        } if name == "a" && al == "final"
+    ));
+
+    let Statement::Select(sel) = one("SELECT * FROM t AS final") else {
+        panic!("expected Select");
+    };
+    let SelectBody::Select(SelectCore::Query {
+        from: Some(JoinTree::Table(TableOrSubquery::Table { alias, final_, .. })),
+        ..
+    }) = &sel.body
+    else {
+        panic!("expected Table in FROM");
+    };
+    assert_eq!(alias.as_deref(), Some("final"));
+    assert!(!*final_);
+
+    // Duplicate FINAL or duplicate SAMPLE is a syntax error.
+    for bad in [
+        "SELECT * FROM t FINAL FINAL",
+        "SELECT * FROM t FINAL SAMPLE 0.1 FINAL",
+        "SELECT * FROM t SAMPLE 0.1 SAMPLE 0.2",
+        "SELECT * FROM t SAMPLE 0.1 FINAL SAMPLE 0.2",
+    ] {
+        let err = parse_one(bad).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::SyntaxError, "{bad}: {err}");
     }
 }

@@ -187,6 +187,30 @@ ORDER BY id, tag;
 | 2 | |
 :::
 
+## Reading Merged Rows with `FINAL`
+
+Add `FINAL` after a `ColumnStore` table name in `FROM` or `JOIN` to fold rows on the fly during the query—deduplicating versions, dropping soft-delete tombstones (`merge_mode = 'replace'`), or summing numeric deltas (`merge_mode = 'sum'`) across all active parts without waiting for background merges:
+
+```sql
+SELECT account_id, balance, status
+FROM accounts FINAL
+WHERE account_id = 42;
+```
+
+`FINAL` can appear before or after a table alias and alongside `SAMPLE`:
+
+```sql
+SELECT a.account_id, s.requests
+FROM accounts FINAL AS a
+INNER JOIN hourly_stats AS s FINAL
+    ON a.account_id = s.account_id;
+```
+
+- On `ColumnStore` tables with `merge_mode = 'standard'`, `FINAL` is accepted as a zero-overhead no-op.
+- On `MemoryStore`, `VectorStore`, views, CTEs, subqueries, table functions, and system tables, explicit `FINAL` returns `UNSUPPORTED_FEATURE`.
+- To apply `FINAL` automatically to every `replace` and `sum` table in a query (including tables referenced inside views and CTEs), enable [`read_merged_final = 1`](../../operations/configuration/overview.mdx) via `SET` or `SETTINGS`. On tables that do not merge rows, `read_merged_final = 1` is a harmless no-op.
+- `FINAL` is a contextual keyword, so existing column names or aliases named `final` continue to work normally.
+
 ## Notes
 
 - A single `FROM` clause supports up to 64 tables.

@@ -4396,6 +4396,7 @@ fn hash_node_structure(node: &PlanNode, h: &mut u64) {
             fnv_mix_str(h, "KeyScan");
             fnv_mix(h, &s.db.0.to_le_bytes());
             fnv_mix_str(h, &s.table);
+            fnv_mix(h, &[u8::from(s.final_merge)]);
             fnv_mix(h, &(s.runtime_filters.len() as u64).to_le_bytes());
             for rf in &s.runtime_filters {
                 fnv_mix(h, &rf.id.0.to_le_bytes());
@@ -4675,15 +4676,21 @@ fn format_stage_node(node: &PlanNode, depth: usize, out: &mut String) {
             }
         }
         PlanNode::SortingKeyScan(s) => {
+            let final_tag = if s.final_merge { " FINAL" } else { "" };
             if s.runtime_filters.is_empty() {
-                let _ = writeln!(out, "SortingKeyScan({})", s.table);
+                let _ = writeln!(out, "SortingKeyScan({}){final_tag}", s.table);
             } else {
                 let ids: Vec<String> = s
                     .runtime_filters
                     .iter()
                     .map(|rf| format!("#{}", rf.id.0))
                     .collect();
-                let _ = writeln!(out, "SortingKeyScan({}) [rf={}]", s.table, ids.join(","));
+                let _ = writeln!(
+                    out,
+                    "SortingKeyScan({}){final_tag} [rf={}]",
+                    s.table,
+                    ids.join(",")
+                );
             }
         }
         PlanNode::ExchangeScan { input_idx, .. } => {
@@ -5092,6 +5099,94 @@ mod tests {
             matches!(shard_stage.root, PlanNode::Limit { .. }),
             "expected local Limit->Sort pushdown on AllShards stage, got {:?}",
             shard_stage.root
+        );
+    }
+
+    #[test]
+    fn plan_fingerprint_differs_when_final_merge_changes() {
+        let mut events = tdef("events", vec![col("id", "UInt64"), col("val", "Int64")]);
+        events.storage.capabilities = coordinator_catalog::Capability::SortingKey
+            | coordinator_catalog::Capability::FinalRead
+            | coordinator_catalog::Capability::ParallelScan;
+        events.storage.merges_rows = true;
+        events.storage.sorting_key = Some(coordinator_catalog::SortingKey {
+            columns: vec![0],
+            primary_len: 1,
+        });
+        let catalog = CatalogSnapshot::single(DatabaseId::DEFAULT, vec![events]);
+        let planner = QueryPlanner::new();
+        let mut stats = ClusterStats::new();
+        stats.insert(
+            ("default".to_owned(), "events".to_owned()),
+            TableStatsSnapshot {
+                rows: 100_000,
+                bytes: 16 * 1024 * 1024,
+            },
+        );
+        let cfg_plain = DagPlanConfig {
+            shard_count: 3,
+            optimizer: crate::PlannerSettings {
+                read_merged_final: false,
+                ..crate::PlannerSettings::default()
+            },
+            ..DagPlanConfig::default()
+        };
+        let cfg_final = DagPlanConfig {
+            optimizer: crate::PlannerSettings {
+                read_merged_final: true,
+                ..cfg_plain.optimizer
+            },
+            ..cfg_plain
+        };
+
+        let plain_ast = parse("SELECT id, val FROM events").unwrap();
+        let explicit_final_ast = parse("SELECT id, val FROM events FINAL").unwrap();
+
+        let dag_plain = planner
+            .plan_distributed_dag(
+                &plain_ast.statements[0],
+                &catalog,
+                Arc::new(coordinator_functions::TableFunctionBindResources::default()),
+                crate::StatementAccess::allow_all(),
+                &QueryParams::empty(),
+                &stats,
+                cfg_plain,
+            )
+            .unwrap();
+        let dag_explicit_final = planner
+            .plan_distributed_dag(
+                &explicit_final_ast.statements[0],
+                &catalog,
+                Arc::new(coordinator_functions::TableFunctionBindResources::default()),
+                crate::StatementAccess::allow_all(),
+                &QueryParams::empty(),
+                &stats,
+                cfg_plain,
+            )
+            .unwrap();
+        let dag_setting_final = planner
+            .plan_distributed_dag(
+                &plain_ast.statements[0],
+                &catalog,
+                Arc::new(coordinator_functions::TableFunctionBindResources::default()),
+                crate::StatementAccess::allow_all(),
+                &QueryParams::empty(),
+                &stats,
+                cfg_final,
+            )
+            .unwrap();
+
+        assert_ne!(
+            dag_plain.plan_fingerprint,
+            dag_explicit_final.plan_fingerprint
+        );
+        assert_ne!(
+            dag_plain.plan_fingerprint,
+            dag_setting_final.plan_fingerprint
+        );
+        assert_eq!(
+            dag_explicit_final.plan_fingerprint,
+            dag_setting_final.plan_fingerprint
         );
     }
 }

@@ -31,11 +31,12 @@ pub enum Capability {
     Ttl,
     Projection,
     Partitioning,
+    FinalRead,
 }
 
 impl Capability {
     /** Every capability, in declaration order. */
-    pub const ALL: [Capability; 13] = [
+    pub const ALL: [Capability; 14] = [
         Capability::TextIndex,
         Capability::DataSkippingIndex,
         Capability::Persistence,
@@ -49,6 +50,7 @@ impl Capability {
         Capability::Ttl,
         Capability::Projection,
         Capability::Partitioning,
+        Capability::FinalRead,
     ];
 
     /** The capability's bit in a [`Capabilities`] set. */
@@ -93,9 +95,10 @@ impl Capability {
             Capability::LightweightDelete | Capability::LightweightUpdate => {
                 ErrorCode::UpdateDeleteNotSupportedByEngine
             }
-            Capability::DataSkippingIndex | Capability::Ttl | Capability::Projection => {
-                ErrorCode::UnsupportedFeature
-            }
+            Capability::DataSkippingIndex
+            | Capability::Ttl
+            | Capability::Projection
+            | Capability::FinalRead => ErrorCode::UnsupportedFeature,
             Capability::Partitioning => ErrorCode::PartitioningNotSupportedByEngine,
         })
     }
@@ -119,6 +122,7 @@ impl Capability {
             Capability::Ttl => "TTL",
             Capability::Projection => "projections",
             Capability::Partitioning => "partitioning",
+            Capability::FinalRead => "FINAL",
         }
     }
 }
@@ -218,6 +222,8 @@ pub struct StorageBinding {
     pub own_files: bool,
     /** Whether the engine enforces `UNIQUE` / `FOREIGN KEY` constraints and supports unique-key probing. */
     pub relational_constraints: bool,
+    /** Whether the table's storage configuration performs merge-time row folding. */
+    pub merges_rows: bool,
     pub table_id: u128,
     pub clause: Option<StorageClause>,
     /** Resolved `PARTITION BY` specification when declared on the table. */
@@ -348,6 +354,9 @@ pub enum BindPurpose<'a> {
     AlterColumns {
         engine: &'a str,
         needs: Capabilities,
+        before_table: &'a TableDef,
+        before_clause: Option<&'a StorageClause>,
+        settings_changed: bool,
     },
     ModifySettings {
         engine: &'a str,

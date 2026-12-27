@@ -896,6 +896,9 @@ impl AtomicCatalog {
         initialize_part_generations(&mut create)?;
         let mut def =
             self.build_table_with_functions(&create, uuid, &overlay.tx_state.user_functions)?;
+        if let Some(canonical) = &def.storage.clause {
+            create.storage = Some(canonical.clone());
+        }
         def.storage.metadata_revision = new_uuid()?;
         def.storage.database_name = Arc::from(database.as_str());
         crate::constraints::link_constraints(&snapshot, db, &mut def)?;

@@ -28,6 +28,64 @@ CoordinatorDB provides three table engines:
 | Dictionary source (`CREATE DICTIONARY`) | No | Yes (persistent `MemoryStore` table with `UNIQUE`) | No |
 | Multi-disk `storage_policy` | Yes | No | No |
 
+## Merge Modes (`replace` and `sum`)
+
+By default (`merge_mode = 'standard'`), `ColumnStore` keeps every inserted row as-is. When your workload appends updates, deletes, or incremental counters for the same `ORDER BY` key, you can let `ColumnStore` fold duplicate keys automatically during background merges and on-demand `FINAL` reads:
+
+- **`standard`** *(default)* — append-only storage with no key-based row folding.
+- **`replace`** — keeps a single winning row per `ORDER BY` sorting key:
+  - Without `merge_version_column`, the most recently inserted row wins.
+  - With `merge_version_column`, the row with the highest version wins (`NULL` sorts below non-`NULL`; equal versions break ties in favor of the newer row).
+  - With `merge_delete_column`, a winning row whose delete column is non-zero or `true` (`NULL` and `0` are live) is treated as a soft-delete tombstone.
+- **`sum`** — folds consecutive rows with identical `ORDER BY` sorting keys by summing numeric and `Decimal` columns while keeping the latest row's value for non-key, non-summed columns:
+  - Specify `merge_sum_columns = 'col1, col2'` to sum an explicit list of columns, or omit it to automatically sum every stored numeric and `Decimal` column outside the sorting key and partition key.
+  - `NULL + x = x`, `x + NULL = x`, and `NULL + NULL = NULL`. Integer columns wrap at their declared bit width, floats use IEEE-754 addition at their declared precision, and `Decimal` columns return `DECIMAL_OVERFLOW` on overflow. Rows whose sums reach `0` are kept.
+
+```sql
+-- Versioned upserts with soft deletes
+CREATE TABLE accounts (
+    account_id UInt64,
+    updated_at DateTime64(3),
+    is_deleted UInt8,
+    balance Decimal(18, 2),
+    status String
+)
+ORDER BY account_id
+SETTINGS
+    merge_mode = 'replace',
+    merge_version_column = 'updated_at',
+    merge_delete_column = 'is_deleted';
+
+-- Incremental metric counters
+CREATE TABLE hourly_stats (
+    day Date,
+    service String,
+    requests UInt64,
+    errors UInt64,
+    last_host String
+)
+PARTITION BY day
+ORDER BY (day, service)
+SETTINGS
+    merge_mode = 'sum',
+    merge_sum_columns = 'requests, errors';
+```
+
+### Reading Folded Data (`FINAL` and `read_merged_final`)
+
+Because `ColumnStore` merges parts asynchronously in the background, unmerged parts can temporarily hold multiple versions or deltas for the same key. A plain `SELECT` reads raw parts at full speed; to always see the folded result immediately without waiting for background compaction:
+
+- Add `FINAL` to the table in `FROM` or `JOIN` (for example `SELECT * FROM accounts FINAL WHERE account_id = 42`), or
+- Enable `SET read_merged_final = 1` (or append `SETTINGS read_merged_final = 1`) to apply `FINAL` automatically to every `replace` and `sum` table referenced by the query (including through views and CTEs).
+
+To physically compact unmerged parts—including single-part partitions containing duplicate keys—run `OPTIMIZE TABLE accounts FINAL`.
+
+### Tombstone Retention and Schema Protections
+
+- During any **partial** merge (background merges or multi-round chunks while another active part still exists in the same partition), winning tombstones are preserved so an older unmerged part can never resurrect a deleted key. Tombstones are dropped only during `FINAL` reads and during full-partition merges covering every active part in the partition.
+- Both `replace` and `sum` require a non-empty `ORDER BY` sorting key.
+- `merge_mode`, `merge_version_column`, `merge_delete_column`, and `merge_sum_columns` are fixed at table creation and cannot be changed with `ALTER TABLE ... MODIFY SETTING`. Columns referenced by these settings cannot be dropped, renamed, or altered to an incompatible type.
+
 ## Expiring or Moving Old Data (`TTL`)
 
 `ColumnStore` tables can delete, aggregate, recompress, or move expired data during background merges (or immediately via `ALTER TABLE ... REALIZE TTL`):
@@ -212,7 +270,7 @@ You can inspect active part codecs and per-column compression ratios at any time
 
 ## `ColumnStore` Table Settings
 
-Set these in `CREATE TABLE ... SETTINGS k = v` or update them with `ALTER TABLE ... MODIFY SETTING k = v` (all except `index_step` take effect immediately):
+Set these in `CREATE TABLE ... SETTINGS k = v` or update them with `ALTER TABLE ... MODIFY SETTING k = v` (all except `index_step` and the `merge_*` mode settings take effect immediately):
 
 | Setting | Range / Type | Default | What It Controls |
 | --- | --- | --- | --- |
@@ -236,6 +294,10 @@ Set these in `CREATE TABLE ... SETTINGS k = v` or update them with `ALTER TABLE 
 | `merge_ttl_delay` | `>= 0` | `14400` (4 h) | Minimum seconds between background TTL rewrites of one part. |
 | `merge_recompress_delay` | `>= 0` | `14400` (4 h) | Minimum seconds between recompression-only TTL rewrites. |
 | `storage_policy` | non-empty string | `'default'` | Storage policy from `config.xml` choosing the volume for new parts. |
+| `merge_mode` | `'standard'`, `'replace'`, or `'sum'` | `'standard'` | Row-folding mode applied during merges and `FINAL` reads (fixed at creation). |
+| `merge_version_column` | column name | none | Optional version column for `merge_mode = 'replace'`; highest version wins (fixed at creation). |
+| `merge_delete_column` | column name | none | Optional integer or `Bool` soft-delete flag column for `merge_mode = 'replace'` (fixed at creation). |
+| `merge_sum_columns` | comma-separated column names | none | Optional explicit list of summed numeric/`Decimal` columns for `merge_mode = 'sum'`; when omitted, all non-key, non-partition numeric/`Decimal` columns are summed (fixed at creation). |
 
 ## `MemoryStore` Table Settings
 

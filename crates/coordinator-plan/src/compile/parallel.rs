@@ -301,7 +301,8 @@ fn shared_set_scan(set: &SetOp, catalog: &dyn Catalog) -> Option<(Box<PlanNode>,
         let PlanNode::SortingKeyScan(scan) = input.as_ref() else {
             return None;
         };
-        (scan.key.is_empty()
+        (!scan.final_merge
+            && scan.key.is_empty()
             && scan.indexes.is_empty()
             && scan.projection_keys.is_empty()
             && scan.aggregate_projection.is_none()
@@ -414,7 +415,7 @@ fn small_unfiltered_limit(
     limit.saturating_add(offset) < MAX_SINGLE_THREAD_ROWS
         && match node {
             PlanNode::SortingKeyScan(scan) => {
-                scan.prewhere.is_none() && scan.runtime_filters.is_empty()
+                !scan.final_merge && scan.prewhere.is_none() && scan.runtime_filters.is_empty()
             }
             PlanNode::SeqScan(scan) => scan.runtime_filters.is_empty(),
             PlanNode::TableFunctionScan(_) => true,
@@ -497,8 +498,13 @@ fn is_parallel_chain(node: &PlanNode, catalog: &dyn Catalog, prepared_scalars: &
             db,
             columns,
             include_row_locator,
+            final_merge,
             ..
-        }) => !*include_row_locator && splits(catalog, *db, table, columns.as_deref()),
+        }) => {
+            !*include_row_locator
+                && !*final_merge
+                && splits(catalog, *db, table, columns.as_deref())
+        }
         PlanNode::TableFunctionScan(scan) => scan
             .function
             .native_source()
@@ -593,6 +599,7 @@ fn counts_unfiltered_rows(a: &Aggregate) -> bool {
         PlanNode::SortingKeyScan(SortingKeyScan {
             prewhere: None,
             runtime_filters,
+            final_merge: false,
             ..
         }) if runtime_filters.is_empty()
     ) || matches!(

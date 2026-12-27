@@ -600,6 +600,19 @@ impl<'a> Parser<'a> {
         matched
     }
 
+    /**
+     * Consume the current token if it is an unquoted identifier or keyword equal
+     * (ASCII case-insensitively) to `word`, marking it as a keyword for highlighting.
+     */
+    pub(crate) fn eat_contextual_kw(&mut self, word: &str) -> bool {
+        if self.at_ident_eq(word) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
     /** Whether the current token can start an identifier (for optional aliases). */
     pub(crate) fn at_ident(&self) -> bool {
         match self.kind() {

@@ -43,6 +43,33 @@ CREATE TABLE users (
 ) ENGINE = MemoryStore;
 ```
 
+Create a `ColumnStore` table with versioned upserts and soft deletes (`merge_mode = 'replace'`), or automatic metric summation (`merge_mode = 'sum'`):
+
+```sql
+CREATE TABLE user_profiles (
+    user_id UInt64,
+    version UInt64,
+    is_deleted UInt8,
+    display_name String
+)
+ORDER BY user_id
+SETTINGS
+    merge_mode = 'replace',
+    merge_version_column = 'version',
+    merge_delete_column = 'is_deleted';
+
+CREATE TABLE daily_counters (
+    day Date,
+    metric String,
+    hits UInt64,
+    revenue Decimal(18, 2)
+)
+ORDER BY (day, metric)
+SETTINGS
+    merge_mode = 'sum',
+    merge_sum_columns = 'hits, revenue';
+```
+
 Create a session-local temporary table (always write the full word `TEMPORARY`, not `TEMP`):
 
 ```sql

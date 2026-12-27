@@ -1748,6 +1748,9 @@ impl AtomicCatalog {
         let mut create = create.clone();
         initialize_part_generations(&mut create)?;
         let mut def = self.build_table(&create, uuid)?;
+        if let Some(canonical) = &def.storage.clause {
+            create.storage = Some(canonical.clone());
+        }
         def.storage.metadata_revision = new_uuid()?;
         def.storage.database_name = Arc::from(database.as_str());
         crate::constraints::link_constraints(&snapshot, db, &mut def)?;
@@ -2487,9 +2490,15 @@ impl AtomicCatalog {
             BindPurpose::AlterColumns {
                 engine: &before.table.storage.engine,
                 needs: required_capabilities(&create),
+                before_table: &before.table,
+                before_clause: before.table.storage.clause.as_ref(),
+                settings_changed: applied.settings_changed,
             }
         };
         def.storage = self.binder.bind(&def, create.storage.as_ref(), purpose)?;
+        if let Some(canonical) = &def.storage.clause {
+            create.storage = Some(canonical.clone());
+        }
         def.storage.database_name = Arc::clone(&before.table.storage.database_name);
         def.storage.table_id = before.table.storage.table_id;
         def.name = before.table.name.clone();
@@ -4705,6 +4714,9 @@ impl TemporaryCatalog {
         let mut create = create.clone();
         initialize_part_generations(&mut create)?;
         let mut def = catalog.build_table(&create, uuid)?;
+        if let Some(canonical) = &def.storage.clause {
+            create.storage = Some(canonical.clone());
+        }
         record_index_expressions(&mut create, &def);
         def.storage.metadata_revision = new_uuid()?;
         let snapshot = CatalogSnapshot {

@@ -407,11 +407,12 @@ pub struct UnpivotSpec {
 /** One source in a FROM clause. */
 #[derive(Debug, Clone, PartialEq)]
 pub enum TableOrSubquery {
-    /** `[schema.]table [[AS] alias] [SAMPLE k [OFFSET m]]`. */
+    /** `[schema.]table [[AS] alias] [FINAL] [SAMPLE k [OFFSET m]]`. */
     Table {
         name: QualifiedName,
         alias: Option<String>,
         sample: Option<SampleClause>,
+        final_: bool,
     },
     /** `[LATERAL] (select) [[AS] alias]`. */
     Subquery {
@@ -732,6 +733,7 @@ fn push_join_spine(t: &mut JoinTree, out: &mut Vec<Box<JoinTree>>) {
                 },
                 alias: None,
                 sample: None,
+                final_: false,
             })),
         ));
     }

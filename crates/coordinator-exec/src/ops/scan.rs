@@ -452,8 +452,23 @@ impl RowCursor for SortingKeyScanCursor<'_> {
      * Fast `count(*)`: the storage cursor's count, which an engine may answer without
      * reading a row (a `ColumnStore` table sums the row counts of its parts when no
      * range skips any). Generated columns never add or remove a row, so none is computed.
+     *
+     * Under `FINAL`, drains via [`Self::next_row`] so deadline/cancellation checks and
+     * `max_read_rows` accounting remain active across the streaming merge.
      */
     fn count_rows(&mut self, rt: &mut Runtime) -> Result<usize> {
+        if self.node.final_merge {
+            rt.check_deadline()?;
+            let mut rows = 0usize;
+            while self.next_row(rt)?.is_some() {
+                rows = rows.saturating_add(1);
+                if rows.is_multiple_of(1024) {
+                    rt.check_deadline()?;
+                }
+            }
+            rt.check_deadline()?;
+            return Ok(rows);
+        }
         if !self.reported {
             rt.process_total_rows(self.total_rows);
             self.reported = true;
@@ -518,6 +533,7 @@ impl SortingKeyScanCursor<'_> {
             include_row_locator: self.node.include_row_locator,
             runtime_filters: &runtime_filters,
             metrics: scan_metrics.as_ref(),
+            final_merge: self.node.final_merge,
         };
         self.phase = Phase::Range(self.table.scan(self.ctx, &request)?);
         Ok(())

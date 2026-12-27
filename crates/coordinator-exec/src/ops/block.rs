@@ -165,6 +165,7 @@ pub(crate) fn build<'e>(
             }
             if let PlanNode::SortingKeyScan(scan) = input.as_ref()
                 && scan.prewhere.is_none()
+                && !scan.final_merge
             {
                 let scan_scope = begin_node(input, env);
                 if let Some(cursor) = sorting_key_scan_with_hint(scan, env, Some(predicate))? {
@@ -324,6 +325,7 @@ pub(crate) fn build<'e>(
                             ..
                         } = sort_input.as_ref()
                             && let PlanNode::SortingKeyScan(scan) = source.as_ref()
+                            && !scan.final_merge
                             && matches!(scan.key.first(), Some(coordinator_plan::KeyTerm::Values(values)) if values.len() > 1)
                             && matches!(
                                 scan.prewhere,
@@ -1139,6 +1141,7 @@ impl NativeScan<'_> {
             include_row_locator: node.include_row_locator,
             runtime_filters: &runtime_filters,
             metrics: scan_metrics.as_ref(),
+            final_merge: node.final_merge,
         };
         let intersection = self.key_probe.as_ref().and_then(|(points, held)| {
             if held.bytes().saturating_mul(ranges.len().max(1) as u64) > 512 * 1024 {
@@ -1516,6 +1519,13 @@ impl BlockCursor for NativeScan<'_> {
     }
 
     fn count_rows(&mut self, rt: &mut Runtime) -> Result<usize> {
+        if self.sorted.is_some_and(|scan| scan.final_merge) {
+            let mut rows = 0usize;
+            while let Some(block) = self.next_block(rt)? {
+                rows = rows.saturating_add(block.rows());
+            }
+            return Ok(rows);
+        }
         if matches!(self.state, ScanState::Pending) {
             self.open(rt)?;
         }

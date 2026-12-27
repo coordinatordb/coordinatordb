@@ -5,7 +5,11 @@
  * 1. Exact `PARTITION BY` key expressions (matched structurally via `same_expression`),
  *    evaluated directly against each part's `partition_values`.
  * 2. Stored columns referenced by `PARTITION BY` (`partition_key.columns`),
- *    evaluated against each part's observed `[min, max]` column bounds.
+ *    evaluated against each part's observed `[min, max]` column bounds. Under `FINAL`,
+ *    per-part `[min, max]` predicates (`ColumnMinMax` / `ColumnIn`) are restricted to bare
+ *    identity `PARTITION BY` columns so non-identity expressions (e.g. `to_yyyymm(ts)`)
+ *    never prune parts holding newer superseding, deleting, or summed rows in the same
+ *    partition.
  *
  * Every emitted predicate is a necessary condition for a row to pass `WHERE` (zero false
  * negatives).
@@ -16,7 +20,9 @@ use coordinator_expr::{EvalExpr, same_expression};
 use coordinator_storage::PartitionPredicate;
 use coordinator_types::{Collation, CompareCollation, ComparisonOp, DataType, Result, Value};
 
-use crate::access_path::{exact_key, flip, safe_to_defer, stored_inputs};
+use crate::access_path::{
+    exact_key, flip, is_identity_partition_column, safe_to_defer, stored_inputs,
+};
 use crate::compile::skipping::bind_index_key;
 use crate::plan_ctx::PlanCtx;
 
@@ -25,6 +31,7 @@ pub(crate) fn filters<'a>(
     ctx: &mut PlanCtx,
     table: &TableDef,
     base: usize,
+    final_merge: bool,
     predicates: impl IntoIterator<Item = &'a EvalExpr>,
 ) -> Result<Vec<PartitionPredicate>> {
     let Some(pkey) = &table.storage.partition_key else {
@@ -58,6 +65,7 @@ pub(crate) fn filters<'a>(
             &pkey.columns,
             &bound_items,
             base,
+            final_merge,
             allow_or,
             predicate,
             &mut out,
@@ -72,14 +80,33 @@ fn collect_expr(
     key_cols: &[usize],
     bound_items: &[(EvalExpr, DataType)],
     base: usize,
+    final_merge: bool,
     allow_or: bool,
     expr: &EvalExpr,
     out: &mut Vec<PartitionPredicate>,
 ) {
     match expr {
         EvalExpr::And(left, right) => {
-            collect_expr(table, key_cols, bound_items, base, allow_or, left, out);
-            collect_expr(table, key_cols, bound_items, base, allow_or, right, out);
+            collect_expr(
+                table,
+                key_cols,
+                bound_items,
+                base,
+                final_merge,
+                allow_or,
+                left,
+                out,
+            );
+            collect_expr(
+                table,
+                key_cols,
+                bound_items,
+                base,
+                final_merge,
+                allow_or,
+                right,
+                out,
+            );
         }
         EvalExpr::Or(left, right) if allow_or => {
             let mut l_preds = Vec::new();
@@ -88,6 +115,7 @@ fn collect_expr(
                 key_cols,
                 bound_items,
                 base,
+                final_merge,
                 allow_or,
                 left,
                 &mut l_preds,
@@ -98,6 +126,7 @@ fn collect_expr(
                 key_cols,
                 bound_items,
                 base,
+                final_merge,
                 allow_or,
                 right,
                 &mut r_preds,
@@ -139,6 +168,7 @@ fn collect_expr(
                     key_cols,
                     bound_items,
                     base,
+                    final_merge,
                     subject,
                     ComparisonOp::GreaterOrEquals,
                     val,
@@ -155,6 +185,7 @@ fn collect_expr(
                     key_cols,
                     bound_items,
                     base,
+                    final_merge,
                     subject,
                     ComparisonOp::LessOrEquals,
                     val,
@@ -182,6 +213,7 @@ fn collect_expr(
                     key_cols,
                     bound_items,
                     base,
+                    final_merge,
                     left,
                     *op,
                     val,
@@ -194,6 +226,7 @@ fn collect_expr(
                     key_cols,
                     bound_items,
                     base,
+                    final_merge,
                     right,
                     flip(*op),
                     val,
@@ -235,7 +268,8 @@ fn collect_expr(
                     return;
                 }
             }
-            if let Some((col_slot, col_ty)) = match_key_column(subject, table, key_cols, base)
+            if let Some((col_slot, col_ty)) =
+                match_key_column(subject, table, key_cols, base, final_merge)
                 && let Some(converted) = convert_all(&lits, &set.ty, col_ty)
             {
                 out.push(PartitionPredicate::ColumnIn {
@@ -286,6 +320,7 @@ fn extract_compare(
     key_cols: &[usize],
     bound_items: &[(EvalExpr, DataType)],
     base: usize,
+    final_merge: bool,
     subject: &EvalExpr,
     op: ComparisonOp,
     val: &Value,
@@ -309,7 +344,7 @@ fn extract_compare(
             return;
         }
     }
-    if let Some((col_slot, col_ty)) = match_key_column(subject, table, key_cols, base)
+    if let Some((col_slot, col_ty)) = match_key_column(subject, table, key_cols, base, final_merge)
         && !(op == ComparisonOp::NotEquals && is_composite_type(col_ty))
         && let Some(converted) = safe_partition_key(val, val_ty, col_ty)
     {
@@ -332,11 +367,15 @@ fn match_key_column<'a>(
     table: &'a TableDef,
     key_cols: &[usize],
     base: usize,
+    final_merge: bool,
 ) -> Option<(usize, &'a DataType)> {
     let EvalExpr::Column(reg) = *expr else {
         return None;
     };
     let pos = reg.checked_sub(base)?;
+    if final_merge && !is_identity_partition_column(table, pos) {
+        return None;
+    }
     let col_slot = key_cols.iter().position(|&c| c == pos)?;
     Some((col_slot, &table.columns[pos].data_type))
 }

@@ -63,10 +63,7 @@ use coordinator_types::{Error, ErrorCode, Result};
  * assert_eq!((key.columns, key.primary_len), (vec![1, 0], 1));
  * ```
  */
-pub(crate) fn resolve_sorting_key(
-    table: &TableDef,
-    clause: Option<&StorageClause>,
-) -> Result<SortingKey> {
+pub fn resolve_sorting_key(table: &TableDef, clause: Option<&StorageClause>) -> Result<SortingKey> {
     let order_by = clause
         .and_then(|c| c.order_by.as_ref())
         .map(StorageKey::items);

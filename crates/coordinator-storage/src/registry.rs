@@ -205,6 +205,7 @@ impl EngineRegistry {
             capabilities: engine.capabilities(),
             own_files: engine.own_files(),
             relational_constraints: engine.relational_constraints(),
+            merges_rows: false,
             table_id: 0,
             metadata_revision: 0,
             clause: None,
@@ -343,10 +344,17 @@ impl StorageBinder for EngineRegistry {
         let mut binding = EngineRegistry::binding(&**engine);
         let needs = match purpose {
             BindPurpose::Create { needs } => needs,
-            BindPurpose::AlterColumns { needs, .. } => {
+            BindPurpose::AlterColumns {
+                needs,
+                settings_changed,
+                ..
+            } => {
                 // The statement is an ALTER: an engine that alters no columns refuses it
                 // as that, whatever else the new definition needs.
                 binding.require(Capability::AlterColumns, &table.name)?;
+                if settings_changed {
+                    binding.require(Capability::AlterSettings, &table.name)?;
+                }
                 needs
             }
             BindPurpose::ModifySettings { .. } => {
@@ -400,14 +408,29 @@ impl StorageBinder for EngineRegistry {
             }
         }
         match purpose {
-            BindPurpose::Create { .. } | BindPurpose::AlterColumns { .. } => {
-                engine.validate(table, clause)?
+            BindPurpose::Create { .. } => engine.validate(table, clause)?,
+            BindPurpose::AlterColumns {
+                before_table,
+                before_clause,
+                settings_changed,
+                ..
+            } => {
+                engine.validate_column_alter(before_table, table, before_clause, clause)?;
+                if settings_changed {
+                    engine.validate_settings_change(table, before_clause, clause)?;
+                }
+                engine.validate(table, clause)?;
             }
             BindPurpose::ModifySettings { before, .. } => {
-                engine.validate_settings_change(table, before, clause)?
+                engine.validate_settings_change(table, before, clause)?;
             }
             BindPurpose::Load { .. } => {}
         }
+        let mut canonical_clause = clause.cloned();
+        if let Some(c) = &mut canonical_clause {
+            engine.canonicalize_settings(c);
+        }
+        binding.merges_rows = engine.merges_rows(table, canonical_clause.as_ref());
         binding.projections = table.storage.projections.clone();
         binding.skipping_indexes = table.skipping_indexes().to_vec();
         binding.partition_key = table.storage.partition_key.clone();
@@ -429,7 +452,7 @@ impl StorageBinder for EngineRegistry {
                 .position(|&p| p == pos)
                 .map(|pk_idx| (pos, pk_idx));
         }
-        binding.clause = clause.cloned();
+        binding.clause = canonical_clause;
         Ok(binding)
     }
 

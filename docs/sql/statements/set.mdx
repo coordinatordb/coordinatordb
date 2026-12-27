@@ -53,6 +53,12 @@ SET bm25_global_idf = 1,
     distributed_search_two_phase = 1;
 ```
 
+Automatically apply `FINAL` folding to every `ColumnStore` table using `merge_mode = 'replace'` or `'sum'` in `SELECT` queries:
+
+```sql
+SET read_merged_final = 1;
+```
+
 ## Syntax
 
 ```sql

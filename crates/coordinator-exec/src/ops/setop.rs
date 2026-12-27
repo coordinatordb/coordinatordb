@@ -1125,7 +1125,8 @@ pub(super) fn try_build_shared_union_scan(
         let PlanNode::SortingKeyScan(scan) = scan_node else {
             return None;
         };
-        if !scan.key.is_empty()
+        if scan.final_merge
+            || !scan.key.is_empty()
             || !scan.indexes.is_empty()
             || !scan.projection_keys.is_empty()
             || scan.aggregate_projection.is_some()

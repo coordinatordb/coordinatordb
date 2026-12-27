@@ -44,6 +44,11 @@ pub struct ScanRequest<'a> {
     pub runtime_filters: &'a [RuntimeFilterBinding],
     /** Optional lock-free telemetry collector populated when `EXPLAIN ANALYZE` is active. */
     pub metrics: Option<&'a Arc<crate::ScanMetrics>>,
+    /**
+     * Whether the engine should perform read-time merge folding (`FINAL` / `read_merged_final`)
+     * across all active parts per partition.
+     */
+    pub final_merge: bool,
 }
 
 /** One conservative predicate tested against a part's partition metadata before opening any files. */

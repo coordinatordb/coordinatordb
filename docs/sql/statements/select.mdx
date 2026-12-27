@@ -64,7 +64,7 @@ SELECT [ALL | DISTINCT | DISTINCT ON (expr, ...)] select_item [, ...]
 | --- | --- | --- |
 | `WITH` | Temporary named queries (CTEs), including recursive queries. | [WITH](../query-syntax/with.mdx) |
 | `SELECT` | Output columns, calculations, `*`, `DISTINCT`, and `DISTINCT ON`. | [SELECT](../query-syntax/select.mdx) |
-| `FROM` / `JOIN` | Tables, subqueries, table functions, joins, `PIVOT`, and `SAMPLE`. | [FROM and JOIN](../query-syntax/from.mdx) |
+| `FROM` / `JOIN` | Tables (with optional `FINAL`), subqueries, table functions, joins, `PIVOT`, and `SAMPLE`. | [FROM and JOIN](../query-syntax/from.mdx) |
 | `WHERE` | Filters rows before grouping. | [WHERE](../query-syntax/where.mdx) |
 | `GROUP BY` | Groups rows for aggregation, including `ROLLUP` and `CUBE`. | [GROUP BY](../query-syntax/groupby.mdx) |
 | `HAVING` | Filters groups after aggregation. | [HAVING](../query-syntax/having.mdx) |
@@ -77,4 +77,5 @@ SELECT [ALL | DISTINCT | DISTINCT ON (expr, ...)] select_item [, ...]
 ## Notes
 
 - Without `ORDER BY`, result row order is not guaranteed.
+- Append `FINAL` after a `ColumnStore` table in `FROM` or `JOIN` (or enable `SETTINGS read_merged_final = 1`) to fold rows on read for tables configured with `merge_mode = 'replace'` or `'sum'`.
 - Append `FORMAT format_name` in CLI or HTTP requests to change the output format (for example `json_lines`, `csv`, or `parquet`).

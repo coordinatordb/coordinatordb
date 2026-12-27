@@ -26,7 +26,7 @@ pub const ROW_LOCATOR_COLUMN: &str = "_row_locator";
  *
  * `Ok(true)` if the plan is a single-table search spine and `"_row_locator"` was attached, or
  * `Ok(false)` (leaving `plan` untouched) if the plan uses an unsupported operator such as a
- * join, aggregate, window, or aggregate projection.
+ * join, aggregate, window, aggregate projection, or `FINAL` scan.
  *
  * # Errors
  *
@@ -56,7 +56,7 @@ fn can_attach_row_locator(node: &PlanNode, catalog: &dyn Catalog) -> Result<bool
             Ok(catalog.table_in(scan.db, &scan.table)?.is_some())
         }
         PlanNode::SortingKeyScan(scan) => {
-            if scan.include_row_locator || scan.aggregate_projection.is_some() {
+            if scan.include_row_locator || scan.final_merge || scan.aggregate_projection.is_some() {
                 return Ok(false);
             }
             Ok(catalog.table_in(scan.db, &scan.table)?.is_some())
@@ -185,7 +185,7 @@ pub(crate) fn optimize(ctx: &PlanCtx, node: &mut PlanNode, projections: &[EvalEx
     let PlanNode::SortingKeyScan(scan) = scan_input else {
         return;
     };
-    if scan.vector.is_some() || scan.text.is_some() || scan.qbit.is_some() {
+    if scan.final_merge || scan.vector.is_some() || scan.text.is_some() || scan.qbit.is_some() {
         return;
     }
     let EvalExpr::Column(output) = &key.expr else {

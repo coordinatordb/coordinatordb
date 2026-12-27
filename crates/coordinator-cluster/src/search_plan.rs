@@ -1176,11 +1176,13 @@ fn try_plan_hybrid_rrf_with_outer_self_join(
                 name: l_name,
                 alias: l_alias,
                 sample: None,
+                final_: false,
             },
             TableOrSubquery::Table {
                 name: r_name,
                 alias: r_alias,
                 sample: None,
+                final_: false,
             },
         ) => {
             if l_name.schema.is_none() && cte_map.contains_key(&l_name.name.to_ascii_lowercase()) {
@@ -1881,7 +1883,10 @@ fn resolve_cte_or_subquery<'a>(
 ) -> Option<&'a Select> {
     match src {
         TableOrSubquery::Table {
-            name, sample: None, ..
+            name,
+            sample: None,
+            final_: false,
+            ..
         } if name.schema.is_none() => cte_map.get(&name.name.to_ascii_lowercase()).copied(),
         TableOrSubquery::Subquery { select, .. } => Some(select.as_ref()),
         _ => None,
@@ -2116,6 +2121,7 @@ fn extract_single_user_table(
         name,
         alias,
         sample: None,
+        final_: false,
     }) = from
     else {
         return None;

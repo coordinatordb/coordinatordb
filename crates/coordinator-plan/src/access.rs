@@ -108,6 +108,8 @@ pub struct SortingKeyScan {
     pub include_row_locator: bool,
     /** Conservative runtime join filters pushed down onto this base scan. */
     pub runtime_filters: Vec<crate::RuntimeFilterConsumer>,
+    /** Perform read-time merge folding (`FINAL` / `read_merged_final`) on merge-mode storage. */
+    pub final_merge: bool,
 }
 
 /** The common input layout for stored groups and ordinary rows from uncovered parts. */

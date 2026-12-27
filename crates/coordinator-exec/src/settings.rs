@@ -166,6 +166,8 @@ pub struct QuerySettings {
     pub async_insert_busy_timeout_ms: u64,
     /** Maximum idle ms since last entry in a Collecting bucket until flush (0 = disabled). */
     pub async_insert_stale_timeout_ms: u64,
+    /** Automatically apply read-time merge folding (`FINAL`) to eligible read scans. */
+    pub read_merged_final: bool,
     /** Typed input/output format options resolved for this statement. */
     pub format_options: FormatOptions,
 }
@@ -224,6 +226,7 @@ impl Default for QuerySettings {
             async_insert_max_data_size: DEFAULT_ASYNC_INSERT_MAX_DATA_SIZE,
             async_insert_busy_timeout_ms: DEFAULT_ASYNC_INSERT_BUSY_TIMEOUT_MS,
             async_insert_stale_timeout_ms: DEFAULT_ASYNC_INSERT_STALE_TIMEOUT_MS,
+            read_merged_final: false,
             format_options: FormatOptions::default(),
         }
     }
@@ -566,6 +569,12 @@ impl QuerySettings {
             "async_insert_stale_timeout_ms" => {
                 if let Some(v) = as_u64(value) {
                     self.async_insert_stale_timeout_ms = v;
+                    return true;
+                }
+            }
+            "read_merged_final" => {
+                if let Some(v) = as_bool(value) {
+                    self.read_merged_final = v;
                     return true;
                 }
             }

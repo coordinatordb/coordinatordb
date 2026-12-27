@@ -10,6 +10,7 @@ mod insert_intent;
 mod key;
 mod mask;
 mod merge;
+mod merge_mode;
 mod mutate;
 mod mutation;
 mod observer;
@@ -53,7 +54,7 @@ pub use partition::{
     ALL_PARTITION_ID, ALL_PARTITION_VALUE, PartPartitionMeta, PartitionId, format_partition_id,
     format_partition_value,
 };
-pub use settings::Settings;
+pub use settings::{MergeMode, Settings};
 
 use cache::PartCache;
 use parts::PartSets;
@@ -191,6 +192,7 @@ impl StorageEngine for ColumnStoreEngine {
             | Capability::Projection
             | Capability::DataSkippingIndex
             | Capability::Partitioning
+            | Capability::FinalRead
     }
 
     /**
@@ -227,14 +229,106 @@ impl StorageEngine for ColumnStoreEngine {
         before: Option<&StorageClause>,
         after: Option<&StorageClause>,
     ) -> Result<()> {
-        let new = Settings::validate(table, after)?;
-        let named = |clause: Option<&StorageClause>| {
-            clause.is_some_and(|c| c.settings.iter().any(|s| s.name == "index_step"))
+        let new = Settings::parse_checked(table, after)?;
+        let old = Settings::parse_checked(table, before)?;
+        let named = |clause: Option<&StorageClause>, name: &str| {
+            clause.is_some_and(|c| c.settings.iter().any(|s| s.name == name))
         };
-        if named(after) {
-            let old = Settings::validate(table, before)?;
-            if !named(before) || old.index_step != new.index_step {
-                return Err(readonly_setting(ENGINE_NAME, table, "index_step"));
+        if named(after, "index_step")
+            && (!named(before, "index_step") || old.index_step != new.index_step)
+        {
+            return Err(readonly_setting(ENGINE_NAME, table, "index_step"));
+        }
+        if old.merge_mode != new.merge_mode
+            || named(before, "merge_mode") != named(after, "merge_mode")
+        {
+            return Err(readonly_setting(ENGINE_NAME, table, "merge_mode"));
+        }
+        if !opt_str_eq_ci(
+            old.merge_version_column.as_deref(),
+            new.merge_version_column.as_deref(),
+        ) {
+            return Err(readonly_setting(ENGINE_NAME, table, "merge_version_column"));
+        }
+        if !opt_str_eq_ci(
+            old.merge_delete_column.as_deref(),
+            new.merge_delete_column.as_deref(),
+        ) {
+            return Err(readonly_setting(ENGINE_NAME, table, "merge_delete_column"));
+        }
+        if !opt_vec_eq_ci(
+            old.merge_sum_columns.as_deref(),
+            new.merge_sum_columns.as_deref(),
+        ) {
+            return Err(readonly_setting(ENGINE_NAME, table, "merge_sum_columns"));
+        }
+        Settings::validate(table, after)?;
+        Ok(())
+    }
+
+    fn canonicalize_settings(&self, clause: &mut StorageClause) {
+        for setting in &mut clause.settings {
+            if setting.name == "merge_mode"
+                && let Literal::Text(value) = &mut setting.value
+            {
+                *value = value.to_ascii_lowercase();
+            }
+        }
+    }
+
+    fn merges_rows(&self, _table: &TableDef, clause: Option<&StorageClause>) -> bool {
+        Settings::parse(clause).is_ok_and(|s| s.merge_mode.is_active())
+    }
+
+    fn validate_column_alter(
+        &self,
+        before: &TableDef,
+        after: &TableDef,
+        before_clause: Option<&StorageClause>,
+        _after_clause: Option<&StorageClause>,
+    ) -> Result<()> {
+        let Ok(old) = Settings::parse(before_clause) else {
+            return Ok(());
+        };
+        if !old.merge_mode.is_active() {
+            return Ok(());
+        }
+        let check_ref = |ref_name: &str,
+                         valid_type: fn(&coordinator_types::DataType) -> bool|
+         -> Result<()> {
+            let Some(pos) = after
+                .columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(ref_name))
+            else {
+                return Err(Error::new(
+                    ErrorCode::AlterOfColumnIsForbidden,
+                    format!(
+                        "Cannot ALTER (DROP/RENAME) column `{ref_name}` referenced by {ENGINE_NAME} merge settings of table {}",
+                        before.name
+                    ),
+                ));
+            };
+            if !after.stores_column(pos) || !valid_type(&after.columns[pos].data_type) {
+                return Err(Error::new(
+                    ErrorCode::AlterOfColumnIsForbidden,
+                    format!(
+                        "Cannot ALTER column `{ref_name}` to incompatible type {} because it is referenced by {ENGINE_NAME} merge settings of table {}",
+                        after.columns[pos].data_type, before.name
+                    ),
+                ));
+            }
+            Ok(())
+        };
+        if let Some(vname) = &old.merge_version_column {
+            check_ref(vname, settings::is_valid_version_type)?;
+        }
+        if let Some(dname) = &old.merge_delete_column {
+            check_ref(dname, settings::is_valid_delete_type)?;
+        }
+        if let Some(sum_cols) = &old.merge_sum_columns {
+            for cname in sum_cols {
+                check_ref(cname, settings::is_summable_type)?;
             }
         }
         Ok(())
@@ -559,6 +653,27 @@ impl StorageEngine for ColumnStoreEngine {
     }
 }
 
+fn opt_str_eq_ci(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+        _ => false,
+    }
+}
+
+fn opt_vec_eq_ci(a: Option<&[Arc<str>]>, b: Option<&[Arc<str>]>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .zip(y.iter())
+                    .all(|(lhs, rhs)| lhs.eq_ignore_ascii_case(rhs))
+        }
+        _ => false,
+    }
+}
+
 /**
  * The error of a definition a `ColumnStore` table cannot have, met when the table is
  * opened: the catalog does not hold what `CREATE TABLE` accepted.
@@ -585,5 +700,95 @@ mod engine_tests {
         let other = ColumnStoreEngine::with_part_cache_bytes(456).part_cache(&files);
         assert!(Arc::ptr_eq(&cache, &other));
         assert_eq!(other.capacity(), 123);
+    }
+
+    #[test]
+    fn merge_mode_engine_hooks_enforce_readonly_and_column_guards() {
+        use coordinator_catalog::{ColumnDef, StorageBinding};
+        use coordinator_sql::{Statement, parse};
+        use coordinator_types::DataType;
+
+        let engine = ColumnStoreEngine::new();
+        let make_clause = |tail: &str| {
+            let sql = format!("CREATE TABLE t(id Int64) ENGINE = ColumnStore {tail}");
+            let Statement::CreateTable(stmt) = &parse(&sql).unwrap().statements[0] else {
+                unreachable!()
+            };
+            stmt.storage.clone().unwrap()
+        };
+        let table = TableDef {
+            name: "t".to_owned(),
+            columns: vec![
+                ColumnDef::new("id", DataType::Int64),
+                ColumnDef::new("ver", DataType::UInt64),
+                ColumnDef::new("del", DataType::UInt8),
+                ColumnDef::new("qty", DataType::Int64),
+                ColumnDef::new("note", DataType::String),
+            ],
+            checks: Vec::new(),
+            constraints: Default::default(),
+            storage: StorageBinding::default(),
+        };
+
+        // canonicalize_settings lowercases merge_mode; merges_rows reflects active modes.
+        let mut replace_clause = make_clause(
+            "ORDER BY id SETTINGS merge_mode = 'REPLACE', merge_version_column = 'ver', merge_delete_column = 'del'",
+        );
+        engine.canonicalize_settings(&mut replace_clause);
+        assert_eq!(
+            replace_clause.settings[0].value,
+            Literal::Text("replace".to_owned())
+        );
+        assert!(engine.merges_rows(&table, Some(&replace_clause)));
+        assert!(!engine.merges_rows(&table, None));
+
+        // Readonly enforcement for all 4 merge settings while allowing unrelated settings changes.
+        let same_with_retention = make_clause(
+            "ORDER BY id SETTINGS merge_mode = 'replace', merge_version_column = 'ver', merge_delete_column = 'del', old_parts_retention = 60",
+        );
+        engine
+            .validate_settings_change(&table, Some(&replace_clause), Some(&same_with_retention))
+            .unwrap();
+
+        for changed in [
+            "ORDER BY id SETTINGS merge_mode = 'standard'",
+            "ORDER BY id SETTINGS merge_mode = 'replace', merge_version_column = 'qty', merge_delete_column = 'del'",
+            "ORDER BY id SETTINGS merge_mode = 'replace', merge_version_column = 'ver'",
+            "ORDER BY id SETTINGS merge_mode = 'sum', merge_sum_columns = 'qty'",
+        ] {
+            let after = make_clause(changed);
+            let err = engine
+                .validate_settings_change(&table, Some(&replace_clause), Some(&after))
+                .unwrap_err();
+            assert_eq!(err.error_code(), ErrorCode::ReadonlySetting, "{changed}");
+        }
+
+        // Column alter guards forbid dropping, renaming, or incompatible type changes on merge columns.
+        let mut dropped_ver = table.clone();
+        dropped_ver.columns.retain(|c| c.name != "ver");
+        assert_eq!(
+            engine
+                .validate_column_alter(&table, &dropped_ver, Some(&replace_clause), None)
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::AlterOfColumnIsForbidden
+        );
+
+        let mut incompatible_del = table.clone();
+        incompatible_del.columns[2].data_type = DataType::String;
+        assert_eq!(
+            engine
+                .validate_column_alter(&table, &incompatible_del, Some(&replace_clause), None)
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::AlterOfColumnIsForbidden
+        );
+
+        let mut compatible_alter = table.clone();
+        compatible_alter.columns[1].data_type = DataType::Int64;
+        compatible_alter.columns.retain(|c| c.name != "note");
+        engine
+            .validate_column_alter(&table, &compatible_alter, Some(&replace_clause), None)
+            .unwrap();
     }
 }
