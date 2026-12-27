@@ -753,7 +753,7 @@ fn split_part_multi_backward(
 enum SplitDelimiter {
     Empty,
     Byte(u8),
-    Multi(memchr::memmem::Finder<'static>, usize),
+    Multi(Box<memchr::memmem::Finder<'static>>, usize),
     Dynamic,
 }
 
@@ -829,9 +829,10 @@ fn split_part(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
     let delimiter = match call.constant(1) {
         Some(Value::String(delim)) if delim.is_empty() => SplitDelimiter::Empty,
         Some(Value::String(delim)) if delim.len() == 1 => SplitDelimiter::Byte(delim[0]),
-        Some(Value::String(delim)) => {
-            SplitDelimiter::Multi(memchr::memmem::Finder::new(delim).into_owned(), delim.len())
-        }
+        Some(Value::String(delim)) => SplitDelimiter::Multi(
+            Box::new(memchr::memmem::Finder::new(delim).into_owned()),
+            delim.len(),
+        ),
         _ => SplitDelimiter::Dynamic,
     };
     Ok((
