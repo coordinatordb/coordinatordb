@@ -10,23 +10,25 @@ use std::path::PathBuf;
 
 pub const HELP: &str = "Usage:
   coordinatordb init [--path DIRECTORY] [--force]
-  coordinatordb serve [--addr HOST:PORT] [--path PATH] [--config PATH]
-  coordinatordb start [--addr HOST:PORT] [--path PATH] [--config PATH] [--timeout SECONDS]
+  coordinatordb serve [--addr HOST:PORT | [-h HOST] [-p PORT]] [--path PATH] [--config PATH]
+  coordinatordb start [--addr HOST:PORT | [-h HOST] [-p PORT]] [--path PATH] [--config PATH] [--timeout SECONDS]
                        [--no-watchdog | --watchdog-interval SECONDS --watchdog-failures COUNT]
   coordinatordb stop [--path PATH] [--config PATH] [--timeout SECONDS] [--force]
   coordinatordb status [--path PATH] [--config PATH]
-  coordinatordb ping [--url URL | --addr HOST:PORT [--tcp] | --config PATH [--tcp]] [--timeout SECONDS]
+  coordinatordb ping [--url URL | --addr HOST:PORT [--tcp] | [-h HOST] [-p PORT] [--tcp] | --config PATH [--tcp]] [--timeout SECONDS]
   coordinatordb backup [--path PATH] [--config PATH] --to DIRECTORY
                         [--remote-prefix PREFIX] [--remote-connection NAME]
                         [--base-backup DIRECTORY]
   coordinatordb restore --from DIRECTORY [--path PATH] [--config PATH]
                          [--journal DIRECTORY] [--at TIME]
                          [--remote-prefix PREFIX] [--remote-connection NAME]
-  coordinatordb client [--tcp] [CONNECTION_STRING] [--ask-password] [client options]
-  coordinatordb [--tcp] [CONNECTION_STRING] [--query SQL | --queries-file PATH | SQL] [client options]
+  coordinatordb client [--tcp] [CONNECTION_STRING | [-h HOST] [-p PORT]] [--ask-password] [client options]
+  coordinatordb [--tcp] [CONNECTION_STRING | [-h HOST] [-p PORT]] [--query SQL | --queries-file PATH | SQL] [client options]
 
 Options:
   --tcp                       Use native TCP (default for client/query; raw TCP connect probe for ping)
+  -h, --host HOST             Host or IP for serve/start/ping/client/query (default 127.0.0.1)
+  -p, --port PORT             Port for serve/start (0..=65535; 0 picks a free port), ping, or client/query (1..=65535)
   --ask-password              Prompt for a password on the terminal without echoing it
   --addr HOST:PORT            Native listen address for serve/start (port 0 picks a free port),
                               or target HOST:PORT for ping (port 1..=65535)
@@ -66,9 +68,10 @@ Options:
   --output-format NAME  Alias for --format
   --vertical          Use one_field_per_line output
   -v, --version       Print the database version
-  -h, --help          Print this help
+  -?, --help          Print this help
 
-Without CONNECTION_STRING, the client connects to default@127.0.0.1:24700/default.
+Without CONNECTION_STRING, the client connects to default@127.0.0.1:24700/default
+(or the host and port passed via -h/--host and -p/--port).
 CONNECTION_STRING is coordinatordb://user:password@host:port/database.
 User and database default to default, password to empty, and native port to 24700.
 Percent-encode URI components. Use tls=true for native TLS and optionally tls_ca=PATH
@@ -79,9 +82,9 @@ Without --multiline, Enter submits interactive SQL without requiring a semicolon
 In batch mode the first error stops execution and gives a nonzero exit status.
 
 Serve listens on native TCP at 127.0.0.1:24700 and HTTP at 127.0.0.1:24702 by default.
---addr overrides only native TCP; <http> in the XML configures HTTP independently.
-HTTP SQL is at / and Playground is at /play. Run 'coordinatordb init' to generate
-config.xml.";
+--addr, -h/--host, and -p/--port override only native TCP; <http> in the XML configures
+HTTP independently. HTTP SQL is at / and Playground is at /play. Run 'coordinatordb init'
+to generate config.xml.";
 
 /** Options shared by batch and interactive query processing. */
 #[derive(Debug, Default)]
@@ -104,6 +107,78 @@ pub enum PingTarget {
     Config { path: PathBuf, force_tcp: bool },
 }
 
+/**
+ * Native TCP listen address override passed on the command line for `serve` and `start`.
+ *
+ * Keeps `--addr` mutually exclusive with `-h`/`--host` and `-p`/`--port`, so partial
+ * host or port overrides still preserve the unspecified field from `config.xml`.
+ */
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ListenOverride {
+    /** Use `<native>` from `config.xml` (or the default `127.0.0.1:24700`). */
+    #[default]
+    Default,
+    /** Override both host and port from `--addr HOST:PORT`. */
+    Addr(String),
+    /** Override host and/or port from `-h`/`--host` and `-p`/`--port`. */
+    HostPort {
+        host: Option<String>,
+        port: Option<u16>,
+    },
+}
+
+impl ListenOverride {
+    /**
+     * Resolve the effective `HOST:PORT` listen address against the configured defaults.
+     *
+     * # Returns
+     *
+     * A socket-ready `HOST:PORT` string with IPv6 literals bracketed.
+     */
+    pub fn resolve(&self, default_host: &str, default_port: u16) -> String {
+        match self {
+            Self::Default => format_host_port(default_host, default_port),
+            Self::Addr(addr) => addr.clone(),
+            Self::HostPort { host, port } => format_host_port(
+                host.as_deref().unwrap_or(default_host),
+                port.unwrap_or(default_port),
+            ),
+        }
+    }
+
+    /** Append the corresponding CLI flags to a spawned `coordinatordb serve` command. */
+    #[cfg(unix)]
+    pub fn push_args(&self, command: &mut std::process::Command) {
+        match self {
+            Self::Default => {}
+            Self::Addr(addr) => {
+                command.arg("--addr").arg(addr);
+            }
+            Self::HostPort { host, port } => {
+                if let Some(host) = host {
+                    command.arg("--host").arg(host);
+                }
+                if let Some(port) = port {
+                    command.arg("--port").arg(port.to_string());
+                }
+            }
+        }
+    }
+}
+
+/** Format a host or IPv6 literal and TCP port as a socket-ready `HOST:PORT` string. */
+pub(crate) fn format_host_port(host: &str, port: u16) -> String {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 #[derive(Debug)]
 pub enum Command {
     Help,
@@ -113,12 +188,12 @@ pub enum Command {
         force: bool,
     },
     Serve {
-        addr: Option<String>,
+        listen: ListenOverride,
         db: Option<PathBuf>,
         config: Option<PathBuf>,
     },
     Start {
-        addr: Option<String>,
+        listen: ListenOverride,
         db: Option<PathBuf>,
         config: Option<PathBuf>,
         timeout: Option<u64>,
@@ -214,7 +289,7 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
         return Ok(Command::Help);
     };
     let mode = match first.to_str() {
-        Some("-h" | "--help") => return Ok(Command::Help),
+        Some("-?" | "--help") => return Ok(Command::Help),
         Some("-v" | "--version") => return Ok(Command::Version),
         Some("init") => Mode::Init,
         Some("serve") => Mode::Serve,
@@ -232,6 +307,8 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
     }
     let is_client_mode = matches!(mode, Mode::Client | Mode::Query);
     let mut addr = None;
+    let mut host = None;
+    let mut port = None;
     let mut ping_url = None;
     let mut ping_tcp = false;
     let mut db = None;
@@ -257,8 +334,48 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
     while let Some(option) = args.next() {
         let text = option.to_str();
         match text {
-            Some("-h" | "--help") => return Ok(Command::Help),
+            Some("-?" | "--help") => return Ok(Command::Help),
             Some("-v" | "--version") => return Ok(Command::Version),
+            Some("-h" | "--host")
+                if matches!(
+                    mode,
+                    Mode::Serve | Mode::Start | Mode::Ping | Mode::Client | Mode::Query
+                ) =>
+            {
+                let value = args
+                    .next()
+                    .ok_or_else(|| usage("--host requires HOST", false))?
+                    .into_string()
+                    .map_err(|_| usage("--host must be UTF-8", false))?;
+                host = Some(normalize_host(&value)?);
+            }
+            Some("-p" | "--port")
+                if matches!(
+                    mode,
+                    Mode::Serve | Mode::Start | Mode::Ping | Mode::Client | Mode::Query
+                ) =>
+            {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| usage("--port requires PORT", false))?
+                    .into_string()
+                    .map_err(|_| usage("--port must be UTF-8", false))?;
+                let allow_zero = matches!(mode, Mode::Serve | Mode::Start);
+                let parsed = raw.parse::<u16>().map_err(|_| {
+                    let min = if allow_zero { 0 } else { 1 };
+                    usage(
+                        format!("invalid --port {raw}: expected an integer from {min} to 65535"),
+                        false,
+                    )
+                })?;
+                if !allow_zero && parsed == 0 {
+                    return Err(usage(
+                        "invalid --port 0: expected an integer from 1 to 65535",
+                        false,
+                    ));
+                }
+                port = Some(parsed);
+            }
             Some("--addr") if matches!(mode, Mode::Serve | Mode::Start | Mode::Ping) => {
                 let value = args
                     .next()
@@ -553,7 +670,22 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
         ));
     }
     let connection = if matches!(mode, Mode::Client | Mode::Query) {
-        let input = connection.unwrap_or_else(|| "coordinatordb://127.0.0.1".to_owned());
+        if connection.is_some() && (host.is_some() || port.is_some()) {
+            return Err(usage(
+                "--host and --port cannot be combined with a connection string",
+                false,
+            ));
+        }
+        let input = match connection {
+            Some(uri) => uri,
+            None => format!(
+                "coordinatordb://{}",
+                format_host_port(
+                    host.as_deref().unwrap_or(DEFAULT_HOST),
+                    port.unwrap_or(DEFAULT_PORT),
+                )
+            ),
+        };
         let parsed = ConnectionString::parse(&input, DEFAULT_PORT).map_err(|error| UsageError {
             error,
             show_help: false,
@@ -568,14 +700,31 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
     } else {
         None
     };
+    let listen = if matches!(mode, Mode::Serve | Mode::Start) {
+        if addr.is_some() && (host.is_some() || port.is_some()) {
+            return Err(usage(
+                "--addr cannot be combined with --host or --port",
+                false,
+            ));
+        }
+        if let Some(addr) = addr {
+            ListenOverride::Addr(addr)
+        } else if host.is_some() || port.is_some() {
+            ListenOverride::HostPort { host, port }
+        } else {
+            ListenOverride::Default
+        }
+    } else {
+        ListenOverride::Default
+    };
     Ok(match mode {
         Mode::Init => Command::Init {
             directory: db,
             force,
         },
-        Mode::Serve => Command::Serve { addr, db, config },
+        Mode::Serve => Command::Serve { listen, db, config },
         Mode::Start => Command::Start {
-            addr,
+            listen,
             db,
             config,
             timeout,
@@ -591,14 +740,29 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
         },
         Mode::Status => Command::Status { db, config },
         Mode::Ping => {
-            if ping_url.is_some() && (addr.is_some() || config.is_some() || ping_tcp) {
+            if ping_url.is_some()
+                && (addr.is_some()
+                    || host.is_some()
+                    || port.is_some()
+                    || config.is_some()
+                    || ping_tcp)
+            {
                 return Err(usage(
-                    "--url cannot be combined with --addr, --config, or --tcp",
+                    "--url cannot be combined with --addr, --host, --port, --config, or --tcp",
                     false,
                 ));
             }
-            if addr.is_some() && config.is_some() {
-                return Err(usage("--addr cannot be combined with --config", false));
+            if addr.is_some() && (host.is_some() || port.is_some()) {
+                return Err(usage(
+                    "--addr cannot be combined with --host or --port",
+                    false,
+                ));
+            }
+            if config.is_some() && (addr.is_some() || host.is_some() || port.is_some()) {
+                return Err(usage(
+                    "--config cannot be combined with --addr, --host, or --port",
+                    false,
+                ));
             }
             let target = if let Some(url) = ping_url {
                 PingTarget::HttpUrl(url)
@@ -611,6 +775,25 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
                 if ping_tcp {
                     PingTarget::TcpAddr(host_port)
                 } else {
+                    let constructed = format!("http://{host_port}/ping");
+                    let validated =
+                        validate_ping_url(&constructed).map_err(|error| UsageError {
+                            error,
+                            show_help: false,
+                        })?;
+                    PingTarget::HttpUrl(validated)
+                }
+            } else if host.is_some() || port.is_some() {
+                if ping_tcp {
+                    PingTarget::TcpAddr(format_host_port(
+                        host.as_deref().unwrap_or(DEFAULT_HOST),
+                        port.unwrap_or(DEFAULT_PORT),
+                    ))
+                } else {
+                    let host_port = format_host_port(
+                        host.as_deref().unwrap_or(DEFAULT_HOST),
+                        port.unwrap_or(DEFAULT_HTTP_PORT),
+                    );
                     let constructed = format!("http://{host_port}/ping");
                     let validated =
                         validate_ping_url(&constructed).map_err(|error| UsageError {
@@ -664,6 +847,48 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
             options,
         },
     })
+}
+
+/** Validate a `-h`/`--host` value and strip optional IPv6 brackets. */
+fn normalize_host(raw: &str) -> Result<String, UsageError> {
+    let unbracketed = match raw
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+    {
+        Some(inner) => {
+            if inner.is_empty()
+                || inner.contains(['[', ']'])
+                || inner.parse::<std::net::Ipv6Addr>().is_err()
+            {
+                return Err(usage(
+                    format!("invalid --host {raw}: expected a hostname or IP address"),
+                    false,
+                ));
+            }
+            inner
+        }
+        None => {
+            if raw.is_empty()
+                || raw.contains(['[', ']', '/', '?', '#', '@'])
+                || raw.chars().any(char::is_whitespace)
+            {
+                return Err(usage(
+                    format!("invalid --host {raw}: expected a hostname or IP address"),
+                    false,
+                ));
+            }
+            if raw.contains(':') && raw.parse::<std::net::Ipv6Addr>().is_err() {
+                return Err(usage(
+                    format!(
+                        "invalid --host {raw}: expected a host or IP without a port (use --port or --addr)"
+                    ),
+                    false,
+                ));
+            }
+            raw
+        }
+    };
+    Ok(unbracketed.to_owned())
 }
 
 /** Validate a bracketed-IPv6-aware HOST:PORT address without resolving it. */
@@ -945,7 +1170,7 @@ mod tests {
         assert!(matches!(
             command,
             Command::Start {
-                addr: Some(ref a),
+                listen: ListenOverride::Addr(ref a),
                 db: Some(ref d),
                 config: Some(ref c),
                 timeout: Some(90),
@@ -1281,6 +1506,194 @@ mod tests {
             &["ping", "--timeout", "86401"][..],
             &["ping", "--path", "/var/lib/coordinatordb"][..],
             &["ping", "extra"][..],
+        ] {
+            let error = parse_args(invalid.iter().copied().map(OsString::from)).unwrap_err();
+            assert_eq!(
+                error.error.error_code(),
+                ErrorCode::ConfigurationError,
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn help_uses_long_flag_or_question_mark_while_short_h_and_p_set_host_and_port() {
+        for args in [
+            &[][..],
+            &["--help"][..],
+            &["-?"][..],
+            &["serve", "--help"][..],
+            &["serve", "-?"][..],
+            &["client", "-?"][..],
+        ] {
+            let command = parse_args(args.iter().copied().map(OsString::from)).unwrap();
+            assert!(matches!(command, Command::Help), "{args:?}");
+        }
+
+        // `-h` is now `--host`, not help.
+        let error = parse_args(["-h"].into_iter().map(OsString::from)).unwrap_err();
+        assert_eq!(error.error.error_code(), ErrorCode::ConfigurationError);
+        assert!(error.error.message().contains("--host requires HOST"));
+
+        // `serve` and `start` preserve partial config overrides via `ListenOverride`.
+        let cmd = parse_args(["serve", "-p", "0"].into_iter().map(OsString::from)).unwrap();
+        let Command::Serve { listen, .. } = cmd else {
+            panic!("expected serve mode")
+        };
+        assert_eq!(
+            listen,
+            ListenOverride::HostPort {
+                host: None,
+                port: Some(0),
+            }
+        );
+        assert_eq!(listen.resolve("0.0.0.0", 24700), "0.0.0.0:0");
+
+        let cmd = parse_args(
+            ["start", "-h", "[::1]", "-p", "25000"]
+                .into_iter()
+                .map(OsString::from),
+        )
+        .unwrap();
+        let Command::Start { listen, .. } = cmd else {
+            panic!("expected start mode")
+        };
+        assert_eq!(
+            listen,
+            ListenOverride::HostPort {
+                host: Some("::1".to_owned()),
+                port: Some(25000),
+            }
+        );
+        assert_eq!(listen.resolve("127.0.0.1", 24700), "[::1]:25000");
+
+        let cmd = parse_args(
+            ["serve", "--host", "0.0.0.0"]
+                .into_iter()
+                .map(OsString::from),
+        )
+        .unwrap();
+        let Command::Serve { listen, .. } = cmd else {
+            panic!("expected serve mode")
+        };
+        assert_eq!(listen.resolve("127.0.0.1", 25001), "0.0.0.0:25001");
+
+        // `client` and query modes build the target address from `-h`/`-p`.
+        let cmd = parse_args(
+            ["-h", "10.0.0.5", "-p", "25000"]
+                .into_iter()
+                .map(OsString::from),
+        )
+        .unwrap();
+        let Command::Client { connection, .. } = cmd else {
+            panic!("expected client mode")
+        };
+        assert_eq!(connection.address, "10.0.0.5:25000");
+
+        let cmd = parse_args(
+            ["client", "--host", "::1", "--port", "25000"]
+                .into_iter()
+                .map(OsString::from),
+        )
+        .unwrap();
+        let Command::Client { connection, .. } = cmd else {
+            panic!("expected client mode")
+        };
+        assert_eq!(connection.address, "[::1]:25000");
+
+        let cmd = parse_args(
+            ["-h", "localhost", "-p", "25000", "-q", "SELECT 1"]
+                .into_iter()
+                .map(OsString::from),
+        )
+        .unwrap();
+        let Command::Query {
+            connection,
+            queries,
+            ..
+        } = cmd
+        else {
+            panic!("expected query mode")
+        };
+        assert_eq!(connection.address, "localhost:25000");
+        assert_eq!(queries, ["SELECT 1"]);
+
+        // `ping` supports `-h`/`-p` for both HTTP and `--tcp`.
+        let cmd = parse_args(
+            ["ping", "-h", "::1", "-p", "25002"]
+                .into_iter()
+                .map(OsString::from),
+        )
+        .unwrap();
+        assert!(matches!(
+            cmd,
+            Command::Ping {
+                target: PingTarget::HttpUrl(ref url),
+                timeout_secs: 5,
+            } if url == "http://[::1]:25002/ping"
+        ));
+
+        let cmd = parse_args(
+            ["ping", "--tcp", "-h", "10.0.0.5", "-p", "25000"]
+                .into_iter()
+                .map(OsString::from),
+        )
+        .unwrap();
+        assert!(matches!(
+            cmd,
+            Command::Ping {
+                target: PingTarget::TcpAddr(ref addr),
+                timeout_secs: 5,
+            } if addr == "10.0.0.5:25000"
+        ));
+
+        let cmd = parse_args(
+            ["ping", "--tcp", "-p", "25000"]
+                .into_iter()
+                .map(OsString::from),
+        )
+        .unwrap();
+        assert!(matches!(
+            cmd,
+            Command::Ping {
+                target: PingTarget::TcpAddr(ref addr),
+                timeout_secs: 5,
+            } if addr == "127.0.0.1:25000"
+        ));
+
+        for invalid in [
+            &["serve", "--addr", "127.0.0.1:24700", "-p", "25000"][..],
+            &["serve", "--addr", "127.0.0.1:24700", "-h", "0.0.0.0"][..],
+            &["start", "--addr", "127.0.0.1:24700", "--port", "25000"][..],
+            &["serve", "-h", "127.0.0.1:24700"][..],
+            &["serve", "-h", ""][..],
+            &["serve", "-h", "[::1"][..],
+            &["serve", "-h", "user@host"][..],
+            &["serve", "-p", "65536"][..],
+            &["serve", "-p", "-1"][..],
+            &["client", "coordinatordb://127.0.0.1:24700", "-p", "25000"][..],
+            &[
+                "client",
+                "coordinatordb://127.0.0.1:24700",
+                "-h",
+                "localhost",
+            ][..],
+            &["client", "-p", "0"][..],
+            &["-p", "0", "-q", "SELECT 1"][..],
+            &["ping", "-p", "0"][..],
+            &["ping", "--tcp", "-p", "0"][..],
+            &[
+                "ping",
+                "--url",
+                "http://127.0.0.1:24702/ping",
+                "-p",
+                "25002",
+            ][..],
+            &["ping", "--addr", "127.0.0.1:24702", "-h", "127.0.0.1"][..],
+            &["ping", "--config", "config.xml", "-p", "25002"][..],
+            &["init", "-h", "127.0.0.1"][..],
+            &["stop", "-p", "24700"][..],
+            &["status", "-h", "127.0.0.1"][..],
         ] {
             let error = parse_args(invalid.iter().copied().map(OsString::from)).unwrap_err();
             assert_eq!(

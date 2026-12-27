@@ -125,7 +125,7 @@ enum ChildLoss {
 #[cfg(unix)]
 struct SupervisorLaunch {
     executable: PathBuf,
-    addr: Option<String>,
+    listen: crate::args::ListenOverride,
     target: ResolvedTarget,
     fallback_log: Option<PathBuf>,
     supervisor_log: Option<PathBuf>,
@@ -141,18 +141,18 @@ struct SupervisorLaunch {
  * so normal `coordinatordb serve` execution proceeds.
  */
 pub(crate) fn maybe_run_from_env(
-    addr: Option<&str>,
+    listen: &crate::args::ListenOverride,
     database: Option<PathBuf>,
     config: Option<PathBuf>,
 ) -> Option<CliResult<bool>> {
     let notifier = ReadyNotifier::from_env_var(SUPERVISOR_READY_FD_ENV)?;
-    Some(run_from_env(notifier, addr, database, config))
+    Some(run_from_env(notifier, listen, database, config))
 }
 
 #[cfg(not(unix))]
 fn run_from_env(
     notifier: ReadyNotifier,
-    _addr: Option<&str>,
+    _listen: &crate::args::ListenOverride,
     _database: Option<PathBuf>,
     _config: Option<PathBuf>,
 ) -> CliResult<bool> {
@@ -167,7 +167,7 @@ fn run_from_env(
 #[cfg(unix)]
 fn run_from_env(
     notifier: ReadyNotifier,
-    addr: Option<&str>,
+    listen: &crate::args::ListenOverride,
     database: Option<PathBuf>,
     config: Option<PathBuf>,
 ) -> CliResult<bool> {
@@ -212,7 +212,7 @@ fn run_from_env(
         Ok((
             SupervisorLaunch {
                 executable,
-                addr: addr.map(ToOwned::to_owned),
+                listen: listen.clone(),
                 target,
                 fallback_log,
                 supervisor_log,
@@ -645,9 +645,7 @@ fn spawn_managed_serve(launch: &SupervisorLaunch) -> CliResult<(Child, std::fs::
     let (read_file, write_fd) = create_ready_pipe()?;
     let mut command = Command::new(&launch.executable);
     command.arg("serve");
-    if let Some(addr) = &launch.addr {
-        command.arg("--addr").arg(addr);
-    }
+    launch.listen.push_args(&mut command);
     command.arg("--path").arg(&launch.target.data_dir);
     if let Some(config_path) = &launch.target.config_path {
         command.arg("--config").arg(config_path);

@@ -4,10 +4,10 @@
  *
  * - `coordinatordb init [--path DIRECTORY] [--force]` writes the embedded starter
  *   `config.xml` file into the working directory or `DIRECTORY` (see [`init`]).
- * - `coordinatordb serve [--addr HOST:PORT] [--path PATH] [--config PATH]` opens one
+ * - `coordinatordb serve [--addr HOST:PORT | [-h HOST] [-p PORT]] [--path PATH] [--config PATH]` opens one
  *   server data directory and serves every client on its own connection (see
  *   [`server`]).
- * - `coordinatordb start [--addr HOST:PORT] [--path PATH] [--config PATH] [--timeout SECONDS] [--no-watchdog | --watchdog-interval SECONDS --watchdog-failures COUNT]`
+ * - `coordinatordb start [--addr HOST:PORT | [-h HOST] [-p PORT]] [--path PATH] [--config PATH] [--timeout SECONDS] [--no-watchdog | --watchdog-interval SECONDS --watchdog-failures COUNT]`
  *   spawns a detached background watchdog supervisor (or direct `serve` with `--no-watchdog`),
  *   waits for readiness, and prints its PID and endpoints (see [`daemon`] and [`supervisor`]).
  * - `coordinatordb stop [--path PATH] [--config PATH] [--timeout SECONDS] [--force]`
@@ -15,14 +15,14 @@
  *   `SIGKILL` when `--force` is given (see [`daemon`]).
  * - `coordinatordb status [--path PATH] [--config PATH]` reports whether a server is
  *   running for the data directory and exits `0` when running or `1` otherwise (see [`daemon`]).
- * - `coordinatordb ping [--url URL | --addr HOST:PORT [--tcp] | --config PATH [--tcp]] [--timeout SECONDS]`
+ * - `coordinatordb ping [--url URL | --addr HOST:PORT [--tcp] | [-h HOST] [-p PORT] [--tcp] | --config PATH [--tcp]] [--timeout SECONDS]`
  *   probes an HTTP or native TCP endpoint and prints `Ok.` with exit code `0` when healthy
  *   (see [`ping`]).
  *   It logs its startup, every client that connects and leaves, every query, and
  *   every failure in the engine log format, to stderr and to the log files the
  *   configuration file names (see [`config`] and [`log`], with the host facts from
  *   [`system`]).
- * - `coordinatordb client [--tcp] [CONNECTION_STRING] [--ask-password]` reads SQL from a terminal or a pipe,
+ * - `coordinatordb client [--tcp] [CONNECTION_STRING | [-h HOST] [-p PORT]] [--ask-password]` reads SQL from a terminal or a pipe,
  *   sends each finished statement to the server, and prints the result (see
  *   [`client`]). In a terminal, Tab completes keywords and names; the server
  *   computes the candidates on the client's session (see [`complete`]). Up and
@@ -30,7 +30,7 @@
  *   a per-user history (see [`history`]). Lines such as `help`, `exit`, and
  *   `import` are console commands (see [`console`]); `help` shows the built-in manual
  *   (see [`help`]).
- * - `coordinatordb [--tcp] [CONNECTION_STRING] --query SQL` executes each
+ * - `coordinatordb [--tcp] [CONNECTION_STRING | [-h HOST] [-p PORT]] --query SQL` executes each
  *   statement in order, prints every result, and exits (see [`client::run_query`]).
  *
  * Native clients speak the length-prefixed protocol in [`protocol`]; the server sends
@@ -178,9 +178,9 @@ fn main() -> ExitCode {
             Ok(true)
         }
         Command::Init { directory, force } => init::init(directory.as_deref(), force),
-        Command::Serve { addr, db, config } => server::serve(addr.as_deref(), db, config),
+        Command::Serve { listen, db, config } => server::serve(&listen, db, config),
         Command::Start {
-            addr,
+            listen,
             db,
             config,
             timeout,
@@ -194,7 +194,7 @@ fn main() -> ExitCode {
                 interval_secs: watchdog_interval.unwrap_or(defaults.interval_secs),
                 max_failures: watchdog_failures.unwrap_or(defaults.max_failures),
             };
-            daemon::start(addr.as_deref(), db, config, timeout, watchdog)
+            daemon::start(&listen, db, config, timeout, watchdog)
         }
         Command::Stop {
             db,

@@ -3,7 +3,7 @@ summary: the interactive SQL console of coordinatordb client
 see-also: help, exit
 
 SYNOPSIS
-       coordinatordb client [--addr HOST:PORT] [--database NAME]
+       coordinatordb client [CONNECTION_STRING | [-h HOST] [-p PORT]]
 
 DESCRIPTION
        The console sends SQL to a coordinatordb server and prints the results.

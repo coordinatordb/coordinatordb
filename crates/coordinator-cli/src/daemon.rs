@@ -978,7 +978,7 @@ fn inspect_single_lock_file<T>(
  * * `UNSUPPORTED_FEATURE` - invoked on a non-Unix platform.
  */
 pub(crate) fn start(
-    addr: Option<&str>,
+    listen: &crate::args::ListenOverride,
     database: Option<PathBuf>,
     config: Option<PathBuf>,
     timeout_secs: Option<u64>,
@@ -986,7 +986,7 @@ pub(crate) fn start(
 ) -> CliResult<bool> {
     #[cfg(not(unix))]
     {
-        let _ = (addr, database, config, timeout_secs, watchdog);
+        let _ = (listen, database, config, timeout_secs, watchdog);
         return Err(Error::new(
             ErrorCode::UnsupportedFeature,
             "background server management (start/stop/status) is supported on Unix systems only",
@@ -1062,9 +1062,7 @@ pub(crate) fn start(
         let start_timeout_secs = timeout_secs.unwrap_or(DEFAULT_START_TIMEOUT_SECS);
         let mut command = Command::new(&executable);
         command.arg("serve");
-        if let Some(addr) = addr {
-            command.arg("--addr").arg(addr);
-        }
+        listen.push_args(&mut command);
         command.arg("--path").arg(&target.data_dir);
         if let Some(config_path) = &target.config_path {
             command.arg("--config").arg(config_path);

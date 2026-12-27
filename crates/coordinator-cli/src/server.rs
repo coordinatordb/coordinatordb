@@ -381,7 +381,8 @@ pub(crate) struct Admission {
  *
  * # Parameters
  *
- * * `addr` - `HOST:PORT` to listen on, overriding the XML listener when present.
+ * * `listen_override` - native TCP `--addr`, `--host`, and/or `--port` override
+ *   layered over `<native>` from `config.xml`.
  * * `database` - the database directory; `None` means `data` next to the executable.
  *   A missing directory is created (its parent must exist).
  * * `config` - the configuration file (see `config`); `None` means `config.xml`
@@ -416,13 +417,13 @@ pub(crate) struct Admission {
  * ```
  */
 pub fn serve(
-    addr: Option<&str>,
+    listen_override: &crate::args::ListenOverride,
     database: Option<PathBuf>,
     config: Option<PathBuf>,
 ) -> CliResult<bool> {
     if std::env::var_os(crate::daemon::SUPERVISOR_READY_FD_ENV).is_some()
         && let Some(result) =
-            crate::supervisor::maybe_run_from_env(addr, database.clone(), config.clone())
+            crate::supervisor::maybe_run_from_env(listen_override, database.clone(), config.clone())
     {
         return result;
     }
@@ -448,8 +449,7 @@ pub fn serve(
     };
     let defaults = config::Config::default();
     let values = target.config.as_ref().unwrap_or(&defaults);
-    let configured_addr = listen_address(&values.native.host, values.native.port);
-    let addr = addr.unwrap_or(&configured_addr);
+    let addr = listen_override.resolve(&values.native.host, values.native.port);
     let engine = EngineConfig {
         background_threads: values.background.threads,
         background_tasks_per_thread: values.background.tasks_per_thread,
@@ -475,7 +475,7 @@ pub fn serve(
     };
     let connections = Connections::new(values.metrics.collect_connections);
     if let Err(error) = listen(
-        addr,
+        &addr,
         Some(target.data_dir),
         engine,
         max_message_size,
@@ -502,15 +502,7 @@ pub fn serve(
 }
 
 fn listen_address(host: &str, port: u16) -> String {
-    let host = host
-        .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-        .unwrap_or(host);
-    if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
+    crate::args::format_host_port(host, port)
 }
 
 /**
