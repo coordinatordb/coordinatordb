@@ -1207,6 +1207,7 @@ impl Parser<'_> {
             return self.error("quota limit must be a non-negative number");
         }
         let _ = self.eat(&TokenKind::Plus);
+        let value_pos = self.pos;
         let Some(value) = self.take_number(false) else {
             return self.error("expected a non-negative number for quota limit");
         };
@@ -1225,13 +1226,19 @@ impl Parser<'_> {
                 | QuotaLimitMetricSpec::ReadRows,
                 _,
             ) => {
-                return self.error("count quota limit must be a non-negative integer");
+                return self.error_at(
+                    value_pos,
+                    "count quota limit must be a non-negative integer",
+                );
             }
             (QuotaLimitMetricSpec::ExecutionTime, NumberValue::UInt64(_)) => {}
             (QuotaLimitMetricSpec::ExecutionTime, NumberValue::Float64(v))
                 if v.is_finite() && v >= 0.0 => {}
             (QuotaLimitMetricSpec::ExecutionTime, _) => {
-                return self.error("execution_time quota limit must be a non-negative number");
+                return self.error_at(
+                    value_pos,
+                    "execution_time quota limit must be a non-negative number",
+                );
             }
         }
         Ok(QuotaLimitSpec { metric, value })
@@ -1250,18 +1257,22 @@ impl Parser<'_> {
             return self.error("expected INTERVAL in QUOTA definition");
         }
         self.bump();
+        let duration_pos = self.pos;
         let Some(num) = self.take_number(false) else {
             return self.error("expected a positive integer duration after INTERVAL");
         };
         let NumberValue::UInt64(duration) = num.value else {
-            return self.error("INTERVAL duration must be a positive integer");
+            return self.error_at(duration_pos, "INTERVAL duration must be a positive integer");
         };
         if duration == 0 {
-            return self.error("INTERVAL duration must be greater than zero");
+            return self.error_at(duration_pos, "INTERVAL duration must be greater than zero");
         }
         let unit = self.parse_quota_interval_unit()?;
         if unit.to_seconds(duration).is_none() {
-            return self.error("INTERVAL duration overflows maximum supported seconds");
+            return self.error_at(
+                duration_pos,
+                "INTERVAL duration overflows maximum supported seconds",
+            );
         }
 
         let mode = if self.eat_kw(Keyword::No) {
