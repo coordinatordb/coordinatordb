@@ -1207,6 +1207,9 @@ impl QueryStream for SelectStream<'_> {
                 },
                 Err(error) => return Err(self.fail(error)),
             };
+            if let Err(error) = self.rt.check_deadline() {
+                return Err(self.fail(error));
+            }
             let new_total = (self.next_row + batch.block.rows()) as u64;
             if let Err(error) = self.rt.check_result_rows(new_total) {
                 return Err(self.fail(error));

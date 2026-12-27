@@ -241,7 +241,7 @@ fn row_policy_current_user_roles_views_ctes_joins_and_async_insert() {
              TO ALL;
          CREATE ROW POLICY role_dept_p ON notes
              FOR SELECT
-             USING (has(current_roles(), concat('r_', dept)))
+             USING (array_contains(current_roles(), concat('r_', dept)))
              TO r_eng, r_audit;",
     )
     .unwrap();
@@ -848,7 +848,7 @@ fn rls_blocks_alter_mutations_truncate_conflict_oracle_and_returning_select_bypa
     db.execute(
         "CREATE USER alice WITH PASSWORD 'alice-pw';
          CREATE USER bob WITH PASSWORD 'bob-pw';
-         CREATE TABLE docs(id Int64 PRIMARY KEY, tenant String, region String, val Int64)
+         CREATE TABLE docs(id Int64 UNIQUE, tenant String, region String, val Int64)
              ENGINE = MemoryStore;
          INSERT INTO docs VALUES
              (1, 'alice', 'us', 10),
