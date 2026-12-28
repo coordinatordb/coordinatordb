@@ -14,7 +14,7 @@ path = "src/lib.rs"
 coordinator-files = { path = "../coordinator-files" }
 coordinator-snapshot = { path = "../coordinator-snapshot" }
 coordinator-types = { path = "../coordinator-types" }
-bytes = "=1.12.1"
+bytes = "=1.12.2"
 crc32c = "0.6.8"
 futures = "0.3"
 object_store = { version = "0.14", default-features = false, features = ["aws"] }

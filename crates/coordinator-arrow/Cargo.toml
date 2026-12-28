@@ -17,7 +17,7 @@ coordinator-memory = { path = "../coordinator-memory" }
 arrow = { version = "=60.2.0", default-features = false, features = ["ipc", "ipc_compression"] }
 half = { version = "2.7", default-features = false }
 parquet = { version = "=60.2.0", default-features = false, features = ["arrow", "flate2-rust_backend", "zstd"] }
-bytes = "=1.12.1"
+bytes = "=1.12.2"
 
 [dev-dependencies]
 tempfile = "=3.27.0"

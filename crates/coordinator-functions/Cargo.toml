@@ -20,7 +20,7 @@ coordinator-columns = { path = "../coordinator-columns" }
 coordinator-arrow = { path = "../coordinator-arrow" }
 coordinator-memory = { path = "../coordinator-memory" }
 # Blocking HTTP(S) transport; response decompression stays in coordinator-fileformat.
-ureq = { version = "=3.5.1", default-features = false, features = ["rustls"] }
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls"] }
 url = "2.5"
 # The locale collation of `ORDER BY ... COLLATE 'locale'` (`LocaleSortKey`).
 coordinator-collation = { path = "../coordinator-collation" }
