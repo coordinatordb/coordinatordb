@@ -867,7 +867,7 @@ mod tests {
             vec![Value::Int64(2), Value::string("only")],
         ];
         let bufs = make_buffers(&types, &rows);
-        let tracker = MemoryTracker::unlimited();
+        let tracker = MemoryTracker::new(0);
 
         let mut folder = MergeFolder::new(&mode, &key, &[0, 1], true, &tracker);
         let mut out = Vec::new();
@@ -921,7 +921,7 @@ mod tests {
             vec![Value::Int64(3), Value::Null, Value::string("null-live")],
         ];
         let bufs = make_buffers(&types, &rows);
-        let tracker = MemoryTracker::unlimited();
+        let tracker = MemoryTracker::new(0);
 
         let mut folder = MergeFolder::new(&mode, &key, &[0, 1, 2], true, &tracker);
         let mut out = Vec::new();
@@ -1058,7 +1058,7 @@ mod tests {
             ],
         ];
         let bufs = make_buffers(&types, &rows);
-        let tracker = MemoryTracker::unlimited();
+        let tracker = MemoryTracker::new(0);
         let layout: Vec<usize> = (0..types.len()).collect();
 
         let mut folder = MergeFolder::new(&mode, &key, &layout, true, &tracker);
