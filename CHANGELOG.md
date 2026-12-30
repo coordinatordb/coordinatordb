@@ -4,11 +4,19 @@
 
 ### Added
 
-- release: publish SPDX (`coordinatordb.spdx.json`) and CycloneDX (`coordinatordb.cdx.json`) SBOMs with each GitHub release
-- release: sign `SHA256SUMS.txt` keylessly with Sigstore Cosign (`SHA256SUMS.txt.sigstore.json`)
-- release: publish GitHub Artifact Attestations for release archive SLSA provenance and SBOMs
+- ci: add `scripts/check-repo-hygiene.sh` to enforce `CODEOWNERS` and workspace documentation checks
 - docker: embed BuildKit SLSA provenance and per-architecture SBOMs in multi-arch images
 - docker: sign published container image digests with Sigstore Cosign and push GHCR provenance and SBOM attestations
+- release: publish GitHub Artifact Attestations for release archive SLSA provenance and SBOMs
+- release: publish SPDX (`coordinatordb.spdx.json`) and CycloneDX (`coordinatordb.cdx.json`) SBOMs with each GitHub release
+- release: sign `SHA256SUMS.txt` keylessly with Sigstore Cosign (`SHA256SUMS.txt.sigstore.json`)
+- repo: add `.github/CODEOWNERS` for area-based pull request review routing
+
+### Changed
+
+- docs: document all 30 workspace crates in `CONTRIBUTING.md`
+- docs: document `cmake` and `pkg-config` build prerequisites in developer setup guides
+- docs: fix documentation links in `README.md` and GitHub issue templates
 
 ## [0.1.46] - 2026-12-31
 
