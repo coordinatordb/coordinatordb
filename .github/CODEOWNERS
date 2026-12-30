@@ -1,0 +1,119 @@
+# Code ownership for CoordinatorDB pull request review routing.
+#
+# GitHub evaluates rules top-to-bottom and the LAST matching pattern wins.
+# Keep broad directory rules first and more specific overrides (such as
+# security-sensitive paths and release governance) at the bottom so narrow
+# ownership boundaries are never shadowed by parent directories.
+#
+# All paths currently route to @liamka. When GitHub organization teams are
+# created under @coordinatordb, replace the owners per section below (for
+# example @coordinatordb/security, @coordinatordb/storage,
+# @coordinatordb/cluster, @coordinatordb/query, @coordinatordb/platform,
+# and @coordinatordb/docs).
+#
+# Validated automatically by `./scripts/check-repo-hygiene.sh`.
+
+# ---------------------------------------------------------------------------
+# Default fallback owner
+# ---------------------------------------------------------------------------
+*                                           @liamka
+
+# ---------------------------------------------------------------------------
+# Query engine: SQL frontend, planner, expressions, functions, and execution
+# ---------------------------------------------------------------------------
+/crates/coordinator-sql/                    @liamka
+/crates/coordinator-plan/                   @liamka
+/crates/coordinator-expr/                   @liamka
+/crates/coordinator-functions/              @liamka
+/crates/coordinator-exec/                   @liamka
+/crates/coordinator-engine/                 @liamka
+/crates/coordinator-catalog/                @liamka
+/crates/coordinator-columns/                @liamka
+/crates/coordinator-memory/                 @liamka
+/crates/coordinator-types/                  @liamka
+/crates/coordinator-collation/              @liamka
+/crates/coordinator-collation-gen/          @liamka
+/crates/coordinator-system/                 @liamka
+
+# ---------------------------------------------------------------------------
+# Storage engines, container files, object storage, and block codecs
+# ---------------------------------------------------------------------------
+/crates/coordinator-storage/                @liamka
+/crates/coordinator-storage-columnstore/    @liamka
+/crates/coordinator-storage-memorystore/    @liamka
+/crates/coordinator-storage-vectorstore/    @liamka
+/crates/coordinator-files/                  @liamka
+/crates/coordinator-object-store/           @liamka
+/crates/coordinator-snapshot/               @liamka
+/crates/coordinator-blocks/                 @liamka
+
+# ---------------------------------------------------------------------------
+# Data formats, Arrow/Parquet, and output rendering
+# ---------------------------------------------------------------------------
+/crates/coordinator-fileformat/             @liamka
+/crates/coordinator-arrow/                  @liamka
+/crates/coordinator-output/                 @liamka
+
+# ---------------------------------------------------------------------------
+# Distributed cluster, embedded Raft metastore, and replication
+# ---------------------------------------------------------------------------
+/crates/coordinator-cluster/                @liamka
+/crates/coordinator-metastore/              @liamka
+/crates/coordinator-replication/            @liamka
+
+# ---------------------------------------------------------------------------
+# Public library facade, server/CLI binary, and Browser Playground UI
+# ---------------------------------------------------------------------------
+/crates/coordinator/                        @liamka
+/crates/coordinator-cli/                    @liamka
+/crates/coordinator-playground/             @liamka
+
+# ---------------------------------------------------------------------------
+# Documentation, changelogs, and benchmarks
+# ---------------------------------------------------------------------------
+/docs/                                      @liamka
+/benchmarks/                                @liamka
+/README.md                                  @liamka
+/CONTRIBUTING.md                            @liamka
+/CHANGELOG.md                               @liamka
+
+# ---------------------------------------------------------------------------
+# Public contracts, wire protocol, and backup/restore (narrow overrides)
+# ---------------------------------------------------------------------------
+/crates/coordinator-cli/src/protocol.rs     @liamka
+/crates/coordinator-cli/src/backup.rs       @liamka
+/crates/coordinator-engine/src/backup/      @liamka
+/crates/coordinator-types/src/error_code.rs @liamka
+
+# ---------------------------------------------------------------------------
+# Security, authentication, RBAC, TLS, audit logging, and secret redaction
+# ---------------------------------------------------------------------------
+/crates/coordinator-catalog/src/access/     @liamka
+/crates/coordinator-engine/src/access.rs    @liamka
+/crates/coordinator-sql/src/ast_rbac.rs     @liamka
+/crates/coordinator-sql/src/parser/rbac.rs  @liamka
+/crates/coordinator-sql/src/format/rbac.rs  @liamka
+/crates/coordinator-sql/src/redact.rs       @liamka
+/crates/coordinator-types/src/access.rs     @liamka
+/crates/coordinator-cli/src/tls.rs          @liamka
+/crates/coordinator-cli/src/audit.rs        @liamka
+/crates/coordinator-cli/src/bootstrap.rs    @liamka
+/SECURITY.md                                @liamka
+
+# ---------------------------------------------------------------------------
+# CI/CD, supply chain, dependency policy, containers, and repo governance
+# ---------------------------------------------------------------------------
+/.github/                                   @liamka
+/scripts/                                   @liamka
+/Cargo.toml                                 @liamka
+/Cargo.lock                                 @liamka
+/deny.toml                                  @liamka
+/rust-toolchain.toml                        @liamka
+/.node-version                              @liamka
+/Dockerfile                                 @liamka
+/Dockerfile.release                         @liamka
+/docker-compose.yml                         @liamka
+/Makefile                                   @liamka
+/lefthook.yml                               @liamka
+/CODE_OF_CONDUCT.md                         @liamka
+/LICENSE                                    @liamka

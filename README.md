@@ -224,7 +224,7 @@ CoordinatorDB reads and writes **Parquet**, **Apache Arrow IPC**, **Excel (`.xls
 
 ## Development
 
-Building from source requires the Rust toolchain pinned by `rust-toolchain.toml` (`cargo`, `rustc`, `rustfmt`, and `clippy`) along with Node.js and npm pinned by `.node-version` for the embedded Playground frontend.
+Building from source requires the Rust toolchain pinned by `rust-toolchain.toml` (`cargo`, `rustc`, `rustfmt`, and `clippy`), `cmake` and `pkg-config`, and Node.js and npm pinned by `.node-version` for the embedded Playground frontend.
 
 ```bash
 # Install Playground frontend dependencies
@@ -250,10 +250,11 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for workspace layout, hooks, and pull req
 ## Links and License
 
 - **Database Repository**: [github.com/coordinatordb/coordinatordb](https://github.com/coordinatordb/coordinatordb)
-- **Documentation**: [coordinatordb.com/docs/clients/rust](https://coordinatordb.com/docs/clients/rust)
+- **Documentation**: [coordinatordb.com/docs/overview](https://coordinatordb.com/docs/overview)
 - **HTTP SQL API**: [coordinatordb.com/docs/server/http-api](https://coordinatordb.com/docs/server/http-api)
 - **Go Client**: [github.com/coordinatordb/coordinatordb-go](https://github.com/coordinatordb/coordinatordb-go)
 - **JavaScript / TypeScript Client**: [github.com/coordinatordb/coordinatordb-js](https://github.com/coordinatordb/coordinatordb-js)
+- **Rust Client**: [github.com/coordinatordb/coordinatordb-rs](https://github.com/coordinatordb/coordinatordb-rs)
 - **JDBC Driver**: [github.com/coordinatordb/coordinatordb-jdbc](https://github.com/coordinatordb/coordinatordb-jdbc)
 - **Helm Charts**: [github.com/coordinatordb/coordinatordb-helm](https://github.com/coordinatordb/coordinatordb-helm)
 - **Homebrew Tap**: [github.com/coordinatordb/homebrew-tap](https://github.com/coordinatordb/homebrew-tap)

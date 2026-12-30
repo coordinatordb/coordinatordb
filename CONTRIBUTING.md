@@ -7,6 +7,7 @@ Please read our [Code of Conduct](CODE_OF_CONDUCT.md) before participating. For 
 ## Prerequisites
 
 - **Rust toolchain** pinned in `rust-toolchain.toml` (`rustup` installs the exact Rust version, `rustfmt`, and `clippy` automatically)
+- **`cmake` and `pkg-config`** (required when compiling native dependencies from source)
 - **Node.js and npm** pinned in `.node-version` (matching CI and `Dockerfile` for building the embedded browser Playground in `crates/coordinator-playground/web`)
 - Optional: **Lefthook** and **`cargo-deny`** (used by `Makefile` for git hooks and `deny.toml` for dependency auditing)
 
@@ -40,14 +41,15 @@ cargo test --workspace
 # Single crate tests
 cargo test -p coordinator-sql
 
-# Formatting, workspace lints, dependency audit, and pinned version checks
+# Formatting, workspace lints, dependency audit, pinned version checks, and repository hygiene
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo deny --locked check
 make check-versions
+make check-hygiene
 ```
 
-Workspace-wide Rust and Clippy lints are configured under `[workspace.lints]` in the root `Cargo.toml` and inherited by every crate. Editor formatting defaults live in `.editorconfig`. Pull requests and pushes to `main` automatically run pinned toolchain/image version verification, formatting, Clippy, Linux x86_64 and ARM64 workspace tests, `cargo-deny`, Playground `npm audit` and asset freshness checks, and Docker image build verification via `.github/workflows/ci.yml`.
+Workspace-wide Rust and Clippy lints are configured under `[workspace.lints]` in the root `Cargo.toml` and inherited by every crate. Editor formatting defaults live in `.editorconfig`. Pull requests and pushes to `main` automatically run pinned toolchain/image version verification, repository hygiene and `CODEOWNERS` checks, formatting, Clippy, Linux x86_64 and ARM64 workspace tests, `cargo-deny`, Playground `npm audit` and asset freshness checks, and Docker image build verification via `.github/workflows/ci.yml`.
 
 To install the repository pre-commit hooks:
 
@@ -57,22 +59,18 @@ make hooks
 
 ## Workspace Structure
 
-CoordinatorDB is organized as a Rust workspace under `crates/`:
+CoordinatorDB is organized as a 30-crate Rust workspace under `crates/`:
 
-- `coordinator-types` — shared data types, values, and permanent error codes
-- `coordinator-sql` — SQL lexer, AST, and parser
-- `coordinator-plan` — logical planner, binder, and optimizer
-- `coordinator-expr` & `coordinator-functions` — expression evaluation and SQL functions
-- `coordinator-exec` — vectorized block execution engine
-- `coordinator-storage*` — storage contract, `ColumnStore`, and `MemoryStore` engines
-- `coordinator-catalog` & `coordinator-engine` — metadata catalog, DDL, transactions, and sessions
-- `coordinator-cluster` & `coordinator-replication` — multi-node clustering and per-shard replication
-- `coordinator-fileformat`, `coordinator-output`, `coordinator-arrow` — data formats and codecs
-- `coordinator-playground` — embedded browser Playground UI
-- `coordinator-cli` — `coordinatordb` server, interactive SQL client, HTTP API, and backup CLI
-- `coordinator` — public embedded Rust library facade
-- `docs/` — user-facing documentation (MDX)
-- `benchmarks/` — SQL benchmark scenarios and runner
+- **SQL frontend**: `coordinator-sql` (lexer, AST, parser, secret redaction), `coordinator-plan` (binder and cost-based optimizer), and `coordinator-expr` (scalar and block expression evaluator)
+- **Types, columns, and functions**: `coordinator-types` (shared types, values, RBAC primitives, and permanent error codes), `coordinator-columns` (columnar blocks and row selections), `coordinator-blocks` (checksummed compressed disk blocks and codecs), `coordinator-functions` (scalar, aggregate, window, and table functions), `coordinator-collation` & `coordinator-collation-gen` (Unicode collation tables and generator)
+- **Execution, catalog, and runtime**: `coordinator-exec` (vectorized block execution engine), `coordinator-engine` (SQL sessions, DDL, transactions, backups, and background maintenance), `coordinator-catalog` (atomic metadata catalog and live SQL RBAC store), `coordinator-memory` (memory tracking and RAII reservations), `coordinator-snapshot` (MVCC snapshot pinning and deferred cleanup), and `coordinator-system` (`system.*` introspection tables)
+- **Storage engines and persistence**: `coordinator-storage` (storage contracts and runtime filters), `coordinator-storage-columnstore` (`ColumnStore` engine), `coordinator-storage-memorystore` (`MemoryStore` engine), `coordinator-storage-vectorstore` (`VectorStore` disk HNSW/BM25 search engine), `coordinator-files` (container `.cdb` files, multi-disk policies, and commit log), and `coordinator-object-store` (AWS S3 / Cloudflare R2 object disks and local block cache)
+- **Distributed cluster and replication**: `coordinator-cluster` (sharding, distributed DAG execution, and hybrid search), `coordinator-metastore` (embedded Raft metastore and automatic failover), and `coordinator-replication` (per-shard log shipping and snapshot catch-up)
+- **Data formats and output**: `coordinator-fileformat` (input/output formats and streaming archives), `coordinator-arrow` (Apache Arrow IPC and Parquet), and `coordinator-output` (CLI, HTTP, and chart rendering)
+- **Interfaces and UI**: `coordinator` (public embedded Rust library facade), `coordinator-cli` (`coordinatordb` server, interactive SQL client, HTTP API, Prometheus exporter, and backup CLI), and `coordinator-playground` (embedded browser Playground UI)
+- **Documentation and benchmarks**: `docs/` (user-facing MDX documentation) and `benchmarks/` (SQL benchmark scenarios and runner)
+
+Code review ownership by area is defined in [`.github/CODEOWNERS`](.github/CODEOWNERS). When adding or removing a workspace crate, update `.github/CODEOWNERS`, this section, and `docs/dev/overview.mdx` (enforced by `make check-hygiene`).
 
 See the [Architecture Overview](https://coordinatordb.com/docs/dev/architecture) for more details.
 
@@ -83,8 +81,8 @@ See the [Architecture Overview](https://coordinatordb.com/docs/dev/architecture)
 3. **Update documentation** in `docs/` (and `README.md` if relevant) for user-visible changes.
 4. **Update the changelog** in `CHANGELOG.md` (and `docs/changelog.mdx` when appropriate) for user-visible changes.
 5. **Write everything in English**: code, comments, tests, error messages, and documentation.
-6. **Verify locally**: run `./scripts/build.sh`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo deny check`, and `cargo test --workspace`.
-7. **Open a Pull Request** against `main` using the PR template and link any related issues.
+6. **Verify locally**: run `./scripts/build.sh`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo deny check`, `make check-versions`, `make check-hygiene`, and `cargo test --workspace`.
+7. **Open a Pull Request** against `main` using the PR template and link any related issues; GitHub automatically requests reviewers from [`.github/CODEOWNERS`](.github/CODEOWNERS).
 
 ## License
 

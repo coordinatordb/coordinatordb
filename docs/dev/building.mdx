@@ -10,7 +10,8 @@ navigation:
 
 ## Prerequisites
 
-- **Rust toolchain** pinned in `rust-toolchain.toml` (Rust 2024 edition; `rustc` and `cargo`)
+- **Rust toolchain** pinned in `rust-toolchain.toml` (Rust 2024 edition; `rustc`, `cargo`, `rustfmt`, and `clippy`)
+- **`cmake` and `pkg-config`** (required to compile native dependencies)
 - **Node.js and npm** pinned in `.node-version` (only needed to bundle the embedded browser Playground frontend)
 
 ## Build the Release Binary
@@ -55,16 +56,21 @@ cargo test -p coordinator-sql
 cargo test -p coordinator-functions
 ```
 
-## Git Hooks and Formatting
+## Git Hooks and Quality Checks
 
-Install the repository's pre-commit hook (`rustfmt`) once in a fresh clone:
+Install the repository's pre-commit hooks (`rustfmt`, toolchain version verification, and repository hygiene checks) once in a fresh clone:
 
 ```bash
 make hooks
 ```
 
-Run checks across all tracked files manually with:
+Run the pre-commit hooks and standalone checks manually:
 
 ```bash
 make check
+make check-versions
+make check-hygiene
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo deny --locked check
 ```
