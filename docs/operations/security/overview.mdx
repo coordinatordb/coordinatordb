@@ -148,3 +148,49 @@ The optional [Prometheus `/metrics` exporter](../metrics.mdx) runs on a separate
 ## Audit Logging
 
 Enable `<security><audit_log>` in `config.xml` to log every login attempt and completed query (without passwords or raw SQL text) as JSON Lines. See [Logging](../logging.mdx).
+
+## Verifying Releases and SBOMs
+
+Every official CoordinatorDB release is cryptographically signed in GitHub Actions with keyless Sigstore certificates and ships with Software Bill of Materials (SBOM) files listing every dependency included in the release:
+
+- **GitHub release assets**: `coordinatordb.spdx.json` (SPDX), `coordinatordb.cdx.json` (CycloneDX), `SHA256SUMS.txt`, and `SHA256SUMS.txt.sigstore.json` (Cosign bundle), plus GitHub Artifact Attestations for SLSA build provenance and SBOMs.
+- **Docker images** (`ghcr.io/coordinatordb/coordinatordb` and `coordinatordb/coordinatordb`): embedded BuildKit SLSA provenance and per-architecture SPDX SBOMs, GitHub Artifact Attestations pushed to GHCR, and keyless Cosign image signatures. Images are scanned for `CRITICAL` and `HIGH` vulnerabilities with Trivy before signing.
+
+### Verify a Release Archive
+
+With the GitHub CLI (`gh`):
+
+```bash
+# Verify SLSA build provenance
+gh attestation verify coordinatordb-x86_64-unknown-linux-gnu.tar.gz \
+  --repo coordinatordb/coordinatordb
+
+# Verify attached SBOM attestation (SPDX or CycloneDX)
+gh attestation verify coordinatordb-x86_64-unknown-linux-gnu.tar.gz \
+  --repo coordinatordb/coordinatordb \
+  --predicate-type https://cyclonedx.org/bom
+```
+
+With Cosign and `SHA256SUMS.txt` (no `gh` CLI required):
+
+```bash
+cosign verify-blob SHA256SUMS.txt \
+  --bundle SHA256SUMS.txt.sigstore.json \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp '^https://github\.com/coordinatordb/coordinatordb/\.github/workflows/release\.yml@'
+
+sha256sum -c --ignore-missing SHA256SUMS.txt
+```
+
+### Verify a Docker Image
+
+```bash
+# Verify SLSA build provenance via GitHub CLI
+gh attestation verify oci://ghcr.io/coordinatordb/coordinatordb:latest \
+  --repo coordinatordb/coordinatordb
+
+# Verify Sigstore Cosign signature (GHCR or Docker Hub)
+cosign verify ghcr.io/coordinatordb/coordinatordb:latest \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp '^https://github\.com/coordinatordb/coordinatordb/\.github/workflows/release\.yml@'
+```

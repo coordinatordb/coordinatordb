@@ -28,3 +28,40 @@ Include as much of the following as you can so we can reproduce and fix the issu
 - Bootstrap an administrator via `COORDINATORDB_ADMIN_USER` / `COORDINATORDB_ADMIN_PASSWORD` (or `COORDINATORDB_ADMIN_PASSWORD_FILE`) or `CREATE USER ... ADMIN` before exposing the native TCP listener beyond loopback.
 - Enable TLS on the native TCP listener (`<native><tls>`) for non-loopback traffic.
 - Keep the HTTP listener (`:24702`) on loopback (enforced by default) and terminate HTTPS through a reverse proxy when remote HTTP or Playground access is needed. See the [Security Overview](https://coordinatordb.com/docs/operations/security/overview) and [Reverse Proxy Guide](https://coordinatordb.com/docs/server/reverse-proxy).
+
+## Verifying Releases and SBOMs
+
+Every official GitHub release publishes signed build provenance attestations, Software Bill of Materials (SBOM) files in both SPDX (`coordinatordb.spdx.json`) and CycloneDX (`coordinatordb.cdx.json`) formats, and keyless Sigstore Cosign signatures.
+
+### Verify Release Archives
+
+Using the [GitHub CLI](https://cli.github.com/):
+
+```bash
+gh attestation verify coordinatordb-x86_64-unknown-linux-gnu.tar.gz \
+  --repo coordinatordb/coordinatordb
+```
+
+Using [Cosign](https://docs.sigstore.dev/) and `SHA256SUMS.txt`:
+
+```bash
+cosign verify-blob SHA256SUMS.txt \
+  --bundle SHA256SUMS.txt.sigstore.json \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp '^https://github\.com/coordinatordb/coordinatordb/\.github/workflows/release\.yml@'
+
+sha256sum -c --ignore-missing SHA256SUMS.txt
+```
+
+### Verify Docker Images
+
+```bash
+# GitHub Artifact Attestation (SLSA provenance)
+gh attestation verify oci://ghcr.io/coordinatordb/coordinatordb:latest \
+  --repo coordinatordb/coordinatordb
+
+# Sigstore Cosign signature (works for both GHCR and Docker Hub)
+cosign verify ghcr.io/coordinatordb/coordinatordb:latest \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp '^https://github\.com/coordinatordb/coordinatordb/\.github/workflows/release\.yml@'
+```
