@@ -1,4 +1,6 @@
-# 0.1.45 (December 30th, 2026)
+# Changelog
+
+## [0.1.45] - 2026-12-30
 
 ### Fixed
 
@@ -20,7 +22,7 @@
 - storage: fix `MemoryStore` snapshot visibility, `MODIFY SETTING` cap trimming, diamond FK cascades, derived-column mutations, container superblock/WAL recovery, and object-store multipart upload and cache invalidation
 - types: fix `DataType` printing, `Float32`-to-`Decimal` overflow, `IPv6` parsing, `JSON` typed paths and subcolumns, `Variant` overflow fallbacks, regex matching, `TZif`/pre-epoch `DateTime64` calendar math, and `QBit` prefix consistency
 
-# 0.1.44 (December 28th, 2026)
+## [0.1.44] - 2026-12-28
 
 ### Added
 
@@ -30,7 +32,7 @@
 - storage: add `replace` and `sum` merge modes for `ColumnStore` tables via `merge_mode`, `merge_version_column`, `merge_delete_column`, and `merge_sum_columns`
 - storage: preserve soft-delete tombstones across partial merges and drop them on `FINAL` reads and full-partition merges
 
-# 0.1.43 (December 27th, 2026)
+## [0.1.43] - 2026-12-27
 
 ### Added
 
@@ -43,7 +45,7 @@
 - server: add `max_read_rows`, `max_result_rows`, and `max_concurrent_queries` resource-governance settings
 - system: add `system.row_policies`, `system.settings_profiles`, `system.quotas`, and `system.quota_usage` tables
 
-# 0.1.42 (December 27th, 2026)
+## [0.1.42] - 2026-12-27
 
 Built-in table engines have been renamed to match `VectorStore` with no legacy aliases: `MergeColumns` is now `ColumnStore` and `Memory` is now `MemoryStore`.
 
@@ -52,7 +54,7 @@ Built-in table engines have been renamed to match `VectorStore` with no legacy a
 - storage: rename `MergeColumns` engine to `ColumnStore`
 - storage: rename `Memory` engine to `MemoryStore`
 
-# 0.1.41 (December 27th, 2026)
+## [0.1.41] - 2026-12-27
 
 ### Added
 
@@ -78,7 +80,7 @@ Built-in table engines have been renamed to match `VectorStore` with no legacy a
 - cluster: preserve shard-local Top-K pushdown for non-root vector, full-text, and QBit subplans inside multi-stage DAG queries
 - search: aggregate local BM25 corpus statistics across all active `VectorStore` segments for consistent multi-segment scores
 
-# 0.1.40 (December 27th, 2026)
+## [0.1.40] - 2026-12-27
 
 Static `users.xml` authentication has been removed in favor of live SQL RBAC and environment-variable first-boot admin bootstrap.
 
@@ -90,7 +92,7 @@ Static `users.xml` authentication has been removed in favor of live SQL RBAC and
 
 - security: remove `users.xml`, `<security><users_file>` config, `users.xml.example` template generation, and the `source` column from RBAC system tables
 
-# 0.1.39 (December 27th, 2026)
+## [0.1.39] - 2026-12-27
 
 ### Added
 
@@ -108,7 +110,7 @@ Static `users.xml` authentication has been removed in favor of live SQL RBAC and
 
 - system: stop recording spurious `SYNTAX_ERROR` entries in `system.errors` during lossy SQL tokenization
 
-# 0.1.38 (December 26th, 2026)
+## [0.1.38] - 2026-12-26
 
 `CHANGE TABLE` and `CHANGE SEQUENCE` have been replaced with standard SQL `ALTER TABLE` and `ALTER SEQUENCE` with no legacy aliases.
 
@@ -122,7 +124,7 @@ Static `users.xml` authentication has been removed in favor of live SQL RBAC and
 
 - formats: allow `protobuf_schema_directory` paths resolved through OS-level symlink ancestors while keeping `user_files` confinement
 
-# 0.1.37 (December 26th, 2026)
+## [0.1.37] - 2026-12-26
 
 ### Changed
 
@@ -140,7 +142,7 @@ Static `users.xml` authentication has been removed in favor of live SQL RBAC and
 - sql: fix panic on `ORDER BY ... LIMIT 0` in ranked top-N scans, bound postfix expression depth, redact secrets in dollar-quoted strings, and fix `EXPLAIN` ending with `--` comments
 - storage: fix `Memory` MVCC snapshot ordering, `VectorStore` rename/compaction races, catalog FK drop order on restore, and object-store fsync and backup copy durability
 
-# 0.1.36 (December 25th, 2026)
+## [0.1.36] - 2026-12-25
 
 ### Fixed
 
@@ -152,7 +154,7 @@ Static `users.xml` authentication has been removed in favor of live SQL RBAC and
 - sql: fix `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` without `ORDER BY`, `NaN`/`Inf` poisoning in sliding `Float64` windows, `NaN` `min`/`max` results, `NULLS FIRST`/`LAST` ordering, negative `lag`/`lead` offsets, and parallel memory/deadline tracking
 - storage: fix container validation, WAL recovery, atomic catalog writes, lock release, and concurrent part visibility
 
-# 0.1.35 (December 25th, 2026)
+## [0.1.35] - 2026-12-25
 
 ### Added
 
@@ -162,7 +164,7 @@ Static `users.xml` authentication has been removed in favor of live SQL RBAC and
 - security: add `<backups>` allowlists in `config.xml` and `<backup>`/`<restore>` RBAC privileges
 - system: add `system.backups` table
 
-# 0.1.34 (December 24th, 2026)
+## [0.1.34] - 2026-12-24
 
 The executable has been renamed from `coordinator-db` to `coordinatordb`.
 
@@ -171,14 +173,14 @@ The executable has been renamed from `coordinator-db` to `coordinatordb`.
 - build: update container image `ENTRYPOINT`/`HEALTHCHECK` and release archive names to `coordinatordb`
 - cli: rename the binary to `coordinatordb` and runtime PID files to `coordinatordb.pid` and `coordinatordb.supervisor.pid`
 
-# 0.1.33 (December 24th, 2026)
+## [0.1.33] - 2026-12-24
 
 ### Added
 
 - metrics: add dedicated Prometheus `/metrics` HTTP exporter (`<metrics><prometheus>` in `config.xml`) with optional Basic Auth and 13 `coordinatordb_*` metric families
 - metrics: add lock-free engine, cache, spill, and query telemetry with zero overhead when disabled
 
-# 0.1.32 (December 24th, 2026)
+## [0.1.32] - 2026-12-24
 
 ### Added
 
@@ -186,7 +188,7 @@ The executable has been renamed from `coordinator-db` to `coordinatordb`.
 - storage: enable zero-config automatic packing and encoded `PREWHERE` pushdown on `MergeColumns` streams
 - storage: support three-stage composable `CODEC(...)` pipelines and `TTL ... RECOMPRESS CODEC(ZSTD_DICT)`
 
-# 0.1.31 (December 24th, 2026)
+## [0.1.31] - 2026-12-24
 
 ### Added
 
@@ -195,7 +197,7 @@ The executable has been renamed from `coordinator-db` to `coordinatordb`.
 - sql: add `EXPLAIN ANALYZE` execution profiling and `EXPLAIN (FORMAT TREE | TEXT | JSON, IO | BUFFERS)` across `SELECT`, `INSERT`, `UPDATE`, `DELETE`, and `MERGE`
 - storage: expose per-scan pruning, cache hit ratio, search, and remote S3/R2 I/O counters in `EXPLAIN ANALYZE`
 
-# 0.1.30 (December 23rd, 2026)
+## [0.1.30] - 2026-12-23
 
 ### Added
 
@@ -206,21 +208,21 @@ The executable has been renamed from `coordinator-db` to `coordinatordb`.
 
 - system: increase default `system.client_history` retention (`<client_history><ttl_days>`) from `30` to `180` days
 
-# 0.1.29 (December 23rd, 2026)
+## [0.1.29] - 2026-12-23
 
 ### Added
 
 - formats: add `chart` output format (`FORMAT chart`) supporting 15 chart types with Unicode terminal text and standalone light/dark SVG renderers
 - sql: add 14 chart query settings (`chart_kind`, `chart_render`, `max_chart_rows`, and axis/sizing overrides)
 
-# 0.1.28 (December 23rd, 2026)
+## [0.1.28] - 2026-12-23
 
 ### Changed
 
 - sql: route bounded `ROW_NUMBER()` and `ROWS`-frame top-N window queries through late-materialized ranked scans with linear `Float64` running-sum/average passes
 - storage: enable leading-key stage-0 threshold pruning and cross-lane cutoff sharing in `MergeColumns`, speeding up 10M-row `window_moving_average` by ~4.3x and `window_rank` by ~2.0x
 
-# 0.1.27 (December 22nd, 2026)
+## [0.1.27] - 2026-12-22
 
 ### Added
 
@@ -230,7 +232,7 @@ The executable has been renamed from `coordinator-db` to `coordinatordb`.
 - sql: add asynchronous insert buffering (`async_insert`), `INSERT ... SETTINGS`, and `SYSTEM FLUSH ASYNC INSERT QUEUE`
 - system: add `system.async_inserts` table
 
-# 0.1.26 (December 22nd, 2026)
+## [0.1.26] - 2026-12-22
 
 ### Added
 
@@ -241,7 +243,7 @@ The executable has been renamed from `coordinator-db` to `coordinatordb`.
 
 - build: switch release Docker runtime to distroless Chainguard (`10001:10001`), use `ping` for health checks, and add Trivy vulnerability gating in releases
 
-# 0.1.25 (December 22nd, 2026)
+## [0.1.25] - 2026-12-22
 
 ### Added
 
@@ -253,7 +255,7 @@ The executable has been renamed from `coordinator-db` to `coordinatordb`.
 
 - sql: upgrade window ranking (`rank`, `dense_rank`, `percent_rank`, `cume_dist`) and bounded `Float64` sliding `ROWS` `sum`/`avg` to O(N) execution
 
-# 0.1.24 (December 19th, 2026)
+## [0.1.24] - 2026-12-19
 
 ### Added
 
@@ -264,7 +266,7 @@ The executable has been renamed from `coordinator-db` to `coordinatordb`.
 
 - backup: preserve remote S3/R2 blobs during offline `backup` and isolate restored metadata from live bucket `_meta/latest.json` and `gc_queue`
 
-# 0.1.23 (December 19th, 2026)
+## [0.1.23] - 2026-12-19
 
 ### Added
 
@@ -272,7 +274,7 @@ The executable has been renamed from `coordinator-db` to `coordinatordb`.
 - http: add stateful HTTP sessions (`session_id`, `session_timeout`, `session_check`, `session_close`, `X-CoordinatorDB-In-Transaction`) for multi-request transactions, savepoints, and temporary tables
 - server: log host CPU, memory, caches, config path, auth count, catalog load time, disk capacity, and operational warnings on startup
 
-# 0.1.22 (December 19th, 2026)
+## [0.1.22] - 2026-12-19
 
 ### Added
 
@@ -284,7 +286,7 @@ The executable has been renamed from `coordinator-db` to `coordinatordb`.
 
 - cluster: return `NO_METASTORE_QUORUM` instead of raw transport errors when forwarding writes without a reachable Raft leader or quorum
 
-# 0.1.21 (December 17th, 2026)
+## [0.1.21] - 2026-12-17
 
 ### Added
 
@@ -299,7 +301,7 @@ The executable has been renamed from `coordinator-db` to `coordinatordb`.
 - sql: fix outer and `ASOF LEFT` joins on `LowCardinality` columns, nested `bm25()` in `SELECT`, comments in `INSERT ... VALUES`, UDTF/procedure arguments in table functions, and nested derived tables inside `LATERAL`
 - storage: support `LowCardinality` keys and float `sum()` in `MergeColumns` projections and fix a race with retried killed mutations
 
-# 0.1.20 (December 16th, 2026)
+## [0.1.20] - 2026-12-16
 
 The license has changed from Apache License 2.0 to Elastic License 2.0 (`Elastic-2.0`).
 
@@ -330,7 +332,7 @@ The license has changed from Apache License 2.0 to Elastic License 2.0 (`Elastic
 
 - build: replace unmaintained `rustls-pemfile` with `rustls::pki_types::pem::PemObject` and upgrade dependencies to resolve `cargo-deny` advisories
 
-# 0.1.19 (December 15th, 2026)
+## [0.1.19] - 2026-12-15
 
 ### Added
 
@@ -340,7 +342,7 @@ The license has changed from Apache License 2.0 to Elastic License 2.0 (`Elastic
 
 - sql: stop constant-folding zero-argument non-deterministic scalar functions across rows
 
-# 0.1.18 (December 15th, 2026)
+## [0.1.18] - 2026-12-15
 
 ### Added
 
@@ -357,7 +359,7 @@ The license has changed from Apache License 2.0 to Elastic License 2.0 (`Elastic
 - security: redact inline `secret_access_key` and `session_token` credentials in server logs, `system.running_queries`, and `system.client_history`
 - security: block SSRF on inline endpoints and disallow `credentials_from_env` in inline SQL
 
-# 0.1.17 (December 14th, 2026)
+## [0.1.17] - 2026-12-14
 
 ### Added
 
@@ -365,7 +367,7 @@ The license has changed from Apache License 2.0 to Elastic License 2.0 (`Elastic
 - functions: add 27 scalar bitmap functions and 5 bitmap aggregates (`bitmap_agg`, `bitmap_union_agg`, `bitmap_union_count`, `bitmap_intersect_agg`, `bitmap_xor_agg`) with combinators and distributed execution
 - types: add native 64-bit Roaring `Bitmap` data type with `.cardinality` subcolumn and `Nullable(Bitmap)`
 
-# 0.1.16 (December 14th, 2026)
+## [0.1.16] - 2026-12-14
 
 ### Added
 
@@ -377,7 +379,7 @@ The license has changed from Apache License 2.0 to Elastic License 2.0 (`Elastic
 
 - tx: enlist remote shard primaries lazily on first statement access instead of eagerly on `BEGIN`
 
-# 0.1.15 (December 14th, 2026)
+## [0.1.15] - 2026-12-14
 
 ### Added
 
@@ -401,7 +403,7 @@ The license has changed from Apache License 2.0 to Elastic License 2.0 (`Elastic
 - sql: preserve outer `PREWHERE` predicates pushed into views and derived tables
 - storage: harden `PARTITION BY` crash recovery, partition ID hashing, transactional partition updates, and pruning soundness
 
-# 0.1.14 (December 13th, 2026)
+## [0.1.14] - 2026-12-13
 
 ### Added
 
@@ -424,7 +426,7 @@ The license has changed from Apache License 2.0 to Elastic License 2.0 (`Elastic
 - sql: fix trigger/procedure/MV edge cases, `WITH FILL` partition resets, `LATERAL`/`ASOF JOIN` outer column scoping, `percentile_cont` stability, `time_bucket` alignment, and memory/deadline checks
 - storage: preserve staged parts across `SAVEPOINT`s, enforce concurrent mutation `TRANSACTION_CONFLICT` checks, and clean up failed staged sequences, triggers, and renames
 
-# 0.1.13 (December 11th, 2026)
+## [0.1.13] - 2026-12-11
 
 ### Added
 
@@ -437,26 +439,26 @@ The license has changed from Apache License 2.0 to Elastic License 2.0 (`Elastic
 - storage: isolate storage engine replication and bootstrap hooks behind the storage engine trait
 - types: preserve raw NUL padding when casting `FixedString` to `Variant`
 
-# 0.1.12 (December 10th, 2026)
+## [0.1.12] - 2026-12-10
 
 ### Added
 
 - formats: add Arrow IPC, Parquet, NumPy, Protobuf, MessagePack, CSV, TSV, JSON Lines, and binary support for `Float16`
 - types: add native IEEE 754 `Float16` type with `to_float16*`, `QBit(Float16, D)`, and HNSW indexes over `Array(Float16)`
 
-# 0.1.11 (December 10th, 2026)
+## [0.1.11] - 2026-12-10
 
 ### Added
 
 - cluster: add per-shard primary-owned hybrid-log replication (protocol v14) with `async`/`semi_sync` modes, online snapshot bootstrap, lag-aware `read_preference`, `SYSTEM PROMOTE/SYNC/PAUSE/RESUME`, and `system.replication_status`
 
-# 0.1.10 (December 10th, 2026)
+## [0.1.10] - 2026-12-10
 
 ### Added
 
 - sql: add global SQL user-defined scalar functions (`CREATE`/`DROP`/`SHOW CREATE`/`EXISTS FUNCTION`) with durable persistence and cluster DDL broadcast
 
-# 0.1.9 (December 10th, 2026)
+## [0.1.9] - 2026-12-10
 
 ### Fixed
 
@@ -473,7 +475,7 @@ The license has changed from Apache License 2.0 to Elastic License 2.0 (`Elastic
 - security: replace unchecked unsafe byte-slice cast in columnar buffers with `bytemuck`
 - security: cap recursive regex group nesting depth at 256 to prevent stack overflows
 
-# 0.1.8 (December 10th, 2026)
+## [0.1.8] - 2026-12-10
 
 ### Added
 
@@ -484,7 +486,7 @@ The license has changed from Apache License 2.0 to Elastic License 2.0 (`Elastic
 - server: reorganize `config.xml` into top-level sections and redesign `users.xml` with fail-closed default access and SHA-256 passwords
 - storage: split per-database storage into `<db>-head.cdb` metadata/WAL and rolling `<db>-data-N.cdb` data segments anchored on `system-head.cdb`
 
-# 0.1.7 (December 9th, 2026)
+## [0.1.7] - 2026-12-09
 
 ### Added
 
@@ -494,7 +496,7 @@ The license has changed from Apache License 2.0 to Elastic License 2.0 (`Elastic
 
 - functions: fix `file()` glob resolution when `user_files` does not exist yet
 
-# 0.1.6 (December 8th, 2026)
+## [0.1.6] - 2026-12-08
 
 ### Added
 
@@ -504,7 +506,7 @@ The license has changed from Apache License 2.0 to Elastic License 2.0 (`Elastic
 
 - build: format workspace Rust files with `rustfmt`
 
-# 0.1.5 (December 8th, 2026)
+## [0.1.5] - 2026-12-08
 
 ### Added
 
