@@ -64,7 +64,7 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             build_image: quay.io/pypa/manylinux_2_28_aarch64
-          - os: macos-latest
+          - os: macos-15-intel
             target: aarch64-apple-darwin
           - os: macos-15-intel
             target: x86_64-apple-darwin
@@ -133,8 +133,24 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: |
+          set -euo pipefail
+          export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          if [[ "$TARGET" == aarch64-* ]]; then
+            export MACOSX_DEPLOYMENT_TARGET="11.0"
+            expected_arch="arm64"
+          else
+            export MACOSX_DEPLOYMENT_TARGET="10.15"
+            expected_arch="x86_64"
+          fi
           cargo build --release --locked -p coordinator-cli --target "$TARGET"
-          "target/$TARGET/release/coordinatordb" --version
+          bin="target/$TARGET/release/coordinatordb"
+          file "$bin"
+          archs="$(lipo -archs "$bin")"
+          printf 'Built macOS arch: %s\n' "$archs"
+          [[ "$archs" == "$expected_arch" ]]
+          if [[ "$(uname -m)" == "$expected_arch" ]]; then
+            "$bin" --version
+          fi
 
       - name: Package release archive
         env:
