@@ -38,15 +38,18 @@ updates:
           - "patch"
 
   # Container base images in Dockerfile and Dockerfile.release are pinned by
-  # digest. CI (scripts/check-versions.sh) ensures rust and node image tags stay
-  # aligned with rust-toolchain.toml and .node-version, and that both
-  # Dockerfiles share the same runtime digest.
+  # digest. Rust and Node.js builder images are ignored here because they must
+  # be updated in lockstep with rust-toolchain.toml and .node-version (enforced
+  # by scripts/check-versions.sh). Chainguard runtime images remain managed.
   - package-ecosystem: "docker"
     directory: "/"
     schedule:
       interval: "weekly"
       day: "monday"
     open-pull-requests-limit: 5
+    ignore:
+      - dependency-name: "rust"
+      - dependency-name: "node"
 
   - package-ecosystem: "pip"
     directory: "/.github"
