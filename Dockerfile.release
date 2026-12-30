@@ -11,7 +11,7 @@
 
 # Stage 1: Prepare writable runtime directories and default config on the native
 # build host (zero QEMU emulation required for multi-arch builds).
-FROM --platform=$BUILDPLATFORM cgr.dev/chainguard/busybox:latest AS prep
+FROM --platform=$BUILDPLATFORM cgr.dev/chainguard/busybox:latest@sha256:a835229e17132d81069bcefdecd21f5075172e13c00ba6d81c68038940dfe476 AS prep
 
 RUN mkdir -p \
         /tmp/rootfs/var/lib/coordinatordb/data \
@@ -52,7 +52,7 @@ RUN chmod 0644 /tmp/rootfs/etc/coordinatordb/config.xml
 # Stage 2: Minimal distroless non-root runtime image (Wolfi glibc + CA bundle,
 # no shell or package manager). Preserves chainguard-baselayout's /etc/passwd,
 # /etc/group, /tmp (1777), and /etc/ssl/certs/ca-certificates.crt.
-FROM cgr.dev/chainguard/glibc-dynamic:latest AS runtime
+FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:0030f5220c09b0a47231272acc7ecf03420603cba76bc586228e2f15ea064551 AS runtime
 
 ARG TARGETARCH
 

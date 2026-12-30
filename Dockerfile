@@ -2,7 +2,7 @@
 
 # Stage 1: Build the embedded Playground frontend assets so the Rust binary
 # always bundles up-to-date UI files (mirroring ./scripts/build.sh).
-FROM node:26-slim AS frontend
+FROM node:24.24.0-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS frontend
 
 WORKDIR /src/crates/coordinator-playground/web
 
@@ -14,7 +14,7 @@ RUN npm run build
 
 # Stage 2: Compile the release coordinatordb binary and stage runtime directories.
 # Uses Debian Trixie (GCC 14) so ARM64 NEON intrinsics in numkong compile cleanly.
-FROM rust:1.100.1-trixie AS builder
+FROM rust:1.98.1-trixie@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546 AS builder
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends cmake pkg-config \
@@ -67,7 +67,7 @@ RUN chmod 0644 /rootfs/etc/coordinatordb/config.xml
 # Stage 3: Minimal distroless non-root runtime image (Wolfi glibc + CA bundle,
 # no shell or package manager). Preserves chainguard-baselayout's /etc/passwd,
 # /etc/group, /tmp (1777), and /etc/ssl/certs/ca-certificates.crt.
-FROM cgr.dev/chainguard/glibc-dynamic:latest AS runtime
+FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:0030f5220c09b0a47231272acc7ecf03420603cba76bc586228e2f15ea064551 AS runtime
 
 LABEL org.opencontainers.image.title="CoordinatorDB" \
       org.opencontainers.image.description="Single-binary columnar SQL database in Rust for trillion-scale analytics, native BM25 full-text, HNSW vector, and hybrid search." \

@@ -33,7 +33,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "24"
+          node-version-file: ".node-version"
           cache: npm
           cache-dependency-path: crates/coordinator-playground/web/package-lock.json
 
@@ -60,10 +60,10 @@ jobs:
         include:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-            build_image: quay.io/pypa/manylinux_2_28_x86_64
+            build_image: quay.io/pypa/manylinux_2_28_x86_64:2026.12.26-1@sha256:277f0f39fe27975b3e40beaab66f459089f574bd0429b84baa319052a9fada8a
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            build_image: quay.io/pypa/manylinux_2_28_aarch64
+            build_image: quay.io/pypa/manylinux_2_28_aarch64:2026.12.26-1@sha256:26d6f1dc5123defd732bff3c3684b6b641176f73f1fedd14bf232193169de671
           - os: macos-15-intel
             target: aarch64-apple-darwin
           - os: macos-15-intel

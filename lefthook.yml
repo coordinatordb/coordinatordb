@@ -7,3 +7,6 @@ pre-commit:
       run: rustfmt --edition 2024 {staged_files}
       glob: '*.rs'
       stage_fixed: true
+    - name: versions
+      run: ./scripts/check-versions.sh
+      glob: '{Dockerfile,Dockerfile.release,rust-toolchain.toml,.node-version,.github/requirements-ci.txt,.github/workflows/*.yml,scripts/check-versions.sh}'

@@ -7,15 +7,15 @@ Please read our [Code of Conduct](CODE_OF_CONDUCT.md) before participating. For 
 ## Prerequisites
 
 - **Rust toolchain** pinned in `rust-toolchain.toml` (`rustup` installs the exact Rust version, `rustfmt`, and `clippy` automatically)
-- **Node.js 24 and npm** (matching CI for building the embedded browser Playground in `crates/coordinator-playground/web`)
+- **Node.js and npm** pinned in `.node-version` (matching CI and `Dockerfile` for building the embedded browser Playground in `crates/coordinator-playground/web`)
 - Optional: **Lefthook** and **`cargo-deny`** (used by `Makefile` for git hooks and `deny.toml` for dependency auditing)
 
-On Debian/Ubuntu, the workspace tests also require the Protobuf compiler and Python format decoders used by the CI test suite:
+On Debian/Ubuntu, the workspace tests also require the Protobuf compiler and the pinned Python format decoders in `.github/requirements-ci.txt`:
 
 ```bash
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends protobuf-compiler python3-pip
-python3 -m pip install --break-system-packages pyarrow msgpack "numpy>=2"
+python3 -m pip install --break-system-packages --only-binary=:all: -r .github/requirements-ci.txt
 python3 -c "import pyarrow, pyarrow.parquet, msgpack, numpy"
 ```
 
@@ -40,13 +40,14 @@ cargo test --workspace
 # Single crate tests
 cargo test -p coordinator-sql
 
-# Formatting, workspace lints, and dependency audit
+# Formatting, workspace lints, dependency audit, and pinned version checks
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo deny check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo deny --locked check
+make check-versions
 ```
 
-Workspace-wide Rust and Clippy lints are configured under `[workspace.lints]` in the root `Cargo.toml` and inherited by every crate. Editor formatting defaults live in `.editorconfig`. Pull requests and pushes to `main` automatically run formatting, Clippy, Linux x86_64 and ARM64 workspace tests, `cargo-deny`, Playground `npm audit` and asset freshness checks, and Docker image build verification via `.github/workflows/ci.yml`.
+Workspace-wide Rust and Clippy lints are configured under `[workspace.lints]` in the root `Cargo.toml` and inherited by every crate. Editor formatting defaults live in `.editorconfig`. Pull requests and pushes to `main` automatically run pinned toolchain/image version verification, formatting, Clippy, Linux x86_64 and ARM64 workspace tests, `cargo-deny`, Playground `npm audit` and asset freshness checks, and Docker image build verification via `.github/workflows/ci.yml`.
 
 To install the repository pre-commit hooks:
 

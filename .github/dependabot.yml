@@ -37,9 +37,24 @@ updates:
           - "minor"
           - "patch"
 
+  # Container base images in Dockerfile and Dockerfile.release are pinned by
+  # digest. CI (scripts/check-versions.sh) ensures rust and node image tags stay
+  # aligned with rust-toolchain.toml and .node-version, and that both
+  # Dockerfiles share the same runtime digest.
   - package-ecosystem: "docker"
     directory: "/"
     schedule:
       interval: "weekly"
       day: "monday"
     open-pull-requests-limit: 5
+
+  - package-ecosystem: "pip"
+    directory: "/.github"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    groups:
+      ci-python-decoders:
+        patterns:
+          - "*"

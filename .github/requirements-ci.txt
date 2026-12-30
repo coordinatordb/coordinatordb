@@ -1,0 +1,6 @@
+# Pinned Python format decoders required by the workspace test suite.
+# Kept up to date by Dependabot (.github/dependabot.yml) and verified by
+# scripts/check-versions.sh.
+msgpack==1.2.4
+numpy==2.6.0
+pyarrow==27.0.0
