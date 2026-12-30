@@ -6,14 +6,14 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting a bug! For security vulnerabilities, please follow [SECURITY.md](../../SECURITY.md) instead of opening a public issue.
+        Thanks for reporting a bug! For security vulnerabilities, please follow [SECURITY.md](https://github.com/coordinatordb/coordinatordb/blob/main/SECURITY.md) instead of opening a public issue.
 
   - type: input
     id: version
     attributes:
       label: CoordinatorDB version
       description: Output of `coordinatordb --version` (or commit SHA if built from source).
-      placeholder: "coordinatordb 0.1.14"
+      placeholder: "coordinatordb 0.1.47"
     validations:
       required: true
 
