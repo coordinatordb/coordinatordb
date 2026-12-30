@@ -2,6 +2,13 @@
 
 ## [0.1.45] - 2026-12-30
 
+### Changed
+
+- build: add `.node-version` and align `Dockerfile` with `rust-toolchain.toml` (`1.98.1`) and Node.js (`24.24.0`)
+- build: pin container base and release build images by SHA-256 digest
+- ci: pin Python test decoders in `.github/requirements-ci.txt` and `cargo-deny@0.22.3`
+- ci: enforce toolchain and container version consistency via `scripts/check-versions.sh`
+
 ### Fixed
 
 - backup: remap projection and index metadata on restore

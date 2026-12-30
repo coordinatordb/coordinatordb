@@ -16,6 +16,16 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  versions:
+    name: Toolchain Versions
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check pinned toolchain and image versions
+        run: ./scripts/check-versions.sh
+
   fmt:
     name: Format
     runs-on: ubuntu-24.04
@@ -49,7 +59,7 @@ jobs:
           key: clippy
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
   test:
     name: Tests (${{ matrix.os }})
@@ -78,11 +88,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends protobuf-compiler python3-pip
-          python3 -m pip install --break-system-packages pyarrow msgpack "numpy>=2"
+          python3 -m pip install --break-system-packages --only-binary=:all: -r .github/requirements-ci.txt
           python3 -c "import pyarrow, pyarrow.parquet, msgpack, numpy"
 
       - name: Run workspace tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
   deny:
     name: Cargo Deny
@@ -99,10 +109,10 @@ jobs:
       - name: Install cargo-deny
         uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
-          tool: cargo-deny
+          tool: cargo-deny@0.22.3
 
       - name: Check dependencies
-        run: cargo deny check
+        run: cargo deny --locked check
 
   playground:
     name: Playground
@@ -114,7 +124,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "24"
+          node-version-file: ".node-version"
           cache: npm
           cache-dependency-path: crates/coordinator-playground/web/package-lock.json
 
