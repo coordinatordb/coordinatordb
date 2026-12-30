@@ -64,6 +64,7 @@ docker run -d \
 ## Image Details
 
 - **Tags**: `:latest` (newest stable), `:<major>.<minor>` (for example `:0.1`), or exact versions (for example `:0.1.41`).
+- **Signatures & SBOM**: every published image is signed with keyless Sigstore Cosign and includes SLSA build provenance and SBOM attestations. Verify with `gh attestation verify oci://ghcr.io/coordinatordb/coordinatordb:latest --repo coordinatordb/coordinatordb` or `cosign verify` — see [Verifying Releases and SBOMs](../../operations/security/overview.mdx#verifying-releases-and-sboms).
 - **Runtime**: distroless Wolfi/glibc base (`cgr.dev/chainguard/glibc-dynamic`, non-root `10001:10001`) with CA certificates, a built-in `coordinatordb ping` health check, and no shell or `curl`. Run `docker exec -it coordinatordb coordinatordb client` or `docker exec coordinatordb coordinatordb ping` directly instead of `sh`.
 - **Data volume**: `.cdb` containers and metadata persist in `/var/lib/coordinatordb/data` inside the `/var/lib/coordinatordb` volume.
 - **Ports**: native TCP/TLS listens on `0.0.0.0:24700`. The HTTP SQL API and Playground (`:24702`) bind to loopback inside the container — place an HTTPS reverse proxy sidecar in front (see [Reverse Proxy](../../server/reverse-proxy.mdx)), or use `--network host` on Linux.
