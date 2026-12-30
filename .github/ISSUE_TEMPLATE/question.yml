@@ -20,6 +20,6 @@ body:
     id: version
     attributes:
       label: CoordinatorDB version (if applicable)
-      placeholder: "coordinatordb 0.1.14"
+      placeholder: "coordinatordb 0.1.47"
     validations:
       required: false
