@@ -224,7 +224,7 @@ CoordinatorDB reads and writes **Parquet**, **Apache Arrow IPC**, **Excel (`.xls
 
 ## Development
 
-Building from source requires a current stable Rust toolchain (`cargo` and `rustc`), along with Node.js and npm for the embedded Playground frontend.
+Building from source requires the Rust toolchain pinned by `rust-toolchain.toml` (`cargo`, `rustc`, `rustfmt`, and `clippy`) along with Node.js and npm for the embedded Playground frontend.
 
 ```bash
 # Install Playground frontend dependencies

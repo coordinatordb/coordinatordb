@@ -7,8 +7,17 @@ Please read our [Code of Conduct](CODE_OF_CONDUCT.md) before participating. For 
 ## Prerequisites
 
 - **Rust toolchain** pinned in `rust-toolchain.toml` (`rustup` installs the exact Rust version, `rustfmt`, and `clippy` automatically)
-- **Node.js and npm** (for building the embedded browser Playground in `crates/coordinator-playground/web`)
+- **Node.js 24 and npm** (matching CI for building the embedded browser Playground in `crates/coordinator-playground/web`)
 - Optional: **Lefthook** and **`cargo-deny`** (used by `Makefile` for git hooks and `deny.toml` for dependency auditing)
+
+On Debian/Ubuntu, the workspace tests also require the Protobuf compiler and Python format decoders used by the CI test suite:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends protobuf-compiler python3-pip
+python3 -m pip install --break-system-packages pyarrow msgpack "numpy>=2"
+python3 -c "import pyarrow, pyarrow.parquet, msgpack, numpy"
+```
 
 ## Building from Source
 
