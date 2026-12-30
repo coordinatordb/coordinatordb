@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.1.45] - 2026-12-30
+## [0.1.46] - 2026-12-31
 
 ### Changed
 
@@ -8,6 +8,8 @@
 - build: pin container base and release build images by SHA-256 digest
 - ci: pin Python test decoders in `.github/requirements-ci.txt` and `cargo-deny@0.22.3`
 - ci: enforce toolchain and container version consistency via `scripts/check-versions.sh`
+
+## [0.1.45] - 2026-12-30
 
 ### Fixed
 

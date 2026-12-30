@@ -2,7 +2,7 @@
 title: "Changelog"
 description: "Release history for CoordinatorDB covering new SQL features, storage improvements, replication, and bug fixes."
 language: en
-updatedAt: "2026-12-30T00:00:00Z"
+updatedAt: "2026-12-31T00:00:00Z"
 editable: false
 rss: true
 updatesPerPage: 5
@@ -15,14 +15,16 @@ navigation:
 
 Release history for CoordinatorDB. See [Installation](./get-started/installation.mdx) to download or update `coordinatordb`.
 
-<Update label="December 30, 2026" description="v0.1.45" tags={["Security", "Storage", "Cluster", "SQL", "Operations"]}>
+<Update label="December 31, 2026" description="v0.1.46" tags={["Operations"]}>
   ### Changed
 
   - build: add `.node-version` and align `Dockerfile` with `rust-toolchain.toml` (`1.98.1`) and Node.js (`24.24.0`)
   - build: pin container base and release build images by SHA-256 digest
   - ci: pin Python test decoders in `.github/requirements-ci.txt` and `cargo-deny@0.22.3`
   - ci: enforce toolchain and container version consistency via `scripts/check-versions.sh`
+</Update>
 
+<Update label="December 30, 2026" description="v0.1.45" tags={["Security", "Storage", "Cluster", "SQL", "Operations"]}>
   ### Fixed
 
   - backup: remap projection and index metadata on restore
