@@ -1071,6 +1071,9 @@ pub fn exact_bitmap_search(
     allowed: &RoaringBitmap,
     limit: usize,
 ) -> Vec<(u32, f32)> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let mut heap: BinaryHeap<WorstFirst> = BinaryHeap::with_capacity(limit + 1);
     let mut worst_dist = f32::INFINITY;
     for id in allowed.iter() {
@@ -1102,6 +1105,9 @@ pub fn exact_all_search(
     tombstones: &RoaringBitmap,
     limit: usize,
 ) -> Vec<(u32, f32)> {
+    if limit == 0 || count == 0 {
+        return Vec::new();
+    }
     let mut heap: BinaryHeap<WorstFirst> = BinaryHeap::with_capacity(limit + 1);
     let mut worst_dist = f32::INFINITY;
     let has_tombs = !tombstones.is_empty();
@@ -1125,19 +1131,21 @@ pub fn exact_all_search(
         )
     {
         if *q_norm_zero {
-            return Vec::new();
+            let take = usize::try_from(count).unwrap_or(usize::MAX).min(limit) as u32;
+            return (0..take).map(|id| (id, f32::INFINITY)).collect();
         }
         let dims = vectors.dims;
         let is_cosine = vectors.metric == coordinator_types::VectorMetric::CosineDistance;
         let min_d = *min_dot;
         for id in 0..count {
             let row = id as usize;
-            if zero_norm[row] != 0 {
-                continue;
-            }
-            let code = &codes[row * dims..(row + 1) * dims];
-            let dot = min_d + crate::quantizer::dot_f32_u8(scaled_q, code);
-            let d = if is_cosine { 1.0 - dot } else { -dot };
+            let d = if zero_norm[row] != 0 {
+                f32::INFINITY
+            } else {
+                let code = &codes[row * dims..(row + 1) * dims];
+                let dot = min_d + crate::quantizer::dot_f32_u8(scaled_q, code);
+                if is_cosine { 1.0 - dot } else { -dot }
+            };
             if heap.len() < limit {
                 heap.push(WorstFirst(Scored { dist: d, id }));
                 if heap.len() == limit {
@@ -1172,21 +1180,24 @@ pub fn exact_all_search(
         ) = (&vectors.storage, query)
     {
         if *q_norm_zero {
-            return Vec::new();
+            let take = usize::try_from(count).unwrap_or(usize::MAX).min(limit) as u32;
+            return (0..take).map(|id| (id, f32::INFINITY)).collect();
         }
         let wpv = *words_per_vec;
         let mut iheap: BinaryHeap<(u32, u32)> = BinaryHeap::with_capacity(limit + 1);
         let mut worst_h = u32::MAX;
         for id in 0..count {
             let row = id as usize;
-            if zero_norm[row] != 0 {
-                continue;
-            }
-            let rbits = &bits[row * wpv..(row + 1) * wpv];
-            let mut h = 0u32;
-            for w in 0..wpv {
-                h += (qbits[w] ^ rbits[w]).count_ones();
-            }
+            let h = if zero_norm[row] != 0 {
+                u32::MAX
+            } else {
+                let rbits = &bits[row * wpv..(row + 1) * wpv];
+                let mut h = 0u32;
+                for w in 0..wpv {
+                    h += (qbits[w] ^ rbits[w]).count_ones();
+                }
+                h
+            };
             if iheap.len() < limit {
                 iheap.push((h, id));
                 if iheap.len() == limit {
@@ -1198,7 +1209,19 @@ pub fn exact_all_search(
                 worst_h = iheap.peek().map_or(u32::MAX, |&(wh, _)| wh);
             }
         }
-        let mut out: Vec<(u32, f32)> = iheap.into_iter().map(|(h, id)| (id, h as f32)).collect();
+        let mut out: Vec<(u32, f32)> = iheap
+            .into_iter()
+            .map(|(h, id)| {
+                (
+                    id,
+                    if h == u32::MAX {
+                        f32::INFINITY
+                    } else {
+                        h as f32
+                    },
+                )
+            })
+            .collect();
         out.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         return out;
     }
@@ -1499,4 +1522,53 @@ fn read_slice<'a>(buf: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8]
         .ok_or_else(|| Error::format("unexpected EOF in graph"))?;
     *pos = end;
     Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coordinator_types::{VectorMetric, VectorQuantization};
+
+    #[test]
+    fn exact_all_search_preserves_zero_norm_rows_and_queries_like_bitmap_search() {
+        let raw: Vec<f32> = vec![
+            0.0, 0.0, 0.0, // row 0: zero vector
+            1.0, 0.0, 0.0, // row 1: unit x
+            0.0, 1.0, 0.0, // row 2: unit y
+        ];
+        let all_bm: RoaringBitmap = (0u32..3).collect();
+        let empty_tombs = RoaringBitmap::new();
+
+        for quant in [VectorQuantization::I8, VectorQuantization::B1] {
+            let vecs =
+                QuantizedVectors::build_from_f32(VectorMetric::CosineDistance, quant, 3, &raw);
+
+            // Non-zero query with limit covering all rows: finite rows rank first, zero-norm row
+            // stays at the tail with `f32::INFINITY` (matching `exact_bitmap_search`).
+            let q = vecs.prepare_query(&[1.0, 0.0, 0.0]);
+            let all = exact_all_search(&vecs, &q, 3, &empty_tombs, 3);
+            let bm = exact_bitmap_search(&vecs, &q, &all_bm, 3);
+            assert_eq!(
+                all.len(),
+                3,
+                "zero-norm row must not be dropped ({quant:?})"
+            );
+            assert_eq!(
+                all, bm,
+                "fast path must match exact_bitmap_search ({quant:?})"
+            );
+            assert_eq!(all[2], (0, f32::INFINITY));
+
+            // Zero-norm query: must still return `limit` rows with `f32::INFINITY`.
+            let q_zero = vecs.prepare_query(&[0.0, 0.0, 0.0]);
+            let all_z = exact_all_search(&vecs, &q_zero, 3, &empty_tombs, 2);
+            let bm_z = exact_bitmap_search(&vecs, &q_zero, &all_bm, 2);
+            assert_eq!(all_z, vec![(0, f32::INFINITY), (1, f32::INFINITY)]);
+            assert_eq!(all_z, bm_z);
+
+            // `limit == 0` must always return empty.
+            assert!(exact_all_search(&vecs, &q, 3, &empty_tombs, 0).is_empty());
+            assert!(exact_bitmap_search(&vecs, &q, &all_bm, 0).is_empty());
+        }
+    }
 }

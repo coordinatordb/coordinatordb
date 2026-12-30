@@ -58,6 +58,10 @@ impl RowCursor for StatementRoot<'_> {
     }
 
     fn count_rows(&mut self, rt: &mut Runtime) -> Result<usize> {
+        if !self.started {
+            rt.clear_subquery_cache();
+            self.started = true;
+        }
         rt.check_deadline()?;
         self.inner.count_rows(rt)
     }
@@ -92,6 +96,10 @@ impl BlockCursor for StatementBlockRoot<'_> {
     }
 
     fn count_rows(&mut self, rt: &mut Runtime) -> Result<usize> {
+        if !self.started {
+            rt.clear_subquery_cache();
+            self.started = true;
+        }
         rt.check_deadline()?;
         self.inner.count_rows(rt)
     }
@@ -181,5 +189,55 @@ mod tests {
         let mut rt = Runtime::new();
         let mut root = StatementRoot::new(Box::new(CacheThenCheckProbe { pulls: 0 }));
         while root.next_row(&mut rt).unwrap().is_some() {}
+    }
+
+    struct CountRowsProbe {
+        saw_clear: Rc<Cell<Option<bool>>>,
+    }
+
+    impl RowCursor for CountRowsProbe {
+        fn next_row(&mut self, _rt: &mut Runtime) -> Result<Option<Row>> {
+            Ok(None)
+        }
+
+        fn count_rows(&mut self, rt: &mut Runtime) -> Result<usize> {
+            self.saw_clear.set(Some(rt.cached_subquery(0).is_none()));
+            Ok(3)
+        }
+    }
+
+    impl BlockCursor for CountRowsProbe {
+        fn next_block(&mut self, _rt: &mut Runtime) -> Result<Option<Block>> {
+            Ok(None)
+        }
+
+        fn count_rows(&mut self, rt: &mut Runtime) -> Result<usize> {
+            self.saw_clear.set(Some(rt.cached_subquery(0).is_none()));
+            Ok(5)
+        }
+    }
+
+    #[test]
+    fn count_rows_clears_subquery_cache_for_row_and_block_roots() {
+        let mut rt = Runtime::new();
+        let held = Reservation::new(rt.memory());
+        rt.cache_subquery(0, CachedSubquery::Exists(true), held);
+
+        let saw_clear = Rc::new(Cell::new(None));
+        let mut root = StatementRoot::new(Box::new(CountRowsProbe {
+            saw_clear: saw_clear.clone(),
+        }));
+        assert_eq!(root.count_rows(&mut rt).unwrap(), 3);
+        assert_eq!(saw_clear.get(), Some(true));
+
+        let held = Reservation::new(rt.memory());
+        rt.cache_subquery(0, CachedSubquery::Exists(true), held);
+
+        let saw_clear_block = Rc::new(Cell::new(None));
+        let mut block_root = StatementBlockRoot::new(Box::new(CountRowsProbe {
+            saw_clear: saw_clear_block.clone(),
+        }));
+        assert_eq!(block_root.count_rows(&mut rt).unwrap(), 5);
+        assert_eq!(saw_clear_block.get(), Some(true));
     }
 }

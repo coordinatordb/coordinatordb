@@ -1644,10 +1644,13 @@ pub(crate) fn eval_tx_data_program(
     let needed_cols: Vec<usize> = if can_patch_in_place || assigned_cols.is_empty() {
         program.touched()
     } else {
-        // Non-patchable update needs all stored columns to re-insert updated rows cleanly.
-        (0..program.def.columns.len())
-            .filter(|&c| program.def.stores_column(c))
-            .collect()
+        // Non-patchable update needs all stored columns to re-insert updated rows cleanly,
+        // plus any virtual (`ALIAS`) columns read by predicates or assignments.
+        let mut cols = program.touched();
+        cols.extend((0..program.def.columns.len()).filter(|&c| program.def.stores_column(c)));
+        cols.sort_unstable();
+        cols.dedup();
+        cols
     };
 
     let fills = Fills::default();

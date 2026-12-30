@@ -199,10 +199,18 @@ impl ObjectReader<'_> {
 
     /** Whether a typed path lies under the object at `path`. */
     fn has_typed_under(&self, path: &str) -> bool {
-        let start = self
-            .def
-            .typed_paths
-            .partition_point(|(p, _)| p.as_ref() <= path);
+        // `typed_paths` is sorted in byte order, where characters such as `-` (0x2D)
+        // sort before `.` (0x2E). Seek the first entry >= `"{path}."` so sibling keys
+        // like `a-x` cannot hide a typed child `a.b`.
+        let start =
+            self.def
+                .typed_paths
+                .partition_point(|(p, _)| match p.as_bytes().get(..path.len()) {
+                    Some(head) if head == path.as_bytes() => {
+                        p.as_bytes().get(path.len()).is_none_or(|&b| b < b'.')
+                    }
+                    _ => p.as_ref() < path,
+                });
         self.def.typed_paths[start..]
             .first()
             .is_some_and(|(p, _)| is_path_prefix(path, p))
@@ -370,6 +378,27 @@ mod tests {
         assert_eq!(
             read("JSON(a UInt8, `a.b` String)", r#"{"a":{"b":1}}"#).unwrap(),
             r#"{"a":0,"a":{"b":"1"}}"#
+        );
+        // Sibling keys whose next byte sorts before `.` (such as `-`) must not hide `a.b`.
+        assert_eq!(
+            read(
+                "JSON(a UInt8, `a-x` UInt8, `a.b` String)",
+                r#"{"a":{"b":1}}"#
+            )
+            .unwrap(),
+            r#"{"a":0,"a-x":0,"a":{"b":"1"}}"#
+        );
+        assert_eq!(
+            read(
+                "JSON(a String, `a-x` UInt8, `a.b` UInt8)",
+                r#"{"a":{"b":42}}"#
+            )
+            .unwrap(),
+            r#"{"a":"","a-x":0,"a":{"b":42}}"#
+        );
+        assert_eq!(
+            read("JSON(a String, `a-x` UInt8)", r#"{"a":{"b":42}}"#).unwrap(),
+            r#"{"a":"{\"b\":42}","a-x":0}"#
         );
         assert_eq!(
             read("JSON(a String)", r#"{"a":{"b":1},"a.c":2}"#).unwrap(),

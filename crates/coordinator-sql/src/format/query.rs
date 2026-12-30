@@ -16,12 +16,15 @@ use crate::ast_stmt::{Cte, With};
 
 /** How one operand of a set operator is written. */
 enum Operand<'a> {
-    /** A single query, written as it is. */
+    /** A single query without scoped `WITH` or `SETTINGS`, written without outer parens. */
     Plain(&'a Select),
     /** A core of the compound itself, written as it is. */
     Core(&'a SelectCore),
-    /** A query of several operands in parentheses, always written in parentheses. */
-    Compound(&'a Select),
+    /**
+     * A parenthesized query whose outer parentheses must be preserved: a nested compound,
+     * a query with a scoped `WITH` clause, or a query carrying `SETTINGS`.
+     */
+    Parenthesized(&'a Select),
 }
 
 /**
@@ -61,9 +64,11 @@ fn flatten(body: &SelectBody) -> (Vec<Operand<'_>>, Vec<CompoundOp>) {
             }
             SelectBody::Paren(select) => {
                 let inner = unwrap_parens(select);
-                let compound = matches!(inner.body, SelectBody::Compound { .. });
-                operands.push(if compound {
-                    Operand::Compound(inner)
+                let needs_parens = matches!(inner.body, SelectBody::Compound { .. })
+                    || inner.with.is_some()
+                    || !inner.settings.is_empty();
+                operands.push(if needs_parens {
+                    Operand::Parenthesized(inner)
                 } else {
                     Operand::Plain(inner)
                 });
@@ -196,7 +201,7 @@ impl Writer {
             let next_to_except =
                 is_except(i.checked_sub(1).and_then(|j| ops.get(j))) || is_except(ops.get(i));
             match operand {
-                Operand::Compound(select) => self.subquery_block(select),
+                Operand::Parenthesized(select) => self.subquery_block(select),
                 Operand::Plain(select) if next_to_except => self.subquery_block(select),
                 Operand::Plain(select) => self.select(select),
                 Operand::Core(core) if next_to_except => self.block(|w| w.core(core)),
@@ -804,5 +809,68 @@ impl Writer {
                 self.table_function_arg(fallback);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Layout, SelectBody, Statement, format_statement, parse};
+
+    #[test]
+    fn compound_operands_with_scoped_cte_keep_parentheses_and_round_trip() {
+        for sql in [
+            "SELECT 1 UNION ALL (WITH c AS (SELECT 2) SELECT * FROM c)",
+            "(WITH c AS (SELECT 1) SELECT * FROM c) UNION ALL SELECT * FROM c",
+            "SELECT 1 EXCEPT ALL (WITH c AS (SELECT 2) SELECT * FROM c)",
+        ] {
+            let ast = parse(sql).unwrap_or_else(|e| panic!("failed to parse {sql}: {e}"));
+            for layout in [Layout::OneLine, Layout::MultiLine] {
+                let formatted = format_statement(&ast.statements[0], layout)
+                    .expect("SELECT statement must format");
+                let reparsed = parse(&formatted).unwrap_or_else(|e| {
+                    panic!("formatted SQL failed to reparse:\n{formatted}\n{e}")
+                });
+                let Statement::Select(sel) = &reparsed.statements[0] else {
+                    panic!("expected SELECT after reparse");
+                };
+                assert!(
+                    sel.with.is_none(),
+                    "scoped CTE must not leak to the outer compound query:\n{formatted}"
+                );
+                assert!(matches!(sel.body, SelectBody::Compound { .. }));
+            }
+        }
+
+        // Plain parenthesized selects without WITH/SETTINGS still drop redundant parens.
+        let plain = parse("(SELECT 1) UNION ALL (SELECT 2)").unwrap();
+        assert_eq!(
+            format_statement(&plain.statements[0], Layout::OneLine).unwrap(),
+            "SELECT 1 UNION ALL SELECT 2"
+        );
+    }
+
+    #[test]
+    fn compound_operand_with_settings_keeps_parentheses() {
+        let mut ast = parse("(SELECT 1) UNION ALL SELECT 2").unwrap();
+        let Statement::Select(select) = &mut ast.statements[0] else {
+            panic!("expected SELECT");
+        };
+        let SelectBody::Compound { left, .. } = &mut select.body else {
+            panic!("expected compound SELECT");
+        };
+        let SelectBody::Paren(inner) = left.as_mut() else {
+            panic!("expected parenthesized left operand");
+        };
+        inner.settings.push(crate::Setting {
+            name: "max_workers".to_owned(),
+            value: crate::Literal::Number(crate::NumberLiteral {
+                text: "2".to_owned(),
+                value: crate::NumberValue::UInt64(2),
+            }),
+        });
+        assert_eq!(
+            format_statement(&ast.statements[0], Layout::OneLine).unwrap(),
+            "(SELECT 1 SETTINGS max_workers = 2) UNION ALL SELECT 2"
+        );
     }
 }

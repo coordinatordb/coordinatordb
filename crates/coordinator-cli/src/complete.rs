@@ -713,14 +713,42 @@ impl Catalog<'_> {
     }
 }
 
+/** Internal savepoint isolating best-effort completion queries from an active transaction. */
+const COMPLETION_SAVEPOINT: &str = "__coordinatordb_complete_sp";
+
 /**
  * Run `sql` and collect the string values of its `column` that are UTF-8, as every
  * name the catalog holds is. A failing query yields no names: completion is a
- * best-effort hint and never reports catalog errors.
+ * best-effort hint and never reports catalog errors or aborts an active transaction.
  */
 fn names(db: &mut Connection, sql: &str, column: &str) -> Vec<String> {
-    let Ok(result) = db.query(sql) else {
+    if db.is_tx_aborted() {
         return Vec::new();
+    }
+    // Inside an explicit transaction, a failed catalog lookup (e.g. `DESCRIBE` on a
+    // partial or unknown qualifier) would otherwise transition the session to `Aborted`.
+    // Guard the probe with a transient savepoint so failures roll back only the probe.
+    let result = if db.in_transaction() {
+        if db
+            .execute(&format!("SAVEPOINT {COMPLETION_SAVEPOINT}"))
+            .is_err()
+        {
+            return Vec::new();
+        }
+        let queried = db.query(sql);
+        if queried.is_err() || db.is_tx_aborted() {
+            let _ = db.execute(&format!("ROLLBACK TO SAVEPOINT {COMPLETION_SAVEPOINT}"));
+        }
+        let _ = db.execute(&format!("RELEASE SAVEPOINT {COMPLETION_SAVEPOINT}"));
+        match queried {
+            Ok(result) => result,
+            Err(_) => return Vec::new(),
+        }
+    } else {
+        match db.query(sql) {
+            Ok(result) => result,
+            Err(_) => return Vec::new(),
+        }
     };
     let Some(index) = result.columns.iter().position(|name| name == column) else {
         return Vec::new();
@@ -1463,5 +1491,46 @@ mod tests {
             candidates(&mut db, "CREATE USER alice WITH PASS^").contains(&"PASSWORD".to_owned())
         );
         assert!(candidates(&mut db, "SET ROLE NO^").contains(&"NONE".to_owned()));
+    }
+
+    #[test]
+    fn failing_lookup_inside_active_transaction_does_not_abort_it() {
+        let mut db = session();
+        db.execute("BEGIN").unwrap();
+        db.execute("INSERT INTO users VALUES (1, 'ada', 'ada@example.com')")
+            .unwrap();
+        db.execute("CREATE TABLE tx_staged(tx_col Int64)").unwrap();
+        db.execute("SAVEPOINT user_sp").unwrap();
+
+        // Unknown table/alias qualifiers trigger failing DESCRIBE queries internally;
+        // completion must isolate them and leave the active transaction intact.
+        assert!(candidates(&mut db, "SELECT missing_alias.^").is_empty());
+        assert!(candidates(&mut db, "SELECT ghost.col^ FROM nonexistent_table").is_empty());
+        assert!(!db.is_tx_aborted());
+        assert!(db.in_transaction());
+
+        // Uncommitted objects from the same transaction remain visible to completion.
+        assert_eq!(candidates(&mut db, "SELECT tx_staged.^"), ["tx_col"]);
+        assert!(candidates(&mut db, "SELECT * FROM tx_^").contains(&"tx_staged".to_owned()));
+
+        // Existing user savepoints and staged writes survive intact.
+        db.execute("RELEASE SAVEPOINT user_sp").unwrap();
+        db.execute("COMMIT").unwrap();
+        let rows = db.query("SELECT id, name FROM users").unwrap().rows;
+        assert_eq!(rows, vec![vec![Value::Int64(1), Value::string("ada")]]);
+    }
+
+    #[test]
+    fn failing_lookup_inside_read_only_transaction_does_not_abort_it() {
+        let mut db = session();
+        db.execute("BEGIN READ ONLY").unwrap();
+        assert!(candidates(&mut db, "SELECT u.^").is_empty());
+        assert!(!db.is_tx_aborted());
+        assert_eq!(candidates(&mut db, "SELECT users.n^"), ["name"]);
+        assert_eq!(
+            db.query("SELECT 1").unwrap().rows,
+            vec![vec![Value::UInt64(1)]]
+        );
+        db.execute("COMMIT").unwrap();
     }
 }

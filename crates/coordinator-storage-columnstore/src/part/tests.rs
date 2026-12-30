@@ -532,3 +532,61 @@ fn address_projection_requires_local_key_ranges() {
         }
     }
 }
+
+#[test]
+fn leading_nan_in_first_granule_clears_part_float_bounds() {
+    let sql = "CREATE TABLE f(k UInt64, x Float64)";
+    let Statement::CreateTable(stmt) = &parse(sql).unwrap().statements[0] else {
+        unreachable!()
+    };
+    let mut def = coordinator_catalog::table_def_from_ast(stmt, None).unwrap();
+    def.storage.table_id = 9;
+    def.storage.sorting_key = Some(SortingKey {
+        columns: vec![0],
+        primary_len: 1,
+    });
+    let key = Key::of(&def).unwrap();
+    let files = MemFiles::new();
+    let dir = "store/000/00000000-0000-0000-0000-000000000009/p";
+    let mut writer = PartWriter::create(
+        &files,
+        dir,
+        &def,
+        &key,
+        &Settings {
+            index_step: 2,
+            ..Settings::default()
+        },
+        "default",
+    )
+    .unwrap();
+
+    // Granule 0 starts with NaN followed by 5.0; granule 1 has finite [10.0, 20.0].
+    let mut g0 = vec![
+        ColumnBuffer::new(&DataType::UInt64),
+        ColumnBuffer::new(&DataType::Float64),
+    ];
+    for (k, x) in [(0u64, f64::NAN), (1, 5.0)] {
+        g0[0].push(Value::UInt64(k)).unwrap();
+        g0[1].push(Value::Float64(x)).unwrap();
+    }
+    writer.write_granule(&g0, &[0, 1]).unwrap();
+
+    let mut g1 = vec![
+        ColumnBuffer::new(&DataType::UInt64),
+        ColumnBuffer::new(&DataType::Float64),
+    ];
+    for (k, x) in [(2u64, 10.0), (3, 20.0)] {
+        g1[0].push(Value::UInt64(k)).unwrap();
+        g1[1].push(Value::Float64(x)).unwrap();
+    }
+    writer.write_granule(&g1, &[0, 1]).unwrap();
+    writer.finish().unwrap();
+
+    let reader = PartReader::open(&files, dir, &def, &key).unwrap();
+    assert!(
+        reader.meta().columns[1].bounds.is_none(),
+        "part with NaN at row 0 must not persist finite bounds from later granules"
+    );
+    assert!(reader.meta().columns[1].bound_rows.is_none());
+}

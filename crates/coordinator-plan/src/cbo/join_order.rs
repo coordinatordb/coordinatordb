@@ -170,6 +170,10 @@ fn contains_row_locator(node: &PlanNode) -> bool {
         PlanNode::Window(w) => contains_row_locator(&w.input),
         PlanNode::Join(j) => contains_row_locator(&j.left) || contains_row_locator(&j.right),
         PlanNode::SetOp(s) => contains_row_locator(&s.left) || contains_row_locator(&s.right),
+        PlanNode::LateralJoin(lj) => {
+            contains_row_locator(&lj.left)
+                || matches!(&lj.right, LateralRight::Subquery(sub) if contains_row_locator(sub))
+        }
         _ => false,
     }
 }
@@ -223,22 +227,28 @@ fn node_output_types(node: &PlanNode, catalog: &dyn Catalog) -> Option<Vec<DataT
             if left.len() != j.left_width || right.len() != j.right_width {
                 return None;
             }
-            let mut out = Vec::with_capacity(left.len() + right.len());
-            for (i, ty) in left.into_iter().enumerate() {
-                if j.left_fill.get(i).is_some_and(|v| v.is_null()) {
-                    out.push(ty.make_nullable());
-                } else {
-                    out.push(ty);
+            match j.join_type {
+                JoinType::Semi | JoinType::Anti => Some(left),
+                JoinType::RightSemi | JoinType::RightAnti => Some(right),
+                _ => {
+                    let mut out = Vec::with_capacity(left.len() + right.len());
+                    for (i, ty) in left.into_iter().enumerate() {
+                        if j.left_fill.get(i).is_some_and(|v| v.is_null()) {
+                            out.push(ty.make_nullable());
+                        } else {
+                            out.push(ty);
+                        }
+                    }
+                    for (i, ty) in right.into_iter().enumerate() {
+                        if j.right_fill.get(i).is_some_and(|v| v.is_null()) {
+                            out.push(ty.make_nullable());
+                        } else {
+                            out.push(ty);
+                        }
+                    }
+                    Some(out)
                 }
             }
-            for (i, ty) in right.into_iter().enumerate() {
-                if j.right_fill.get(i).is_some_and(|v| v.is_null()) {
-                    out.push(ty.make_nullable());
-                } else {
-                    out.push(ty);
-                }
-            }
-            Some(out)
         }
         PlanNode::SetOp(s) => Some(s.column_types.clone()),
         PlanNode::TableFunctionScan(s) => Some(

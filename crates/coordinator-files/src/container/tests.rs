@@ -336,3 +336,50 @@ fn corrupt_newer_checkpoint_falls_back_to_previous_superblock_slot() {
     assert!(reopened.exists("meta/a.sql").unwrap());
     assert!(!reopened.exists("meta/c.sql").unwrap());
 }
+
+#[test]
+fn next_checkpoint_generation_keeps_inactive_superblock_slot_after_sync_failure() {
+    // Committed generation 2 lives in Slot A (even). Failed attempt 3 targeted Slot B (odd)
+    // and advanced `min_next_checkpoint_gen` to 5 (or even if someone passed 4, parity keeps
+    // targeting Slot B = odd instead of overwriting committed Slot A).
+    assert_eq!(super::next_checkpoint_generation(2, 3), 3);
+    assert_eq!(super::next_checkpoint_generation(2, 4), 5);
+    assert_eq!(super::next_checkpoint_generation(2, 5), 5);
+
+    // Committed generation 1 lives in Slot B (odd); retries must keep targeting Slot A (even).
+    assert_eq!(super::next_checkpoint_generation(1, 2), 2);
+    assert_eq!(super::next_checkpoint_generation(1, 3), 4);
+    assert_eq!(super::next_checkpoint_generation(1, 4), 4);
+}
+
+#[test]
+fn failed_data_segment_materialization_rolls_back_allocator_state() {
+    let tmp = TempDir::new("seg-rollback");
+    let seg_limit = 64 * 1024;
+    let store = open_store(&tmp.0, "test", seg_limit);
+    store.create_dir("store/t1").unwrap();
+
+    // Block creation of `test-data-1.cdb` by placing a directory at its exact path.
+    let seg1_path = tmp.0.join(data_segment_file_name("test", 1));
+    std::fs::create_dir(&seg1_path).unwrap();
+
+    let file = store.create("store/t1/a.bin").unwrap();
+    let err = file.write_all_at(&[0x42; 8192], 0).unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::IoError);
+
+    // Removing the obstacle must allow the next write to materialize `test-data-1.cdb`
+    // cleanly instead of leaving a phantom segment id in the allocator.
+    std::fs::remove_dir(&seg1_path).unwrap();
+    file.write_all_at(&[0x42; 8192], 0).unwrap();
+    file.sync().unwrap();
+    drop(file);
+
+    assert_eq!(
+        store.segment_files().unwrap(),
+        vec!["test-head.cdb", "test-data-1.cdb"]
+    );
+    let reader = store.open_read("store/t1/a.bin").unwrap();
+    let mut got = vec![0u8; 8192];
+    reader.read_exact_at(&mut got, 0).unwrap();
+    assert!(got.iter().all(|&b| b == 0x42));
+}

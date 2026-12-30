@@ -43,8 +43,8 @@ use coordinator_types::{
 };
 
 use crate::native::{
-    self, NULL_DISCRIMINATOR, Prefix, align_values, check_count_with_eof, read_offsets,
-    read_variant, reserve_values,
+    self, NULL_DISCRIMINATOR, Prefix, check_count_with_eof, memory_bytes, read_offsets,
+    read_variant, reserve_values, settle_values,
 };
 use crate::{corrupt, mismatch, read_u64_with_eof, take_with_eof};
 
@@ -351,6 +351,7 @@ pub(crate) fn read_dynamic_data(
     let discriminators = take_with_eof(input, rows, eof)?;
     // `read_variant` needs member types only for their count.
     let placeholders = vec![DataType::Nothing; prefix.members.len()];
+    let before = memory_bytes(memory);
     reserve_values(rows, memory)?;
     let mut variants = Vec::with_capacity(rows);
     read_variant(
@@ -375,7 +376,7 @@ pub(crate) fn read_dynamic_data(
             }
         },
     )?;
-    align_values(rows, &variants, memory)?;
+    settle_values(before, &variants, memory)?;
     for value in variants {
         out.push(match value {
             Value::Variant(member) => match &prefix.members[member.0 as usize] {

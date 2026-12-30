@@ -19,7 +19,8 @@ use coordinator_types::{
     f16_to_f64,
 };
 
-const META_MAGIC: &[u8; 4] = b"VSM\x01";
+const META_MAGIC_V1: &[u8; 4] = b"VSM\x01";
+const META_MAGIC: &[u8; 4] = b"VSM\x02";
 
 /** How one column is laid out on disk inside a segment directory. */
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,6 +197,8 @@ pub struct SegmentMeta {
     pub text_index_ids: Vec<u128>,
     pub payload_index_cols: Vec<usize>,
     pub total_bytes: u64,
+    /** Catalog `metadata_revision` active when this segment was built. */
+    pub schema_rev: u128,
 }
 
 impl SegmentMeta {
@@ -242,15 +245,24 @@ impl SegmentMeta {
         for &c in &self.payload_index_cols {
             write_var_uint(c as u64, &mut buf);
         }
+        buf.extend_from_slice(&self.schema_rev.to_le_bytes());
         let crc = crc32c::crc32c(&buf);
         buf.extend_from_slice(&crc.to_le_bytes());
         Ok(buf)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < 8 || &bytes[..4] != META_MAGIC {
+        if bytes.len() < 8 {
             return Err(Error::format("invalid VectorStore segment meta magic"));
         }
+        let magic = &bytes[..4];
+        let has_schema_rev = if magic == META_MAGIC {
+            true
+        } else if magic == META_MAGIC_V1 {
+            false
+        } else {
+            return Err(Error::format("invalid VectorStore segment meta magic"));
+        };
         let payload = &bytes[..bytes.len() - 4];
         let want_crc = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap());
         if crc32c::crc32c(payload) != want_crc {
@@ -310,6 +322,11 @@ impl SegmentMeta {
         for _ in 0..pcount {
             payload_index_cols.push(read_var_u64(payload, &mut pos)? as usize);
         }
+        let schema_rev = if has_schema_rev {
+            read_u128(payload, &mut pos)?
+        } else {
+            0
+        };
         Ok(Self {
             id,
             level,
@@ -319,6 +336,7 @@ impl SegmentMeta {
             text_index_ids,
             payload_index_cols,
             total_bytes,
+            schema_rev,
         })
     }
 }

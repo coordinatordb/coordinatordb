@@ -59,8 +59,9 @@ impl Planes {
 /**
  * Reconstruct the leading `used_dims` coordinates of a `QBit` value at `precision` bits.
  * Below full precision an omitted suffix is represented by its midpoint, except that
- * floating-point signed zero stays exact; one-bit precision keeps only the coordinate's
- * sign and produces `-1` or `1`.
+ * floating-point values whose retained magnitude bits are all zero collapse to signed zero
+ * so full-vector and partial bit-plane reconstruction agree bit-for-bit; one-bit precision
+ * keeps only the coordinate's sign and produces `-1` or `1`.
  *
  * # Errors
  *
@@ -113,11 +114,14 @@ fn approximate_element(def: &QBitDef, word: u64, precision: u32) -> Value {
         };
     }
     let shift = bits - precision;
-    let floating_zero = def.element != DataType::Int8 && word & ((1u64 << (bits - 1)) - 1) == 0;
+    // Partial bit-plane scans only read the leading `precision` bits and leave the lower
+    // `shift` bits zero, so zero-collapse must inspect only the retained prefix bits.
+    let prefix = (word >> shift) << shift;
+    let floating_zero = def.element != DataType::Int8 && prefix & ((1u64 << (bits - 1)) - 1) == 0;
     let approximate = if shift == 0 || floating_zero {
-        word
+        prefix
     } else {
-        ((word >> shift) << shift) | (1u64 << (shift - 1))
+        prefix | (1u64 << (shift - 1))
     };
     element_value(&def.element, approximate)
 }
@@ -366,5 +370,119 @@ mod tests {
                 .unwrap(),
             &[Value::Float64(-1.0), Value::Float64(1.0)]
         );
+    }
+
+    #[test]
+    fn approximate_qbit_matches_partial_bit_plane_reconstruction() {
+        let cases: &[(DataType, &[Value], &[u32])] = &[
+            (
+                DataType::Float16,
+                &[
+                    Value::Float64(0.0),
+                    Value::Float64(-0.0),
+                    Value::Float64(0.5),
+                    Value::Float64(-1.0),
+                    Value::Float64(0.00390625),
+                    Value::Float64(4.0),
+                ],
+                &[1, 2, 3, 4, 8, 16],
+            ),
+            (
+                DataType::BFloat16,
+                &[
+                    Value::Float64(0.0),
+                    Value::Float64(-0.0),
+                    Value::Float64(1.0),
+                    Value::Float64(-0.5),
+                    Value::Float64(1e-30),
+                    Value::Float64(3.5),
+                ],
+                &[1, 2, 4, 8, 16],
+            ),
+            (
+                DataType::Float32,
+                &[
+                    Value::Float64(0.0),
+                    Value::Float64(-0.0),
+                    Value::Float64(0.5),
+                    Value::Float64(1.0),
+                    Value::Float64(-1.0),
+                    Value::Float64(1e-30),
+                ],
+                &[1, 2, 4, 9, 16, 32],
+            ),
+            (
+                DataType::Float64,
+                &[
+                    Value::Float64(0.0),
+                    Value::Float64(-0.0),
+                    Value::Float64(0.5),
+                    Value::Float64(-1.0),
+                    Value::Float64(1e-200),
+                    Value::Float64(2.5),
+                ],
+                &[1, 2, 4, 12, 16, 64],
+            ),
+            (
+                DataType::Int8,
+                &[
+                    Value::Int64(-128),
+                    Value::Int64(-1),
+                    Value::Int64(0),
+                    Value::Int64(1),
+                    Value::Int64(63),
+                    Value::Int64(127),
+                ],
+                &[1, 2, 4, 8],
+            ),
+        ];
+
+        for (element, coords, precisions) in cases {
+            let ty = DataType::qbit(element.clone(), coords.len() as u32, None).unwrap();
+            let DataType::QBit(def) = &ty else {
+                unreachable!()
+            };
+            let value = Value::Array(coords.to_vec().into_boxed_slice());
+            let planes = Planes::of(def);
+            let transposed = transpose_rows(&ty, def, &planes, &[&value]).unwrap();
+            let plane_slices: Vec<&[u8]> = (0..planes.count())
+                .map(|p| plane(&planes, &transposed, p).next().unwrap())
+                .collect();
+
+            for &precision in *precisions {
+                let direct = approximate_qbit(def, &value, precision, coords.len()).unwrap();
+                let selected: Vec<Option<&[u8]>> = (0..planes.count())
+                    .map(|p| ((p % planes.bits) < precision as usize).then_some(plane_slices[p]))
+                    .collect();
+                let mut from_planes = Vec::new();
+                untranspose_rows_approx(
+                    def,
+                    &planes,
+                    &selected,
+                    1,
+                    precision,
+                    coords.len(),
+                    &mut from_planes,
+                );
+                let direct_items = direct.as_slice().unwrap();
+                let plane_items = from_planes[0].as_slice().unwrap();
+                assert_eq!(direct_items.len(), plane_items.len());
+                for (a, b) in direct_items.iter().zip(plane_items) {
+                    match (a, b) {
+                        (Value::Float64(x), Value::Float64(y)) => {
+                            assert_eq!(
+                                x.to_bits(),
+                                y.to_bits(),
+                                "mismatch for {ty} at precision {precision}: {x} vs {y}"
+                            );
+                        }
+                        _ => assert_eq!(
+                            a, b,
+                            "mismatch for {ty} at precision {precision}: {a:?} vs {b:?}"
+                        ),
+                    }
+                }
+            }
+        }
     }
 }

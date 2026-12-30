@@ -364,17 +364,18 @@ fn sift_down(counters: &mut [Counter], start: usize, end: usize) {
 }
 
 fn top_hash(ty: &DataType, value: &Value) -> usize {
-    if matches!(ty, DataType::String | DataType::FixedString(_)) {
+    let base = ty.base();
+    if matches!(base, DataType::String | DataType::FixedString(_)) {
         return string_hash(value.as_bytes().unwrap_or_default()) as usize;
     }
     let bytes = if matches!(
-        ty,
+        base,
         DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64
     ) && value.as_f64() == Some(0.0)
     {
         vec![0; 8]
     } else {
-        crate::scalar::hash::native_bytes(ty, value).expect("topK keys are serializable")
+        crate::scalar::hash::native_bytes(base, value).expect("topK keys are serializable")
     };
     let mut hash = !0u32;
     for chunk in bytes.chunks(8) {

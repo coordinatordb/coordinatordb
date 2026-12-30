@@ -336,24 +336,33 @@ pub fn format_time_value(secs: f64, is_date_only: bool) -> String {
     if !secs.is_finite() || secs.abs() > MAX_CALENDAR_SECS {
         return format_value(secs);
     }
-    let whole = secs.floor() as i64;
-    let frac = secs - (whole as f64);
+    let mut whole = secs.floor() as i64;
+    if is_date_only {
+        let (day, _) = split_seconds(whole);
+        return format_civil_date(CivilDate::from_days(day));
+    }
+    let frac = (secs - (whole as f64)).max(0.0);
+    let mut millis = if frac > 1e-6 {
+        (frac * 1000.0).round() as u32
+    } else {
+        0
+    };
+    // Carry rounded millisecond overflow into the next second/day.
+    if millis >= 1000 {
+        whole = whole.saturating_add(1);
+        millis = 0;
+    }
     let (day, sec_of_day) = split_seconds(whole);
     let date = CivilDate::from_days(day);
     let date_str = format_civil_date(date);
-    if is_date_only {
-        return date_str;
-    }
     let hour = sec_of_day / 3600;
     let minute = (sec_of_day % 3600) / 60;
     let second = sec_of_day % 60;
-    if frac > 1e-6 {
-        let millis = (frac * 1000.0).round() as u32;
-        if millis < 1000 {
-            return format!("{date_str} {hour:02}:{minute:02}:{second:02}.{millis:03}");
-        }
+    if millis > 0 {
+        format!("{date_str} {hour:02}:{minute:02}:{second:02}.{millis:03}")
+    } else {
+        format!("{date_str} {hour:02}:{minute:02}:{second:02}")
     }
-    format!("{date_str} {hour:02}:{minute:02}:{second:02}")
 }
 
 /**
@@ -1103,21 +1112,26 @@ fn subsecond_time_ticks(lo: f64, hi: f64, target: usize) -> AxisTicks {
     let decimals = ((-step.log10().floor()).max(1.0) as usize).min(6);
     let k_min = snap_ceil(lo, step);
     let k_max = snap_floor(hi, step);
+    let scale = 10_i64.pow(decimals as u32);
     let mut ticks = Vec::new();
     let count = ((k_max - k_min) as isize + 1).clamp(0, 64) as usize;
     for i in 0..count {
         let pos = (k_min + i as f64) * step;
-        let whole = pos.floor() as i64;
-        let frac = (pos - whole as f64).clamp(0.0, 0.999_999_9);
+        let mut whole = pos.floor() as i64;
+        let mut sub = ((pos - whole as f64).max(0.0) * scale as f64).round() as i64;
+        // Carry rounded fractional overflow so f64 rounding just below an integer second
+        // never prints mangled labels like "22:13:191.0000".
+        if sub >= scale {
+            whole = whole.saturating_add(1);
+            sub = 0;
+        }
         let (_, sec_of_day) = split_seconds(whole);
         let hour = sec_of_day / 3600;
         let minute = (sec_of_day % 3600) / 60;
         let second = sec_of_day % 60;
-        let frac_str = format!("{frac:.decimals$}");
-        let suffix = frac_str.strip_prefix('0').unwrap_or(&frac_str);
         ticks.push(Tick {
             pos,
-            label: format!("{hour:02}:{minute:02}:{second:02}{suffix}"),
+            label: format!("{hour:02}:{minute:02}:{second:02}.{sub:0decimals$}"),
         });
     }
     if ticks.is_empty() {
@@ -1553,5 +1567,26 @@ mod tests {
         assert_eq!(constant.count, 1);
         assert!(constant.min < 5.0 && constant.max > 5.0);
         assert_eq!(constant.bin_index(5.0), 0);
+    }
+
+    #[test]
+    fn time_formatting_carries_subsecond_rounding_into_next_second() {
+        assert_eq!(format_time_value(0.9996, false), "1970-01-01 00:00:01");
+        assert_eq!(
+            format_time_value(86_399.999_9, false),
+            "1970-01-02 00:00:00"
+        );
+        assert_eq!(format_time_value(0.0001, false), "1970-01-01 00:00:00");
+        assert_eq!(format_time_value(12.345, false), "1970-01-01 00:00:12.345");
+
+        // Modern Unix timestamp with sub-millisecond ticks where k * step can land
+        // slightly below an integer second in f64.
+        let axis = time_ticks(1_700_000_000.0, 1_700_000_000.001, 6, false);
+        assert!(!axis.ticks.is_empty());
+        assert_eq!(axis.ticks[0].label, "22:13:20.0000");
+        for tick in &axis.ticks {
+            assert_eq!(tick.label.len(), "HH:MM:SS.ffff".len(), "{}", tick.label);
+            assert!(tick.label.starts_with("22:13:20."), "{}", tick.label);
+        }
     }
 }

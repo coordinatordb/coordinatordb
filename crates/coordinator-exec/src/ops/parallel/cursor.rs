@@ -386,8 +386,13 @@ impl<'e> ParallelCursor<'e> {
         if ordered_morsels && spill.is_some() {
             return self.single();
         }
-        let strings = match &segment.top {
-            Top::Aggregate(a) if !ordered_morsels => {
+        let strings = match (&segment.top, self.input) {
+            (Top::Aggregate(a), PlanNode::Aggregate(original))
+                if !ordered_morsels
+                    && original.having.is_none()
+                    && original.grouping_sets.is_empty()
+                    && original.totals_set_id.is_none() =>
+            {
                 ShortStrings::new(a, rt.memory(), budget, total_rows, threads)
             }
             _ => None,

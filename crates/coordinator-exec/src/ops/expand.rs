@@ -52,6 +52,7 @@ struct ExpandCursor<'a> {
 impl RowCursor for ExpandCursor<'_> {
     fn next_row(&mut self, rt: &mut Runtime) -> Result<Option<Row>> {
         loop {
+            rt.check_deadline()?;
             if let Some((row, arrays, len, index)) = &mut self.current
                 && *index < *len
             {
@@ -308,7 +309,7 @@ impl Expansion {
                 Elements::Filtered(columns) => {
                     let end = (self.offset + room).min(columns.len());
                     for (column, mask) in &columns[self.offset..end] {
-                        if mask.as_u64(self.row).is_some_and(|v| v != 0) {
+                        if mask.truth(self.row) == Some(true) {
                             elements.push_column_row(column, self.row)?;
                         }
                     }
@@ -557,15 +558,17 @@ impl BlockCursor for BlockExpand<'_> {
     fn next_block(&mut self, rt: &mut Runtime) -> Result<Option<Block>> {
         loop {
             rt.check_deadline()?;
-            if let Some(expansion) = &mut self.current
-                && let Some(out) = expansion.next(rt.memory())?
-            {
-                return Ok(Some(out));
+            if let Some(expansion) = &mut self.current {
+                if let Some(out) = expansion.next(rt.memory())? {
+                    return Ok(Some(out));
+                }
+                self.current = None;
             }
-            if let Some(multi) = &mut self.multi
-                && let Some(out) = multi.next(rt.memory())?
-            {
-                return Ok(Some(out));
+            if let Some(multi) = &mut self.multi {
+                if let Some(out) = multi.next(rt.memory())? {
+                    return Ok(Some(out));
+                }
+                self.multi = None;
             }
             let Some(block) = self.input.next_block(rt)? else {
                 return Ok(None);
@@ -594,6 +597,216 @@ impl BlockCursor for BlockExpand<'_> {
                     &memory,
                 )?);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    use coordinator_catalog::CatalogSnapshot;
+    use coordinator_expr::EvalExpr;
+    use coordinator_plan::{Plan, PlanNode};
+    use coordinator_system::{ClientInfo, QueryCancellation, QueryId};
+    use coordinator_types::{CastMode, Caster, DatabaseId};
+
+    use super::*;
+    use crate::settings::QuerySettings;
+
+    fn dummy_plan() -> Plan {
+        Plan {
+            root: PlanNode::SingleRow,
+            result_columns: Vec::new(),
+            result_types: Vec::new(),
+            ctes: Vec::new(),
+            subqueries: Vec::new(),
+            mutates: false,
+            generated: Vec::new(),
+            triggers: Vec::new(),
+        }
+    }
+
+    struct CancelAfterPullsRows {
+        rows: Vec<Row>,
+        idx: usize,
+        cancel_at: usize,
+        cancellation: QueryCancellation,
+    }
+
+    impl RowCursor for CancelAfterPullsRows {
+        fn next_row(&mut self, _rt: &mut Runtime) -> Result<Option<Row>> {
+            if self.idx == self.cancel_at {
+                self.cancellation.cancel();
+            }
+            if self.idx >= self.rows.len() {
+                return Ok(None);
+            }
+            let row = self.rows[self.idx].clone();
+            self.idx += 1;
+            Ok(Some(row))
+        }
+    }
+
+    #[test]
+    fn expand_cursor_checks_cancellation_mid_array_and_across_empty_rows() {
+        let cat = CatalogSnapshot::single(DatabaseId::DEFAULT, vec![]);
+        let plan = dummy_plan();
+        let session = coordinator_storage::StorageSession::new(
+            Arc::new(coordinator_storage::EngineRegistry::new()),
+            Arc::new(coordinator_files::MemFiles::new()),
+        );
+        let env = Env::new(
+            &cat,
+            coordinator_storage::StorageSet { session: &session }.view(),
+            &plan,
+        );
+        let exprs = [EvalExpr::Column(0)];
+        let array_types = [DataType::Array(Arc::new(DataType::UInt64))];
+
+        // Mid-array cancellation must stop emitting buffered elements even without pulling input.
+        let cancellation = QueryCancellation::default();
+        let source = CancelAfterPullsRows {
+            rows: vec![vec![Value::Array(Box::new([
+                Value::UInt64(10),
+                Value::UInt64(20),
+                Value::UInt64(30),
+            ]))]],
+            idx: 0,
+            cancel_at: usize::MAX,
+            cancellation: cancellation.clone(),
+        };
+        let mut cursor = expand(env, &exprs, &array_types, false, Box::new(source));
+        let mut rt = Runtime::new();
+        rt.set_query_context(
+            QueryId::random(),
+            ClientInfo::default(),
+            cancellation.clone(),
+        );
+        let first = cursor.next_row(&mut rt).unwrap().unwrap();
+        assert_eq!(first[1], Value::UInt64(10));
+        cancellation.cancel();
+        let err = cursor.next_row(&mut rt).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::QueryWasCancelled);
+
+        // Skipping empty arrays in inner ARRAY JOIN must check cancellation inside the loop.
+        let cancellation = QueryCancellation::default();
+        let source = CancelAfterPullsRows {
+            rows: vec![
+                vec![Value::Array(Box::new([]))],
+                vec![Value::Array(Box::new([]))],
+                vec![Value::Array(Box::new([Value::UInt64(1)]))],
+            ],
+            idx: 0,
+            cancel_at: 1,
+            cancellation: cancellation.clone(),
+        };
+        let mut cursor = expand(env, &exprs, &array_types, false, Box::new(source));
+        let mut rt = Runtime::new();
+        rt.set_query_context(QueryId::random(), ClientInfo::default(), cancellation);
+        let err = cursor.next_row(&mut rt).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::QueryWasCancelled);
+    }
+
+    struct RecordingBlocks {
+        blocks: Vec<Block>,
+        idx: usize,
+        observed_used: Rc<RefCell<Vec<u64>>>,
+        pulls: Rc<Cell<usize>>,
+    }
+
+    impl BlockCursor for RecordingBlocks {
+        fn schema(&self) -> Option<Arc<BlockSchema>> {
+            self.blocks.first().map(|b| b.schema().clone())
+        }
+
+        fn next_block(&mut self, rt: &mut Runtime) -> Result<Option<Block>> {
+            self.pulls.set(self.pulls.get() + 1);
+            self.observed_used.borrow_mut().push(rt.memory().used());
+            if self.idx >= self.blocks.len() {
+                return Ok(None);
+            }
+            let block = self.blocks[self.idx].clone();
+            self.idx += 1;
+            Ok(Some(block))
+        }
+    }
+
+    fn make_u64_block(values: &[u64]) -> Block {
+        let schema = Arc::new(BlockSchema::new(vec![DataType::UInt64]));
+        let mut buf = ColumnBuffer::new(&DataType::UInt64);
+        for &v in values {
+            buf.push(Value::UInt64(v)).unwrap();
+        }
+        Block::new(schema, vec![Some(Column::new(Arc::new(buf)))], values.len()).unwrap()
+    }
+
+    #[test]
+    fn block_expand_releases_finished_reservation_before_next_block() {
+        let cat = CatalogSnapshot::single(DatabaseId::DEFAULT, vec![]);
+        let plan = dummy_plan();
+        let session = coordinator_storage::StorageSession::new(
+            Arc::new(coordinator_storage::EngineRegistry::new()),
+            Arc::new(coordinator_files::MemFiles::new()),
+        );
+        let env = Env::new(
+            &cat,
+            coordinator_storage::StorageSet { session: &session }.view(),
+            &plan,
+        );
+        // Non-column array items cause Expansion::new / MultiExpansion::new to hold a Reservation.
+        let caster =
+            Arc::new(Caster::new(&DataType::UInt64, &DataType::Int64, CastMode::Cast).unwrap());
+        let exprs = [EvalExpr::Array(vec![EvalExpr::Cast {
+            caster,
+            operand: Box::new(EvalExpr::Column(0)),
+        }])];
+        let arrays = [DataType::Array(Arc::new(DataType::Int64))];
+
+        for left in [false, true] {
+            let observed_used = Rc::new(RefCell::new(Vec::new()));
+            let pulls = Rc::new(Cell::new(0usize));
+            let source = RecordingBlocks {
+                blocks: vec![make_u64_block(&[1, 2, 3, 4]), make_u64_block(&[5, 6, 7, 8])],
+                idx: 0,
+                observed_used: Rc::clone(&observed_used),
+                pulls: Rc::clone(&pulls),
+            };
+            let mut cursor = BlockExpand {
+                input: Box::new(source),
+                exprs: &exprs,
+                arrays: &arrays,
+                left,
+                env,
+                current: None,
+                multi: None,
+            };
+            let mut rt = Runtime::new();
+            rt.set_query_settings(QuerySettings {
+                max_query_memory: 1 << 20,
+                ..QuerySettings::default()
+            });
+            rt.start_statement_memory();
+
+            let b1 = cursor.next_block(&mut rt).unwrap().unwrap();
+            assert_eq!(b1.rows(), 4);
+            // Drop the emitted output block before pulling the next block so only
+            // internal cursor state can contribute to `rt.memory().used()`.
+            drop(b1);
+
+            let b2 = cursor.next_block(&mut rt).unwrap().unwrap();
+            assert_eq!(b2.rows(), 4);
+            drop(b2);
+
+            assert!(cursor.next_block(&mut rt).unwrap().is_none());
+            assert_eq!(pulls.get(), 3);
+            assert_eq!(
+                *observed_used.borrow(),
+                vec![0, 0, 0],
+                "finished expansion reservation must be released before pulling next block (left={left})"
+            );
+            assert_eq!(rt.memory().used(), 0);
         }
     }
 }

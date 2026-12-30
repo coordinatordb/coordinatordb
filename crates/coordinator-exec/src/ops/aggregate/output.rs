@@ -177,7 +177,7 @@ impl<'e> GroupRows<'e> {
                     } else {
                         part.index
                             .as_ref()
-                            .and_then(|index| index.packed_pair_values(group))
+                            .and_then(|index| index.packed_pair_values(&self.a.group_types, group))
                             .unwrap_or_else(|| std::mem::take(&mut part.keys[group]))
                     };
                     let mut agg_vals = Vec::with_capacity(part.states.len());
@@ -487,7 +487,7 @@ impl<'e> GroupRows<'e> {
                 } else if let Some(pair) = part
                     .index
                     .as_ref()
-                    .and_then(|index| index.packed_pair_fields(group))
+                    .and_then(|index| index.packed_pair_fields(&self.a.group_types, group))
                 {
                     for (field, column) in pair.into_iter().zip(keys) {
                         field.append(column)?;

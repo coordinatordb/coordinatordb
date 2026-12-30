@@ -42,7 +42,8 @@ impl SqlEngine {
         self.planner.computed_columns_in(table_snap, &proposed)?;
         self.planner.ttl_in(table_snap, &proposed)?;
         let created = if db == DatabaseId::TEMPORARY {
-            self.temporary.create_table(&self.catalog, &create)?;
+            self.temporary
+                .create_table(&self.catalog, self.current, &create)?;
             None
         } else if let Some(overlay) = self.tx.overlay_mut() {
             let (def, created_new) = self.catalog.stage_create_table(overlay, db, &create)?;
@@ -102,8 +103,12 @@ impl SqlEngine {
                 };
                 coordinator_catalog::qualify_select_tables(body, &home)?;
             }
-            self.planner
-                .validate_user_function(&qualified, &self.snapshot)?;
+            self.planner.validate_user_function_with_access(
+                &qualified,
+                &self.snapshot,
+                self.statement_input_resources(),
+                self.statement_access(),
+            )?;
             let _ = self.temporary.create_function(&qualified)?;
             self.refresh_snapshot();
             return Ok(());
@@ -125,8 +130,12 @@ impl SqlEngine {
             let home = |_name: &str| -> Result<Option<String>> { Ok(Some(home_database.clone())) };
             coordinator_catalog::qualify_select_tables(body, &home)?;
         }
-        self.planner
-            .validate_user_function(&qualified, &persistent_snap)?;
+        self.planner.validate_user_function_with_access(
+            &qualified,
+            &persistent_snap,
+            self.statement_input_resources(),
+            self.statement_access(),
+        )?;
         if let Some(overlay) = self.tx.overlay_mut() {
             self.catalog
                 .stage_create_user_function(overlay, &qualified)?;
@@ -495,6 +504,46 @@ impl SqlEngine {
             self.statement_input_resources(),
             self.statement_access(),
         )?;
+        if !self.access.is_unrestricted() {
+            // Materialized views populate/refresh outside the caller's per-tenant RLS scope,
+            // so non-admin users subject to row policies on any underlying source (including
+            // through views, dictionaries, or merge()) or TO target table cannot create an MV
+            // over them.
+            let select_stmt = Statement::Select(create.select.clone());
+            let probe_plan = self.planner.plan_for_snapshot_with_settings(
+                &select_stmt,
+                &persistent_snap,
+                self.statement_input_resources(),
+                self.statement_access(),
+                None,
+                &coordinator_types::QueryParams::empty(),
+                self.planner_settings(),
+            )?;
+            for qualified in coordinator_plan::collect_plan_tables(&probe_plan, &persistent_snap) {
+                if let Some((src_db, src_table)) = qualified.split_once('.')
+                    && self.statement_access().has_row_policies(src_db, src_table)
+                {
+                    return Err(Error::new(
+                        ErrorCode::RowPolicyViolation,
+                        format!(
+                            "CREATE MATERIALIZED VIEW is not permitted over table '{src_db}.{src_table}' while row-level security policies apply"
+                        ),
+                    ));
+                }
+            }
+            if let Some(to) = &create.to {
+                let to_db = to.schema.as_deref().unwrap_or(self.current_name());
+                if self.statement_access().has_row_policies(to_db, &to.name) {
+                    return Err(Error::new(
+                        ErrorCode::RowPolicyViolation,
+                        format!(
+                            "CREATE MATERIALIZED VIEW TO table '{to_db}.{}' is not permitted while row-level security policies apply",
+                            to.name
+                        ),
+                    ));
+                }
+            }
+        }
         if let Some(names) = &create.column_names {
             if names.len() != inferred.len() {
                 return Err(Error::new(

@@ -62,12 +62,20 @@ pub(crate) enum ParticipantTxState {
     },
 }
 
+/** Explicit lifecycle state of one pre-boot on-disk in-doubt prepared transaction. */
+enum DeferredInDoubtState {
+    /** Prepared artifacts still reside on disk awaiting commit or abort reconciliation. */
+    Pending { local_tx_id: u64 },
+    /** Already reconciled on disk; kept until removed from the deferred map. */
+    Reconciled { committed: bool },
+}
+
 /** Shared participant transaction hub owned by one `coordinatordb serve` process. */
 pub(crate) struct ParticipantTxHub {
     context: Arc<ServerContext>,
     entries: Mutex<HashMap<u128, Arc<Mutex<ParticipantTxState>>>>,
-    /** On-disk in-doubt prepared transactions from before boot awaiting Raft quorum. */
-    deferred_startup_in_doubt: Mutex<Vec<(u128, u64)>>,
+    /** On-disk in-doubt prepared transactions from before boot awaiting reconciliation. */
+    deferred_startup_in_doubt: Mutex<HashMap<u128, Arc<Mutex<DeferredInDoubtState>>>>,
     metastore: Mutex<Option<Arc<MetastoreHost>>>,
     stop: Arc<(Mutex<bool>, Condvar)>,
     watchdog: Mutex<Option<JoinHandle<()>>>,
@@ -80,7 +88,7 @@ impl ParticipantTxHub {
         let hub = Arc::new(Self {
             context,
             entries: Mutex::new(HashMap::new()),
-            deferred_startup_in_doubt: Mutex::new(Vec::new()),
+            deferred_startup_in_doubt: Mutex::new(HashMap::new()),
             metastore: Mutex::new(None),
             stop: Arc::clone(&stop),
             watchdog: Mutex::new(None),
@@ -128,10 +136,58 @@ impl ParticipantTxHub {
         if items.is_empty() {
             return;
         }
+        let mut map = self
+            .deferred_startup_in_doubt
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (gtx_id, local_tx_id) in items {
+            map.entry(gtx_id).or_insert_with(|| {
+                Arc::new(Mutex::new(DeferredInDoubtState::Pending { local_tx_id }))
+            });
+        }
+    }
+
+    /**
+     * Reconcile a pre-boot on-disk in-doubt transaction while holding its per-`gtx_id` lock,
+     * publishing `ParticipantTxState::Finalized` into `self.entries` BEFORE removing it from
+     * `self.deferred_startup_in_doubt` so concurrent RPCs never observe an empty gap.
+     */
+    fn finalize_deferred_locked(
+        &self,
+        gtx_id: u128,
+        guard: &mut DeferredInDoubtState,
+        committed: bool,
+    ) -> Result<bool, Error> {
+        match *guard {
+            DeferredInDoubtState::Reconciled { committed: prev } => Ok(prev),
+            DeferredInDoubtState::Pending { local_tx_id } => {
+                self.context
+                    .reconcile_in_doubt_tx(gtx_id, local_tx_id, committed)?;
+                *guard = DeferredInDoubtState::Reconciled { committed };
+                {
+                    let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+                    entries.entry(gtx_id).or_insert_with(|| {
+                        Arc::new(Mutex::new(ParticipantTxState::Finalized {
+                            committed,
+                            finalized_at: Instant::now(),
+                        }))
+                    });
+                }
+                self.deferred_startup_in_doubt
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&gtx_id);
+                Ok(committed)
+            }
+        }
+    }
+
+    fn deferred_entry(&self, gtx_id: u128) -> Option<Arc<Mutex<DeferredInDoubtState>>> {
         self.deferred_startup_in_doubt
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .extend(items);
+            .get(&gtx_id)
+            .cloned()
     }
 
     /**
@@ -151,6 +207,19 @@ impl ParticipantTxHub {
                 ErrorCode::ReadOnly,
                 "Cannot begin a READ WRITE distributed transaction on a read-only replica.",
             ));
+        }
+        if let Some(deferred) = self.deferred_entry(gtx_id) {
+            let guard = deferred.lock().unwrap_or_else(PoisonError::into_inner);
+            return match *guard {
+                DeferredInDoubtState::Pending { .. } => Err(Error::new(
+                    ErrorCode::InvalidTransactionState,
+                    format!("distributed transaction {gtx_id:032x} is already prepared"),
+                )),
+                DeferredInDoubtState::Reconciled { .. } => Err(Error::new(
+                    ErrorCode::InvalidTransactionState,
+                    format!("distributed transaction {gtx_id:032x} has already finished"),
+                )),
+            };
         }
         {
             let map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
@@ -287,15 +356,24 @@ impl ParticipantTxHub {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&gtx_id)
-            .cloned()
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::InvalidTransactionState,
-                    format!(
-                        "Unknown or expired distributed transaction {gtx_id:032x} during PREPARE."
-                    ),
-                )
-            })?;
+            .cloned();
+        let Some(entry) = entry else {
+            if let Some(deferred) = self.deferred_entry(gtx_id) {
+                let guard = deferred.lock().unwrap_or_else(PoisonError::into_inner);
+                return match *guard {
+                    DeferredInDoubtState::Pending { .. }
+                    | DeferredInDoubtState::Reconciled { committed: true } => Ok(true),
+                    DeferredInDoubtState::Reconciled { committed: false } => Err(Error::new(
+                        ErrorCode::InvalidTransactionState,
+                        format!("Distributed transaction {gtx_id:032x} was already aborted."),
+                    )),
+                };
+            }
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                format!("Unknown or expired distributed transaction {gtx_id:032x} during PREPARE."),
+            ));
+        };
         let mut guard = entry.lock().unwrap_or_else(PoisonError::into_inner);
         match &*guard {
             ParticipantTxState::Prepared { .. } => return Ok(true),
@@ -360,21 +438,52 @@ impl ParticipantTxHub {
             let map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
             map.get(&gtx_id).cloned()
         };
-        let Some(entry) = entry else {
-            // Check whether Raft confirms this transaction already committed (e.g. after restart).
-            if let Some(meta) = self
-                .metastore
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_ref()
-                && meta.lookup_dtx_decision(gtx_id) == Some(DistributedTxDecision::Committed)
-            {
-                return Ok(());
+        let entry = match entry {
+            Some(entry) => entry,
+            None => {
+                // Reconcile any pre-boot on-disk prepared artifacts synchronously before
+                // acknowledging COMMIT, so readers immediately observe the committed rows
+                // and coordinator Raft pruning cannot race with a delayed watchdog sweep.
+                if let Some(deferred) = self.deferred_entry(gtx_id) {
+                    let mut guard = deferred.lock().unwrap_or_else(PoisonError::into_inner);
+                    let committed = self.finalize_deferred_locked(gtx_id, &mut guard, true)?;
+                    return if committed {
+                        Ok(())
+                    } else {
+                        Err(Error::new(
+                            ErrorCode::InvalidTransactionState,
+                            format!("Distributed transaction {gtx_id:032x} was already aborted."),
+                        ))
+                    };
+                }
+                // Re-check `entries` once in case the watchdog just finalized a deferred entry
+                // between our `entries` and `deferred_startup_in_doubt` lookups.
+                if let Some(entry) = self
+                    .entries
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&gtx_id)
+                    .cloned()
+                {
+                    entry
+                } else {
+                    // Safe to trust Raft only after confirming no pending on-disk state remains.
+                    if let Some(meta) = self
+                        .metastore
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .as_ref()
+                        && meta.lookup_dtx_decision(gtx_id)
+                            == Some(DistributedTxDecision::Committed)
+                    {
+                        return Ok(());
+                    }
+                    return Err(Error::new(
+                        ErrorCode::InvalidTransactionState,
+                        format!("Unknown distributed transaction {gtx_id:032x} during COMMIT."),
+                    ));
+                }
             }
-            return Err(Error::new(
-                ErrorCode::InvalidTransactionState,
-                format!("Unknown distributed transaction {gtx_id:032x} during COMMIT."),
-            ));
         };
 
         let mut guard = entry.lock().unwrap_or_else(PoisonError::into_inner);
@@ -449,6 +558,10 @@ impl ParticipantTxHub {
             map.get(&gtx_id).cloned()
         };
         let Some(entry) = entry else {
+            if let Some(deferred) = self.deferred_entry(gtx_id) {
+                let mut guard = deferred.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = self.finalize_deferred_locked(gtx_id, &mut guard, false)?;
+            }
             return Ok(());
         };
         let mut guard = entry.lock().unwrap_or_else(PoisonError::into_inner);
@@ -483,20 +596,23 @@ impl ParticipantTxHub {
 
         // Reconcile strictly pre-boot on-disk in-doubt prepared transactions deferred from
         // startup (never touching live in-flight `ParticipantTxState::Prepared` entries).
+        // Keep entries in `deferred_startup_in_doubt` until reconciliation succeeds so
+        // concurrent `commit`/`abort` RPCs serialize on the per-`gtx_id` mutex.
         if let Some(meta) = metastore.as_deref() {
-            let pending = {
-                let mut guard = self
+            let deferred_snapshot: Vec<(u128, Arc<Mutex<DeferredInDoubtState>>)> = {
+                let map = self
                     .deferred_startup_in_doubt
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                if guard.is_empty() {
-                    Vec::new()
-                } else {
-                    std::mem::take(&mut *guard)
-                }
+                map.iter().map(|(&id, e)| (id, Arc::clone(e))).collect()
             };
-            let mut still_deferred = Vec::new();
-            for (gtx_id, local_tx_id) in pending {
+            for (gtx_id, deferred) in deferred_snapshot {
+                let Ok(mut guard) = deferred.try_lock() else {
+                    continue;
+                };
+                let DeferredInDoubtState::Pending { local_tx_id } = *guard else {
+                    continue;
+                };
                 if let Some(decision) = meta.resolve_dtx_decision_or_abort(gtx_id, unix_now_ms()) {
                     let committed = decision == DistributedTxDecision::Committed;
                     DTX_LOG.write(
@@ -507,10 +623,7 @@ impl ParticipantTxHub {
                             if committed { "COMMIT" } else { "ABORT" }
                         ),
                     );
-                    if let Err(err) =
-                        self.context
-                            .reconcile_in_doubt_tx(gtx_id, local_tx_id, committed)
-                    {
+                    if let Err(err) = self.finalize_deferred_locked(gtx_id, &mut guard, committed) {
                         DTX_LOG.write(
                             Level::Error,
                             None,
@@ -518,17 +631,8 @@ impl ParticipantTxHub {
                                 "Watchdog failed to reconcile on-disk {gtx_id:032x}: {err}"
                             ),
                         );
-                        still_deferred.push((gtx_id, local_tx_id));
                     }
-                } else {
-                    still_deferred.push((gtx_id, local_tx_id));
                 }
-            }
-            if !still_deferred.is_empty() {
-                self.deferred_startup_in_doubt
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .extend(still_deferred);
             }
         }
 
@@ -788,4 +892,112 @@ pub(crate) fn reconcile_in_doubt_on_startup(
         context.reconcile_in_doubt_tx(gtx_id, local_tx_id, committed)?;
     }
     Ok(deferred)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coordinator::Value;
+    use tempfile::TempDir;
+
+    fn open_context(dir: &std::path::Path) -> Arc<ServerContext> {
+        let owner = Connection::open(dir).unwrap();
+        Arc::new(owner.server_context().unwrap())
+    }
+
+    fn prepare_and_detach_on_disk(dir: &std::path::Path, gtx_id: u128, value: i64) {
+        let context = open_context(dir);
+        let mut conn = Connection::open_with_context(&context).unwrap();
+        conn.execute("CREATE TABLE IF NOT EXISTS default.dtx_t (id Int64) ENGINE = MemoryStore")
+            .unwrap();
+        conn.execute("BEGIN TRANSACTION READ WRITE").unwrap();
+        conn.execute(&format!("INSERT INTO default.dtx_t VALUES ({value})"))
+            .unwrap();
+        assert!(
+            conn.prepare_external_tx(gtx_id, Duration::from_secs(2))
+                .unwrap()
+        );
+        // Simulate participant restart after durable Phase-1 prepare.
+        conn.detach_prepared_tx();
+        drop(conn);
+        drop(context);
+    }
+
+    #[test]
+    fn commit_reconciles_deferred_startup_in_doubt_before_returning() {
+        let dir = TempDir::new().unwrap();
+        let gtx_id: u128 = 0x1111_2222_3333_4444_5555_6666_7777_8888;
+        prepare_and_detach_on_disk(dir.path(), gtx_id, 42);
+
+        let context = open_context(dir.path());
+        let in_doubt: Vec<(u128, u64)> = context.in_doubt_distributed_txs().into_iter().collect();
+        assert_eq!(in_doubt.len(), 1);
+        assert_eq!(in_doubt[0].0, gtx_id);
+
+        // Before reconciliation, the prepared row is invisible to readers.
+        let mut reader = Connection::open_with_context(&context).unwrap();
+        assert!(
+            reader
+                .query("SELECT id FROM default.dtx_t")
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+
+        let hub = ParticipantTxHub::start(Arc::clone(&context));
+        hub.add_deferred_startup_in_doubt(in_doubt);
+
+        // Retried PREPARE on a restarted participant with durable state stays idempotent,
+        // while BEGIN for the same gtx_id is rejected.
+        assert!(hub.prepare(gtx_id, 1_000).unwrap());
+        assert_eq!(
+            hub.begin(gtx_id, false, "default", 5_000)
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::InvalidTransactionState
+        );
+
+        // COMMIT must synchronously reconcile on disk before returning Ok(()).
+        hub.commit(gtx_id).unwrap();
+        assert!(context.in_doubt_distributed_txs().is_empty());
+        assert_eq!(
+            reader.query("SELECT id FROM default.dtx_t").unwrap().rows,
+            vec![vec![Value::Int64(42)]]
+        );
+
+        // Repeated COMMIT remains idempotent.
+        hub.commit(gtx_id).unwrap();
+    }
+
+    #[test]
+    fn abort_reconciles_deferred_startup_in_doubt_and_cleans_disk() {
+        let dir = TempDir::new().unwrap();
+        let gtx_id: u128 = 0xaaaa_bbbb_cccc_dddd_eeee_ffff_0000_1111;
+        prepare_and_detach_on_disk(dir.path(), gtx_id, 99);
+
+        let context = open_context(dir.path());
+        let in_doubt: Vec<(u128, u64)> = context.in_doubt_distributed_txs().into_iter().collect();
+        assert_eq!(in_doubt.len(), 1);
+
+        let hub = ParticipantTxHub::start(Arc::clone(&context));
+        hub.add_deferred_startup_in_doubt(in_doubt);
+
+        hub.abort(gtx_id).unwrap();
+        assert!(context.in_doubt_distributed_txs().is_empty());
+
+        let mut reader = Connection::open_with_context(&context).unwrap();
+        assert!(
+            reader
+                .query("SELECT id FROM default.dtx_t")
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+
+        // Subsequent COMMIT after ABORT must fail with InvalidTransactionState.
+        assert_eq!(
+            hub.commit(gtx_id).unwrap_err().error_code(),
+            ErrorCode::InvalidTransactionState
+        );
+    }
 }

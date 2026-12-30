@@ -110,8 +110,18 @@ fn rounder(mode: Mode, ty: &DataType) -> Rounder {
         DataType::Int64 => integer::<i64>(mode),
         DataType::Int128 => integer::<i128>(mode),
         DataType::Int256 => integer::<I256>(mode),
-        // `Bool` is stored as `UInt8`.
-        DataType::UInt8 | DataType::Bool => integer::<u8>(mode),
+        DataType::UInt8 => integer::<u8>(mode),
+        // Preserve the `Bool` representation invariant (`0` or `1`) so `ceil(true, -1)`
+        // never emits a non-boolean payload (`10` / `100`) that breaks equality, grouping,
+        // or binary value codecs.
+        DataType::Bool => {
+            let inner = integer::<u8>(mode);
+            Box::new(move |v, n| match inner(v, n) {
+                Value::UInt64(0) => Value::UInt64(0),
+                Value::UInt64(_) => Value::UInt64(1),
+                other => other,
+            })
+        }
         DataType::UInt16 => integer::<u16>(mode),
         DataType::UInt32 => integer::<u32>(mode),
         DataType::UInt64 => integer::<u64>(mode),
@@ -620,5 +630,34 @@ mod tests {
         assert_eq!((-350i32).round(Mode::RoundEven, 100), -400);
         assert_eq!(250u64.round(Mode::RoundEven, 100), 200);
         assert_eq!(350u64.round(Mode::RoundEven, 100), 400);
+    }
+
+    #[test]
+    fn bool_rounding_preserves_zero_or_one_invariant() {
+        for mode in [
+            Mode::Round,
+            Mode::RoundEven,
+            Mode::Floor,
+            Mode::Ceil,
+            Mode::Trunc,
+        ] {
+            let round = rounder(mode, &DataType::Bool);
+            for raw in [0u64, 1u64] {
+                for scale in [-3i16, -2, -1, 0, 1] {
+                    let out = round(&Value::UInt64(raw), scale);
+                    assert!(
+                        matches!(out, Value::UInt64(0 | 1)),
+                        "mode={mode:?} raw={raw} scale={scale} produced non-boolean {out:?}"
+                    );
+                }
+            }
+        }
+        let ceil = rounder(Mode::Ceil, &DataType::Bool);
+        assert_eq!(ceil(&Value::UInt64(1), -1), Value::UInt64(1));
+        assert_eq!(ceil(&Value::UInt64(1), -2), Value::UInt64(1));
+        assert_eq!(ceil(&Value::UInt64(0), -1), Value::UInt64(0));
+        let round = rounder(Mode::Round, &DataType::Bool);
+        assert_eq!(round(&Value::UInt64(1), -1), Value::UInt64(0));
+        assert_eq!(round(&Value::UInt64(1), 0), Value::UInt64(1));
     }
 }

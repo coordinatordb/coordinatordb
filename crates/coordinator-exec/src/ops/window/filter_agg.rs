@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use coordinator_columns::{Block, BlockSchema, Column, ColumnBuffer, ColumnView, RowSelection};
+use coordinator_columns::{Block, BlockSchema, Column, ColumnBuffer, ColumnView};
 use coordinator_expr::{EvalContext, EvalExpr, eval_block_auto};
 use coordinator_plan::{PlanNode, runs_anywhere};
-use coordinator_types::{Collation, DataType, Error, Result, Row, Value};
+use coordinator_types::{Collation, DataType, Result, Row, Value};
 
 use crate::BlockCursor;
 use crate::context::EvalCtx;
@@ -12,7 +12,7 @@ use crate::memory::{MemoryTracker, Reservation};
 use crate::ops::parallel::WorkerCtx;
 use crate::runtime::Runtime;
 
-use super::engine::{unsigned_window_key, visit_unsigned_window_keys};
+use super::engine::{Float64Column, unsigned_window_key, visit_unsigned_window_keys};
 use super::lag_filter_agg::{
     try_partition_dict_lag_filter_aggregate, try_partition_key_lag_filter_aggregate,
 };
@@ -376,13 +376,8 @@ impl WholeStatWorker {
         }
         let part_col = block.column(part_col_idx)?;
         let val_col = block.column(val_col_idx)?;
-        let Some((val_buf, val_sel)) = val_col.buffer() else {
-            return Err(Error::internal("expected buffered Float64 window payload"));
-        };
-        let ColumnView::Float64(vals_slice) = val_buf.view().values else {
-            return Err(Error::internal("expected Float64 window payload"));
-        };
-        let vals_contig = val_sel.contiguous(vals_slice);
+        let vals = Float64Column::from_column(val_col, "window payload")?;
+        let vals_contig = vals.contiguous();
         let func = self.func;
 
         if let Some((pb, ps)) = part_col.buffer()
@@ -417,8 +412,7 @@ impl WholeStatWorker {
             })?;
         } else {
             visit_unsigned_window_keys(part_col, |row, pk| {
-                let v = vals_slice[val_sel.source_row(row)];
-                self.slot_mut(pk)?.add(func, v);
+                self.slot_mut(pk)?.add(func, vals.get(row));
                 Ok(())
             })?;
         }
@@ -812,13 +806,8 @@ impl<'e> ParallelWholeWindowFilterAggCursor<'e> {
                 }
                 let pcol = block.column(part_col)?;
                 let ccol = block.column(cmp_col)?;
-                let Some((cb, cs)) = ccol.buffer() else {
-                    return Err(Error::internal("expected buffered Float64 compare column"));
-                };
-                let ColumnView::Float64(cslice) = cb.view().values else {
-                    return Err(Error::internal("expected Float64 compare column"));
-                };
-                let c_contig = cs.contiguous(cslice);
+                let cmp_vals = Float64Column::from_column(ccol, "compare column")?;
+                let c_contig = cmp_vals.contiguous();
 
                 if same_only
                     && let Some((pb, ps)) = pcol.buffer()
@@ -858,10 +847,7 @@ impl<'e> ParallelWholeWindowFilterAggCursor<'e> {
                     let mut cnt = 0u64;
                     let mut sum = 0.0f64;
                     visit_unsigned_window_keys(pcol, |row, pk| {
-                        let v = match c_contig {
-                            Some(vs) => vs[row],
-                            None => cslice[cs.source_row(row)],
-                        };
+                        let v = cmp_vals.get(row);
                         if eval_f64_cmp(cmp_op, v, stats.get(pk)) {
                             cnt += 1;
                             sum += v;
@@ -873,38 +859,27 @@ impl<'e> ParallelWholeWindowFilterAggCursor<'e> {
                     return Ok(());
                 }
 
-                let arg_cols: Vec<Option<(&[f64], &RowSelection)>> = ops
+                let arg_cols: Vec<Option<Float64Column<'_>>> = ops
                     .iter()
                     .map(|op| match *op {
                         FusedWholeAggOp::Count => Ok(None),
                         FusedWholeAggOp::Sum(c)
                         | FusedWholeAggOp::Avg(c)
                         | FusedWholeAggOp::Min(c)
-                        | FusedWholeAggOp::Max(c) => {
-                            let col = block.column(c)?;
-                            let Some((b, s)) = col.buffer() else {
-                                return Err(Error::internal(
-                                    "expected buffered Float64 agg column",
-                                ));
-                            };
-                            let ColumnView::Float64(sl) = b.view().values else {
-                                return Err(Error::internal("expected Float64 agg column"));
-                            };
-                            Ok(Some((sl, s)))
-                        }
+                        | FusedWholeAggOp::Max(c) => Ok(Some(Float64Column::from_column(
+                            block.column(c)?,
+                            "agg column",
+                        )?)),
                     })
                     .collect::<Result<Vec<_>>>()?;
 
                 visit_unsigned_window_keys(pcol, |row, pk| {
-                    let v = match c_contig {
-                        Some(vs) => vs[row],
-                        None => cslice[cs.source_row(row)],
-                    };
+                    let v = cmp_vals.get(row);
                     if eval_f64_cmp(cmp_op, v, stats.get(pk)) {
                         state.matched += 1;
                         for (i, op) in ops.iter().enumerate() {
-                            if let Some((sl, sel)) = arg_cols[i] {
-                                let av = sl[sel.source_row(row)];
+                            if let Some(arg_col) = arg_cols[i] {
+                                let av = arg_col.get(row);
                                 match *op {
                                     FusedWholeAggOp::Count => {}
                                     FusedWholeAggOp::Sum(_) | FusedWholeAggOp::Avg(_) => {

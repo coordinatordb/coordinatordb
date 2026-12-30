@@ -66,6 +66,46 @@ pub trait QueryStream {
 
 impl SqlEngine {
     /**
+     * Resolve effective planning settings for a read-only SELECT planning entry point
+     * (`infer_select_schema`, `collect_select_user_tables`, `plan_distributed_dag`):
+     * applies active settings-profile defaults and enforces `READONLY`/`MIN`/`MAX`
+     * constraints on both request-level and statement-local `SETTINGS`.
+     *
+     * # Errors
+     *
+     * Returns `UNKNOWN_SETTING`, `INVALID_SETTING_VALUE`, or `SETTING_CONSTRAINT_VIOLATION`.
+     */
+    fn resolve_select_planning_settings(
+        &self,
+        session_settings: &coordinator_exec::QuerySettings,
+        settings: &[Setting],
+        select_settings: &[Setting],
+    ) -> Result<(coordinator_exec::QuerySettings, bool)> {
+        let request: Vec<_> = settings
+            .iter()
+            .filter(|setting| !self.overridden_settings.contains(&setting.name))
+            .cloned()
+            .collect();
+        let (request_settings, effective_profile) =
+            self.resolve_statement_base_settings(session_settings, &request)?;
+        if !select_settings.is_empty() {
+            let _ = crate::settings::with_settings(request_settings.clone(), select_settings)?;
+            crate::settings::validate_settings_against_profile(
+                &effective_profile,
+                select_settings,
+            )?;
+        }
+        let effective_settings = if select_settings.is_empty() {
+            request_settings
+        } else {
+            crate::settings::with_settings(request_settings, select_settings)?
+        };
+        let restore_settings =
+            !request.is_empty() || !select_settings.is_empty() || !effective_profile.is_empty();
+        Ok((effective_settings, restore_settings))
+    }
+
+    /**
      * Plan a single `SELECT` statement and return its `(columns, types)` without opening
      * table scans or executing rows.
      *
@@ -96,18 +136,8 @@ impl SqlEngine {
             self.statement_access().check_account_active()?;
         }
         self.tx_check_allowed(statement)?;
-        let request: Vec<_> = settings
-            .iter()
-            .filter(|setting| !self.overridden_settings.contains(&setting.name))
-            .cloned()
-            .collect();
-        let request_settings = crate::settings::with_settings(session_settings.clone(), &request)?;
-        let effective_settings = if select.settings.is_empty() {
-            request_settings
-        } else {
-            crate::settings::with_settings(request_settings, &select.settings)?
-        };
-        let restore_settings = !request.is_empty() || !select.settings.is_empty();
+        let (effective_settings, restore_settings) =
+            self.resolve_select_planning_settings(&session_settings, settings, &select.settings)?;
         self.session.end_statement();
         self.session.pin_snapshot();
         self.session.set_distributed_provider(provider);
@@ -302,9 +332,14 @@ impl SqlEngine {
             return Err(error);
         }
         if !matches!(statement, Statement::Select(_)) {
+            let prev_seq_blocked = self.rt.sequence_writes_blocked();
+            if read_only {
+                self.sync_sequence_write_guard(true);
+            }
             let res = self.run_parsed_statement_with_settings_and_params(
                 &statement, &source, settings, params,
             );
+            self.rt.set_sequence_writes_blocked(prev_seq_blocked);
             self.session.set_distributed_provider(None);
             let result = res?.unwrap_or_else(empty_result);
             return Ok(Box::new(CollectedStream {
@@ -372,11 +407,13 @@ impl SqlEngine {
             }
             return Err(error);
         }
+        let prev_seq_blocked = self.rt.sequence_writes_blocked();
         self.sync_sequence_write_guard(read_only);
         let (request_settings, effective_profile) =
             match self.resolve_statement_base_settings(&session_settings, &request) {
                 Ok(pair) => pair,
                 Err(error) => {
+                    self.rt.set_sequence_writes_blocked(prev_seq_blocked);
                     self.record_early_quota_error(&error);
                     self.session.clear_distributed_provider();
                     if let Some(log) = query_log.take() {
@@ -405,6 +442,7 @@ impl SqlEngine {
             Err(error) => {
                 self.tx.mark_aborted(self.session.files());
                 let log = self.active_query_log.take();
+                self.rt.set_sequence_writes_blocked(prev_seq_blocked);
                 self.finish_select_start(session_settings, restore_request);
                 if let Some(log) = log {
                     log.finish(
@@ -444,6 +482,7 @@ impl SqlEngine {
                     0,
                     Some(error.error_code()),
                 );
+                self.rt.set_sequence_writes_blocked(prev_seq_blocked);
                 self.finish_select_start(session_settings, restore_request);
                 if let Some(log) = query_log.take() {
                     log.finish(
@@ -494,6 +533,7 @@ impl SqlEngine {
                     log.snapshot_runtime(rt);
                 }
                 context.finish(rt, statement_input, 0, Some(error.error_code()));
+                rt.set_sequence_writes_blocked(prev_seq_blocked);
                 if restore_request {
                     rt.set_query_settings(session_settings);
                 }
@@ -516,6 +556,7 @@ impl SqlEngine {
             context: Some(context),
             session_settings,
             restore_request,
+            prev_seq_blocked,
             metadata,
             state: StreamState::Active,
             next_row: 0,
@@ -626,19 +667,13 @@ impl SqlEngine {
         };
         let target_stmt = Statement::Select(select.clone());
         let session_settings = self.rt.query_settings().clone();
+        self.sync_system_user_scope();
+        if !self.access.is_unrestricted() {
+            self.statement_access().check_account_active()?;
+        }
         self.tx_check_allowed(&target_stmt)?;
-        let request: Vec<_> = settings
-            .iter()
-            .filter(|setting| !self.overridden_settings.contains(&setting.name))
-            .cloned()
-            .collect();
-        let request_settings = crate::settings::with_settings(session_settings.clone(), &request)?;
-        let effective_settings = if select.settings.is_empty() {
-            request_settings
-        } else {
-            crate::settings::with_settings(request_settings, &select.settings)?
-        };
-        let restore_settings = !request.is_empty() || !select.settings.is_empty();
+        let (effective_settings, restore_settings) =
+            self.resolve_select_planning_settings(&session_settings, settings, &select.settings)?;
         self.session.end_statement();
         self.session.pin_snapshot();
         self.refresh_snapshot();
@@ -696,19 +731,13 @@ impl SqlEngine {
         };
         let target_stmt = Statement::Select(select.clone());
         let session_settings = self.rt.query_settings().clone();
+        self.sync_system_user_scope();
+        if !self.access.is_unrestricted() {
+            self.statement_access().check_account_active()?;
+        }
         self.tx_check_allowed(&target_stmt)?;
-        let request: Vec<_> = settings
-            .iter()
-            .filter(|setting| !self.overridden_settings.contains(&setting.name))
-            .cloned()
-            .collect();
-        let request_settings = crate::settings::with_settings(session_settings.clone(), &request)?;
-        let effective_settings = if select.settings.is_empty() {
-            request_settings
-        } else {
-            crate::settings::with_settings(request_settings, &select.settings)?
-        };
-        let restore_settings = !request.is_empty() || !select.settings.is_empty();
+        let (effective_settings, restore_settings) =
+            self.resolve_select_planning_settings(&session_settings, settings, &select.settings)?;
         self.session.end_statement();
         self.session.pin_snapshot();
         self.refresh_snapshot();
@@ -804,12 +833,14 @@ impl SqlEngine {
             }
             return Err(error);
         }
+        let prev_seq_blocked = self.rt.sequence_writes_blocked();
         self.sync_sequence_write_guard(false);
         self.flush_system_logs_if_read(statement, sql);
         let (request_settings, effective_profile) =
             match self.resolve_statement_base_settings(&session_settings, &request) {
                 Ok(pair) => pair,
                 Err(error) => {
+                    self.rt.set_sequence_writes_blocked(prev_seq_blocked);
                     self.record_early_quota_error(&error);
                     if let Some(log) = query_log.take() {
                         log.finish(
@@ -837,6 +868,7 @@ impl SqlEngine {
             Err(error) => {
                 self.tx.mark_aborted(self.session.files());
                 let log = self.active_query_log.take();
+                self.rt.set_sequence_writes_blocked(prev_seq_blocked);
                 self.finish_select_start(session_settings, restore_request);
                 if let Some(log) = log {
                     log.finish(
@@ -871,6 +903,7 @@ impl SqlEngine {
                     0,
                     Some(error.error_code()),
                 );
+                self.rt.set_sequence_writes_blocked(prev_seq_blocked);
                 self.finish_select_start(session_settings, restore_request);
                 if let Some(log) = query_log.take() {
                     log.finish(
@@ -898,6 +931,7 @@ impl SqlEngine {
                 0,
                 Some(error.error_code()),
             );
+            self.rt.set_sequence_writes_blocked(prev_seq_blocked);
             self.finish_select_start(session_settings, restore_request);
             if let Some(log) = query_log.take() {
                 log.finish(
@@ -922,6 +956,7 @@ impl SqlEngine {
                     0,
                     Some(error.error_code()),
                 );
+                self.rt.set_sequence_writes_blocked(prev_seq_blocked);
                 self.finish_select_start(session_settings, restore_request);
                 if let Some(log) = query_log.take() {
                     log.finish(
@@ -972,6 +1007,7 @@ impl SqlEngine {
                     log.snapshot_runtime(rt);
                 }
                 context.finish(rt, statement_input, 0, Some(error.error_code()));
+                rt.set_sequence_writes_blocked(prev_seq_blocked);
                 if restore_request {
                     rt.set_query_settings(session_settings);
                 }
@@ -995,6 +1031,7 @@ impl SqlEngine {
             context: Some(context),
             session_settings,
             restore_request,
+            prev_seq_blocked,
             metadata,
             state: StreamState::Active,
             next_row: 0,
@@ -1082,6 +1119,7 @@ struct SelectStream<'a> {
     context: Option<StatementSettings>,
     session_settings: coordinator_exec::QuerySettings,
     restore_request: bool,
+    prev_seq_blocked: bool,
     metadata: StreamMetadata,
     state: StreamState,
     next_row: usize,
@@ -1111,6 +1149,7 @@ impl SelectStream<'_> {
                 self.next_row as u64,
                 error.map(Error::error_code),
             );
+        self.rt.set_sequence_writes_blocked(self.prev_seq_blocked);
         if self.restore_request {
             self.rt.set_query_settings(self.session_settings.clone());
         }
@@ -1241,5 +1280,123 @@ impl QueryStream for SelectStream<'_> {
 impl Drop for SelectStream<'_> {
     fn drop(&mut self) {
         let _ = self.cleanup(StreamState::Failed, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SqlEngine;
+    use crate::{Engine, ServerContext};
+    use coordinator_plan::{ClusterStats, DagPlanConfig};
+    use coordinator_types::{ErrorCode, QueryParams, Value};
+
+    #[test]
+    fn readonly_stream_blocks_explain_analyze_sequence_mutations() {
+        let mut conn = SqlEngine::open_in_memory().unwrap();
+        conn.execute("CREATE SEQUENCE seq_ro START WITH 1").unwrap();
+
+        let err = conn
+            .query_stream_readonly("EXPLAIN ANALYZE SELECT nextval('seq_ro')")
+            .err()
+            .expect("EXPLAIN ANALYZE nextval must fail in read-only mode");
+        assert_eq!(err.error_code(), ErrorCode::ReadOnly);
+
+        let err = conn
+            .query_stream_readonly("EXPLAIN ANALYZE SELECT setval('seq_ro', 99)")
+            .err()
+            .expect("EXPLAIN ANALYZE setval must fail in read-only mode");
+        assert_eq!(err.error_code(), ErrorCode::ReadOnly);
+
+        // Sequence must remain untouched and subsequent read-write calls must succeed.
+        let res = conn.query("SELECT nextval('seq_ro')").unwrap();
+        assert_eq!(res.rows, vec![vec![Value::Int64(1)]]);
+    }
+
+    #[test]
+    fn dag_planning_and_schema_inference_enforce_active_account_and_profile_constraints() {
+        let mut admin = SqlEngine::open_in_memory().unwrap();
+        let ctx = ServerContext::of(&admin);
+        admin
+            .execute("CREATE TABLE items (id UInt64) ENGINE = MemoryStore")
+            .unwrap();
+        admin.execute("INSERT INTO items VALUES (1), (2)").unwrap();
+        admin
+            .execute("CREATE USER admin WITH PASSWORD 'admin-secret' ADMIN")
+            .unwrap();
+        admin.set_user("admin");
+        admin
+            .execute("CREATE USER alice WITH PASSWORD 'secret'")
+            .unwrap();
+        admin
+            .execute("GRANT SELECT ON default.items TO alice")
+            .unwrap();
+        admin
+            .execute(
+                "CREATE SETTINGS PROFILE strict_prof \
+                 SETTINGS max_workers = 2 MAX 4, max_read_rows = 100 READONLY \
+                 TO alice",
+            )
+            .unwrap();
+
+        let mut alice = ctx.connect().unwrap();
+        alice.set_user("alice");
+        let stats = ClusterStats::default();
+        let cfg = DagPlanConfig::default();
+
+        // Statement-local SETTINGS violating profile constraints must be rejected by
+        // infer_select_schema, collect_select_user_tables, and plan_distributed_dag.
+        for sql in [
+            "SELECT id FROM default.items SETTINGS max_workers = 8",
+            "SELECT id FROM default.items SETTINGS max_read_rows = 500",
+        ] {
+            assert_eq!(
+                alice
+                    .infer_select_schema(sql, &[], None)
+                    .unwrap_err()
+                    .error_code(),
+                ErrorCode::SettingConstraintViolation
+            );
+            assert_eq!(
+                alice
+                    .collect_select_user_tables(sql, &[], &QueryParams::empty())
+                    .unwrap_err()
+                    .error_code(),
+                ErrorCode::SettingConstraintViolation
+            );
+            assert_eq!(
+                alice
+                    .plan_distributed_dag(sql, &[], &QueryParams::empty(), &stats, cfg)
+                    .unwrap_err()
+                    .error_code(),
+                ErrorCode::SettingConstraintViolation
+            );
+        }
+
+        // Disabled accounts must be rejected by collect_select_user_tables and plan_distributed_dag.
+        admin.execute("ALTER USER alice DISABLE").unwrap();
+        assert_eq!(
+            alice
+                .collect_select_user_tables(
+                    "SELECT id FROM default.items",
+                    &[],
+                    &QueryParams::empty(),
+                )
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::AccountDisabled
+        );
+        assert_eq!(
+            alice
+                .plan_distributed_dag(
+                    "SELECT id FROM default.items",
+                    &[],
+                    &QueryParams::empty(),
+                    &stats,
+                    cfg,
+                )
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::AccountDisabled
+        );
     }
 }

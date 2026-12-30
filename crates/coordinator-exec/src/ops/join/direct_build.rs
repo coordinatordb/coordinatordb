@@ -776,7 +776,8 @@ impl<'e> DirectJoinAggregate<'e> {
             }
         }
         let table_ref = self.table.as_ref().expect("join table present");
-        if self.preserve_build
+        if self.ordered
+            || self.preserve_build
             || self.preserve_probe
             || self.right_text_key.is_some()
             || self.right_float_key.is_some()
@@ -1442,7 +1443,8 @@ impl<'e> DirectJoinAggregate<'e> {
         rt: &mut Runtime,
     ) -> Result<Option<Arc<DirectJoinTable>>> {
         let table_ref = self.table.as_ref().expect("join table present");
-        if self.preserve_build
+        if self.ordered
+            || self.preserve_build
             || self.preserve_probe
             || self.right_text_key.is_some()
             || self.right_float_key.is_some()

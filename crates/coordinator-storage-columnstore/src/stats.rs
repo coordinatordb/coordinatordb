@@ -513,9 +513,10 @@ fn dict_entry_value(keys: &BufferView<'_>, code: usize) -> Result<Value> {
             let hi = ends.end(code);
             Value::string(&bytes[lo..hi])
         }
-        BufferView::Fixed { width, bytes, .. } => {
+        BufferView::Fixed { ty, width, bytes } => {
             let w = *width;
-            Value::string(&bytes[code * w..(code + 1) * w])
+            let mut slice = &bytes[code * w..(code + 1) * w];
+            coordinator_fileformat::value_codec::read_value(ty, &mut slice)?
         }
         BufferView::Values(vals) => vals[code].clone(),
         _ => Value::Null,
@@ -756,6 +757,7 @@ pub(crate) fn table_statistics(
 
     let mut samples: Vec<ColumnSampleAcc> =
         (0..col_count).map(|_| ColumnSampleAcc::default()).collect();
+    let mut computed_skipped = vec![false; col_count];
 
     if !sample_cols.is_empty() {
         let view = ColumnView {
@@ -825,6 +827,9 @@ pub(crate) fn table_statistics(
                 let track_bounds = full_coverage && meta_bounds[*pos].is_none();
                 samples[*pos].observe_constant(ty, value, live_in_granule, track_bounds);
             }
+            for &(pos, _) in &opened.computed {
+                computed_skipped[pos] = true;
+            }
         }
     }
 
@@ -837,7 +842,9 @@ pub(crate) fn table_statistics(
             Some(fallback_type_width(ty))
         };
 
-        let (sample_nulls, sample_distinct) = samples[pos].finalize(ty, live_rows, full_coverage);
+        let col_full_coverage = full_coverage && !computed_skipped[pos];
+        let (sample_nulls, sample_distinct) =
+            samples[pos].finalize(ty, live_rows, col_full_coverage);
         let null_count = if !ty.holds_null() {
             Some(0)
         } else {
@@ -849,9 +856,11 @@ pub(crate) fn table_statistics(
             sample_distinct
         };
 
-        let bounds = meta_bounds[pos]
-            .take()
-            .or_else(|| full_coverage.then(|| samples[pos].bounds.take()).flatten());
+        let bounds = meta_bounds[pos].take().or_else(|| {
+            col_full_coverage
+                .then(|| samples[pos].bounds.take())
+                .flatten()
+        });
         let (min_value, max_value) = match bounds {
             Some((lo, hi)) => (Some(lo), Some(hi)),
             None => (None, None),
@@ -1164,5 +1173,54 @@ mod tests {
         let loc = RowLocator::from_u128(row[4].as_u128().unwrap());
         assert_eq!(loc.row, 55);
         assert!(loc_cur.next_row().unwrap().is_none());
+    }
+
+    #[test]
+    fn low_cardinality_fixed_types_report_typed_min_max_bounds() {
+        let files: Arc<dyn FileStore> = Arc::new(MemFiles::new());
+        let engine = ColumnStoreEngine::new();
+        let mut storage = StorageBinding {
+            engine: crate::ENGINE_NAME.to_owned(),
+            table_id: 99,
+            sorting_key: Some(SortingKey {
+                columns: vec![0],
+                primary_len: 1,
+            }),
+            ..StorageBinding::default()
+        };
+        storage.metadata_revision = 1;
+        let def = TableDef {
+            name: "lc_fixed".to_owned(),
+            columns: vec![
+                ColumnDef::new("id", DataType::UInt64),
+                ColumnDef::new("u", DataType::LowCardinality(Arc::new(DataType::Uuid))),
+                ColumnDef::new("f", DataType::LowCardinality(Arc::new(DataType::Float16))),
+            ],
+            checks: Vec::new(),
+            constraints: ConstraintDefs::default(),
+            storage,
+        };
+
+        let u1 = Value::from_u128(1);
+        let u2 = Value::from_u128(2);
+        insert_rows(
+            &engine,
+            &files,
+            &def,
+            vec![
+                vec![Value::UInt64(1), u2.clone(), Value::Float64(3.5)],
+                vec![Value::UInt64(2), u1.clone(), Value::Float64(1.5)],
+            ],
+        );
+
+        let state = EngineState::new(Arc::clone(&files));
+        let table = engine.open_table(&state, &def, &[]).unwrap();
+        let full = table
+            .statistics(ReadCtx::new(&files), &StatsRequest::with_columns())
+            .unwrap();
+        assert_eq!(full.columns[1].min_value, Some(u1));
+        assert_eq!(full.columns[1].max_value, Some(u2));
+        assert_eq!(full.columns[2].min_value, Some(Value::Float64(1.5)));
+        assert_eq!(full.columns[2].max_value, Some(Value::Float64(3.5)));
     }
 }

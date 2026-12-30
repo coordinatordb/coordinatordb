@@ -89,7 +89,7 @@ impl Gate {
         timeout: Option<Duration>,
     ) -> Option<GateGuard> {
         let owner = GateOwner::Token(NEXT_GATE_TOKEN.fetch_add(1, Ordering::Relaxed));
-        let deadline = timeout.map(|d| Instant::now() + d);
+        let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
         let mut state = self.state();
         while state.writer.is_some() {
             if let Some(deadline) = deadline {
@@ -868,10 +868,11 @@ pub(crate) fn apply_referential_actions(
     versions: &mut BTreeMap<u128, Version>,
     changed: &mut BTreeSet<u128>,
 ) -> Result<()> {
+    let mut processed_indexes = old_indexes.clone();
     let mut dirty: VecDeque<u128> = changed.iter().copied().collect();
     while let Some(parent_uuid) = dirty.pop_front() {
         let parent = &defs[&parent_uuid];
-        let old = &old_indexes[&parent_uuid];
+        let old = &processed_indexes[&parent_uuid];
         let new = Arc::clone(&new_indexes[&parent_uuid]);
         // Accumulate all child row changes for this parent pass before mutating any child
         // version or index, so multi-row updates like `id = id + 1` or key swaps never
@@ -958,6 +959,7 @@ pub(crate) fn apply_referential_actions(
                 }
             }
         }
+        processed_indexes.insert(parent_uuid, new);
         for (child_uuid, changes) in per_child {
             if changes.is_empty() {
                 continue;
@@ -1428,5 +1430,148 @@ mod tests {
             .write_owned_timeout(Some(std::time::Duration::from_secs(1)))
             .expect("re-acquire gate after cross-thread drop");
         drop(guard2);
+    }
+
+    #[test]
+    fn diamond_update_cascade_propagates_across_repeated_child_passes() {
+        use coordinator_catalog::{
+            Capabilities, ColumnDef, ConstraintDefs, ForeignKeyDef, StorageBinding, UniqueDef,
+        };
+        use coordinator_columns::ColumnBuffer;
+        use coordinator_sql::QualifiedName;
+        use coordinator_types::DataType;
+
+        use crate::block::BlockSchema;
+
+        let make_def = |id: u128,
+                        name: &str,
+                        cols: &[&str],
+                        uniques: Vec<Vec<usize>>,
+                        fks: Vec<ForeignKeyDef>| {
+            TableDef {
+                name: name.into(),
+                columns: cols
+                    .iter()
+                    .map(|c| ColumnDef::new(*c, DataType::Int64))
+                    .collect(),
+                checks: Vec::new(),
+                constraints: ConstraintDefs {
+                    uniques: uniques
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, columns)| UniqueDef {
+                            name: Some(format!("uq_{name}_{i}")),
+                            columns,
+                        })
+                        .collect(),
+                    foreign_keys: fks,
+                },
+                storage: StorageBinding {
+                    database_name: Arc::from("default"),
+                    metadata_revision: 1,
+                    engine: "MemoryStore".into(),
+                    capabilities: Capabilities::EMPTY,
+                    own_files: false,
+                    relational_constraints: true,
+                    merges_rows: false,
+                    table_id: id,
+                    clause: None,
+                    partition_key: None,
+                    sorting_key: None,
+                    sample_key: None,
+                    key_error: None,
+                    skipping_indexes: Vec::new(),
+                    projections: None,
+                },
+            }
+        };
+        let fk = |name: &str, cols: Vec<usize>, parent_id: u128, pcols: &[&str]| ForeignKeyDef {
+            name: Some(name.into()),
+            columns: cols,
+            parent: QualifiedName {
+                schema: Some("default".into()),
+                name: "p".into(),
+            },
+            parent_uuid: Some(parent_id),
+            parent_columns: pcols.iter().map(|s| (*s).into()).collect(),
+            on_delete: ReferentialAction::Cascade,
+            on_update: ReferentialAction::Cascade,
+        };
+        let make_version = |cols: &[&str], vals: &[i64]| {
+            let mut v = Version::default();
+            let schema = Arc::new(BlockSchema {
+                names: cols.iter().map(|s| (*s).into()).collect(),
+                types: vec![DataType::Int64; cols.len()],
+            });
+            let buffers: Vec<ColumnBuffer> = vals
+                .iter()
+                .map(|&val| {
+                    let mut b = ColumnBuffer::new(&DataType::Int64);
+                    b.push(Value::Int64(val)).unwrap();
+                    b
+                })
+                .collect();
+            v.append(schema, buffers);
+            v
+        };
+
+        // Diamond: A(1) -> B(2) and A(1) -> X(3) -> B(2) -> C(4).
+        // Because B(2) < X(3), B is processed before X updates B a second time.
+        let a_def = make_def(1, "a", &["id"], vec![vec![0]], vec![]);
+        let b_def = make_def(
+            2,
+            "b",
+            &["a_id", "x_id"],
+            vec![vec![0, 1]],
+            vec![
+                fk("fk_ba", vec![0], 1, &["id"]),
+                fk("fk_bx", vec![1], 3, &["a_id"]),
+            ],
+        );
+        let x_def = make_def(
+            3,
+            "x",
+            &["a_id"],
+            vec![vec![0]],
+            vec![fk("fk_xa", vec![0], 1, &["id"])],
+        );
+        let c_def = make_def(
+            4,
+            "c",
+            &["a_id", "x_id"],
+            vec![],
+            vec![fk("fk_cb", vec![0, 1], 2, &["a_id", "x_id"])],
+        );
+
+        let defs = BTreeMap::from([(1, a_def), (2, b_def), (3, x_def), (4, c_def)]);
+        let old_a = make_version(&["id"], &[1]);
+        let new_a = make_version(&["id"], &[2]);
+        let old_b = make_version(&["a_id", "x_id"], &[1, 1]);
+        let old_x = make_version(&["a_id"], &[1]);
+        let old_c = make_version(&["a_id", "x_id"], &[1, 1]);
+
+        let old_indexes = BTreeMap::from([
+            (1, TableIndex::build(&defs[&1], &old_a).unwrap()),
+            (2, TableIndex::build(&defs[&2], &old_b).unwrap()),
+            (3, TableIndex::build(&defs[&3], &old_x).unwrap()),
+            (4, TableIndex::build(&defs[&4], &old_c).unwrap()),
+        ]);
+        let mut new_indexes = old_indexes.clone();
+        new_indexes.insert(1, TableIndex::build(&defs[&1], &new_a).unwrap());
+        let mut versions = BTreeMap::from([(1, new_a), (2, old_b), (3, old_x), (4, old_c)]);
+        let mut changed = BTreeSet::from([1u128]);
+
+        apply_referential_actions(
+            &defs,
+            &old_indexes,
+            &mut new_indexes,
+            &mut versions,
+            &mut changed,
+        )
+        .unwrap();
+
+        let c_block = versions[&4].blocks.iter().next().unwrap();
+        assert_eq!(c_block.block.value(0, 0).unwrap(), Value::Int64(2));
+        assert_eq!(c_block.block.value(1, 0).unwrap(), Value::Int64(2));
     }
 }

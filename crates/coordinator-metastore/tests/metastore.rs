@@ -8,7 +8,7 @@
  */
 
 use coordinator_metastore::{
-    DdlObjectKind, DdlOp, FileLogStore, MetaNode, MetaNodeRecord, MetaShard,
+    DdlObjectKind, DdlOp, FileLogStore, MetaCommand, MetaNode, MetaNodeRecord, MetaShard,
     MetastoreBootstrapSeed, MetastoreConfig, MetastoreRpcRequest, MetastoreRpcTransport,
     MetastoreService, MetastoreState, NodeHeartbeat, RaftNodeId, RpcFuture,
     ShardFailoverController, ShardFailoverState, derive_raft_node_id, desired_voter_count,
@@ -28,6 +28,7 @@ use tempfile::TempDir;
 struct InMemoryRouter {
     nodes: Mutex<HashMap<RaftNodeId, Arc<MetastoreService>>>,
     isolated: Mutex<HashSet<RaftNodeId>>,
+    last_target_address: Mutex<HashMap<RaftNodeId, String>>,
 }
 
 impl InMemoryRouter {
@@ -62,13 +63,19 @@ impl MetastoreRpcTransport for NodeTransportHandle {
     fn send_rpc<'a>(
         &'a self,
         target_raft_id: RaftNodeId,
-        _target_node: &'a MetaNode,
+        target_node: &'a MetaNode,
         request: MetastoreRpcRequest,
         _timeout: Duration,
     ) -> RpcFuture<'a> {
         let router = Arc::clone(&self.router);
         let source_id = self.source_id;
+        let target_address = target_node.address.clone();
         Box::pin(async move {
+            router
+                .last_target_address
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(target_raft_id, target_address);
             {
                 let iso = router
                     .isolated
@@ -867,6 +874,74 @@ async fn metastore_replicates_wave2_rbac_and_recovers_via_snapshot() {
             .contains_key("tenant_prof")
     );
     assert!(fstate.access_state.quotas.contains_key("tenant_quota"));
+
+    for s in services {
+        s.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn metastore_node_address_update_replaces_raft_membership_metadata() {
+    let (router, _dirs, services) = start_three_node_cluster(fast_config()).await;
+    let leader_id = services[0].current_leader().await.expect("leader elected");
+    let leader = services.iter().find(|s| s.raft_id() == leader_id).unwrap();
+    let follower = services.iter().find(|s| s.raft_id() != leader_id).unwrap();
+    let follower_node_id = follower.node_id().to_owned();
+    let follower_raft_id = follower.raft_id();
+    let new_address = "127.0.0.1:29999".to_owned();
+
+    // Wait until bootstrap topology has applied on the leader before modifying membership.
+    let bootstrap_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !leader.state().nodes.contains_key(&follower_node_id) {
+        assert!(
+            tokio::time::Instant::now() < bootstrap_deadline,
+            "bootstrap never populated follower '{follower_node_id}' in leader state"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Remove the node from MetastoreState only (leaving OpenRaft membership intact with the old
+    // address, as happens if a leader steps down between state commit and membership removal),
+    // then re-add the node at `new_address` so `reconcile_membership_for_added_node` must call
+    // `ChangeMembers::SetNodes`.
+    leader
+        .write_command(MetaCommand::RemoveNode {
+            node_id: follower_node_id.clone(),
+        })
+        .await
+        .expect("remove node from metastore state");
+
+    leader
+        .add_node(MetaNodeRecord {
+            node_id: follower_node_id.clone(),
+            raft_id: follower_raft_id,
+            shard_id: follower_node_id,
+            role: NodeRoleKind::Primary,
+            address: new_address.clone(),
+            weight: 1,
+            max_disk_usage_percent: 80,
+            tls_enabled: false,
+        })
+        .await
+        .expect("re-add node with updated address via add_node");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let seen = router
+            .last_target_address
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&follower_raft_id)
+            .cloned();
+        if seen.as_deref() == Some(new_address.as_str()) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "OpenRaft transport never switched to updated address {new_address} (last seen: {seen:?})"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 
     for s in services {
         s.shutdown().await;

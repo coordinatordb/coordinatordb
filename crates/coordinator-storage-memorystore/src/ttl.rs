@@ -189,23 +189,27 @@ fn run_block(
         }));
     }
 
+    // Evaluate every column TTL rule against the pre-expiration block snapshot so an
+    // earlier column resetting to NULL or epoch 0 cannot alter a later column's expiration.
+    let original_schema = &block.block.schema;
+    let original_columns = &block.block.columns;
     for rule in &program.columns {
         let target = &def.columns[rule.position];
-        let Some(target_index) = schema.index_of(&target.name) else {
+        let Some(target_index) = original_schema.index_of(&target.name) else {
             // A column absent from an older block already reads as its data-type default.
             continue;
         };
         let mut reads = rule.expr.reads().to_vec();
         reads.sort_unstable();
         reads.dedup();
-        let sources = block_sources(&schema, def, &reads)?;
+        let sources = block_sources(original_schema, def, &reads)?;
         let ty = &target.data_type;
         let default = ty.default_value();
-        let cast = if schema.types[target_index] == *ty {
+        let cast = if original_schema.types[target_index] == *ty {
             None
         } else {
             Some(Caster::new(
-                &schema.types[target_index],
+                &original_schema.types[target_index],
                 ty,
                 CastMode::Cast,
             )?)
@@ -218,12 +222,12 @@ fn run_block(
                 expired.push(false);
                 continue;
             }
-            read_row(&sources, &columns, at as usize, &mut row)?;
+            read_row(&sources, original_columns, at as usize, &mut row)?;
             let value = rule.expr.eval(&row)?;
             let is_expired =
                 ttl_expiration(&rule.ty, &value)?.is_some_and(|instant| instant <= now);
             if is_expired
-                && (cast.is_some() || columns[target_index].value(at as usize)? != default)
+                && (cast.is_some() || original_columns[target_index].value(at as usize)? != default)
             {
                 needs_rewrite = true;
             }
@@ -239,8 +243,10 @@ fn run_block(
                 buffer.push(default.clone())?;
             } else {
                 match &cast {
-                    None => buffer.push_from(&columns[target_index], at)?,
-                    Some(cast) => buffer.push(cast.cast(columns[target_index].value(at)?)?)?,
+                    None => buffer.push_from(&original_columns[target_index], at)?,
+                    Some(cast) => {
+                        buffer.push(cast.cast(original_columns[target_index].value(at)?)?)?
+                    }
                 }
             }
         }
@@ -503,5 +509,172 @@ impl MaintenanceTask for TtlTask {
             tasks.push(Box::new(snapshot));
         }
         tasks
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block::BlockSchema;
+    use coordinator_catalog::{Capabilities, ColumnDef, ConstraintDefs, StorageBinding};
+    use coordinator_storage::{RowExpr, TtlColumnProgram};
+    use coordinator_types::DataType;
+
+    struct OffsetSeconds {
+        reads: [usize; 1],
+        delta_secs: u64,
+    }
+
+    impl RowExpr for OffsetSeconds {
+        fn is_deterministic(&self) -> bool {
+            true
+        }
+
+        fn eval(&self, row: &[Value]) -> Result<Value> {
+            match &row[self.reads[0]] {
+                Value::Null => Ok(Value::Null),
+                Value::UInt64(secs) => Ok(Value::UInt64(secs.saturating_add(self.delta_secs))),
+                other => Err(Error::internal(format!("unexpected test value {other:?}"))),
+            }
+        }
+
+        fn holds(&self, _row: &[Value]) -> Result<bool> {
+            Ok(true)
+        }
+
+        fn reads(&self) -> &[usize] {
+            &self.reads
+        }
+    }
+
+    fn test_def(columns: Vec<ColumnDef>) -> TableDef {
+        TableDef {
+            name: "t".into(),
+            columns,
+            checks: Vec::new(),
+            constraints: ConstraintDefs::default(),
+            storage: StorageBinding {
+                database_name: Arc::from("default"),
+                metadata_revision: 1,
+                engine: ENGINE_NAME.into(),
+                capabilities: Capabilities::EMPTY,
+                own_files: false,
+                relational_constraints: false,
+                merges_rows: false,
+                table_id: 1,
+                clause: None,
+                partition_key: None,
+                sorting_key: None,
+                sample_key: None,
+                key_error: None,
+                skipping_indexes: Vec::new(),
+                projections: None,
+            },
+        }
+    }
+
+    #[test]
+    fn column_ttl_rules_evaluate_against_pre_expiration_values() {
+        const DAY: u64 = 86_400;
+        const SECOND_NS: i128 = 1_000_000_000;
+        let now_secs = 2_000_000_000u64;
+        let now_ns = i128::from(now_secs) * SECOND_NS;
+        let two_days_ago = now_secs - 2 * DAY;
+
+        // Case 1: Non-null DateTime expires after 1 day (resets to epoch 0), while payload
+        // retains for 30 days. Evaluating payload against the pre-expiration timestamp must
+        // keep payload intact instead of prematurely wiping it via `0 + 30 days <= now`.
+        let dt = DataType::DateTime(None);
+        let def = test_def(vec![
+            ColumnDef::new("ts", dt.clone()),
+            ColumnDef::new("payload", DataType::String),
+        ]);
+        let table = MemTable::default();
+        let schema = Arc::new(BlockSchema {
+            names: vec!["ts".into(), "payload".into()],
+            types: vec![dt.clone(), DataType::String],
+        });
+        let mut ts_col = ColumnBuffer::new(&dt);
+        ts_col.push(Value::UInt64(two_days_ago)).unwrap();
+        let mut payload_col = ColumnBuffer::new(&DataType::String);
+        payload_col.push(Value::string("keep")).unwrap();
+        let block = BlockRef::whole(Block::new(1, schema, vec![ts_col, payload_col]));
+        let program = TtlProgram {
+            current_database: Arc::from("default"),
+            rules: Vec::new(),
+            columns: vec![
+                TtlColumnProgram {
+                    id: Arc::from("ts"),
+                    position: 0,
+                    expr: Arc::new(OffsetSeconds {
+                        reads: [0],
+                        delta_secs: DAY,
+                    }),
+                    ty: dt.clone(),
+                },
+                TtlColumnProgram {
+                    id: Arc::from("payload"),
+                    position: 1,
+                    expr: Arc::new(OffsetSeconds {
+                        reads: [0],
+                        delta_secs: 30 * DAY,
+                    }),
+                    ty: dt.clone(),
+                },
+            ],
+        };
+        let mutated = run_block(&table, &def, &block, &program, now_ns)
+            .unwrap()
+            .expect("ts should expire");
+        let rewritten = mutated.block.expect("block kept");
+        assert_eq!(rewritten.value(0, 0).unwrap(), Value::UInt64(0));
+        assert_eq!(rewritten.value(1, 0).unwrap(), Value::string("keep"));
+
+        // Case 2: Nullable(DateTime) expires to NULL in the same pass as a secret column
+        // referencing it; secret must still expire instead of observing ts = NULL.
+        let nullable_dt = DataType::Nullable(Arc::new(dt));
+        let def_null = test_def(vec![
+            ColumnDef::new("ts", nullable_dt.clone()),
+            ColumnDef::new("secret", DataType::String),
+        ]);
+        let schema_null = Arc::new(BlockSchema {
+            names: vec!["ts".into(), "secret".into()],
+            types: vec![nullable_dt.clone(), DataType::String],
+        });
+        let mut ts_null_col = ColumnBuffer::new(&nullable_dt);
+        ts_null_col.push(Value::UInt64(two_days_ago)).unwrap();
+        let mut secret_col = ColumnBuffer::new(&DataType::String);
+        secret_col.push(Value::string("top-secret")).unwrap();
+        let block_null = BlockRef::whole(Block::new(2, schema_null, vec![ts_null_col, secret_col]));
+        let program_null = TtlProgram {
+            current_database: Arc::from("default"),
+            rules: Vec::new(),
+            columns: vec![
+                TtlColumnProgram {
+                    id: Arc::from("ts"),
+                    position: 0,
+                    expr: Arc::new(OffsetSeconds {
+                        reads: [0],
+                        delta_secs: DAY,
+                    }),
+                    ty: nullable_dt.clone(),
+                },
+                TtlColumnProgram {
+                    id: Arc::from("secret"),
+                    position: 1,
+                    expr: Arc::new(OffsetSeconds {
+                        reads: [0],
+                        delta_secs: DAY,
+                    }),
+                    ty: nullable_dt,
+                },
+            ],
+        };
+        let mutated_null = run_block(&table, &def_null, &block_null, &program_null, now_ns)
+            .unwrap()
+            .expect("both columns should expire");
+        let rewritten_null = mutated_null.block.expect("block kept");
+        assert_eq!(rewritten_null.value(0, 0).unwrap(), Value::Null);
+        assert_eq!(rewritten_null.value(1, 0).unwrap(), Value::string(""));
     }
 }

@@ -70,7 +70,10 @@ pub(super) enum Top {
 impl Segment {
     pub(super) fn split(input: &PlanNode) -> Option<(Segment, &PlanNode)> {
         let (top, mut node) = match input {
-            PlanNode::Aggregate(a) if a.phase == coordinator_plan::AggregatePhase::Single => {
+            PlanNode::Aggregate(a)
+                if a.phase == coordinator_plan::AggregatePhase::Single
+                    && a.grouping_sets.is_empty() =>
+            {
                 let calls = Aggregate {
                     phase: coordinator_plan::AggregatePhase::Single,
                     key_limit: a.key_limit,
@@ -190,6 +193,7 @@ impl Segment {
         };
         if aggregate.key_limit.is_some()
             || !aggregate.grouping_sets.is_empty()
+            || aggregate.group_collations.iter().any(|c| !c.is_binary())
             || aggregate
                 .aggregates
                 .iter()
@@ -748,5 +752,96 @@ pub(super) fn leaf_filter_hint(mut node: &PlanNode) -> Option<&EvalExpr> {
             PlanNode::LimitBy(lb) => node = &lb.input,
             _ => return None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+    use std::sync::Arc;
+
+    use coordinator_catalog::{
+        BindPurpose, CatalogSnapshot, StorageBinder, required_capabilities, table_def_from_ast,
+    };
+    use coordinator_plan::{Aggregate, PlanNode, Planner, QueryPlanner};
+    use coordinator_sql::{Statement, parse};
+    use coordinator_storage::EngineRegistry;
+    use coordinator_storage_memorystore::MemoryStoreEngine;
+    use coordinator_types::{Collation, DatabaseId, new_uuid};
+
+    use super::{Segment, Step};
+
+    fn find_aggregate_node(node: &PlanNode) -> &PlanNode {
+        match node {
+            PlanNode::Aggregate(_) => node,
+            PlanNode::Parallel { input }
+            | PlanNode::Project { input, .. }
+            | PlanNode::Sort { input, .. } => find_aggregate_node(input),
+            other => panic!("unexpected plan shape: {other:?}"),
+        }
+    }
+
+    fn plan_tuple_expand_agg(sql: &str) -> PlanNode {
+        let memory = Arc::new(MemoryStoreEngine::new());
+        let mut registry = EngineRegistry::new();
+        registry.register(memory).unwrap();
+        registry.set_default("MemoryStore").unwrap();
+        let create = parse("CREATE TABLE t(a Int64, b Int64)")
+            .unwrap()
+            .statements
+            .remove(0);
+        let Statement::CreateTable(create) = create else {
+            unreachable!()
+        };
+        let planner = QueryPlanner::new();
+        let inference = planner.column_type_inference();
+        let mut table = table_def_from_ast(&create, Some(&*inference)).unwrap();
+        table.storage = registry
+            .bind(
+                &table,
+                create.storage.as_ref(),
+                BindPurpose::Create {
+                    needs: required_capabilities(&create),
+                },
+            )
+            .unwrap();
+        table.storage.table_id = new_uuid().unwrap();
+        let catalog = CatalogSnapshot::single(DatabaseId::DEFAULT, vec![table]);
+        let stmt = parse(sql).unwrap().statements.pop().unwrap();
+        let plan = planner.plan(&stmt, &catalog).unwrap();
+        find_aggregate_node(&plan.root).clone()
+    }
+
+    #[test]
+    fn project_tuple_groups_rejects_non_binary_group_collation() {
+        let agg_node = plan_tuple_expand_agg(
+            "SELECT tuple_element(x, 1), sum(tuple_element(x, 2)) \
+             FROM (SELECT array_expand_rows([('a', a), ('A', b)]) AS x FROM t) \
+             GROUP BY tuple_element(x, 1)",
+        );
+
+        let (binary_segment, _) = Segment::split(&agg_node).expect("binary segment splits");
+        assert!(
+            matches!(binary_segment.steps.as_slice(), [Step::TupleGroups { .. }]),
+            "binary collation with distinct arm keys should use Step::TupleGroups"
+        );
+
+        let mut locale_node = agg_node;
+        let PlanNode::Aggregate(Aggregate {
+            group_collations, ..
+        }) = &mut locale_node
+        else {
+            unreachable!()
+        };
+        *group_collations = vec![Collation::Locale(NonZeroU32::new(1).unwrap())];
+
+        let (locale_segment, _) = Segment::split(&locale_node).expect("locale segment splits");
+        assert!(
+            !locale_segment
+                .steps
+                .iter()
+                .any(|step| matches!(step, Step::TupleGroups { .. })),
+            "non-binary collation must not rewrite into Step::TupleGroups because arms can collapse into one group out of row-major order"
+        );
     }
 }

@@ -102,3 +102,48 @@ fn non_numbers_are_refused() {
         ErrorCode::IllegalTypeOfArgument
     );
 }
+
+#[test]
+fn truth_treats_wide_zeroes_and_wrapped_zeroes_as_false() {
+    use crate::num::{I256, U256};
+
+    assert_eq!(truth(&Value::from_u128(0)), Some(false));
+    assert_eq!(truth(&Value::from_u128(1)), Some(true));
+    assert_eq!(truth(&Value::from_u128(1u128 << 80)), Some(true));
+
+    assert_eq!(truth(&Value::from_i128(0)), Some(false));
+    assert_eq!(truth(&Value::from_i128(-1)), Some(true));
+    assert_eq!(truth(&Value::from_i128(1)), Some(true));
+
+    assert_eq!(truth(&Value::UInt256(Box::new(U256::ZERO))), Some(false));
+    assert_eq!(truth(&Value::UInt256(Box::new(U256::ONE))), Some(true));
+
+    assert_eq!(truth(&Value::Int256(Box::new(I256::ZERO))), Some(false));
+    assert_eq!(
+        truth(&Value::Int256(Box::new(I256::from_i64(-1)))),
+        Some(true)
+    );
+
+    assert_eq!(
+        truth(&Value::Variant(Box::new((0, Value::from_i128(0))))),
+        Some(false)
+    );
+    assert_eq!(
+        truth(&Value::Variant(Box::new((0, Value::from_i128(5))))),
+        Some(true)
+    );
+    assert_eq!(
+        truth(&Value::Dynamic(Box::new((
+            DataType::Int64,
+            Value::Int64(0)
+        )))),
+        Some(false)
+    );
+    assert_eq!(
+        truth(&Value::Dynamic(Box::new((
+            DataType::Int64,
+            Value::Int64(3)
+        )))),
+        Some(true)
+    );
+}

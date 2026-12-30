@@ -313,10 +313,18 @@ impl SubjectFilter {
         }
     }
 
-    /** Remove `name` from both `roles_and_users` and `except`. */
+    /**
+     * Remove `name` from both `roles_and_users` and `except`.
+     *
+     * Clears `except` if removing `name` leaves no targeted subjects so the filter
+     * preserves the invariant that `EXCEPT` is never paired with an empty target set.
+     */
     pub fn remove_subject(&mut self, name: &str) {
         self.roles_and_users.remove(name);
         self.except.remove(name);
+        if self.is_empty() {
+            self.except.clear();
+        }
     }
 
     /** Convert into a deterministic SQL AST [`coordinator_sql::SubjectListSpec`]. */

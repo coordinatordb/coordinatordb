@@ -3,10 +3,10 @@ use std::cmp::Ordering;
 use coordinator_columns::{Column, ColumnView, OffsetsView, RowSelection};
 use coordinator_expr::SortKey;
 use coordinator_types::{
-    NullOrder, Result, Value, compare_bytes, compare_values, compare_with_sort_key,
+    Collation, NullOrder, Result, Value, compare_bytes, compare_values, compare_with_sort_key,
 };
 
-use crate::keys::BlockKey;
+use crate::keys::{BlockKey, cell_key};
 
 /** A dense, non-null native key column that can compare rows without per-row accessors. */
 pub(crate) enum KeySlice<'a> {
@@ -557,7 +557,16 @@ pub(crate) fn compare_column_block_keys(
                     key.collation,
                 ),
                 BlockKey::Value(value) => {
-                    compare_values(&key.ty, &column.value(row)?, value, nulls, key.collation)
+                    // Retained `BlockKey::Value` holds canonical `cell_key` values whose
+                    // nested strings are pre-computed locale sort keys. Canonicalize the
+                    // incoming raw value under `key.collation` and compare bytewise.
+                    let left = column.value(row)?;
+                    if key.collation.is_binary() {
+                        compare_values(&key.ty, &left, value, nulls, Collation::Binary)
+                    } else {
+                        let left_key = cell_key(&left, key.collation);
+                        compare_values(&key.ty, &left_key, value, nulls, Collation::Binary)
+                    }
                 }
             }
         };
@@ -829,6 +838,57 @@ mod tests {
         assert_eq!(
             compare_dense_block_keys(&slices, 1, &retained, &keys),
             Some(Ordering::Less)
+        );
+    }
+
+    #[test]
+    fn compare_column_block_keys_handles_collated_compound_keys() {
+        use std::sync::Arc;
+
+        use super::compare_column_block_keys;
+        use crate::keys::column_key;
+        use coordinator_columns::{Column, ColumnBuffer};
+        use coordinator_types::{TextCollator, intern_collator};
+
+        struct InvertBytesCollator;
+        impl TextCollator for InvertBytesCollator {
+            fn name(&self) -> &str {
+                "test_invert_bytes_sortkey"
+            }
+            fn write_sort_key(&self, bytes: &[u8], out: &mut Vec<u8>) {
+                out.extend(bytes.iter().map(|b| !b));
+            }
+        }
+
+        let collation = intern_collator("test_invert_bytes_sortkey", |_| {
+            Ok(Arc::new(InvertBytesCollator))
+        })
+        .unwrap();
+
+        let array_ty = DataType::from_name("Array(String)").unwrap();
+        let mut buf = ColumnBuffer::new(&array_ty);
+        buf.push(Value::Array(Box::new([Value::string("alpha")])))
+            .unwrap();
+        buf.push(Value::Array(Box::new([Value::string("beta")])))
+            .unwrap();
+        let columns = [Column::new(Arc::new(buf))];
+        let retained = [column_key(&columns[0], 0, collation)];
+        let keys = [key("Array(String)", false, None, collation)];
+
+        assert_eq!(
+            compare_column_block_keys(&columns, 0, &retained, &keys).unwrap(),
+            Ordering::Equal
+        );
+        // Under inverted byte order, "beta" sorts before "alpha".
+        assert_eq!(
+            compare_column_block_keys(&columns, 1, &retained, &keys).unwrap(),
+            Ordering::Less
+        );
+
+        let desc_keys = [key("Array(String)", true, None, collation)];
+        assert_eq!(
+            compare_column_block_keys(&columns, 1, &retained, &desc_keys).unwrap(),
+            Ordering::Greater
         );
     }
 }

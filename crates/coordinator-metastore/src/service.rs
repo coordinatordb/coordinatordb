@@ -407,8 +407,39 @@ impl MetastoreService {
         snapshot_create_sql: Option<String>,
         rename_to: Option<(String, String)>,
     ) -> Result<u64> {
+        let session_db = db.clone();
+        self.propose_ddl_in_session(
+            db,
+            session_db,
+            canonical_sql,
+            object_kind,
+            object_name,
+            op,
+            snapshot_create_sql,
+            rename_to,
+        )
+        .await
+    }
+
+    /**
+     * Propose a canonical DDL statement through Raft consensus, preserving the proposer's
+     * active `session_db` separately from the owning object database `db`.
+     */
+    #[allow(clippy::too_many_arguments)]
+    pub async fn propose_ddl_in_session(
+        &self,
+        db: String,
+        session_db: String,
+        canonical_sql: String,
+        object_kind: DdlObjectKind,
+        object_name: String,
+        op: DdlOp,
+        snapshot_create_sql: Option<String>,
+        rename_to: Option<(String, String)>,
+    ) -> Result<u64> {
         let cmd = MetaCommand::ApplyDdl {
             db,
+            session_db,
             canonical_sql,
             object_kind,
             object_name,
@@ -1376,23 +1407,35 @@ impl MetastoreService {
             state.nodes.values().map(|n| n.raft_id).collect();
 
         // 1. Add missing nodes as Learners and refresh metadata when a node's address changed.
+        //    Note: OpenRaft's `add_learner` (`ChangeMembers::AddNodes`) intentionally refuses to
+        //    overwrite an existing node's metadata, so address/node_id updates must use
+        //    `ChangeMembers::SetNodes`.
         for rec in state.nodes.values() {
             let meta_node = MetaNode {
                 node_id: rec.node_id.clone(),
                 address: rec.address.clone(),
             };
-            let needs_update = match existing_nodes.get(&rec.raft_id) {
-                None => true,
-                Some(prev) => {
-                    prev.address != meta_node.address || prev.node_id != meta_node.node_id
+            match existing_nodes.get(&rec.raft_id) {
+                None => {
+                    let _ = tokio::time::timeout(
+                        rpc_limit,
+                        self.raft.add_learner(rec.raft_id, meta_node, false),
+                    )
+                    .await;
                 }
-            };
-            if needs_update {
-                let _ = tokio::time::timeout(
-                    rpc_limit,
-                    self.raft.add_learner(rec.raft_id, meta_node, false),
-                )
-                .await;
+                Some(prev)
+                    if prev.address != meta_node.address || prev.node_id != meta_node.node_id =>
+                {
+                    let _ = tokio::time::timeout(
+                        rpc_limit,
+                        self.raft.change_membership(
+                            ChangeMembers::SetNodes(BTreeMap::from([(rec.raft_id, meta_node)])),
+                            true,
+                        ),
+                    )
+                    .await;
+                }
+                Some(_) => {}
             }
         }
 
@@ -1519,11 +1562,33 @@ impl MetastoreService {
         raft_id: RaftNodeId,
         node: MetaNode,
     ) -> Result<()> {
-        let _ = tokio::time::timeout(
-            Duration::from_secs(2),
-            self.raft.add_learner(raft_id, node, false),
-        )
-        .await;
+        let rpc_limit = Duration::from_secs(2);
+        let existing = self
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .membership()
+            .get_node(&raft_id)
+            .cloned();
+        match existing {
+            None => {
+                let _ =
+                    tokio::time::timeout(rpc_limit, self.raft.add_learner(raft_id, node, false))
+                        .await;
+            }
+            Some(prev) if prev.address != node.address || prev.node_id != node.node_id => {
+                let _ = tokio::time::timeout(
+                    rpc_limit,
+                    self.raft.change_membership(
+                        ChangeMembers::SetNodes(BTreeMap::from([(raft_id, node)])),
+                        true,
+                    ),
+                )
+                .await;
+            }
+            Some(_) => {}
+        }
         self.reconcile_membership().await;
         Ok(())
     }

@@ -383,7 +383,7 @@ impl SqlEngine {
             base_temporary: self.temporary.clone(),
             base_current: self.current,
             base_current_name: Arc::clone(&self.current_name),
-            base_query_settings: self.rt.query_settings().clone(),
+            base_query_settings: self.session_base_query_settings(),
             base_overridden_settings: self.overridden_settings.clone(),
         }));
         self.refresh_snapshot();
@@ -426,6 +426,7 @@ impl SqlEngine {
      * `INVALID_TRANSACTION_STATE` when outside a transaction or when aborted.
      */
     pub(crate) fn exec_savepoint(&mut self, name: &str) -> Result<()> {
+        let query_settings = self.session_base_query_settings();
         let SessionTxState::Active(tx) = &mut self.tx else {
             return Err(Error::new(
                 ErrorCode::InvalidTransactionState,
@@ -438,7 +439,7 @@ impl SqlEngine {
             temporary: self.temporary.clone(),
             current: self.current,
             current_name: Arc::clone(&self.current_name),
-            query_settings: self.rt.query_settings().clone(),
+            query_settings,
             overridden_settings: self.overridden_settings.clone(),
         };
         tx.savepoints.push(sp);
@@ -495,7 +496,7 @@ impl SqlEngine {
         self.temporary = sp.temporary;
         self.current = sp.current;
         self.current_name = sp.current_name;
-        self.rt.set_query_settings(sp.query_settings);
+        self.restore_session_query_settings(sp.query_settings);
         self.overridden_settings = sp.overridden_settings;
         self.session.tx_rollback_to(name);
 
@@ -582,7 +583,7 @@ impl SqlEngine {
         self.temporary = prep.base_temporary;
         self.current = prep.base_current;
         self.current_name = prep.base_current_name;
-        self.rt.set_query_settings(prep.base_query_settings);
+        self.restore_session_query_settings(prep.base_query_settings);
         self.overridden_settings = prep.base_overridden_settings;
         TxRegistry::of(&*files).unregister(prep.tx_id);
         drop(prep.snapshot_guard);
@@ -596,7 +597,7 @@ impl SqlEngine {
         self.temporary = tx.base_temporary;
         self.current = tx.base_current;
         self.current_name = tx.base_current_name;
-        self.rt.set_query_settings(tx.base_query_settings);
+        self.restore_session_query_settings(tx.base_query_settings);
         self.overridden_settings = tx.base_overridden_settings;
         TxRegistry::of(self.session.files()).unregister(tx.tx_id);
         drop(tx.snapshot_guard);

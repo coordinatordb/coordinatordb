@@ -1110,7 +1110,7 @@ impl QuotaLiveBudget {
     }
 
     /** Check live `result_rows` budget against the running statement. */
-    pub(crate) fn check_result_rows(&self, emitted_rows: u64) -> Result<()> {
+    pub fn check_result_rows(&self, emitted_rows: u64) -> Result<()> {
         if let Some(remaining) = self.remaining_result_rows
             && emitted_rows > remaining
         {
@@ -2052,12 +2052,48 @@ impl Runtime {
         self.memory =
             MemoryTracker::with_parent(self.settings.max_query_memory, &self.server_memory);
         self.deadline = (self.settings.max_query_time != 0)
-            .then(|| Instant::now() + Duration::from_secs(self.settings.max_query_time));
+            .then(|| Instant::now().checked_add(Duration::from_secs(self.settings.max_query_time)))
+            .flatten();
         self.statement_read_rows = Arc::new(AtomicU64::new(0));
         self.statement_read_rows_baseline = self
             .process
             .as_ref()
             .map_or(0, |process| process.read_rows());
+    }
+
+    /**
+     * Override the running statement's memory limit and/or monotonic deadline (e.g. when a
+     * prepared statement carries its own `SETTINGS max_query_memory` / `max_query_time`)
+     * and return the previous `(memory, deadline)` pair for [`Self::restore_statement_limits`].
+     */
+    pub fn override_statement_limits(
+        &mut self,
+        max_query_memory: Option<u64>,
+        max_query_time: Option<u64>,
+    ) -> (MemoryTracker, Option<Instant>) {
+        let prev_memory = if let Some(limit) = max_query_memory {
+            std::mem::replace(
+                &mut self.memory,
+                MemoryTracker::with_parent(limit, &self.server_memory),
+            )
+        } else {
+            self.memory.clone()
+        };
+        let prev_deadline = if let Some(secs) = max_query_time {
+            std::mem::replace(
+                &mut self.deadline,
+                (secs != 0).then(|| Instant::now() + Duration::from_secs(secs)),
+            )
+        } else {
+            self.deadline
+        };
+        (prev_memory, prev_deadline)
+    }
+
+    /** Restore the `(memory, deadline)` pair saved by [`Self::override_statement_limits`]. */
+    pub fn restore_statement_limits(&mut self, memory: MemoryTracker, deadline: Option<Instant>) {
+        self.memory = memory;
+        self.deadline = deadline;
     }
 
     /** The wall-clock timestamp shared by every evaluation of this statement. */
@@ -3036,5 +3072,17 @@ mod tests {
         // `reset_for_request` replaces the registry with an empty one.
         rt.reset_for_request(QuerySettings::default());
         assert!(rt.runtime_filters().get(1).is_none());
+    }
+
+    #[test]
+    fn max_query_time_u64_max_does_not_panic() {
+        let mut rt = Runtime::new();
+        let settings = QuerySettings {
+            max_query_time: u64::MAX,
+            ..QuerySettings::default()
+        };
+        rt.set_query_settings(settings);
+        rt.start_statement_memory();
+        assert!(rt.check_deadline().is_ok());
     }
 }

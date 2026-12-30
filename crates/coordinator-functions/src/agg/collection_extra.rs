@@ -82,9 +82,6 @@ impl AggregateFunction for InsertAt {
                 "Aggregate function groupArrayInsertAt requires at most two parameters",
             ));
         }
-        if !args[1].is_unsigned_integer() {
-            return Err(crate::signature::illegal_aggregate_argument(name, &args[1]));
-        }
         let resize = match params.get(1) {
             None => None,
             Some(param) => {
@@ -108,6 +105,11 @@ impl AggregateFunction for InsertAt {
             }
         };
         super::bind_skipping_nulls(args, |types| {
+            if !types[1].is_unsigned_integer() {
+                return Err(crate::signature::illegal_aggregate_argument(
+                    name, &types[1],
+                ));
+            }
             let ty = types[0].remove_low_cardinality_recursive();
             let default = match params.first() {
                 None | Some(AggregateParam::Null) => ty.default_value(),
@@ -166,12 +168,40 @@ struct InsertAtAcc {
     values: Vec<Option<Value>>,
 }
 
+/**
+ * Extract an unsigned array position from a `UInt8`..`UInt256` value.
+ *
+ * # Returns
+ *
+ * `Some(pos)` when the value fits in `u64`, or `None` when a `UInt128`/`UInt256`
+ * position exceeds `u64::MAX` (which is always past `MAX_ARRAY_SIZE` and any valid
+ * resize bound).
+ */
+fn unsigned_position(value: &Value) -> Option<u64> {
+    match value {
+        Value::UInt64(n) => Some(*n),
+        Value::UInt128(_) => value.as_u128().and_then(|n| u64::try_from(n).ok()),
+        Value::UInt256(u) if u.0[1] == 0 && u.0[2] == 0 && u.0[3] == 0 => Some(u.0[0]),
+        _ => None,
+    }
+}
+
 impl AggregateAccumulator for InsertAtAcc {
     fn step(&mut self, args: &[Value], _: &mut dyn FnContext) -> Result<()> {
         if args.iter().any(Value::is_null) {
             return Ok(());
         }
-        let position = args[1].as_u64().unwrap_or_default();
+        let Some(position) = unsigned_position(&args[1]) else {
+            if self.resize.is_some() {
+                return Ok(());
+            }
+            return Err(Error::new(
+                ErrorCode::TooLargeArraySize,
+                format!(
+                    "Too large array size: position argument is greater or equals to limit ({MAX_ARRAY_SIZE})"
+                ),
+            ));
+        };
         if self.resize.is_some_and(|size| position >= size) {
             return Ok(());
         }
@@ -1045,5 +1075,107 @@ mod tests {
             .collect();
         values.sort_unstable();
         assert_eq!(values, [2, 3]);
+    }
+
+    #[test]
+    fn insert_at_handles_wide_and_nullable_positions() {
+        use coordinator_types::{ErrorCode, U256};
+
+        let registry = FunctionRegistry::builtins();
+        let function = registry.resolve_aggregate("groupArrayInsertAt", 2).unwrap();
+        let mut ctx = Ctx::default();
+
+        // UInt128 positions must map to their actual index rather than collapsing to 0.
+        let bound = function
+            .bind_with_params(
+                "groupArrayInsertAt",
+                &[AggregateParam::String("-".into())],
+                &[DataType::String, DataType::UInt128],
+                Collation::Binary,
+            )
+            .unwrap();
+        let mut acc = bound.kernel.new_accumulator();
+        acc.step(&[Value::string("two"), Value::from_u128(2)], &mut ctx)
+            .unwrap();
+        assert_eq!(
+            acc.finalize(&mut ctx).unwrap(),
+            Value::Array(["-", "-", "two"].into_iter().map(Value::string).collect())
+        );
+
+        // UInt128 / UInt256 positions above u64::MAX must error without resize instead of writing index 0.
+        let mut acc = bound.kernel.new_accumulator();
+        let err = acc
+            .step(
+                &[
+                    Value::string("huge"),
+                    Value::from_u128(u128::from(u64::MAX) + 1),
+                ],
+                &mut ctx,
+            )
+            .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::TooLargeArraySize);
+
+        let bound_u256_resized = function
+            .bind_with_params(
+                "groupArrayInsertAt",
+                &[AggregateParam::String("-".into()), AggregateParam::UInt(3)],
+                &[DataType::String, DataType::UInt256],
+                Collation::Binary,
+            )
+            .unwrap();
+        let mut acc = bound_u256_resized.kernel.new_accumulator();
+        acc.step(
+            &[
+                Value::string("first"),
+                Value::UInt256(Box::new(U256([1, 0, 0, 0]))),
+            ],
+            &mut ctx,
+        )
+        .unwrap();
+        acc.step(
+            &[
+                Value::string("ignored"),
+                Value::UInt256(Box::new(U256([0, 1, 0, 0]))),
+            ],
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            acc.finalize(&mut ctx).unwrap(),
+            Value::Array(["-", "first", "-"].into_iter().map(Value::string).collect())
+        );
+
+        // Nullable and LowCardinality unsigned position columns must bind and skip NULL rows.
+        let bound_nullable = function
+            .bind_with_params(
+                "groupArrayInsertAt",
+                &[AggregateParam::String("-".into()), AggregateParam::UInt(3)],
+                &[DataType::String, DataType::UInt32.make_nullable()],
+                Collation::Binary,
+            )
+            .unwrap();
+        let mut acc = bound_nullable.kernel.new_accumulator();
+        acc.step(&[Value::string("skip"), Value::Null], &mut ctx)
+            .unwrap();
+        acc.step(&[Value::string("ok"), Value::UInt64(2)], &mut ctx)
+            .unwrap();
+        assert_eq!(
+            acc.finalize(&mut ctx).unwrap(),
+            Value::Array(["-", "-", "ok"].into_iter().map(Value::string).collect())
+        );
+
+        assert!(
+            function
+                .bind_with_params(
+                    "groupArrayInsertAt",
+                    &[],
+                    &[
+                        DataType::String,
+                        DataType::LowCardinality(DataType::UInt32.into()),
+                    ],
+                    Collation::Binary,
+                )
+                .is_ok()
+        );
     }
 }

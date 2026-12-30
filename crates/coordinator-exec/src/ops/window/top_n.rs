@@ -17,7 +17,9 @@ use coordinator_columns::{Block, BlockSchema, Column, ColumnBuffer, ColumnView};
 use coordinator_expr::{EvalContext, EvalExpr, SortKey, eval_block};
 use coordinator_functions::TableFunctionContext;
 use coordinator_plan::{Window, WindowFunc, WindowFuncKind, runs_anywhere};
-use coordinator_types::{ComparisonOp, DataType, Error, NullOrder, Result, Value, value_bytes};
+use coordinator_types::{
+    Collation, ComparisonOp, DataType, Error, NullOrder, Result, Value, value_bytes,
+};
 
 use crate::context::EvalCtx;
 use crate::env::Env;
@@ -224,6 +226,63 @@ pub(crate) fn can_stream_row_number_top_n(w: &Window) -> bool {
 }
 
 /**
+ * Return `true` when distinct partition hash keys of `ty` under `collation` can never compare
+ * `Ordering::Equal` under `ORDER BY`.
+ *
+ * Floating-point types (and containers/unions that may hold them) violate this property because
+ * `PARTITION BY` hashes exact bits (`-0.0` and `+0.0` form separate partitions, each starting at
+ * `row_number() = 1`), whereas `ORDER BY` treats `-0.0` and `+0.0` as equal so rows from both
+ * partitions must interleave by `row_number()` and any trailing sort keys. `Map` under a
+ * non-binary collation similarly hashes its entries with binary keys while `ORDER BY` applies the
+ * collation inside the map.
+ */
+fn partition_key_order_is_injective(ty: &DataType, collation: Collation) -> bool {
+    match ty {
+        DataType::Bool
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64
+        | DataType::UInt128
+        | DataType::UInt256
+        | DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::Int128
+        | DataType::Int256
+        | DataType::Decimal { .. }
+        | DataType::String
+        | DataType::FixedString(_)
+        | DataType::Date
+        | DataType::Date32
+        | DataType::DateTime(_)
+        | DataType::DateTime64(_, _)
+        | DataType::Time
+        | DataType::Time64(_)
+        | DataType::Uuid
+        | DataType::IPv4
+        | DataType::IPv6
+        | DataType::Enum8(_)
+        | DataType::Enum16(_)
+        | DataType::Interval(_) => true,
+        DataType::LowCardinality(inner) | DataType::Array(inner) => {
+            partition_key_order_is_injective(inner, collation)
+        }
+        DataType::Tuple(def) => def
+            .elements
+            .iter()
+            .all(|element| partition_key_order_is_injective(element, collation)),
+        DataType::Map(def) => {
+            collation.is_binary()
+                && partition_key_order_is_injective(&def.key, Collation::Binary)
+                && partition_key_order_is_injective(&def.value, Collation::Binary)
+        }
+        _ => false,
+    }
+}
+
+/**
  * Match an outer `ORDER BY partition_key [ASC|DESC], row_number() ASC LIMIT N` over a single
  * `ROW_NUMBER()` window, allowing the window operator to emit the exact ordered top-`N`
  * rows directly and replace the outer sort.
@@ -251,6 +310,7 @@ pub(crate) fn ordered_row_number_top_n(
         || part_key.ty != wf.partition_types[0]
         || part_key.collation != wf.partition_collations[0]
         || part_key.ty.holds_null()
+        || !partition_key_order_is_injective(&part_key.ty, part_key.collation)
     {
         return None;
     }

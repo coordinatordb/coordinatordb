@@ -717,3 +717,54 @@ fn window_expression_alias_column_name() {
         &["rn"],
     );
 }
+
+/**
+ * Projecting more than four columns from a whole-partition window into an ungrouped
+ * aggregate must fall back cleanly instead of indexing past the fixed 4-slot fast buffer.
+ */
+#[test]
+fn projected_whole_window_more_than_four_columns_does_not_panic() {
+    let mut db = mem();
+    exec(&mut db, "CREATE TABLE pw(p UInt64, v Float64)");
+    exec(
+        &mut db,
+        "INSERT INTO pw VALUES (1, 10.0), (1, 20.0), (2, 5.0)",
+    );
+    assert_rows(
+        &mut db,
+        "SELECT sum(a), sum(b), sum(c), sum(d), sum(e) FROM ( \
+            SELECT w AS a, w AS b, w AS c, w AS d, w AS e FROM ( \
+                SELECT sum(v) OVER (PARTITION BY p) AS w FROM pw \
+            ) \
+        )",
+        &[vec![
+            real(65.0),
+            real(65.0),
+            real(65.0),
+            real(65.0),
+            real(65.0),
+        ]],
+    );
+}
+
+/**
+ * `-0.0` and `+0.0` form distinct `PARTITION BY` groups (each starting at `rn = 1`) yet
+ * compare equal under `ORDER BY`, so `ORDER BY p, rn, id LIMIT N` must interleave both
+ * partitions by `rn` and `id` rather than emitting one partition completely before the other.
+ */
+#[test]
+fn ordered_row_number_top_n_interleaves_signed_zero_float_partitions() {
+    let mut db = mem();
+    exec(&mut db, "CREATE TABLE fz(id UInt64, p Float64, v Int64)");
+    exec(
+        &mut db,
+        "INSERT INTO fz VALUES (1, 0.0, 10), (2, 0.0, 20), (3, -0.0, 1), (4, -0.0, 2)",
+    );
+    assert_rows(
+        &mut db,
+        "SELECT id, rn FROM ( \
+            SELECT id, p, row_number() OVER (PARTITION BY p ORDER BY v) AS rn FROM fz \
+        ) ORDER BY p ASC, rn ASC, id ASC LIMIT 2",
+        &[vec![uint(1), uint(1)], vec![uint(3), uint(1)]],
+    );
+}

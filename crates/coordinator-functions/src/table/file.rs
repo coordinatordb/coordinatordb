@@ -557,14 +557,28 @@ impl PathCursor {
         }
         if !self.scanned {
             self.scanned = true;
-            let mut directories = vec![self.root.clone()];
+            if self.patterns.is_empty() {
+                return Ok(None);
+            }
+            // Private Playground globs are validated to contain only `.playground/<ns>/...`
+            // patterns, so restrict traversal to that namespace directory instead of walking
+            // all of `user_files` and other users' `.playground` namespaces.
+            let scan_root = if !self.skip_playground {
+                let Some(namespace) = &self.playground_namespace else {
+                    return Ok(None);
+                };
+                self.root.join(".playground").join(namespace)
+            } else {
+                self.root.clone()
+            };
+            let mut directories = vec![scan_root.clone()];
             let mut matched = Vec::new();
             while let Some(directory) = directories.pop() {
                 let entries = match std::fs::read_dir(&directory) {
                     Ok(entries) => entries,
                     Err(error)
                         if error.kind() == std::io::ErrorKind::NotFound
-                            && directory == self.root =>
+                            && directory == scan_root =>
                     {
                         continue;
                     }
@@ -812,5 +826,87 @@ mod tests {
             own.patterns,
             vec![".playground/626f62/a.csv", ".playground/626f62/b.csv"]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_path_does_not_scan_root_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "cdb_file_direct_scan_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let blocked = root.join("unreadable_subdir");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::write(root.join("good.csv"), "id\n1\n").unwrap();
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let canonical_root = root.canonicalize().unwrap();
+        let (resolved, _) =
+            resolve_paths(vec!["good.csv".to_owned()], &PlaygroundHost("626f62")).unwrap();
+        let mut cursor = PathCursor::new(canonical_root.clone(), resolved);
+        let first = cursor.next_path().unwrap();
+        let second = cursor.next_path().unwrap();
+
+        let _ = std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(first, Some(canonical_root.join("good.csv")));
+        assert_eq!(second, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn playground_glob_scans_only_users_namespace() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "cdb_file_pg_glob_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let bob_dir = root.join(".playground").join("626f62");
+        let alice_dir = root.join(".playground").join("616c696365");
+        let other_dir = root.join("unrelated");
+        std::fs::create_dir_all(&bob_dir).unwrap();
+        std::fs::create_dir_all(&alice_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        std::fs::write(bob_dir.join("a.csv"), "id\n1\n").unwrap();
+        std::fs::set_permissions(&alice_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(&other_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let canonical_root = root.canonicalize().unwrap();
+        let (resolved, playground_only) = resolve_paths(
+            vec![".playground/626f62/*.csv".to_owned()],
+            &PlaygroundHost("626f62"),
+        )
+        .unwrap();
+        assert!(playground_only);
+        let mut cursor = PathCursor::new(canonical_root.clone(), resolved);
+        let first = cursor.next_path().unwrap();
+        let second = cursor.next_path().unwrap();
+
+        let _ = std::fs::set_permissions(&alice_dir, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(&other_dir, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(
+            first,
+            Some(
+                canonical_root
+                    .join(".playground")
+                    .join("626f62")
+                    .join("a.csv")
+            )
+        );
+        assert_eq!(second, None);
     }
 }

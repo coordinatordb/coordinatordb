@@ -694,9 +694,10 @@ impl Reducer<'_, '_, '_> {
                 return Ok(false);
             }
         }
+        let encoded_key_types = key_encoding_types(&self.a.group_types, &self.a.group_collations);
         for (key, group) in groups {
             let mut bytes = Vec::new();
-            write_values(&self.a.group_types, &key, &mut bytes)?;
+            write_values(&encoded_key_types, &key, &mut bytes)?;
             let mut payload = vec![1];
             write_values(&self.a.group_types, &group.key_vals, &mut payload)?;
             for state in group.aggs {

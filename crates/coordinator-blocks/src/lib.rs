@@ -570,19 +570,33 @@ pub fn read_block_with_dict(
                     "a transform chain cannot nest another chain",
                 ));
             }
-            let mut decoded = Vec::new();
-            let used = read_block_with_dict(inner, dict, &mut decoded)?;
-            if at + used != data.len() {
-                return Err(cannot_decompress("bytes follow an inner transformed block"));
-            }
             // Compute tight forward length upper bounds for each layer starting from the
-            // declared final `size` so stacked T64/Gorilla transforms cannot exponentially
-            // expand a tiny crafted payload before `decoded.len() != size` is checked.
+            // declared final `size` before decompressing `inner`, so a crafted chain cannot
+            // allocate gigabytes of RAM via an oversized inner block or exponentially expand
+            // stacked transforms before length bounds are checked.
             let mut max_lens = Vec::with_capacity(transforms.len());
             let mut cur_max = size;
             for &transform in &transforms {
                 max_lens.push(cur_max);
                 cur_max = transform::max_encoded_len(transform, cur_max)?;
+            }
+            let inner_len = inner_header.block_len();
+            if inner.len() < inner_len {
+                return Err(truncated(inner.len(), inner_len));
+            }
+            if at.checked_add(inner_len) != Some(data.len()) {
+                return Err(cannot_decompress("bytes follow an inner transformed block"));
+            }
+            if (inner_header.decompressed as usize) > cur_max {
+                return Err(cannot_decompress(format!(
+                    "transformed payload length {} exceeds chain bound {cur_max}",
+                    inner_header.decompressed
+                )));
+            }
+            let mut decoded = Vec::new();
+            let used = read_block_with_dict(inner, dict, &mut decoded)?;
+            if at + used != data.len() {
+                return Err(cannot_decompress("bytes follow an inner transformed block"));
             }
             if decoded.len() > cur_max {
                 return Err(cannot_decompress(format!(

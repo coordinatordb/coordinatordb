@@ -292,18 +292,40 @@ fn bitpack_type_info(ty: &DataType) -> Option<(usize, bool)> {
     }
 }
 
-/** Whether `ty` is eligible for `DELTA` / `DOUBLEDELTA` / `T64` transforms (not floats). */
+/** Unwrap any `SimpleAggregateFunction` wrappers to the underlying stored type. */
+fn unwrap_simple_agg(mut ty: &DataType) -> &DataType {
+    while let DataType::SimpleAggregateFunction(sig) = ty {
+        ty = &sig.args[0];
+    }
+    ty
+}
+
+/** Whether `ty` is a single-stream fixed-width non-float scalar eligible for `DELTA` / `DOUBLEDELTA` / `T64`. */
 fn integer_transform_width(ty: &DataType) -> Option<usize> {
     match ty {
-        DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64 => None,
-        DataType::FixedString(_) | DataType::String => None,
+        DataType::Float16
+        | DataType::BFloat16
+        | DataType::Float32
+        | DataType::Float64
+        | DataType::FixedString(_)
+        | DataType::String
+        | DataType::LowCardinality(_)
+        | DataType::Tuple(_)
+        | DataType::Geo(_)
+        | DataType::SimpleAggregateFunction(_) => None,
         _ => fixed_size(ty).filter(|w| matches!(w, 1 | 2 | 4 | 8 | 16)),
     }
 }
 
-/** Whether `ty` is a fixed-width scalar eligible for `RLE` (`width in {1, 2, 4, 8, 16}`). */
+/** Whether `ty` is a single-stream fixed-width scalar eligible for `RLE` (`width in {1, 2, 4, 8, 16}`). */
 fn rle_width(ty: &DataType) -> Option<usize> {
-    fixed_size(ty).filter(|w| matches!(w, 1 | 2 | 4 | 8 | 16))
+    match ty {
+        DataType::LowCardinality(_)
+        | DataType::Tuple(_)
+        | DataType::Geo(_)
+        | DataType::SimpleAggregateFunction(_) => None,
+        _ => fixed_size(ty).filter(|w| matches!(w, 1 | 2 | 4 | 8 | 16)),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -473,7 +495,7 @@ pub(crate) fn validate_and_resolve_column_codec(
     }
 
     let (outer_method, outer_level) = outer.unwrap_or((Method::None, 0));
-    let base = ty.remove_nullable();
+    let base = unwrap_simple_agg(ty).remove_nullable();
 
     // Check Stage B structural codecs.
     match stage_b {

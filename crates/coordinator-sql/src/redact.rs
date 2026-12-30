@@ -189,7 +189,8 @@ pub fn redact_sql_secrets(sql: &str) -> Cow<'_, str> {
             && i + 1 < tokens.len()
             && is_unquoted_ident_eq_any(sql, &tokens[i], &["s3", "r2"])
             && matches!(tokens[i + 1].kind, TokenKind::LParen)
-            && let Some((close_idx, secret_spans)) = collect_object_dest_secret_spans(tokens, i + 1)
+            && let Some((close_idx, secret_spans)) =
+                collect_object_dest_secret_spans(tokens, i + 1, lossy.error_start, sql.len())
         {
             for (start, end) in secret_spans {
                 replacements.push((start, end, Cow::Borrowed("'***'")));
@@ -225,8 +226,9 @@ pub fn redact_sql_secrets(sql: &str) -> Cow<'_, str> {
     }
 
     // If lexing stopped at an error (for example an unterminated string literal that triggers
-    // `INCOMPLETE_INPUT`) right after `PASSWORD` or `PASSWORD HASH`, redact the remaining tail
-    // starting at `err_start` so truncated user credentials never leak into logs or query_log.
+    // `INCOMPLETE_INPUT`) right after `PASSWORD`, `PASSWORD HASH`, `secret_access_key =`,
+    // `session_token =`, or `base_backup =`, redact the remaining tail starting at `err_start`
+    // so truncated credentials never leak into logs or query_log.
     if let Some(err_start) = lossy.error_start
         && err_start < sql.len()
     {
@@ -236,7 +238,15 @@ pub fn redact_sql_secrets(sql: &str) -> Cow<'_, str> {
             || (tokens.len() >= 2
                 && is_unquoted_ident_eq_any(sql, &tokens[tokens.len() - 2], &["password"])
                 && is_unquoted_ident_eq_any(sql, &tokens[tokens.len() - 1], &["hash"]));
-        if trailing_password {
+        let trailing_named_secret = tokens.len() >= 2
+            && matches!(tokens[tokens.len() - 1].kind, TokenKind::Eq)
+            && (is_ident_eq_any(
+                sql,
+                &tokens[tokens.len() - 2],
+                &["secret_access_key", "session_token"],
+            ) || (in_backup_or_restore
+                && is_ident_eq_any(sql, &tokens[tokens.len() - 2], &["base_backup"])));
+        if trailing_password || trailing_named_secret {
             replacements.push((err_start, sql.len(), Cow::Borrowed("'***'")));
         }
     }
@@ -292,7 +302,8 @@ fn redact_destination_text(dest: &str) -> Cow<'_, str> {
     if tokens.len() >= 2
         && is_unquoted_ident_eq_any(dest, &tokens[0], &["s3", "r2"])
         && matches!(tokens[1].kind, TokenKind::LParen)
-        && let Some((_, spans)) = collect_object_dest_secret_spans(tokens, 1)
+        && let Some((_, spans)) =
+            collect_object_dest_secret_spans(tokens, 1, lossy.error_start, dest.len())
         && !spans.is_empty()
     {
         let replacements = spans
@@ -306,12 +317,17 @@ fn redact_destination_text(dest: &str) -> Cow<'_, str> {
 
 /**
  * Given `lparen_idx` pointing at `(` of an `S3(...)` or `R2(...)` backup destination call,
- * return `(rparen_idx, spans_to_redact)` where 3-arg calls redact arg 2 (`secret_key`) and
+ * return `(close_idx, spans_to_redact)` where 3-arg calls redact arg 2 (`secret_key`) and
  * 4-arg calls redact args 2 and 3 (`secret_key` and `session_token`).
+ *
+ * Also handles truncated/unterminated calls (when lexing stopped at `error_start` inside
+ * the 3rd or 4th argument) so partial cloud secrets never leak into logs.
  */
 fn collect_object_dest_secret_spans(
     tokens: &[Token],
     lparen_idx: usize,
+    error_start: Option<usize>,
+    sql_len: usize,
 ) -> Option<(usize, Vec<(usize, usize)>)> {
     let mut depth = 0usize;
     let mut args: Vec<Vec<usize>> = Vec::new();
@@ -330,7 +346,7 @@ fn collect_object_dest_secret_spans(
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
                     if !current.is_empty() {
-                        args.push(current);
+                        args.push(std::mem::take(&mut current));
                     }
                     break;
                 }
@@ -339,7 +355,7 @@ fn collect_object_dest_secret_spans(
             TokenKind::Comma if depth == 1 => {
                 args.push(std::mem::take(&mut current));
             }
-            TokenKind::Eof => return None,
+            TokenKind::Eof => break,
             _ => {
                 if depth >= 1 {
                     current.push(j);
@@ -349,11 +365,51 @@ fn collect_object_dest_secret_spans(
         j += 1;
     }
 
+    let mut spans = Vec::new();
     if depth != 0 {
-        return None;
+        // Truncated/unterminated S3(...)/R2(...) call: redact any completed 3rd/4th
+        // arguments and any unterminated trailing 3rd/4th argument starting at `error_start`.
+        if depth != 1 {
+            return None;
+        }
+        if !current.is_empty() {
+            args.push(std::mem::take(&mut current));
+        }
+        let all_str = args
+            .iter()
+            .all(|arg| arg.len() == 1 && matches!(tokens[arg[0]].kind, TokenKind::Str(_)));
+        if !all_str {
+            return None;
+        }
+        let err_start = error_start.filter(|&pos| pos < sql_len);
+        match args.len() {
+            2 => {
+                // Unterminated 3rd argument (`secret_key`).
+                let err_start = err_start?;
+                spans.push((err_start, sql_len));
+                return Some((tokens.len().saturating_sub(1), spans));
+            }
+            3 => {
+                // Completed 3rd argument (`secret_key`) and optional unterminated 4th argument.
+                let sk_tok = &tokens[args[2][0]];
+                spans.push((sk_tok.start, sk_tok.end));
+                if let Some(err_start) = err_start {
+                    spans.push((err_start, sql_len));
+                }
+                return Some((tokens.len().saturating_sub(1), spans));
+            }
+            4 => {
+                // Completed 3rd and 4th arguments before truncation of `)`.
+                let sk_tok = &tokens[args[2][0]];
+                let st_tok = &tokens[args[3][0]];
+                spans.push((sk_tok.start, sk_tok.end));
+                spans.push((st_tok.start, st_tok.end));
+                return Some((tokens.len().saturating_sub(1), spans));
+            }
+            _ => return None,
+        }
     }
 
-    let mut spans = Vec::new();
     if matches!(args.len(), 3 | 4)
         && args
             .iter()
@@ -630,6 +686,42 @@ mod tests {
         assert_eq!(
             redact_sql_secrets(profile_with_secret),
             "CREATE SETTINGS PROFILE p SETTINGS secret_access_key = '***', max_workers = 4"
+        );
+    }
+
+    #[test]
+    fn redacts_unterminated_cloud_secrets_and_backup_destinations() {
+        let trunc_sk =
+            "SELECT * FROM s3('s3://b/a.parquet', SETTINGS secret_access_key = 'sk-unterminated";
+        assert_eq!(
+            redact_sql_secrets(trunc_sk),
+            "SELECT * FROM s3('s3://b/a.parquet', SETTINGS secret_access_key = '***'"
+        );
+
+        let trunc_tok =
+            "SELECT * FROM r2('r2://b/a.parquet', SETTINGS session_token = 'tok-unterminated";
+        assert_eq!(
+            redact_sql_secrets(trunc_tok),
+            "SELECT * FROM r2('r2://b/a.parquet', SETTINGS session_token = '***'"
+        );
+
+        let trunc_backup_sk = "BACKUP ALL TO S3('s3://b/p', 'AKIA123', 'sk-unterminated";
+        assert_eq!(
+            redact_sql_secrets(trunc_backup_sk),
+            "BACKUP ALL TO S3('s3://b/p', 'AKIA123', '***'"
+        );
+
+        let trunc_backup_tok =
+            "BACKUP ALL TO R2('r2://b/p', 'AKIA123', 'sk-secret', 'tok-unterminated";
+        assert_eq!(
+            redact_sql_secrets(trunc_backup_tok),
+            "BACKUP ALL TO R2('r2://b/p', 'AKIA123', '***', '***'"
+        );
+
+        let trunc_base_backup = "BACKUP ALL TO S3('prod', 'inc') SETTINGS base_backup = 'S3(''s3://b/base'', ''AK'', ''SK0";
+        assert_eq!(
+            redact_sql_secrets(trunc_base_backup),
+            "BACKUP ALL TO S3('prod', 'inc') SETTINGS base_backup = '***'"
         );
     }
 }

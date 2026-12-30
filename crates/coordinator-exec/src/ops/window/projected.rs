@@ -17,7 +17,7 @@ use crate::ops::parallel::WorkerCtx;
 use crate::pipeline::Processor;
 use crate::runtime::Runtime;
 
-use super::engine::{unsigned_window_key, visit_unsigned_window_keys};
+use super::engine::{Float64Column, unsigned_window_key, visit_unsigned_window_keys};
 use super::{eval_const_f64, eval_const_usize, set_reservation};
 
 /**
@@ -693,7 +693,10 @@ fn try_projected_whole_partition<'e>(
     projected_cols: Option<&[usize]>,
     env: Env<'e>,
 ) -> Result<Option<Box<dyn BlockCursor + 'e>>> {
-    if window.functions.is_empty() || window.functions.len() > 4 {
+    if window.functions.is_empty()
+        || window.functions.len() > 4
+        || projected_cols.is_some_and(|cols| cols.len() > 4)
+    {
         return Ok(None);
     }
     let first_wf = &window.functions[0];
@@ -856,13 +859,8 @@ impl WholePartWorker {
         }
         let part_col = block.column(part_col_idx)?;
         let val_col = block.column(val_col_idx)?;
-        let Some((val_buf, val_sel)) = val_col.buffer() else {
-            return Err(Error::internal("expected buffered Float64 window payload"));
-        };
-        let ColumnView::Float64(vals_slice) = val_buf.view().values else {
-            return Err(Error::internal("expected Float64 window payload"));
-        };
-        let vals_contig = val_sel.contiguous(vals_slice);
+        let vals = Float64Column::from_column(val_col, "window payload")?;
+        let vals_contig = vals.contiguous();
 
         // Fast path: stats-only (no endpoints) with contiguous UInt64 partition + Float64 values.
         if !need_endpoints
@@ -917,9 +915,8 @@ impl WholePartWorker {
         })?;
         if !need_endpoints {
             for row in 0..n {
-                let v = vals_contig.map_or_else(|| vals_slice[val_sel.source_row(row)], |c| c[row]);
                 let pk = self.row_parts[row];
-                self.slot_mut(pk)?.add_stats(v);
+                self.slot_mut(pk)?.add_stats(vals.get(row));
             }
             return Ok(());
         }
@@ -929,11 +926,14 @@ impl WholePartWorker {
         match order_spec {
             WholeOrderSpec::None => {
                 for row in 0..n {
-                    let v =
-                        vals_contig.map_or_else(|| vals_slice[val_sel.source_row(row)], |c| c[row]);
                     let pk = self.row_parts[row];
-                    self.slot_mut(pk)?
-                        .add_endpoint(0, 0, base_first + row as u128, v, need_stats);
+                    self.slot_mut(pk)?.add_endpoint(
+                        0,
+                        0,
+                        base_first + row as u128,
+                        vals.get(row),
+                        need_stats,
+                    );
                 }
             }
             WholeOrderSpec::OneU32 { col0, mask0 } => {
@@ -943,12 +943,15 @@ impl WholePartWorker {
                     Ok(())
                 })?;
                 for row in 0..n {
-                    let v =
-                        vals_contig.map_or_else(|| vals_slice[val_sel.source_row(row)], |c| c[row]);
                     let pk = self.row_parts[row];
                     let k0 = self.scratch_k0[row];
-                    self.slot_mut(pk)?
-                        .add_endpoint(k0, 0, base_first + row as u128, v, need_stats);
+                    self.slot_mut(pk)?.add_endpoint(
+                        k0,
+                        0,
+                        base_first + row as u128,
+                        vals.get(row),
+                        need_stats,
+                    );
                 }
             }
             WholeOrderSpec::OneU64 { col0, mask0 } => {
@@ -958,12 +961,15 @@ impl WholePartWorker {
                     Ok(())
                 })?;
                 for row in 0..n {
-                    let v =
-                        vals_contig.map_or_else(|| vals_slice[val_sel.source_row(row)], |c| c[row]);
                     let pk = self.row_parts[row];
                     let k0 = self.scratch_k0[row];
-                    self.slot_mut(pk)?
-                        .add_endpoint(k0, 0, base_first + row as u128, v, need_stats);
+                    self.slot_mut(pk)?.add_endpoint(
+                        k0,
+                        0,
+                        base_first + row as u128,
+                        vals.get(row),
+                        need_stats,
+                    );
                 }
             }
             WholeOrderSpec::U32ThenU64 {
@@ -983,8 +989,6 @@ impl WholePartWorker {
                     Ok(())
                 })?;
                 for row in 0..n {
-                    let v =
-                        vals_contig.map_or_else(|| vals_slice[val_sel.source_row(row)], |c| c[row]);
                     let pk = self.row_parts[row];
                     let k0 = self.scratch_k0[row];
                     let k1 = self.scratch_k1[row];
@@ -992,7 +996,7 @@ impl WholePartWorker {
                         k0,
                         k1,
                         base_first + row as u128,
-                        v,
+                        vals.get(row),
                         need_stats,
                     );
                 }
@@ -1391,15 +1395,8 @@ impl PeerWorkerState {
         let part_col = block.column(part_col_idx)?;
         let order_col = block.column(order_col_idx)?;
         let val_col = block.column(val_col_idx)?;
-        let Some((val_buf, val_sel)) = val_col.buffer() else {
-            return Err(Error::internal(
-                "expected buffered Float64 peer range payload",
-            ));
-        };
-        let ColumnView::Float64(vals_slice) = val_buf.view().values else {
-            return Err(Error::internal("expected Float64 peer range payload"));
-        };
-        let vals_contig = val_sel.contiguous(vals_slice);
+        let vals = Float64Column::from_column(val_col, "peer range payload")?;
+        let vals_contig = vals.contiguous();
 
         self.row_parts.clear();
         if is_string_part {
@@ -1485,7 +1482,7 @@ impl PeerWorkerState {
         for row in 0..n {
             let pid = self.row_parts[row] as usize;
             let ord = self.row_orders[row];
-            let v = vals_contig.map_or_else(|| vals_slice[val_sel.source_row(row)], |c| c[row]);
+            let v = vals.get(row);
             self.parts[pid].add(ord, v, &mut self.held)?;
         }
         Ok(())
@@ -2087,13 +2084,8 @@ impl ProjectedLagCursor<'_> {
             }
             let part_col = block.column(self.part_col)?;
             let val_col = block.column(self.val_col)?;
-            let Some((val_buf, val_sel)) = val_col.buffer() else {
-                return Err(Error::internal("expected buffered Float64 lag payload"));
-            };
-            let ColumnView::Float64(vals_slice) = val_buf.view().values else {
-                return Err(Error::internal("expected Float64 lag payload"));
-            };
-            let vals_contig = val_sel.contiguous(vals_slice);
+            let vals = Float64Column::from_column(val_col, "lag payload")?;
+            let vals_contig = vals.contiguous();
 
             row_parts.clear();
             row_parts.reserve(n);
@@ -2157,10 +2149,7 @@ impl ProjectedLagCursor<'_> {
                         let will_grow = p.vals.len() == p.vals.capacity();
                         let before = if will_grow { p.bytes() } else { 0 };
                         p.k0_u32.push(scratch_u32[row]);
-                        p.vals.push(
-                            vals_contig
-                                .map_or_else(|| vals_slice[val_sel.source_row(row)], |c| c[row]),
-                        );
+                        p.vals.push(vals.get(row));
                         if will_grow {
                             tracked += p.bytes().saturating_sub(before);
                         }
@@ -2194,8 +2183,7 @@ impl ProjectedLagCursor<'_> {
                             let will_grow = p.vals.len() == p.vals.capacity()
                                 || (p.k0_u64.is_empty() && k > u64::from(u32::MAX));
                             let before = if will_grow { p.bytes() } else { 0 };
-                            let v = vals_contig
-                                .map_or_else(|| vals_slice[val_sel.source_row(row)], |c| c[row]);
+                            let v = vals.get(row);
                             p.push_one_u64(k, v);
                             if will_grow {
                                 tracked += p.bytes().saturating_sub(before);
@@ -2237,8 +2225,7 @@ impl ProjectedLagCursor<'_> {
                             let will_grow = p.vals.len() == p.vals.capacity()
                                 || (p.k1_u64.is_empty() && k1 > u64::from(u32::MAX));
                             let before = if will_grow { p.bytes() } else { 0 };
-                            let v = vals_contig
-                                .map_or_else(|| vals_slice[val_sel.source_row(row)], |c| c[row]);
+                            let v = vals.get(row);
                             p.push_u32_u64(scratch_u32[row], k1, v);
                             if will_grow {
                                 tracked += p.bytes().saturating_sub(before);

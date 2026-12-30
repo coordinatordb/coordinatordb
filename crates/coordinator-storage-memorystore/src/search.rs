@@ -14,7 +14,6 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use coordinator_catalog::{SkippingIndex, SkippingIndexKind, TableDef};
-use coordinator_columns::ColumnBuffer;
 use coordinator_files::FileStore;
 use coordinator_memory::MemoryTracker;
 use coordinator_storage::{
@@ -107,7 +106,7 @@ impl SearchIndexCache {
                 "vector_for requires a vector_similarity index",
             ));
         };
-        let content_hash = column_fingerprint(&block.block, column_name)?;
+        let content_hash = column_fingerprint(&block.block, column_name, &index.data_type)?;
         let file_name = vector_file_name(table_id, index.id, block.id());
         let built = if files.durable()
             && files.exists(&file_name)?
@@ -158,7 +157,7 @@ impl SearchIndexCache {
         let SkippingIndexKind::FullText(def) = index.kind else {
             return Err(Error::internal("text_for requires a full_text index"));
         };
-        let content_hash = column_fingerprint(&block.block, column_name)?;
+        let content_hash = column_fingerprint(&block.block, column_name, &index.data_type)?;
         let file_name = text_file_name(table_id, index.id, block.id());
         let built = if files.durable()
             && files.exists(&file_name)?
@@ -169,7 +168,13 @@ impl SearchIndexCache {
         {
             loaded
         } else {
-            let built = build_text_index(def, &block.block, column_name, content_hash)?;
+            let built = build_text_index(
+                def,
+                &index.data_type,
+                &block.block,
+                column_name,
+                content_hash,
+            )?;
             if files.durable() {
                 let bytes = built.to_bytes()?;
                 write_store_file(files, table_id, &file_name, &bytes)?;
@@ -263,13 +268,8 @@ fn read_store_file(files: &dyn FileStore, path: &str) -> Result<Vec<u8>> {
 }
 
 /** Compute a deterministic 64-bit content fingerprint of `column_name` inside `block`. */
-fn column_fingerprint(block: &Block, column_name: &str) -> Result<u64> {
-    let Some(col_idx) = block.schema.index_of(column_name) else {
-        return Err(Error::internal(format!(
-            "indexed column {column_name} missing from memory block"
-        )));
-    };
-    let column = &block.columns[col_idx];
+fn column_fingerprint(block: &Block, column_name: &str, data_type: &DataType) -> Result<u64> {
+    let source = crate::columns::ColumnSource::of(&block.schema, column_name, data_type)?;
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mix = |h: &mut u64, bytes: &[u8]| {
         for &b in bytes {
@@ -277,9 +277,12 @@ fn column_fingerprint(block: &Block, column_name: &str) -> Result<u64> {
             *h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
     };
+    let type_name = data_type.to_string();
+    mix(&mut hash, &(type_name.len() as u64).to_le_bytes());
+    mix(&mut hash, type_name.as_bytes());
     mix(&mut hash, &block.rows.to_le_bytes());
     for row in 0..block.rows as usize {
-        let val = column.value(row)?;
+        let val = source.value(&block.columns, row)?;
         mix_value_hash(&mut hash, &val, mix);
     }
     Ok(hash)
@@ -578,12 +581,7 @@ fn build_vector_index(
     content_hash: u64,
 ) -> Result<MemoryStoreVectorIndex> {
     let scalar = VectorScalar::from_data_type(data_type)?;
-    let Some(col_idx) = block.schema.index_of(column_name) else {
-        return Err(Error::internal(format!(
-            "vector column {column_name} missing from memory block"
-        )));
-    };
-    let column: &ColumnBuffer = &block.columns[col_idx];
+    let source = crate::columns::ColumnSource::of(&block.schema, column_name, data_type)?;
     let rows = block.rows;
     let dims = def.dimensions as usize;
     let index =
@@ -596,7 +594,7 @@ fn build_vector_index(
     let mut scratch_f64 = vec![0.0f64; dims];
 
     for row in 0..rows {
-        let value = column.value(row as usize)?;
+        let value = source.value(&block.columns, row as usize)?;
         let Value::Array(elements) = value else {
             return Err(Error::new(
                 ErrorCode::IllegalTypeOfArgument,
@@ -1170,12 +1168,11 @@ impl MemoryStoreTextIndex {
         let k1 = self.def.k1;
         let b = self.def.b;
 
-        // Fast path for single-term queries: scan postings directly without Tantivy collector overhead.
-        if query_terms.len() == 1
-            && !query.contains('"')
-            && !query.contains('-')
-            && !query.contains("NOT")
-        {
+        // Fast path for plain single-term queries: scan postings directly without Tantivy
+        // collector overhead. Non-alphanumeric queries (fuzzy `~`, wildcards `*`/`?`, phrases,
+        // underscores that Tantivy tokenizes as adjacent phrases, fields, negation) fall through
+        // to Tantivy's searcher so query semantics are preserved.
+        if query_terms.len() == 1 && is_plain_single_term(query) {
             let (Some(tid), idf) = query_terms[0] else {
                 return Ok((Vec::new(), 0));
             };
@@ -1405,6 +1402,13 @@ impl MemoryStoreTextIndex {
     }
 }
 
+fn is_plain_single_term(query: &str) -> bool {
+    let trimmed = query.trim();
+    !trimmed.is_empty()
+        && trimmed.chars().all(|c| c.is_ascii_alphanumeric())
+        && !matches!(trimmed, "AND" | "OR" | "NOT")
+}
+
 fn parse_pure_and(query: &str) -> Option<Vec<&str>> {
     let trimmed = query.trim();
     if trimmed.contains('"')
@@ -1429,7 +1433,9 @@ fn parse_pure_and(query: &str) -> Option<Vec<&str>> {
                 return None;
             }
         } else {
-            if !part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            if !part.chars().all(|c| c.is_ascii_alphanumeric())
+                || matches!(part, "AND" | "OR" | "NOT")
+            {
                 return None;
             }
             terms.push(part);
@@ -1491,16 +1497,12 @@ fn collect_scores(iter: impl Iterator<Item = (u64, f64)>, top_k: Option<usize>) 
 
 fn build_text_index(
     def: TextIndexDef,
+    data_type: &DataType,
     block: &Block,
     column_name: &str,
     content_hash: u64,
 ) -> Result<MemoryStoreTextIndex> {
-    let Some(col_idx) = block.schema.index_of(column_name) else {
-        return Err(Error::internal(format!(
-            "text column {column_name} missing from memory block"
-        )));
-    };
-    let column: &ColumnBuffer = &block.columns[col_idx];
+    let source = crate::columns::ColumnSource::of(&block.schema, column_name, data_type)?;
     let mut schema = Schema::builder();
     let row_field = schema.add_u64_field(ROW_FIELD, FAST);
     let indexing = TextFieldIndexing::default()
@@ -1528,7 +1530,7 @@ fn build_text_index(
     let mut doc_terms: HashMap<u32, u32> = HashMap::new();
 
     for row in 0..rows {
-        let value = column.value(row)?;
+        let value = source.value(&block.columns, row)?;
         let text = match &value {
             Value::String(bytes) => std::str::from_utf8(bytes).map_err(|_| {
                 Error::new(
@@ -2019,5 +2021,83 @@ impl ScanCursor for SingleBlockCursor {
             return Ok(Some(out));
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block::BlockSchema;
+    use coordinator_columns::ColumnBuffer;
+
+    #[test]
+    fn text_index_handles_missing_column_in_older_block_and_respects_query_syntax() {
+        // Older block created before `ALTER TABLE ADD COLUMN body String`.
+        let mut id_col = ColumnBuffer::new(&DataType::Int64);
+        id_col.push(Value::Int64(1)).unwrap();
+        let old_block = Block::new(
+            1,
+            Arc::new(BlockSchema {
+                names: vec!["id".to_owned()],
+                types: vec![DataType::Int64],
+            }),
+            vec![id_col],
+        );
+        let fp = column_fingerprint(&old_block, "body", &DataType::String).unwrap();
+        let old_idx = build_text_index(
+            TextIndexDef::default(),
+            &DataType::String,
+            &old_block,
+            "body",
+            fp,
+        )
+        .unwrap();
+        assert_eq!(old_idx.doc_lengths, vec![0]);
+
+        // Newer block containing `body` strings to test fast-path vs Tantivy semantics.
+        let mut body_col = ColumnBuffer::new(&DataType::String);
+        body_col.push(Value::string("hello world")).unwrap();
+        body_col.push(Value::string("hello hello world")).unwrap();
+        body_col.push(Value::string("bar middle foo")).unwrap();
+        body_col.push(Value::string("foo bar extra")).unwrap();
+        let block = Block::new(
+            2,
+            Arc::new(BlockSchema {
+                names: vec!["body".to_owned()],
+                types: vec![DataType::String],
+            }),
+            vec![body_col],
+        );
+        let fp2 = column_fingerprint(&block, "body", &DataType::String).unwrap();
+        let idx = build_text_index(
+            TextIndexDef::default(),
+            &DataType::String,
+            &block,
+            "body",
+            fp2,
+        )
+        .unwrap();
+
+        let mut stats = CorpusStats::default();
+        let terms = idx.terms("hello world foo bar").unwrap();
+        idx.add_stats(&terms, &mut stats);
+
+        // `hello_hello` splits into an adjacent phrase `"hello hello"`, so only row 1 matches.
+        assert!(!is_plain_single_term("hello_hello"));
+        let (hits, _) = idx.search("hello_hello", &stats, None, None).unwrap();
+        let rows: Vec<u64> = hits.into_iter().map(|(r, _)| r).collect();
+        assert_eq!(rows, vec![1]);
+
+        // `foo_bar AND foo` requires the adjacent phrase `"foo bar"`, so row 2 ("bar middle foo")
+        // must NOT match via the pure-AND fast path; only row 3 matches.
+        assert!(parse_pure_and("foo_bar AND foo").is_none());
+        let (hits_and, _) = idx.search("foo_bar AND foo", &stats, None, None).unwrap();
+        let rows_and: Vec<u64> = hits_and.into_iter().map(|(r, _)| r).collect();
+        assert_eq!(rows_and, vec![3]);
+
+        // Plain single-term and plain pure-AND still take the fast paths.
+        assert!(is_plain_single_term("hello"));
+        assert!(!is_plain_single_term("hello~1"));
+        assert_eq!(parse_pure_and("foo AND bar"), Some(vec!["foo", "bar"]));
     }
 }

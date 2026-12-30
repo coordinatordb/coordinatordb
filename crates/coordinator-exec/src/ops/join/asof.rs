@@ -188,9 +188,19 @@ impl BlockAsofJoinCursor<'_> {
                 };
                 let mut eq_cols = Vec::with_capacity(self.right_eq_keys.len());
                 for (expr, ty) in self.right_eq_keys.iter().zip(self.eq_key_types) {
-                    eq_cols.push(eval_block(expr, ty, &block, &mut ctx)?);
+                    eq_cols.push(eval_block(
+                        expr,
+                        &ty.make_nullable_safe(),
+                        &block,
+                        &mut ctx,
+                    )?);
                 }
-                let ineq_col = eval_block(self.right_ineq_key, self.ineq_type, &block, &mut ctx)?;
+                let ineq_col = eval_block(
+                    self.right_ineq_key,
+                    &self.ineq_type.make_nullable_safe(),
+                    &block,
+                    &mut ctx,
+                )?;
                 (eq_cols, ineq_col)
             };
 
@@ -363,10 +373,19 @@ impl BlockCursor for BlockAsofJoinCursor<'_> {
                 };
                 let mut eq_cols = Vec::with_capacity(self.left_eq_keys.len());
                 for (expr, ty) in self.left_eq_keys.iter().zip(self.eq_key_types) {
-                    eq_cols.push(eval_block(expr, ty, &left_block, &mut ctx)?);
+                    eq_cols.push(eval_block(
+                        expr,
+                        &ty.make_nullable_safe(),
+                        &left_block,
+                        &mut ctx,
+                    )?);
                 }
-                let ineq_col =
-                    eval_block(self.left_ineq_key, self.ineq_type, &left_block, &mut ctx)?;
+                let ineq_col = eval_block(
+                    self.left_ineq_key,
+                    &self.ineq_type.make_nullable_safe(),
+                    &left_block,
+                    &mut ctx,
+                )?;
                 (eq_cols, ineq_col)
             };
 

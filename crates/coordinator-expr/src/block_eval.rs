@@ -2519,7 +2519,7 @@ pub fn eval_block(
                 {
                     return Ok(column);
                 }
-                if name == "json_valid"
+                if name == "is_valid_json"
                     && *ty == DataType::UInt8
                     && let [doc] = args.as_slice()
                     && let Some(column) = constructed_json_valid(doc, block, ctx)?
@@ -3202,6 +3202,7 @@ fn parse_json_int_template<'a>(expr: &'a EvalExpr) -> Option<JsonTemplateNode<'a
             loop {
                 let b = self.next_byte()?;
                 if b == b'"' {
+                    std::str::from_utf8(&key).ok()?;
                     return Some(key);
                 }
                 if b == b'\\' || b < 0x20 {
@@ -3665,19 +3666,14 @@ fn constructed_uuid_from_padded_uint(
     {
         return Ok(None);
     }
-    // Never skip evaluating other `concat(...)` arguments if any argument could throw or
-    // have side effects (e.g. `to_string(int_div(1, 0))` or `nextval(...)`).
-    let all_infallible = args.iter().all(|arg| match arg {
-        EvalExpr::Literal(Value::String(_)) | EvalExpr::Column(_) => true,
-        _ => match_to_string_uint(arg)
-            .is_some_and(|(inner, _)| matches!(inner, EvalExpr::Column(_) | EvalExpr::Literal(_))),
-    });
-    if !all_infallible {
-        return Ok(None);
-    }
     let Some(spec) = match_padded_uint_concat(args) else {
         return Ok(None);
     };
+    // Require a pure, infallible source expression because the loop below may fall back to the
+    // regular evaluator if any row reaches `10^width`, and must not double-evaluate side effects.
+    if !matches!(spec.expr, EvalExpr::Column(_) | EvalExpr::Literal(_)) {
+        return Ok(None);
+    }
     if !spec.left || spec.pad_byte != b'0' || !spec.suffix.is_empty() || spec.width == 0 {
         return Ok(None);
     }
@@ -4317,15 +4313,19 @@ fn json_slots_are_value_invariant(json: &[u8], slots: &[(usize, usize, bool)]) -
             let mut escape_hits_slot = false;
             while i < json.len() {
                 if json[i] == b'\\' {
-                    let esc_target = i + 1;
+                    let esc_end = if json.get(i + 1) == Some(&b'u') {
+                        (i + 6).min(json.len())
+                    } else {
+                        (i + 2).min(json.len())
+                    };
                     if slots[slot_idx..]
                         .iter()
-                        .take_while(|&&(s, _, _)| s <= esc_target)
-                        .any(|&(s, e, _)| s <= esc_target && esc_target < e)
+                        .take_while(|&&(s, _, _)| s < esc_end)
+                        .any(|&(s, e, _)| s < esc_end && e > i + 1)
                     {
                         escape_hits_slot = true;
                     }
-                    i += 2;
+                    i = esc_end;
                     continue;
                 }
                 if json[i] == b'"' {
@@ -10480,5 +10480,44 @@ fn is_pure_non_null_scalar(expr: &EvalExpr, block: &Block) -> bool {
                 && args.iter().all(|a| is_pure_non_null_scalar(a, block))
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_slots_reject_unicode_escape_overlap() {
+        // `{"a":"\uD000"}` with slot at byte 9..10 (the digit inside `\uD_00`).
+        // Probes `0` (`\uD000`) and `42` (`\uD4200`) are valid JSON, while runtime
+        // value `8` produces illegal lone surrogate `\uD800`.
+        let probe = br#"{"a":"\uD000"}"#;
+        assert!(!json_slots_are_value_invariant(probe, &[(9, 10, true)]));
+
+        // A slot immediately *after* a complete `\u0041` escape is safe.
+        let after_escape = br#"{"a":"\u00410"}"#;
+        assert!(json_slots_are_value_invariant(
+            after_escape,
+            &[(12, 13, true)]
+        ));
+    }
+
+    #[test]
+    fn parse_json_int_template_rejects_invalid_utf8_keys() {
+        let bad_key = EvalExpr::Concat {
+            left: Box::new(EvalExpr::Literal(Value::String(
+                vec![b'{', b'"', 0xff, b'"', b':'].into_boxed_slice(),
+            ))),
+            right: Box::new(EvalExpr::Literal(Value::String(
+                b"{}}".to_vec().into_boxed_slice(),
+            ))),
+        };
+        assert!(parse_json_int_template(&bad_key).is_none());
+
+        let valid_utf8_key = EvalExpr::Literal(Value::String(
+            "{\"ключ\":{}}".as_bytes().to_vec().into_boxed_slice(),
+        ));
+        assert!(parse_json_int_template(&valid_utf8_key).is_some());
     }
 }

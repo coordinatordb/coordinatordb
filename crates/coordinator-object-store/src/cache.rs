@@ -28,6 +28,7 @@ use crate::backend::{BackendMetricsSnapshot, ObjectBackend};
 const CACHE_SHARDS: usize = 16;
 const MAX_COALESCE_CHUNKS: u64 = 8;
 const BLOCK_HEADER_BYTES: usize = 4;
+const BLOCK_SIZE_MARKER: &str = "block_size";
 
 static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -157,6 +158,9 @@ impl LocalBlockCache {
                 ),
             )
         })?;
+        if cfg.max_size > 0 {
+            reconcile_block_size_marker(&cfg.path, cfg.block_size)?;
+        }
 
         let shard_limit = if cfg.max_size == 0 {
             0
@@ -261,7 +265,9 @@ impl LocalBlockCache {
                 blob_id,
                 chunk_index: chunk,
             };
-            if let Some(chunk_bytes) = self.try_read_cached(key) {
+            let expected_chunk_len =
+                (blob_size - chunk * self.block_size).min(self.block_size) as usize;
+            if let Some(chunk_bytes) = self.try_read_cached(key, expected_chunk_len) {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 copy_chunk_into_dst(chunk, self.block_size, offset, dst, &chunk_bytes);
                 chunk += 1;
@@ -272,6 +278,15 @@ impl LocalBlockCache {
             if let Some(slot) = self.lookup_inflight(key) {
                 self.single_flight_dedups.fetch_add(1, Ordering::Relaxed);
                 let chunk_bytes = slot.wait()?;
+                if chunk_bytes.len() != expected_chunk_len {
+                    return Err(Error::new(
+                        ErrorCode::ObjectStorageError,
+                        format!(
+                            "short remote chunk for {remote_key} chunk {chunk}: expected {expected_chunk_len}, got {}",
+                            chunk_bytes.len()
+                        ),
+                    ));
+                }
                 copy_chunk_into_dst(chunk, self.block_size, offset, dst, &chunk_bytes);
                 chunk += 1;
                 continue;
@@ -481,7 +496,7 @@ impl LocalBlockCache {
         shard.entries.contains_key(&key)
     }
 
-    fn try_read_cached(&self, key: CacheKey) -> Option<Bytes> {
+    fn try_read_cached(&self, key: CacheKey, expected_len: usize) -> Option<Bytes> {
         let meta = {
             let mut shard = self.shards[key.shard_index()]
                 .lock()
@@ -495,9 +510,15 @@ impl LocalBlockCache {
             entry
         };
 
+        if meta.payload_len as usize != expected_len {
+            // Cached block size does not match the expected chunk length; evict and self-heal.
+            self.evict_key(key);
+            return None;
+        }
+
         let path = self.root.join(key.relative_path());
         match fs::read(&path) {
-            Ok(raw) if raw.len() == BLOCK_HEADER_BYTES + meta.payload_len as usize => {
+            Ok(raw) if raw.len() == BLOCK_HEADER_BYTES + expected_len => {
                 let stored_crc = u32::from_be_bytes(raw[..4].try_into().expect("4 bytes"));
                 let payload = &raw[4..];
                 if !self.verify_checksums
@@ -686,6 +707,10 @@ impl LocalBlockCache {
                     continue;
                 }
                 let payload_len = meta.len() - BLOCK_HEADER_BYTES as u64;
+                if payload_len == 0 || payload_len > self.block_size {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
                 let mut hdr = [0u8; BLOCK_HEADER_BYTES];
                 let ok_hdr = File::open(&path)
                     .and_then(|f| f.read_exact_at(&mut hdr, 0))
@@ -702,7 +727,7 @@ impl LocalBlockCache {
                 let mut shard = self.shards[key.shard_index()]
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                if shard.used_bytes + payload_len > self.shard_limit {
+                if shard.used_bytes.saturating_add(payload_len) > self.shard_limit {
                     let _ = fs::remove_file(&path);
                     continue;
                 }
@@ -718,6 +743,66 @@ impl LocalBlockCache {
             }
         }
     }
+}
+
+/**
+ * Verify that the on-disk cache's persisted `block_size` matches `block_size`.
+ *
+ * Chunk filenames address `[chunk_index * block_size .. (chunk_index + 1) * block_size)`.
+ * If the configured `block_size` changed across restarts (or the marker is missing/corrupt),
+ * purge `b/` so stale chunks from a different alignment can never be served at the wrong offset.
+ */
+fn reconcile_block_size_marker(root: &Path, block_size: u64) -> Result<()> {
+    let marker_path = root.join(BLOCK_SIZE_MARKER);
+    let existing = fs::read(&marker_path)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u64::from_le_bytes);
+    if existing == Some(block_size) {
+        return Ok(());
+    }
+    let blocks_dir = root.join("b");
+    if blocks_dir.exists() {
+        let _ = fs::remove_dir_all(&blocks_dir);
+    }
+    fs::create_dir_all(&blocks_dir).map_err(|err| {
+        Error::new(
+            ErrorCode::IoError,
+            format!(
+                "cannot recreate object cache directory {}: {err}",
+                blocks_dir.display()
+            ),
+        )
+    })?;
+    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = root.join(format!("{BLOCK_SIZE_MARKER}.tmp.{seq}"));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(&block_size.to_le_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(Error::new(
+            ErrorCode::IoError,
+            format!(
+                "cannot write object cache block_size marker {}: {err}",
+                marker_path.display()
+            ),
+        ));
+    }
+    if let Err(err) = fs::rename(&tmp_path, &marker_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(Error::new(
+            ErrorCode::IoError,
+            format!(
+                "cannot publish object cache block_size marker {}: {err}",
+                marker_path.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn copy_chunk_into_dst(

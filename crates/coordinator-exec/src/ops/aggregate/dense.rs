@@ -126,6 +126,17 @@ pub(super) fn shared_quantile_plan(a: &Aggregate) -> Option<SharedQuantilePlan> 
         let Some(level_i) = call_i.bound.kernel.exact_float_quantile_level() else {
             continue;
         };
+        // Only deterministic, side-effect-free arguments and filters may share one evaluation;
+        // skipping a follower over e.g. `randCanonical()` or `nextval()` would drop calls and
+        // correlate independent samples.
+        if !call_i.args.iter().all(coordinator_plan::runs_anywhere)
+            || call_i
+                .filter
+                .as_ref()
+                .is_some_and(|filter| !coordinator_plan::runs_anywhere(filter))
+        {
+            continue;
+        }
         let mut members = vec![(i, level_i)];
         for j in (i + 1)..n {
             if visited[j] {
@@ -1566,5 +1577,147 @@ pub(super) fn numeric_group_value(ty: &DataType, key: Option<u64>) -> Value {
             Value::Float64(f64::from_bits(key))
         }
         _ => Value::UInt64(key),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use coordinator_expr::{
+        AggregateAccumulator, AggregateCall, AggregateFunction, AggregateKernel, BoundAggregate,
+        BoundScalar, EvalExpr, FnContext, ScalarFunction, ScalarKernel,
+    };
+    use coordinator_plan::{Aggregate, AggregatePhase, PlanNode};
+    use coordinator_types::{ArgType, Collation, DataType, Result, Value};
+
+    use super::shared_quantile_plan;
+
+    #[derive(Debug)]
+    struct StubExactQuantile(f64);
+
+    impl AggregateFunction for StubExactQuantile {
+        fn bind(
+            &self,
+            _name: &str,
+            _args: &[DataType],
+            _collation: Collation,
+        ) -> Result<BoundAggregate> {
+            Ok(BoundAggregate {
+                return_type: DataType::Float64,
+                kernel: Arc::new(StubExactQuantile(self.0)),
+            })
+        }
+    }
+
+    impl AggregateKernel for StubExactQuantile {
+        fn exact_float_quantile_level(&self) -> Option<f64> {
+            Some(self.0)
+        }
+
+        fn new_accumulator(&self) -> Box<dyn AggregateAccumulator> {
+            unreachable!("not executed in plan-only unit test")
+        }
+    }
+
+    #[derive(Debug)]
+    struct NonDeterministicScalar;
+
+    impl ScalarFunction for NonDeterministicScalar {
+        fn bind(
+            &self,
+            _name: &str,
+            _args: &[ArgType<'_>],
+            _collation: Collation,
+        ) -> Result<BoundScalar> {
+            Ok(BoundScalar {
+                return_type: DataType::Float64,
+                kernel: Arc::new(NonDeterministicScalar),
+            })
+        }
+
+        fn deterministic(&self) -> bool {
+            false
+        }
+    }
+
+    impl ScalarKernel for NonDeterministicScalar {
+        fn signature(&self) -> Option<(&str, &[DataType], Collation)> {
+            Some(("nondet", &[], Collation::Binary))
+        }
+
+        fn call(&self, _args: &[Value], _ctx: &mut dyn FnContext) -> Result<Value> {
+            Ok(Value::Float64(0.0))
+        }
+    }
+
+    fn quantile_call(level: f64, arg: EvalExpr, filter: Option<EvalExpr>) -> AggregateCall {
+        let func: Arc<dyn AggregateFunction> = Arc::new(StubExactQuantile(level));
+        let bound = func
+            .bind("quantile_exact", &[DataType::Float64], Collation::Binary)
+            .expect("stub quantile binds");
+        AggregateCall {
+            func,
+            bound,
+            params: Vec::new(),
+            distinct: false,
+            args: vec![arg],
+            arg_types: vec![DataType::Float64],
+            filter,
+            order_by: Vec::new(),
+            arg_collations: vec![Collation::Binary],
+        }
+    }
+
+    fn single_phase_agg(aggregates: Vec<AggregateCall>) -> Aggregate {
+        Aggregate {
+            phase: AggregatePhase::Single,
+            key_limit: None,
+            input: Box::new(PlanNode::SingleRow),
+            group_by: vec![EvalExpr::Column(0)],
+            group_types: vec![DataType::UInt64],
+            group_collations: vec![Collation::Binary],
+            grouping_sets: Vec::new(),
+            totals_set_id: None,
+            aggregates,
+            having: None,
+        }
+    }
+
+    #[test]
+    fn shared_quantile_plan_skips_nondeterministic_args_and_filters() {
+        let det = single_phase_agg(vec![
+            quantile_call(0.5, EvalExpr::Column(1), None),
+            quantile_call(0.9, EvalExpr::Column(1), None),
+        ]);
+        let plan = shared_quantile_plan(&det).expect("deterministic identical column is shared");
+        assert!(!plan.is_follower[0]);
+        assert!(plan.is_follower[1]);
+
+        let nondet_fn: Arc<dyn ScalarFunction> = Arc::new(NonDeterministicScalar);
+        let nondet_kernel: Arc<dyn ScalarKernel> = Arc::new(NonDeterministicScalar);
+        let nondet_expr = EvalExpr::Func {
+            func: nondet_fn,
+            kernel: nondet_kernel,
+            args: Vec::new(),
+        };
+
+        let nondet_arg = single_phase_agg(vec![
+            quantile_call(0.5, nondet_expr.clone(), None),
+            quantile_call(0.9, nondet_expr.clone(), None),
+        ]);
+        assert!(
+            shared_quantile_plan(&nondet_arg).is_none(),
+            "non-deterministic arguments must not share a quantile leader"
+        );
+
+        let nondet_filter = single_phase_agg(vec![
+            quantile_call(0.5, EvalExpr::Column(1), Some(nondet_expr.clone())),
+            quantile_call(0.9, EvalExpr::Column(1), Some(nondet_expr)),
+        ]);
+        assert!(
+            shared_quantile_plan(&nondet_filter).is_none(),
+            "non-deterministic filters must not share a quantile leader"
+        );
     }
 }

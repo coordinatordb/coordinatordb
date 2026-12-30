@@ -433,8 +433,11 @@ pub fn decimal_from_integer(v: I256, to: DecimalWidth, scale: u8) -> Result<I256
 
 /**
  * The float `x` as a decimal of `to` and `scale`: `x * 10^scale` truncated toward zero.
- * The product is computed in the source's precision, `f32` when `single` is set, as
- * The engine does, and must lie strictly inside the native integer's range.
+ * The product is computed in `f32` when `single` is set and both the target native integer
+ * range and `10^scale` fit finite `f32` (`W32`, `W64`, `W128` with `scale <= 38`); for
+ * `W256` (whose range ±5.79e76 and scales above 38 exceed `f32::MAX`), the `f32` input is
+ * widened to `f64` before scaling so in-range values do not spuriously overflow `f32`.
+ * The scaled product must lie strictly inside the native integer's range.
  *
  * # Errors
  *
@@ -457,18 +460,23 @@ pub fn decimal_from_float(x: f64, single: bool, to: DecimalWidth, scale: u8) -> 
         ));
     }
     let multiplier = pow10(scale as u32).to_f64();
-    let product = if single {
+    // `Decimal256` spans ±5.79e76 and scales up to 10^76, both beyond `f32::MAX` (~3.4e38);
+    // multiplying or computing range bounds in `f32` overflows to ±Inf/NaN for valid inputs.
+    let use_f32 = single && to != DecimalWidth::W256 && scale <= 38;
+    let product = if use_f32 {
         (x as f32 * multiplier as f32) as f64
+    } else if single {
+        (x as f32 as f64) * multiplier
     } else {
         x * multiplier
     };
     let (min, max) = native_range(to);
-    let (min, max) = if single {
+    let (min, max) = if use_f32 {
         (min.to_f64() as f32 as f64, max.to_f64() as f32 as f64)
     } else {
         (min.to_f64(), max.to_f64())
     };
-    if product <= min || product >= max {
+    if !product.is_finite() || product <= min || product >= max {
         return Err(overflow(
             "Decimal convert overflow. Float is out of Decimal range",
         ));
@@ -598,5 +606,20 @@ mod tests {
             I256::from_i64(-1)
         );
         assert_eq!(decimal_to_f64(I256::from_i64(3333), 4), 0.3333);
+    }
+
+    #[test]
+    fn float32_to_decimal256_does_not_overflow_f32_range() {
+        use DecimalWidth::*;
+        assert_eq!(decimal_from_float(0.0, true, W256, 40).unwrap(), I256::ZERO);
+        assert_eq!(
+            decimal_from_float(1.0, true, W256, 40).unwrap(),
+            I256::from_f64_saturating(pow10(40).to_f64())
+        );
+        assert_eq!(
+            decimal_from_float(1e37, true, W256, 2).unwrap(),
+            I256::from_f64_saturating((1e37_f32 as f64) * 100.0)
+        );
+        assert!(decimal_from_float(1e37, true, W128, 2).is_err());
     }
 }

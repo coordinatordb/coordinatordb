@@ -139,8 +139,8 @@ fn binary_bits(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
 }
 
 fn bit_not(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
-    let (_, signed) = check_integer(&call.name, 0, &args[0])?;
-    let result = args[0].clone();
+    let (width, signed) = check_integer(&call.name, 0, &args[0])?;
+    let result = integer_type_of(width, signed);
     let value_type = result.clone();
     Ok((
         body(move |values| {
@@ -332,8 +332,8 @@ fn shift(call: &Call, args: &[DataType], left: bool) -> Result<(Body, DataType)>
         )
     })?;
     let name = call.name.clone();
-    let result = args[0].clone();
     if let Some((width, signed)) = integer_type(&args[0]) {
+        let result = integer_type_of(width, signed);
         let value_type = result.clone();
         return Ok((
             body(move |values| {
@@ -352,6 +352,7 @@ fn shift(call: &Call, args: &[DataType], left: bool) -> Result<(Body, DataType)>
             result,
         ));
     }
+    let result = args[0].clone();
     let fixed = match &args[0] {
         DataType::FixedString(n) => Some(*n as usize),
         DataType::String => None,
@@ -397,6 +398,27 @@ mod tests {
         let (v, ty) = call("bit_not", &[column("Int8", Value::Int64(-1))]).unwrap();
         assert_eq!((v, ty), (Value::Int64(0), DataType::Int8));
         assert_eq!(call("bit_count", &[int(255)]).unwrap().0, Value::UInt64(8));
+        // Bool widens to UInt8 so bitwise inversion/shifts never emit non-boolean Bool values.
+        assert_eq!(
+            call("bit_not", &[column("Bool", Value::UInt64(1))]).unwrap(),
+            (Value::UInt64(254), DataType::UInt8)
+        );
+        assert_eq!(
+            call(
+                "bit_shift_left",
+                &[column("Bool", Value::UInt64(1)), int(1)]
+            )
+            .unwrap(),
+            (Value::UInt64(2), DataType::UInt8)
+        );
+        assert_eq!(
+            call(
+                "bit_shift_right",
+                &[column("Bool", Value::UInt64(1)), int(0)]
+            )
+            .unwrap(),
+            (Value::UInt64(1), DataType::UInt8)
+        );
     }
 
     #[test]

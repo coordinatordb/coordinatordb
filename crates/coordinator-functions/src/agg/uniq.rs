@@ -13,7 +13,14 @@ use super::theta::{self, Theta};
 use super::uniq_bias;
 use crate::registry::{Arity, FunctionRegistry};
 use crate::scalar::cityhash::{city_hash64, hash128to64};
-use crate::scalar::hash::{city_integer_hash, int_hash64, native_bytes, sip_hash64};
+use crate::scalar::hash::{
+    city_integer_hash, int_hash64, is_integer_input, native_bytes, sip_hash64,
+};
+
+/** Whether a single-argument `uniq*` key uses the native scalar numeric hash path. */
+fn is_numeric_uniq_key(ty: &DataType) -> bool {
+    is_integer_input(ty) || matches!(ty, DataType::IPv4 | DataType::IPv6 | DataType::Uuid)
+}
 
 pub(crate) fn register(reg: &mut FunctionRegistry) {
     reg.add_aggregate("uniq", Arity::AtLeast(1), Arc::new(UniqAgg::Uniq));
@@ -166,18 +173,15 @@ impl UniqAcc {
     fn key(&self, args: &[Value]) -> Result<u64> {
         let mut hash = 0;
         for (index, (ty, value)) in self.types.iter().zip(args).enumerate() {
+            let base = ty.base();
             let current = match self.kind {
-                UniqAgg::Theta if args.len() == 1 => theta::hash64(&native_bytes(ty, value)?),
+                UniqAgg::Theta if args.len() == 1 => theta::hash64(&native_bytes(base, value)?),
                 UniqAgg::Combined | UniqAgg::Combined64
-                    if args.len() == 1
-                        && !matches!(ty, DataType::String | DataType::FixedString(_)) =>
+                    if args.len() == 1 && is_numeric_uniq_key(base) =>
                 {
-                    city_integer_hash(ty, value)
+                    city_integer_hash(base, value)
                 }
-                UniqAgg::Uniq | UniqAgg::Hll12
-                    if args.len() == 1
-                        && !matches!(ty, DataType::String | DataType::FixedString(_)) =>
-                {
+                UniqAgg::Uniq | UniqAgg::Hll12 if args.len() == 1 && is_numeric_uniq_key(base) => {
                     match value {
                         Value::Float64(x) => x.to_bits(),
                         Value::Int64(n) => *n as u64,
@@ -191,10 +195,10 @@ impl UniqAcc {
                             let limbs = n.0;
                             limbs[0] ^ limbs[1] ^ limbs[2] ^ limbs[3]
                         }
-                        _ => 0,
+                        _ => city_hash64(&native_bytes(base, value)?),
                     }
                 }
-                _ => city_hash64(&native_bytes(ty, value)?),
+                _ => city_hash64(&native_bytes(base, value)?),
             };
             if index == 0 {
                 hash = current;
@@ -209,7 +213,7 @@ impl UniqAcc {
         if self.types.len() != 1 {
             return None;
         }
-        let ty = &self.types[0];
+        let ty = self.types[0].base();
         if matches!(ty, DataType::String | DataType::FixedString(_)) {
             let bytes = column.as_bytes(row)?;
             return Some(if self.kind == UniqAgg::Theta {
@@ -291,10 +295,10 @@ impl UniqAcc {
             || self.kind == UniqAgg::Hll12
             || (self.kind == UniqAgg::Combined
                 && (self.types.len() > 1
-                    || matches!(
-                        self.types.first(),
-                        Some(DataType::String | DataType::FixedString(_) | DataType::IPv6)
-                    )))
+                    || self.types.first().is_some_and(|ty| {
+                        let base = ty.base();
+                        matches!(base, DataType::IPv6) || !is_numeric_uniq_key(base)
+                    })))
     }
 
     fn insert(&mut self, key: u64) {
@@ -607,32 +611,27 @@ struct UniqUpToAcc {
 impl UniqUpToAcc {
     fn key(&self, args: &[Value]) -> Result<(u64, u8)> {
         if self.types.len() == 1 {
-            let ty = &self.types[0];
+            let ty = self.types[0].base();
             let value = &args[0];
             match ty {
                 DataType::Bool | DataType::Int8 | DataType::UInt8 => {
-                    return Ok((
-                        value
-                            .as_u64()
-                            .unwrap_or_else(|| value.as_i64().unwrap_or_default() as u64),
-                        1,
-                    ));
+                    let raw = value
+                        .as_u64()
+                        .unwrap_or_else(|| value.as_i64().unwrap_or_default() as u64);
+                    // Zero-extend to the 1-byte wire width so local keys match `merge_state`.
+                    return Ok((u64::from(raw as u8), 1));
                 }
                 DataType::Int16 | DataType::UInt16 | DataType::Date => {
-                    return Ok((
-                        value
-                            .as_u64()
-                            .unwrap_or_else(|| value.as_i64().unwrap_or_default() as u64),
-                        2,
-                    ));
+                    let raw = value
+                        .as_u64()
+                        .unwrap_or_else(|| value.as_i64().unwrap_or_default() as u64);
+                    return Ok((u64::from(raw as u16), 2));
                 }
                 DataType::Int32 | DataType::UInt32 | DataType::Date32 | DataType::DateTime(_) => {
-                    return Ok((
-                        value
-                            .as_u64()
-                            .unwrap_or_else(|| value.as_i64().unwrap_or_default() as u64),
-                        4,
-                    ));
+                    let raw = value
+                        .as_u64()
+                        .unwrap_or_else(|| value.as_i64().unwrap_or_default() as u64);
+                    return Ok((u64::from(raw as u32), 4));
                 }
                 DataType::Float16 => {
                     let bits = coordinator_types::f16_from_f64(value.as_f64().unwrap_or_default());
@@ -668,12 +667,12 @@ impl UniqUpToAcc {
         }
         let mut hash = 0;
         for (index, (ty, value)) in self.types.iter().zip(args).enumerate() {
-            let current =
-                if args.len() == 1 && !matches!(ty, DataType::String | DataType::FixedString(_)) {
-                    city_integer_hash(ty, value)
-                } else {
-                    city_hash64(&native_bytes(ty, value)?)
-                };
+            let base = ty.base();
+            let current = if args.len() == 1 && is_numeric_uniq_key(base) {
+                city_integer_hash(base, value)
+            } else {
+                city_hash64(&native_bytes(base, value)?)
+            };
             hash = if index == 0 {
                 current
             } else {
@@ -687,7 +686,7 @@ impl UniqUpToAcc {
         if self.types.len() != 1 {
             return 8;
         }
-        match self.types[0] {
+        match self.types[0].base() {
             DataType::Bool | DataType::Int8 | DataType::UInt8 => 1,
             DataType::Int16 | DataType::UInt16 | DataType::Float16 | DataType::Date => 2,
             DataType::Int32
@@ -1334,5 +1333,117 @@ mod tests {
             target.read(&mut &bytes[..]).unwrap_err().error_code(),
             coordinator_types::ErrorCode::FormatError
         );
+    }
+
+    #[test]
+    fn uniq_variants_count_wrapped_strings_arrays_and_geo_points_distinctly() {
+        let nullable_strings = vec![
+            vec![Value::string("alpha")],
+            vec![Value::Null],
+            vec![Value::string("beta")],
+            vec![Value::string("gamma")],
+            vec![Value::string("alpha")],
+        ];
+        for name in [
+            "uniq",
+            "uniqHLL12",
+            "uniqCombined",
+            "uniqCombined64",
+            "uniqTheta",
+            "uniqUpTo",
+        ] {
+            for ty in ["Nullable(String)", "LowCardinality(Nullable(String))"] {
+                assert_eq!(
+                    crate::testing::aggregate(name, &[ty], &nullable_strings)
+                        .unwrap()
+                        .0,
+                    Value::UInt64(3),
+                    "{name} on {ty}"
+                );
+            }
+        }
+
+        let arrays = vec![
+            vec![Value::Array(Box::new([Value::Int64(1), Value::Int64(2)]))],
+            vec![Value::Array(Box::new([Value::Int64(3), Value::Int64(4)]))],
+            vec![Value::Array(Box::new([Value::Int64(5)]))],
+            vec![Value::Array(Box::new([Value::Int64(1), Value::Int64(2)]))],
+        ];
+        let points = vec![
+            vec![Value::Tuple(Box::new([
+                Value::Float64(1.0),
+                Value::Float64(2.0),
+            ]))],
+            vec![Value::Tuple(Box::new([
+                Value::Float64(3.0),
+                Value::Float64(4.0),
+            ]))],
+            vec![Value::Tuple(Box::new([
+                Value::Float64(5.0),
+                Value::Float64(6.0),
+            ]))],
+            vec![Value::Tuple(Box::new([
+                Value::Float64(1.0),
+                Value::Float64(2.0),
+            ]))],
+        ];
+        for name in [
+            "uniq",
+            "uniqHLL12",
+            "uniqCombined",
+            "uniqCombined64",
+            "uniqTheta",
+            "uniqUpTo",
+        ] {
+            assert_eq!(
+                crate::testing::aggregate(name, &["Array(Int64)"], &arrays)
+                    .unwrap()
+                    .0,
+                Value::UInt64(3),
+                "{name} on Array(Int64)"
+            );
+            assert_eq!(
+                crate::testing::aggregate(name, &["Point"], &points)
+                    .unwrap()
+                    .0,
+                Value::UInt64(3),
+                "{name} on Point"
+            );
+        }
+    }
+
+    #[test]
+    fn uniq_up_to_signed_narrow_integer_merge_deduplicates() {
+        let registry = crate::FunctionRegistry::builtins();
+        let func = registry.resolve_aggregate("uniqUpTo", 1).unwrap();
+        for ty in [
+            DataType::Int8,
+            DataType::Int16,
+            DataType::Int32,
+            DataType::Date32,
+        ] {
+            let bound = func
+                .bind_with_params(
+                    "uniqUpTo",
+                    &[AggregateParam::UInt(5)],
+                    std::slice::from_ref(&ty),
+                    Collation::Binary,
+                )
+                .unwrap();
+            let mut ctx = crate::testing::Ctx::default();
+            let mut left = bound.kernel.new_accumulator();
+            let mut right = bound.kernel.new_accumulator();
+            left.step(&[Value::Int64(-1)], &mut ctx).unwrap();
+            right.step(&[Value::Int64(-1)], &mut ctx).unwrap();
+            right.step(&[Value::Int64(-2)], &mut ctx).unwrap();
+            let mut state = Vec::new();
+            right.write_state(&mut state).unwrap();
+            left.merge_state(&mut &state[..]).unwrap();
+            assert_eq!(
+                left.finalize(&mut ctx).unwrap(),
+                Value::UInt64(2),
+                "uniqUpTo merge failed for signed type {ty}"
+            );
+        }
     }
 }

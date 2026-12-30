@@ -12,6 +12,7 @@ use std::collections::HashMap;
 
 use coordinator_catalog::TableDef;
 use coordinator_columns::{CodesView, ColumnBuffer, ColumnView as BufferView, OffsetsView};
+use coordinator_fileformat::value_codec::read_value;
 use coordinator_storage::{ColumnStats, StatsRequest, TableStats};
 use coordinator_types::{Collation, DataType, NullOrder, Result, Value, compare_values};
 use roaring::RoaringTreemap;
@@ -68,7 +69,20 @@ fn hash_value(value: &Value) -> u64 {
         }
         Value::String(bytes) => hash_bytes(bytes),
         Value::UInt128(limbs) | Value::Int128(limbs) => mix64(limbs[0] ^ mix64(limbs[1])),
+        Value::UInt256(v) => mix64(v.0[0] ^ mix64(v.0[1] ^ mix64(v.0[2] ^ mix64(v.0[3])))),
+        Value::Int256(v) => mix64(v.0[0] ^ mix64(v.0[1] ^ mix64(v.0[2] ^ mix64(v.0[3])))),
         other => hash_bytes(format!("{other:?}").as_bytes()),
+    }
+}
+
+fn hash_fixed(ty: &DataType, slice: &[u8]) -> u64 {
+    if matches!(ty, DataType::FixedString(_)) {
+        return hash_bytes(slice);
+    }
+    let mut input = slice;
+    match read_value(ty, &mut input) {
+        Ok(value) => hash_value(&value),
+        Err(_) => hash_bytes(slice),
     }
 }
 
@@ -272,9 +286,9 @@ impl ColumnSampleAcc {
                     let hi = ends.end(row);
                     hash_bytes(&bytes[lo..hi])
                 }
-                BufferView::Fixed { width, bytes, .. } => {
+                BufferView::Fixed { ty, width, bytes } => {
                     let w = *width;
-                    hash_bytes(&bytes[row * w..(row + 1) * w])
+                    hash_fixed(ty, &bytes[row * w..(row + 1) * w])
                 }
                 BufferView::Values(vals) => {
                     if vals[row].is_null() {
@@ -448,9 +462,9 @@ fn hash_dict_entry(keys: &BufferView<'_>, code: usize) -> u64 {
             let hi = ends.end(code);
             hash_bytes(&bytes[lo..hi])
         }
-        BufferView::Fixed { width, bytes, .. } => {
+        BufferView::Fixed { ty, width, bytes } => {
             let w = *width;
-            hash_bytes(&bytes[code * w..(code + 1) * w])
+            hash_fixed(ty, &bytes[code * w..(code + 1) * w])
         }
         BufferView::Values(vals) => hash_value(&vals[code]),
         BufferView::Bitmaps { ends, bytes } => {
@@ -481,9 +495,10 @@ fn dict_entry_value(keys: &BufferView<'_>, code: usize) -> Result<Value> {
             let hi = ends.end(code);
             Value::string(&bytes[lo..hi])
         }
-        BufferView::Fixed { width, bytes, .. } => {
+        BufferView::Fixed { ty, width, bytes } => {
             let w = *width;
-            Value::string(&bytes[code * w..(code + 1) * w])
+            let mut slice = &bytes[code * w..(code + 1) * w];
+            read_value(ty, &mut slice)?
         }
         BufferView::Values(vals) => vals[code].clone(),
         _ => Value::Null,
@@ -1522,5 +1537,56 @@ mod tests {
             cancelled.error_code(),
             coordinator_types::ErrorCode::QueryWasCancelled
         );
+    }
+
+    #[test]
+    fn low_cardinality_fixed_width_non_string_columns_decode_typed_bounds() {
+        let files: Arc<dyn FileStore> = Arc::new(MemFiles::new());
+        let engine = MemoryStoreEngine::new();
+        let def = TableDef {
+            name: "mem_lc_fixed".to_owned(),
+            columns: vec![
+                ColumnDef::new("u", DataType::LowCardinality(Arc::new(DataType::Uuid))),
+                ColumnDef::new("f", DataType::LowCardinality(Arc::new(DataType::Float16))),
+            ],
+            checks: Vec::new(),
+            constraints: ConstraintDefs::default(),
+            storage: StorageBinding {
+                engine: crate::ENGINE_NAME.to_owned(),
+                table_id: 78,
+                ..StorageBinding::default()
+            },
+        };
+        let state = EngineState::new(Arc::clone(&files));
+        let table = engine.open_table(&state, &def, &[]).unwrap();
+        let rctx = ReadCtx::new(&files);
+        let u_lo = Value::from_u128(0x0000_0000_0000_0001_0000_0000_0000_0001);
+        let u_hi = Value::from_u128(0x0000_0000_0000_0002_0000_0000_0000_0002);
+        table
+            .append(rctx, vec![u_hi.clone(), Value::Float64(-0.0)])
+            .unwrap();
+        table
+            .append(rctx, vec![u_lo.clone(), Value::Float64(0.0)])
+            .unwrap();
+        table
+            .append(rctx, vec![u_lo.clone(), Value::Float64(2.5)])
+            .unwrap();
+        let mut wctx = WriteCtx::new(&files);
+        table.prepare_statement(&mut wctx).unwrap();
+        table.finish_statement(&mut wctx).unwrap();
+
+        let table = engine.open_table(&state, &def, &[]).unwrap();
+        let stats = table
+            .statistics(ReadCtx::new(&files), &StatsRequest::with_columns())
+            .unwrap();
+        assert_eq!(stats.columns[0].min_value, Some(u_lo));
+        assert_eq!(stats.columns[0].max_value, Some(u_hi));
+        assert_eq!(stats.columns[0].distinct_count, Some(2));
+        assert_eq!(
+            stats.columns[1].min_value.as_ref().and_then(Value::as_f64),
+            Some(0.0)
+        );
+        assert_eq!(stats.columns[1].max_value, Some(Value::Float64(2.5)));
+        assert_eq!(stats.columns[1].distinct_count, Some(2));
     }
 }

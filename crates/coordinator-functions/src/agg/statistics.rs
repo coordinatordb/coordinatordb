@@ -418,17 +418,27 @@ impl DenseBinaryStats {
         let m = self.moments[group];
         let count = m[0];
         match self.kind {
-            StatKind::CovarPop => (m[3] - m[1] * m[2] / count) / count,
-            StatKind::CovarSamp => {
+            StatKind::CovarPop => {
                 if count == 0.0 {
+                    f64::NAN
+                } else {
+                    (m[3] - m[1] * m[2] / count) / count
+                }
+            }
+            StatKind::CovarSamp => {
+                if count <= 1.0 {
                     f64::NAN
                 } else {
                     (m[3] - m[1] * m[2] / count) / (count - 1.0)
                 }
             }
             StatKind::Corr => {
-                (count * m[3] - m[1] * m[2])
-                    / ((count * m[4] - m[1] * m[1]) * (count * m[5] - m[2] * m[2])).sqrt()
+                if count <= 1.0 {
+                    f64::NAN
+                } else {
+                    (count * m[3] - m[1] * m[2])
+                        / ((count * m[4] - m[1] * m[1]) * (count * m[5] - m[2] * m[2])).sqrt()
+                }
             }
             _ => unreachable!("binary statistics kind"),
         }
@@ -646,7 +656,7 @@ impl StatisticsAcc {
 
     fn covariance(&self, sample: bool) -> f64 {
         let count = self.moments[0];
-        if sample && count == 0.0 {
+        if count == 0.0 || sample && count <= 1.0 {
             return f64::NAN;
         }
         let divisor = if sample { count - 1.0 } else { count };
@@ -663,6 +673,9 @@ impl StatisticsAcc {
             StatKind::CovarSamp => self.covariance(true),
             StatKind::Corr => {
                 let count = self.moments[0];
+                if count <= 1.0 {
+                    return f64::NAN;
+                }
                 (count * self.moments[3] - self.moments[1] * self.moments[2])
                     / ((count * self.moments[4] - self.moments[1] * self.moments[1])
                         * (count * self.moments[5] - self.moments[2] * self.moments[2]))
@@ -830,5 +843,30 @@ mod tests {
         assert!((value.as_f64().unwrap() - 0.9819805060619657).abs() < 1e-15);
         let (value, _) = aggregate("varPop", &["Int64"], &[]).unwrap();
         assert!(value.as_f64().unwrap().is_nan());
+    }
+
+    #[test]
+    fn single_row_covar_samp_and_corr_return_nan_even_for_float32() {
+        let one_f32_covar = vec![vec![
+            Value::Float64(1.3_f32 as f64),
+            Value::Float64(1.7_f32 as f64),
+        ]];
+        let (value, _) = aggregate("covarSamp", &["Float32", "Float32"], &one_f32_covar).unwrap();
+        assert!(value.as_f64().unwrap().is_nan());
+
+        let one_f32_corr = vec![vec![
+            Value::Float64(1.1_f32 as f64),
+            Value::Float64(1.1_f32 as f64),
+        ]];
+        let (value, _) = aggregate("corr", &["Float32", "Float32"], &one_f32_corr).unwrap();
+        assert!(value.as_f64().unwrap().is_nan());
+
+        let one_f64 = vec![vec![Value::Float64(1.3), Value::Float64(1.7)]];
+        for func in ["covarSamp", "corr"] {
+            let (empty, _) = aggregate(func, &["Float64", "Float64"], &[]).unwrap();
+            assert!(empty.as_f64().unwrap().is_nan(), "{func} empty");
+            let (single, _) = aggregate(func, &["Float64", "Float64"], &one_f64).unwrap();
+            assert!(single.as_f64().unwrap().is_nan(), "{func} single row");
+        }
     }
 }

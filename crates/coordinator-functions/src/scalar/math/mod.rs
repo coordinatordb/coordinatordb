@@ -364,9 +364,13 @@ fn abs(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
         t => t.clone(),
     };
     // A `Decimal` keeps its signed representation; a signed integer becomes unsigned.
+    // `Decimal32` (precision <= 9) is stored in a signed 32-bit lane, so wrap `i32::MIN`
+    // in `i32` rather than producing an out-of-range `+2^31` `Value::Int64`.
+    let decimal32 = matches!(args[0], DataType::Decimal { precision, .. } if precision <= 9);
     let decimal = args[0].is_decimal();
     let body = body(move |v| {
         Ok(match &v[0] {
+            Value::Int64(n) if decimal32 => Value::Int64(i64::from((*n as i32).wrapping_abs())),
             Value::Int64(n) if decimal => Value::Int64(n.wrapping_abs()),
             Value::Int64(n) => Value::UInt64(n.unsigned_abs()),
             Value::Int128(l) if decimal => {
@@ -576,6 +580,34 @@ mod tests {
                 .as_f64()
                 .unwrap()
                 > 1.0
+        );
+    }
+
+    #[test]
+    fn abs_wraps_decimal32_min_within_32_bit_range() {
+        assert_eq!(
+            call(
+                "abs",
+                &[column("Decimal32(0)", Value::Int64(i64::from(i32::MIN)))]
+            )
+            .unwrap(),
+            (
+                Value::Int64(i64::from(i32::MIN)),
+                DataType::Decimal {
+                    precision: 9,
+                    scale: 0,
+                }
+            )
+        );
+        assert_eq!(
+            call("abs", &[column("Decimal32(2)", Value::Int64(-12345))]).unwrap(),
+            (
+                Value::Int64(12345),
+                DataType::Decimal {
+                    precision: 9,
+                    scale: 2,
+                }
+            )
         );
     }
 }

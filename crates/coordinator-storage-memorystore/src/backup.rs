@@ -644,9 +644,63 @@ fn validate_constraints(
         indexes.insert(id, index);
     }
 
-    // Only validate foreign keys whose target parent is registered in `relevant_defs`
-    // (or is missing when this table itself declares the FK).
-    constraints::validate_foreign_keys(&relevant_defs, &indexes)
+    // Only validate foreign keys declared by the restored table itself or targeting it.
+    // Unrelated foreign keys on neighboring parents/children (e.g. `parent -> grandparent`
+    // or `child -> other_parent`) are unaffected by restoring `table_id`, and their remote
+    // parent tables are intentionally absent from `relevant_defs`.
+    validate_table_foreign_keys(table_id, &relevant_defs, &indexes)
+}
+
+/**
+ * Validate every foreign-key edge touching `table_id` (outgoing FKs declared on `table_id`
+ * and incoming FKs from children referencing `table_id`) against `defs` and `indexes`.
+ *
+ * # Errors
+ *
+ * * `FORMAT_ERROR` - an FK has no bound parent UUID or the parent lacks a matching `UNIQUE` key.
+ * * `UNKNOWN_TABLE` - a referenced parent table is missing from `defs`.
+ * * `FOREIGN_KEY_VIOLATION` - a child row references a key absent from its parent's `UNIQUE` index.
+ */
+fn validate_table_foreign_keys(
+    table_id: u128,
+    defs: &BTreeMap<u128, TableDef>,
+    indexes: &BTreeMap<u128, Arc<TableIndex>>,
+) -> Result<()> {
+    for (&uuid, child) in defs {
+        for (foreign_position, foreign) in child.constraints.foreign_keys.iter().enumerate() {
+            if uuid != table_id && foreign.parent_uuid != Some(table_id) {
+                continue;
+            }
+            let Some(parent_uuid) = foreign.parent_uuid else {
+                return Err(Error::format("FOREIGN KEY has no bound parent"));
+            };
+            let parent = defs.get(&parent_uuid).ok_or_else(|| {
+                Error::new(ErrorCode::UnknownTable, "parent table is unavailable")
+            })?;
+            let unique_position = parent
+                .constraints
+                .uniques
+                .iter()
+                .position(|unique| {
+                    unique.columns.len() == foreign.parent_columns.len()
+                        && unique.columns.iter().zip(&foreign.parent_columns).all(
+                            |(&position, name)| {
+                                parent.columns[position].name.eq_ignore_ascii_case(name)
+                            },
+                        )
+                })
+                .ok_or_else(|| Error::format("parent UNIQUE constraint is unavailable"))?;
+            for key in indexes[&uuid].foreign[foreign_position].keys() {
+                if !indexes[&parent_uuid].unique[unique_position].contains_key(key) {
+                    return Err(Error::new(
+                        ErrorCode::ForeignKeyViolation,
+                        format!("FOREIGN KEY constraint on table {} is violated", child.name),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /**
@@ -1036,6 +1090,158 @@ mod tests {
         // Live tables remain untouched after rejected restores.
         assert_eq!(scan_all(&engine, &files, &parent_def).len(), 1);
         assert_eq!(scan_all(&engine, &files, &child_def).len(), 1);
+    }
+
+    #[test]
+    fn restore_succeeds_across_fk_chain_and_multi_parent_child() {
+        let files: Arc<dyn FileStore> = Arc::new(MemFiles::new());
+        let engine = MemoryStoreEngine::new();
+
+        // Schema combines both patterns:
+        //   grandparent(id) <- parent(id, gp_id) <- child(id, parent_id, other_id) -> other_parent(id)
+        let mut gp_def = make_table_def(300, "grandparent");
+        gp_def.constraints.uniques.push(UniqueDef {
+            name: Some("pk_gp".to_owned()),
+            columns: vec![0],
+        });
+
+        let mut other_parent_def = make_table_def(301, "other_parent");
+        other_parent_def.constraints.uniques.push(UniqueDef {
+            name: Some("pk_other".to_owned()),
+            columns: vec![0],
+        });
+
+        let mut parent_def = parse_table_def(
+            302,
+            "CREATE TABLE parent (id Int64, gp_id Int64) ENGINE = MemoryStore",
+        );
+        parent_def.constraints.uniques.push(UniqueDef {
+            name: Some("pk_parent".to_owned()),
+            columns: vec![0],
+        });
+        parent_def.constraints.foreign_keys.push(ForeignKeyDef {
+            name: Some("fk_gp".to_owned()),
+            columns: vec![1],
+            parent: QualifiedName {
+                schema: None,
+                name: "grandparent".to_owned(),
+            },
+            parent_uuid: Some(300),
+            parent_columns: vec!["id".to_owned()],
+            on_delete: ReferentialAction::Restrict,
+            on_update: ReferentialAction::Restrict,
+        });
+
+        let mut child_def = parse_table_def(
+            303,
+            "CREATE TABLE child (id Int64, parent_id Int64, other_id Int64) ENGINE = MemoryStore",
+        );
+        child_def.constraints.uniques.push(UniqueDef {
+            name: Some("pk_child".to_owned()),
+            columns: vec![0],
+        });
+        child_def.constraints.foreign_keys.push(ForeignKeyDef {
+            name: Some("fk_parent".to_owned()),
+            columns: vec![1],
+            parent: QualifiedName {
+                schema: None,
+                name: "parent".to_owned(),
+            },
+            parent_uuid: Some(302),
+            parent_columns: vec!["id".to_owned()],
+            on_delete: ReferentialAction::Restrict,
+            on_update: ReferentialAction::Restrict,
+        });
+        child_def.constraints.foreign_keys.push(ForeignKeyDef {
+            name: Some("fk_other".to_owned()),
+            columns: vec![2],
+            parent: QualifiedName {
+                schema: None,
+                name: "other_parent".to_owned(),
+            },
+            parent_uuid: Some(301),
+            parent_columns: vec!["id".to_owned()],
+            on_delete: ReferentialAction::Restrict,
+            on_update: ReferentialAction::Restrict,
+        });
+
+        for def in [&gp_def, &other_parent_def, &parent_def, &child_def] {
+            engine
+                .create_table(&mut WriteCtx::new(&files), def)
+                .unwrap();
+        }
+        insert_rows(
+            &engine,
+            &files,
+            &gp_def,
+            vec![vec![Value::Int64(1), Value::string("gp1")]],
+        );
+        insert_rows(
+            &engine,
+            &files,
+            &other_parent_def,
+            vec![vec![Value::Int64(100), Value::string("op100")]],
+        );
+        insert_rows(
+            &engine,
+            &files,
+            &parent_def,
+            vec![vec![Value::Int64(10), Value::Int64(1)]],
+        );
+        insert_rows(
+            &engine,
+            &files,
+            &child_def,
+            vec![vec![
+                Value::Int64(1000),
+                Value::Int64(10),
+                Value::Int64(100),
+            ]],
+        );
+
+        let snap_of = |def: &TableDef| {
+            let handle = engine
+                .pin_table_backup(&files, def, u64::MAX, None)
+                .unwrap();
+            let mut bytes = Vec::new();
+            handle.write_snapshot_stream(&mut bytes).unwrap();
+            bytes
+        };
+
+        // 1. Restoring `child` in a 3-table FK chain must succeed without requiring `grandparent`.
+        let child_snap = snap_of(&child_def);
+        let mut child_session = engine
+            .restore_table_begin(&files, &child_def, RestoreTableMode::Replace, None)
+            .unwrap();
+        let stage = child_session.snapshot_stage_path().unwrap();
+        files
+            .create(&stage)
+            .unwrap()
+            .write_all_at(&child_snap, 0)
+            .unwrap();
+        child_session.commit(false).unwrap();
+        assert_eq!(scan_all(&engine, &files, &child_def).len(), 1);
+
+        // 2. Restoring `parent` when `child` also references `other_parent` must succeed.
+        let parent_snap = snap_of(&parent_def);
+        let mut parent_session = engine
+            .restore_table_begin(&files, &parent_def, RestoreTableMode::Replace, None)
+            .unwrap();
+        let stage = parent_session.snapshot_stage_path().unwrap();
+        files
+            .create(&stage)
+            .unwrap()
+            .write_all_at(&parent_snap, 0)
+            .unwrap();
+        parent_session.commit(false).unwrap();
+        assert_eq!(scan_all(&engine, &files, &parent_def).len(), 1);
+
+        // 3. Replacing `parent` with an empty snapshot must still reject with ForeignKeyViolation.
+        let empty_parent_session = engine
+            .restore_table_begin(&files, &parent_def, RestoreTableMode::Replace, None)
+            .unwrap();
+        let err = empty_parent_session.commit(false).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::ForeignKeyViolation);
     }
 
     #[test]

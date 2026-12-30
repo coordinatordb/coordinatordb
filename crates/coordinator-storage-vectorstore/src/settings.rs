@@ -208,6 +208,8 @@ fn u64_value(table: &TableDef, setting: &Setting) -> Result<u64> {
 
 fn bool_value(table: &TableDef, setting: &Setting) -> Result<bool> {
     match &setting.value {
+        Literal::True => Ok(true),
+        Literal::False => Ok(false),
         Literal::Number(n) => match n.value {
             NumberValue::UInt64(0) | NumberValue::Int64(0) => Ok(false),
             NumberValue::UInt64(1) | NumberValue::Int64(1) => Ok(true),
@@ -227,4 +229,38 @@ fn invalid_value(table: &TableDef, setting: &Setting, detail: &str) -> Error {
             setting.name, table.name
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coordinator_catalog::{ColumnDef, ConstraintDefs, StorageBinding};
+    use coordinator_sql::{Statement, parse};
+    use coordinator_types::DataType;
+
+    #[test]
+    fn accepts_sql_boolean_literals_for_vectorstore_bool_settings() {
+        let sql = "CREATE TABLE t (id UInt64, v Array(Float32)) \
+                   ENGINE = VectorStore \
+                   SETTINGS sync_on_insert = true, on_disk_vectors = false, auto_payload_index = false";
+        let Statement::CreateTable(stmt) = &parse(sql).unwrap().statements[0] else {
+            unreachable!()
+        };
+        let def = TableDef {
+            name: "t".to_owned(),
+            columns: vec![ColumnDef::new("id", DataType::UInt64)],
+            checks: Vec::new(),
+            constraints: ConstraintDefs::default(),
+            storage: StorageBinding {
+                engine: ENGINE_NAME.to_owned(),
+                table_id: 1,
+                clause: stmt.storage.clone(),
+                ..StorageBinding::default()
+            },
+        };
+        let settings = Settings::of(&def).unwrap();
+        assert!(settings.sync_on_insert);
+        assert!(!settings.on_disk_vectors);
+        assert!(!settings.auto_payload_index);
+    }
 }

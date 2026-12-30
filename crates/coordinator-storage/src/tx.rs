@@ -145,17 +145,21 @@ impl OwnedLock {
      * the deadline. Used by distributed 2PC `PREPARE` to break cross-shard lock cycles.
      */
     pub fn lock_timeout(self: &Arc<Self>, timeout: std::time::Duration) -> Option<OwnedLockGuard> {
-        let deadline = std::time::Instant::now() + timeout;
+        let deadline = std::time::Instant::now().checked_add(timeout);
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         while *held {
-            let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
-            let (guard, wait_res) = self
-                .free
-                .wait_timeout(held, remaining)
-                .unwrap_or_else(PoisonError::into_inner);
-            held = guard;
-            if *held && wait_res.timed_out() {
-                return None;
+            if let Some(deadline) = deadline {
+                let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
+                let (guard, wait_res) = self
+                    .free
+                    .wait_timeout(held, remaining)
+                    .unwrap_or_else(PoisonError::into_inner);
+                held = guard;
+                if *held && wait_res.timed_out() {
+                    return None;
+                }
+            } else {
+                held = self.free.wait(held).unwrap_or_else(PoisonError::into_inner);
             }
         }
         *held = true;
@@ -174,5 +178,20 @@ impl Drop for OwnedLockGuard {
             .unwrap_or_else(PoisonError::into_inner);
         *held = false;
         self.lock.free.notify_one();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owned_lock_timeout_handles_duration_max_without_panicking() {
+        let lock = OwnedLock::new();
+        let guard = lock.lock_timeout(std::time::Duration::MAX);
+        assert!(guard.is_some());
+        drop(guard);
+        let guard2 = lock.lock_timeout(std::time::Duration::from_millis(u64::MAX));
+        assert!(guard2.is_some());
     }
 }

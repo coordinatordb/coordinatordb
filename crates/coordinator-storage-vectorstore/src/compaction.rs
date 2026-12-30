@@ -13,12 +13,12 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use coordinator_catalog::TableDef;
+use coordinator_catalog::{SkippingIndexKind, TableDef};
 use coordinator_files::FileStore;
 use coordinator_storage::{Cancel, ColumnCommand, MaintenanceTask, Ran};
 use coordinator_types::{CastMode, Caster, Result, Row, Value};
 
-use crate::segment::{Segment, build_segment};
+use crate::segment::{Segment, build_segment, build_segment_with_skip_indexes};
 use crate::settings::Settings;
 use crate::store::{SharedTable, Version};
 
@@ -124,6 +124,8 @@ pub fn rewrite_all_for_schema(
         }
     }
 
+    let after_rev = after_def.storage.metadata_revision;
+    let track_rev = after_rev != 0 && after_rev != before_def.storage.metadata_revision;
     loop {
         if shared.is_gone() {
             return Ok(false);
@@ -133,12 +135,24 @@ pub fn rewrite_all_for_schema(
             return Ok(false);
         }
 
-        let targets = &snapshot.segments;
+        // Only rewrite segments not yet written under `after_def`'s metadata revision;
+        // preserve any segments flushed concurrently under `after_def` so renames/drops/casts
+        // are never applied twice.
+        let targets: Vec<Arc<Segment>> = snapshot
+            .segments
+            .iter()
+            .filter(|s| !track_rev || s.meta.schema_rev != after_rev)
+            .cloned()
+            .collect();
+        if targets.is_empty() {
+            return Ok(false);
+        }
+
         let seg_id = shared.alloc_seg_id();
         let total_live: usize = targets.iter().map(|s| s.live_rows() as usize).sum();
         let mut rows: Vec<Row> = Vec::with_capacity(total_live);
         let mut scratch = Vec::new();
-        for seg in targets {
+        for seg in &targets {
             for d in 0..seg.meta.row_count {
                 if !seg.tombstones.is_empty() && seg.tombstones.contains(d) {
                     continue;
@@ -186,8 +200,135 @@ pub fn rewrite_all_for_schema(
             return Ok(false);
         }
         let cur = shared.current();
-        // Retry if any concurrent compaction, delete/update tombstone advance, or flush
-        // changed the table version while we were rewriting segments.
+        let target_ids: HashSet<u64> = targets.iter().map(|s| s.meta.id).collect();
+        let targets_unchanged = targets.iter().all(|old_seg| {
+            cur.segments
+                .iter()
+                .find(|s| s.meta.id == old_seg.meta.id)
+                .is_some_and(|s| s.tomb_rev == old_seg.tomb_rev)
+        });
+        // Retry if any target segment changed concurrently or another pre-alter segment flushed.
+        let extra_all_new_schema = cur.segments.iter().all(|s| {
+            target_ids.contains(&s.meta.id) || (track_rev && s.meta.schema_rev == after_rev)
+        });
+        if !targets_unchanged || !extra_all_new_schema {
+            let _ = files.remove_dir(&seg_dir);
+            drop(_guard);
+            continue;
+        }
+        let mut next_segments = Vec::with_capacity(cur.segments.len() - targets.len() + 1);
+        for s in &cur.segments {
+            if !target_ids.contains(&s.meta.id) {
+                next_segments.push(Arc::clone(s));
+            }
+        }
+        if let Some(seg) = merged {
+            next_segments.push(seg);
+        }
+        let obsolete_dirs: Vec<String> = targets.iter().map(|s| s.dir.clone()).collect();
+        let next = Version {
+            segments: next_segments,
+            next_seg_id: shared.high_water_seg_id().max(cur.next_seg_id),
+            generation: cur.generation + 1,
+        };
+        if let Err(err) = shared.publish(files, next, obsolete_dirs, settings.sync_on_insert) {
+            let _ = files.remove_dir(&seg_dir);
+            return Err(err);
+        }
+        return Ok(true);
+    }
+}
+
+/**
+ * Materialize (`materialize == true`) or clear (`materialize == false`) skipping index `index_id`
+ * across all active segments while preserving the materialization state of other declared indexes.
+ */
+pub fn mutate_index_all(
+    files: &Arc<dyn FileStore>,
+    shared: &Arc<SharedTable>,
+    table: &TableDef,
+    index_id: u128,
+    materialize: bool,
+    settings: Settings,
+) -> Result<bool> {
+    let seg_has_index = |seg: &Segment, id: u128| {
+        seg.meta.vector_index_ids.contains(&id) || seg.meta.text_index_ids.contains(&id)
+    };
+    loop {
+        if shared.is_gone() {
+            return Ok(false);
+        }
+        let snapshot = shared.current();
+        if snapshot.segments.is_empty() {
+            return Ok(false);
+        }
+        let targets = &snapshot.segments;
+        if materialize && targets.iter().all(|s| seg_has_index(s, index_id)) {
+            return Ok(false);
+        }
+        if !materialize && !targets.iter().any(|s| seg_has_index(s, index_id)) {
+            return Ok(false);
+        }
+
+        let mut skip_indexes: HashSet<u128> = HashSet::new();
+        for idx in table.skipping_indexes() {
+            if !matches!(
+                idx.kind,
+                SkippingIndexKind::VectorSimilarity(_) | SkippingIndexKind::FullText(_)
+            ) {
+                continue;
+            }
+            if idx.id == index_id {
+                if !materialize {
+                    skip_indexes.insert(idx.id);
+                }
+            } else if !targets.iter().any(|s| seg_has_index(s, idx.id)) {
+                skip_indexes.insert(idx.id);
+            }
+        }
+
+        let seg_id = shared.alloc_seg_id();
+        let total_live: usize = targets.iter().map(|s| s.live_rows() as usize).sum();
+        let mut rows: Vec<Row> = Vec::with_capacity(total_live);
+        let mut scratch = Vec::new();
+        for seg in targets {
+            for d in 0..seg.meta.row_count {
+                if !seg.tombstones.is_empty() && seg.tombstones.contains(d) {
+                    continue;
+                }
+                rows.push(seg.read_row(table, d, None, &mut scratch)?);
+            }
+        }
+
+        let max_level = targets.iter().map(|s| s.meta.level).max().unwrap_or(0);
+        let seg_dir = shared.seg_dir(seg_id);
+        let merged = if rows.is_empty() {
+            None
+        } else {
+            match build_segment_with_skip_indexes(
+                Arc::clone(files),
+                seg_dir.clone(),
+                seg_id,
+                max_level.saturating_add(1),
+                table,
+                settings,
+                &rows,
+                &skip_indexes,
+            ) {
+                Ok(seg) => Some(seg),
+                Err(err) => {
+                    let _ = files.remove_dir(&seg_dir);
+                    return Err(err);
+                }
+            }
+        };
+
+        let _guard = shared.write_lock.lock().unwrap();
+        if shared.is_gone() {
+            let _ = files.remove_dir(&seg_dir);
+            return Ok(false);
+        }
+        let cur = shared.current();
         if cur.generation != snapshot.generation {
             let _ = files.remove_dir(&seg_dir);
             drop(_guard);

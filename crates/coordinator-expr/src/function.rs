@@ -559,6 +559,29 @@ impl GroupAggregate for GenericGroupAggregate {
             .step_groups_block(&mut states, group_ids, args, ctx)
     }
 
+    fn step_runs(
+        &mut self,
+        ids: &[u32],
+        bounds: &[u32],
+        args: &[Column],
+        ctx: &mut dyn FnContext,
+    ) -> Result<()> {
+        if args.is_empty() {
+            for (&id, range) in ids.iter().zip(bounds.windows(2)) {
+                let count = range[1].saturating_sub(range[0]) as usize;
+                if count != 0 {
+                    self.states[id as usize].step_many(count, &[], ctx)?;
+                }
+            }
+            return Ok(());
+        }
+        let mut rows = Vec::with_capacity(bounds.last().copied().unwrap_or(0) as usize);
+        for (&id, range) in ids.iter().zip(bounds.windows(2)) {
+            rows.resize(range[1] as usize, id);
+        }
+        self.step_groups_block(&rows, args, ctx)
+    }
+
     fn merge_from(&mut self, other: &dyn GroupAggregate, pairs: &[(u32, u32)]) -> Result<()> {
         let other = other
             .as_any()
@@ -649,6 +672,20 @@ pub trait AggregateKernel: std::fmt::Debug + Send + Sync {
         args: &[Column],
         ctx: &mut dyn FnContext,
     ) -> Result<()> {
+        // Zero-argument aggregates (such as `countState()`) have no input column whose
+        // length `step_block` can inspect, so replay each group's row count via `step_many`.
+        if args.is_empty() {
+            let mut counts = vec![0usize; accumulators.len()];
+            for &group in group_ids {
+                counts[group as usize] += 1;
+            }
+            for (group, count) in counts.into_iter().enumerate() {
+                if count != 0 {
+                    accumulators[group].step_many(count, &[], ctx)?;
+                }
+            }
+            return Ok(());
+        }
         let mut rows = vec![Vec::new(); accumulators.len()];
         for (row, &group) in group_ids.iter().enumerate() {
             rows[group as usize].push(row as u32);
@@ -896,3 +933,88 @@ const _: fn() = || {
     assert_send_sync::<SortKey>();
     assert_send_sync::<BoundScalar>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestFnContext;
+
+    impl FnContext for TestFnContext {
+        fn now_unix_millis(&self) -> i64 {
+            0
+        }
+
+        fn random_i64(&mut self) -> i64 {
+            0
+        }
+
+        fn fill_random(&mut self, buf: &mut [u8]) {
+            buf.fill(0);
+        }
+    }
+
+    #[derive(Debug)]
+    struct ZeroArgCountKernel;
+
+    struct ZeroArgCountAcc {
+        count: u64,
+    }
+
+    impl AggregateKernel for ZeroArgCountKernel {
+        fn new_accumulator(&self) -> Box<dyn AggregateAccumulator> {
+            Box::new(ZeroArgCountAcc { count: 0 })
+        }
+    }
+
+    impl AggregateAccumulator for ZeroArgCountAcc {
+        fn step(&mut self, args: &[Value], _: &mut dyn FnContext) -> Result<()> {
+            debug_assert!(args.is_empty());
+            self.count += 1;
+            Ok(())
+        }
+
+        fn finalize(&mut self, _: &mut dyn FnContext) -> Result<Value> {
+            Ok(Value::UInt64(self.count))
+        }
+
+        fn write_state(&self, out: &mut Vec<u8>) -> Result<()> {
+            out.extend_from_slice(&self.count.to_le_bytes());
+            Ok(())
+        }
+
+        fn merge_state(&mut self, input: &mut &[u8]) -> Result<()> {
+            let (head, rest) = input
+                .split_first_chunk::<8>()
+                .ok_or_else(|| Error::format("truncated count state"))?;
+            self.count += u64::from_le_bytes(*head);
+            *input = rest;
+            Ok(())
+        }
+
+        fn heap_bytes(&self) -> usize {
+            0
+        }
+    }
+
+    #[test]
+    fn zero_arg_generic_group_aggregate_steps_blocks_and_runs() {
+        let mut ctx = TestFnContext;
+        let mut grouped = GenericGroupAggregate::new(Arc::new(ZeroArgCountKernel));
+        grouped.add_groups(3);
+
+        grouped
+            .step_groups_block(&[0, 1, 0, 2, 0], &[], &mut ctx)
+            .unwrap();
+        assert_eq!(grouped.finalize(0, &mut ctx).unwrap(), Value::UInt64(3));
+        assert_eq!(grouped.finalize(1, &mut ctx).unwrap(), Value::UInt64(1));
+        assert_eq!(grouped.finalize(2, &mut ctx).unwrap(), Value::UInt64(1));
+
+        grouped
+            .step_runs(&[0, 1, 0], &[0, 4, 6, 9], &[], &mut ctx)
+            .unwrap();
+        assert_eq!(grouped.finalize(0, &mut ctx).unwrap(), Value::UInt64(10));
+        assert_eq!(grouped.finalize(1, &mut ctx).unwrap(), Value::UInt64(3));
+        assert_eq!(grouped.finalize(2, &mut ctx).unwrap(), Value::UInt64(1));
+    }
+}

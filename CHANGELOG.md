@@ -1,5 +1,108 @@
 # Changelog
 
+## [0.1.45] - 2026-12-30
+
+### Fixed
+
+- **Security, RBAC, Row-Level Security, and Resource Governance (`coordinator-catalog`, `coordinator-plan`, `coordinator-exec`, `coordinator-engine`, `coordinator-sql`, `coordinator-functions`, `coordinator-cli`):**
+  - Hardened Row-Level Security enforcement and closed bypass paths:
+    - Enforced RLS as a security barrier so error-raising user predicates never execute on hidden rows during `SELECT`, `UPDATE`, `UPDATE ... FROM`, `DELETE`, and `DELETE ... USING`
+    - Rejected table and table-function `IN` subqueries inside `ROW POLICY` expressions before binding to prevent recursion and information leakage
+    - Blocked non-admin RLS bypass attempts through `RENAME TABLE`, partition DDL (`DROP`/`DETACH`/`ATTACH PARTITION`), `ALTER TABLE` column/schema mutations, materialized views, triggers, `BACKUP`, and `RESTORE`
+    - Enforced `UPDATE`/`DELETE` privileges and `SELECT` RLS (including correlated subqueries) across `ON CONFLICT DO UPDATE` and `REPLACE INTO`
+    - Fixed inline `base_backup` RBAC checks and prevented symlink traversal escapes during local backup writes and cleanup
+  - Strengthened authentication, authorization, and session isolation:
+    - Prevented Argon2 verification DoS and admin lockout transitions that would leave zero active administrators
+    - Hardened inter-node authorization and restored live `AccessStore` identity/RLS policies after scoped shard execution instead of escalating to node-level bypass
+    - Enforced active-account and `SETTINGS PROFILE` constraints across streaming queries, distributed DAG planning, schema inference, and `PREPARE`/`EXECUTE` statements
+    - Enforced `EXECUTE` privilege checks on `SHOW CREATE PROCEDURE` and `EXISTS PROCEDURE`
+    - Emitted RBAC DDL statements to the replication log without leaking plaintext passwords and redacted secrets even in truncated SQL previews
+    - Enforced immediate Playground session revocation and SSRF IP-check parity in `url()` table functions
+  - Fixed resource limits, quotas, and settings restoration:
+    - Prevented `EXCEPTION WHEN OTHERS` blocks inside stored procedures from swallowing resource-limit errors
+    - Fixed `Instant` overflow panics on huge quota `execution_time` limits and query/exchange/transaction timeouts
+    - Restored pre-transaction session settings cleanly across `BEGIN`, `SAVEPOINT`, `ROLLBACK`, and failed `COMMIT` with per-request or profile overlays
+    - Enforced `max_result_rows` across distributed queries, HTTP/native servers, and search execution, and fixed parallel `max_read_rows` accounting
+
+- **Storage Engines (`ColumnStore`, `MemoryStore`, `VectorStore`), Files, Object Store, and Backups (`coordinator-storage`, `coordinator-storage-columnstore`, `coordinator-storage-memorystore`, `coordinator-storage-vectorstore`, `coordinator-files`, `coordinator-object-store`, `coordinator-engine`, `coordinator-cluster`, `coordinator-cli`):**
+  - Fixed `ColumnStore` transactions, scans, codecs, TTL, and recovery:
+    - Preserved part schema versions, alter epochs, and `ALIAS` column updates across transactional `ALTER TABLE` and mutations
+    - Made `ColumnStore` `min`/`max`/`argMin`/`argMax` extrema respect uncommitted transaction deletes and runtime-filter guards
+    - Fixed `NaN` min/max bounds, `FixedString` `PREWHERE` pruning, partition-key base evaluation, `LowCardinality(FixedString)` statistics decoding, and `NullOrder` checks for ranked projections on floats and composites
+    - Fixed multi-stream and `LowCardinality` column codecs, rename-chain column lookups, and mutation comment parsing
+    - Included unmaterialized parts in BM25 full-text statistics
+    - Fixed column-only TTL due detection without an explicit storage clause, pre-expiration TTL expression evaluation, and rejection of column TTL or `TTL GROUP BY SET` on partition key columns
+    - Preserved corrupt in-doubt distributed transaction intents during startup recovery instead of silently deleting them
+  - Fixed `MemoryStore` durability, constraints, settings, and mutations:
+    - Fixed transaction snapshot LSN visibility and replication atomicity
+    - Fixed `ALTER TABLE ... MODIFY SETTING` immediate trimming when lowering `min_rows`/`min_bytes` under an active cap, and resolved diamond foreign-key cascade edge cases
+    - Fixed virtual/derived column mutations, `OPTIMIZE` and full-text search bugs, foreign-key chain restoration order, and `LowCardinality(FixedString)` column statistics decoding
+  - Fixed `VectorStore` indexing, filtering, quantization, and recovery:
+    - Hardened quantizer header validation, subnormal span handling without `NaN` codes, and zero-norm exact vector search
+    - Fixed payload index filter semantics, index fallback cleanup, `ALTER` schema revision tracking, backup lease handling, and cold recovery
+  - Fixed file storage, object store, and backup/restore reliability:
+    - Fixed container superblock parity, segment rollback, transaction-log append offsets, recovery journal clock/hardlink invalidation, and disk registry ancestor routing and move intents
+    - Fixed object-store multipart parallel uploads, staging/GC safety, and cache invalidation on block-size changes
+    - Remapped projection IDs, skipping indexes, and `.marks` generation headers accurately during backup/restore and out-of-order staging adaptation
+    - Qualified unqualified foreign-key, materialized-view `TO`, and dictionary source references during local and cluster restores, preserved live role checks, fixed case-sensitive database view topological sorting, and cleaned up pre-existing directories safely on failed CLI restores
+
+- **Distributed Execution, Cluster Coordination, Raft Metastore, and Replication (`coordinator-metastore`, `coordinator-cluster`, `coordinator-replication`, `coordinator-plan`, `coordinator-cli`):**
+  - Fixed Raft metastore state, membership, and WAL recovery:
+    - Rolled back partial WAL batches safely and switched existing Raft node address updates to `ChangeMembers::SetNodes`
+    - Fixed canonical catalog object keying/ordering, preserved separate `session_db` metadata on replicated DDL, and prevented `DROP DATABASE` from removing global SQL functions
+    - Added distributed transaction backpressure bounds and fixed shard liveness checks during failover
+  - Fixed distributed transactions, DAG execution, routing, and search:
+    - Marked local DTX state dirty on streamed local writes, isolated HTTP DTX sessions and insert aborts, and deferred in-doubt participant reconciliation until metastore decisions arrive
+    - Aborted remote DAG waves immediately on local stage errors, reconciled DAG channel placements, and pre-planned/rewrote join-key scalar subqueries into per-stage `ExchangeScan` inboxes
+    - Expanded cluster router AST coverage (explicitly rejecting unsupported multi-shard `CALL`/`DO`), fixed merge handling of `NaN` maxima and distinct keys, and hardened unsorted gather validation and failure states
+    - Fixed cluster pushdown hex decoding, typed literals, two-phase distributed search over generated columns, search deadlines, and BM25 statistics aggregation
+    - Fixed case-sensitive database connection pooling in cluster transport and object-cluster archive handling
+  - Fixed streaming replication and bootstrap parity:
+    - Added bootstrap fencing and LSN reset on replica initialization, reset ACK epochs on promotion, fixed `WAIT ALL` acknowledgment handling, purged stale replication segments on promotion, and filtered `MemoryStore` group tables properly in replication hooks
+    - Aligned bootstrap catalog export for materialized views, table functions, and idempotent user-defined functions
+
+- **Query Planner, Executor, Joins, Windows, Aggregates, and Parallel Execution (`coordinator-plan`, `coordinator-exec`, `coordinator-expr`, `coordinator-memory`):**
+  - Fixed planner optimization, binding, and scope rules:
+    - Fixed CBO semi/anti join column statistics and type propagation, right-semi and dictionary-`NaN` runtime filters, and storage runtime-filter promotion reservations
+    - Fixed access-path exact/converted key checks, omitted scans referencing discarded subqueries in `EXPLAIN`, checked expression infallibility before folding projections into aggregates, and enforced `input()` batch composability
+    - Fixed coalesced `USING`/`NATURAL` join scope components, shared-set scan partition filters, `UDTF`/prepared argument access checks, and owning-database scope resolution in triggers
+  - Fixed join, window, CTE, set-operation, and sort operators:
+    - Preserved required join columns for ordered aggregates, correlated subqueries, and projected `ORDER BY` expressions
+    - Fixed nullable computed keys in `ASOF` and direct-probe joins, join aggregate fast paths (`ORDER BY`, nullable keys, range suffix sums), membership join schema/DAG layout, co-occurrence `u64::MAX` dense spans, retention interval/cast guards, and row-join/expand deadline and reservation release checks
+    - Fixed window constant offsets, constant-column fast paths, exact `Int64` `RANGE` bounds, `RANGE` count block fallback, fast-path memory/deadline accounting, `lag_filter_agg` and `ntile_agg` memory/cancellation/repeatable-scan guards, sorted-rows partition equality, projected window panics, and top-N float ordering
+    - Fixed `WITH FILL` infinite loops on non-finite floats and nullable keys, `CTE` block fallback and reusable guards, `UNION ALL` ordered collapse, disjoint `BETWEEN` pruning, and column-sort memory/cancellation checks
+  - Fixed aggregation, parallel execution, and memory accounting:
+    - Preserved collation and scan order in parallel `DISTINCT` aggregates, external aggregation over collated `FixedString` keys, compound block sort keys, and `TupleGroups` / `short_strings` / `HAVING` parallel paths
+    - Fixed `dense_merge` unmatched-first sentinels, filtered group-ID type checks, shared quantile plan determinism, zero-argument group aggregate stepping, `TextIntPair` signed-float `LowCardinality` output, `statement` root row-count cache invalidation, and `MemoryTracker` overflow/rejected-peak accounting
+
+- **SQL Parser, Catalog, Types, Functions, File Formats, Arrow, Output, and CLI (`coordinator-sql`, `coordinator-catalog`, `coordinator-types`, `coordinator-columns`, `coordinator-functions`, `coordinator-fileformat`, `coordinator-arrow`, `coordinator-blocks`, `coordinator-output`, `coordinator-engine`, `coordinator-cli`):**
+  - Fixed SQL syntax, formatting, rewriting, and catalog metadata:
+    - Fixed trigger body semicolons/collations/prefixes, `FORMAT` clauses, `SHOW DICTIONARY`, dollar-quote delimiter boundaries, `ALTER` settings formatting, `FOR ... REVERSE` procedure loops, contextual keywords in procedure formatting, parenthesized CTE compound queries, and database rewriting for `ALTER`, sequences, dictionaries, triggers, and `USE` in procedure blocks
+    - Fixed `UInt64` descending sequences and identity column types, transactional catalog renames and conflict checks, `ALTER` codec validation on nested types, materialized-view CTE scoping, foreign-key binding against temporary tables, and index table-qualifier renames
+    - Added `system` database DDL/action guards, case-insensitive system log table matching, `async_insert` materialized-view trigger/metrics/replication-fence fixes, and materialized-view refresh stale-UUID/schedule-offset fixes
+  - Fixed data types, columns, and built-in functions:
+    - Fixed `DataType` print roundtrips, `Decimal` conversion from `Float32` (`W256` overflow), `IPv6` triple-colon/extra-group parsing, `JSON` typed paths under hyphenated siblings, `Variant` decimal/timestamp overflow fallback, regex ungreedy/named groups/`find_full`, `TZif` year-boundary/POSIX ordering, pre-epoch `DateTime64` calendar arithmetic, `DD-Mon-YYYY` parsing, `Dynamic`/`Variant` query parameters, `JSON` subcolumns, and wide-number/wrapper truthiness
+    - Fixed `coordinator-columns` null-safe typed accessors, native nested memory accounting, stream/wire OOM guards, and `QBit` approximate prefix consistency
+    - Fixed scalar and aggregate functions:
+      - `abs(Decimal32::MIN)` overflow wrap
+      - `array` membership and intersect exact casts
+      - `hash`, `uniq`, `topK`, `mapSubtract`, and `arrayFirstOrNull` on native bytes, wrapped, and time types
+      - `date_diff`, `age`, hour bucketing, negative-epoch parsing, and `FixedString` timezone padding
+      - `st_geom_from_wkt` and `st_geom_from_geojson` `FixedString` NUL padding and strict plain-`String` NUL rejection
+      - Event aggregate time units and fractional bounds
+      - `float_distinct` grid merges, `insert_at`, and bitwise scalar functions
+      - `greatest`/`least` exact `UInt64`/`Int64` and wide-integer `Decimal` handling
+      - `json_set` no-op and duplicate key handling
+      - Membership checks with `NULL` subjects and collations
+      - `regr_count`/`r2` and single-row `covar`/`corr` `NaN` behavior
+      - Rounding `Bool` value invariants and `Int256`/`UInt256` sequence arguments
+      - String block `Float16`, `right`, `upper`, and `lower` edge cases
+      - `sumMap` `Decimal` overflow panics, `sum` `Decimal` `i128` run stepping, and `uniqExact` narrow/dense integer state
+    - Fixed `file()` unnecessary directory scans, single-file TAR schema inference in `archive`, and `object_storage` archive caching and mixed paths
+  - Fixed file formats, Arrow, block framing, output, and CLI UX:
+    - Fixed `ZIP` central-directory scanning, `MessagePack` float/schema inference, `NPY` Fortran-order memory reservation leaks, `Protobuf` generated map defaults/nulls, `CSV`/`Values` heredoc comments/quotes and binary header/tuple/JSON inference, nested glob braces and `XLSX` `LowCardinality`, and `type_codec`/`value_codec` validation for JSON, nested types, and zero-sized maps
+    - Fixed Arrow timestamp/decimal/nested wide-integer schemas and protocol set memory accounting, `coordinator-blocks` chain OOM guards, `coordinator-output` batch headers and chart tick overflows, `block_eval` JSON template validation, daemon process-group cleanup, tab completion preserving active transactions, and client recovery after oversized inserts/imports
+
 ## [0.1.44] - 2026-12-28
 
 ### Added
@@ -1716,6 +1819,10 @@
 
 - **Documentation intro:** Fixed introductory documentation copy.
 
+[0.1.45]: https://github.com/coordinatordb/coordinatordb/compare/0.1.44...0.1.45
+[0.1.44]: https://github.com/coordinatordb/coordinatordb/compare/0.1.43...0.1.44
+[0.1.43]: https://github.com/coordinatordb/coordinatordb/compare/0.1.42...0.1.43
+[0.1.42]: https://github.com/coordinatordb/coordinatordb/compare/0.1.41...0.1.42
 [0.1.41]: https://github.com/coordinatordb/coordinatordb/compare/0.1.40...0.1.41
 [0.1.40]: https://github.com/coordinatordb/coordinatordb/compare/0.1.39...0.1.40
 [0.1.39]: https://github.com/coordinatordb/coordinatordb/compare/0.1.38...0.1.39

@@ -926,3 +926,47 @@ fn with_fill_nested_prepared_tx_errors_and_catalog() {
     );
     assert_eq!(funcs.len(), 10);
 }
+
+#[test]
+fn with_fill_handles_non_finite_float_keys_and_rejects_non_finite_bounds() {
+    let dir = TempDir::new("with_fill_non_finite");
+    let mut db = dir.open();
+
+    db.query("CREATE TABLE fvals (x Float64, v Int64) ENGINE = ColumnStore ORDER BY x")
+        .unwrap();
+    db.query(
+        "INSERT INTO fvals VALUES \
+         (CAST('-inf' AS Float64), 1), \
+         (1.0, 10), \
+         (3.0, 30), \
+         (CAST('inf' AS Float64), 2), \
+         (CAST('nan' AS Float64), 3)",
+    )
+    .unwrap();
+
+    // Non-finite input keys (`-inf`, `+inf`, `NaN`) must not hang gap generation:
+    // finite gaps (`1.0 -> 3.0`) fill normally, `FROM`/`TO` close cleanly around non-finite keys.
+    let rows = query_rows(
+        &mut db,
+        "SELECT x, v FROM fvals ORDER BY x ASC WITH FILL FROM 0.0 TO 5.0 STEP 1.0",
+    );
+    assert_eq!(rows.len(), 8);
+    assert_eq!(rows[0][0], Value::Float64(f64::NEG_INFINITY));
+    assert_eq!(rows[1], vec![Value::Float64(0.0), Value::Int64(0)]);
+    assert_eq!(rows[2], vec![Value::Float64(1.0), Value::Int64(10)]);
+    assert_eq!(rows[3], vec![Value::Float64(2.0), Value::Int64(0)]);
+    assert_eq!(rows[4], vec![Value::Float64(3.0), Value::Int64(30)]);
+    assert_eq!(rows[5], vec![Value::Float64(4.0), Value::Int64(0)]);
+    assert_eq!(rows[6][0], Value::Float64(f64::INFINITY));
+    assert!(rows[7][0].as_f64().is_some_and(f64::is_nan));
+
+    // Non-finite `FROM` / `TO` bounds must fail fast with InvalidArgument instead of looping.
+    for sql in [
+        "SELECT x FROM fvals ORDER BY x WITH FILL TO CAST('nan' AS Float64) STEP 1.0",
+        "SELECT x FROM fvals ORDER BY x WITH FILL TO CAST('inf' AS Float64) STEP 1.0",
+        "SELECT x FROM fvals ORDER BY x WITH FILL FROM CAST('-inf' AS Float64) TO 5.0 STEP 1.0",
+        "SELECT x FROM fvals ORDER BY x WITH FILL FROM CAST('nan' AS Float64) TO 5.0 STEP 1.0",
+    ] {
+        expect_err(&mut db, sql, ErrorCode::InvalidArgument);
+    }
+}

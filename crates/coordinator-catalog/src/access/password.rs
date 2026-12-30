@@ -7,10 +7,21 @@ use std::sync::OnceLock;
 
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
-use argon2::{Argon2, Params};
+use argon2::{Argon2, Params, Version};
 use coordinator_types::{Error, ErrorCode, Result};
 
 use crate::access::model::PasswordCredential;
+
+/**
+ * Upper bounds on user-supplied Argon2id PHC cost parameters (`WITH PASSWORD HASH`).
+ *
+ * These remain well above OWASP recommendations while preventing an unprivileged
+ * `ALTER USER CURRENT_USER WITH PASSWORD HASH ...` from planting a multi-gigabyte or
+ * multi-million-iteration hash that OOM-kills or stalls authentication threads on login.
+ */
+const MAX_ARGON2_MEMORY_KIB: u32 = 256 * 1024;
+const MAX_ARGON2_TIME_COST: u32 = 32;
+const MAX_ARGON2_PARALLELISM: u32 = 16;
 
 /** Lazily initialized dummy Argon2id PHC hash to eliminate user-enumeration timing oracles. */
 static DUMMY_ARGON2ID_PHC: OnceLock<String> = OnceLock::new();
@@ -60,13 +71,15 @@ pub fn hash_password(plaintext: &str) -> Result<String> {
 }
 
 /**
- * Validate that `phc` is a well-formed `Argon2id` PHC string with valid salt, digest, and
- * parameters (accepted by `CREATE USER ... WITH PASSWORD HASH '...'` and `ALTER USER`).
+ * Validate that `phc` is a well-formed `Argon2id` PHC string with valid version, salt,
+ * digest, and bounded cost parameters (accepted by `CREATE USER ... WITH PASSWORD HASH '...'`
+ * and `ALTER USER`).
  *
  * # Errors
  *
  * - `INVALID_ACCESS_OPERATION` - `phc` is empty, malformed, uses an algorithm other than
- *   `argon2id`, misses a salt or hash output, or specifies invalid Argon2 parameters.
+ *   `argon2id`, uses an unsupported version, misses a salt or hash output, or specifies
+ *   invalid or excessive Argon2 cost parameters.
  */
 pub fn validate_argon2id_hash(phc: &str) -> Result<()> {
     let parsed = PasswordHash::new(phc).map_err(|_| {
@@ -84,38 +97,82 @@ pub fn validate_argon2id_hash(phc: &str) -> Result<()> {
             ),
         ));
     }
+    if let Some(version) = parsed.version {
+        Version::try_from(version).map_err(|_| {
+            Error::new(
+                ErrorCode::InvalidAccessOperation,
+                format!("Unsupported Argon2id version '{version}'"),
+            )
+        })?;
+    }
     if parsed.salt.is_none() || parsed.hash.is_none() {
         return Err(Error::new(
             ErrorCode::InvalidAccessOperation,
             "Invalid Argon2id password hash: salt and hash components are required",
         ));
     }
-    Params::try_from(&parsed).map_err(|_| {
+    let params = Params::try_from(&parsed).map_err(|_| {
         Error::new(
             ErrorCode::InvalidAccessOperation,
             "Invalid Argon2id password hash parameters",
         )
     })?;
+    if params.m_cost() > MAX_ARGON2_MEMORY_KIB {
+        return Err(Error::new(
+            ErrorCode::InvalidAccessOperation,
+            format!(
+                "Argon2id memory cost {} KiB exceeds maximum allowed {} KiB",
+                params.m_cost(),
+                MAX_ARGON2_MEMORY_KIB
+            ),
+        ));
+    }
+    if params.t_cost() > MAX_ARGON2_TIME_COST {
+        return Err(Error::new(
+            ErrorCode::InvalidAccessOperation,
+            format!(
+                "Argon2id time cost {} exceeds maximum allowed {}",
+                params.t_cost(),
+                MAX_ARGON2_TIME_COST
+            ),
+        ));
+    }
+    if params.p_cost() > MAX_ARGON2_PARALLELISM {
+        return Err(Error::new(
+            ErrorCode::InvalidAccessOperation,
+            format!(
+                "Argon2id parallelism {} exceeds maximum allowed {}",
+                params.p_cost(),
+                MAX_ARGON2_PARALLELISM
+            ),
+        ));
+    }
     Ok(())
 }
 
 /**
  * Verify `plaintext` against `credential` in constant time.
  *
- * For [`PasswordCredential::None`], performs a dummy `Argon2id` verification and always
- * returns `false`.
+ * For [`PasswordCredential::None`] or any hash failing [`validate_argon2id_hash`], performs
+ * a dummy `Argon2id` verification and always returns `false`.
  */
 pub fn verify_password(credential: &PasswordCredential, plaintext: &str) -> bool {
     match credential {
-        PasswordCredential::Argon2id(phc) => match PasswordHash::new(phc) {
-            Ok(parsed) => Argon2::default()
-                .verify_password(plaintext.as_bytes(), &parsed)
-                .is_ok(),
-            Err(_) => {
+        PasswordCredential::Argon2id(phc) => {
+            if validate_argon2id_hash(phc).is_err() {
                 dummy_verify(plaintext);
-                false
+                return false;
             }
-        },
+            match PasswordHash::new(phc) {
+                Ok(parsed) => Argon2::default()
+                    .verify_password(plaintext.as_bytes(), &parsed)
+                    .is_ok(),
+                Err(_) => {
+                    dummy_verify(plaintext);
+                    false
+                }
+            }
+        }
         PasswordCredential::None => {
             dummy_verify(plaintext);
             false
@@ -130,5 +187,27 @@ pub fn verify_password(credential: &PasswordCredential, plaintext: &str) -> bool
 pub(crate) fn dummy_verify(plaintext: &str) {
     if let Ok(parsed) = PasswordHash::new(dummy_argon2id_phc()) {
         let _ = Argon2::default().verify_password(plaintext.as_bytes(), &parsed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excessive_cost_and_bad_version_hashes_are_rejected_without_executing() {
+        for bad in [
+            "$argon2id$v=99$m=19456,t=2,p=1$c2FsdHlzYWx0c2FsdA$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNo",
+            "$argon2id$v=19$m=4194304,t=2,p=1$c2FsdHlzYWx0c2FsdA$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNo",
+            "$argon2id$v=19$m=19456,t=1000000,p=1$c2FsdHlzYWx0c2FsdA$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNo",
+            "$argon2id$v=19$m=19456,t=2,p=64$c2FsdHlzYWx0c2FsdA$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNo",
+        ] {
+            let err = validate_argon2id_hash(bad).unwrap_err();
+            assert_eq!(err.error_code(), ErrorCode::InvalidAccessOperation, "{bad}");
+            assert!(!verify_password(
+                &PasswordCredential::Argon2id(bad.into()),
+                "anything"
+            ));
+        }
     }
 }

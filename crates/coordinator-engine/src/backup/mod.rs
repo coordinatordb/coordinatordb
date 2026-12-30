@@ -585,6 +585,7 @@ impl SqlEngine {
             }) {
                 Ok(job) => job,
                 Err(err) => {
+                    dest.cleanup_created();
                     lock_guard.release();
                     return Err(err);
                 }

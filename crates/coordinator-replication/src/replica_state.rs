@@ -121,6 +121,15 @@ impl ReplicaStateStore {
     /** Persist `applied_lsn` after applying an entry or completing online bootstrap. */
     pub fn record_applied(&self, epoch: u64, lsn: u64, sync: bool) -> Result<ReplicaProgress> {
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.promoted {
+            return Err(Error::new(
+                ErrorCode::ReadOnly,
+                format!(
+                    "node was promoted to primary for shard '{}' (epoch {}); refusing incoming replication",
+                    g.shard_id, g.epoch
+                ),
+            ));
+        }
         if epoch < g.epoch {
             return Err(Error::new(
                 ErrorCode::ReadOnly,
@@ -196,6 +205,15 @@ impl ReplicaStateStore {
     /** Reset state to follow a primary after a bootstrap or rewind. */
     pub fn reset_for_bootstrap(&self, shard_id: &str, epoch: u64, snapshot_lsn: u64) -> Result<()> {
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.promoted {
+            return Err(Error::new(
+                ErrorCode::ReadOnly,
+                format!(
+                    "node was promoted to primary for shard '{}' (epoch {}); refusing bootstrap",
+                    g.shard_id, g.epoch
+                ),
+            ));
+        }
         if epoch < g.epoch {
             return Err(Error::new(
                 ErrorCode::ReadOnly,

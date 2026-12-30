@@ -3630,7 +3630,11 @@ fn extract_binary_string_length_filter(
             right,
             call,
         } if matches!(op, ComparisonOp::Equals | ComparisonOp::NotEquals)
-            && call.source().collation.whole == Collation::Binary =>
+            && call.source().collation.whole == Collation::Binary
+            && call
+                .arg_types()
+                .iter()
+                .all(|ty| *ty.remove_nullable() == DataType::String) =>
         {
             let (reg, lit) = match (left.as_ref(), right.as_ref()) {
                 (EvalExpr::Column(r), EvalExpr::Literal(v)) => (*r, v),
@@ -3731,5 +3735,49 @@ fn extract_binary_string_length_filter(
             })
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coordinator_types::{ArgType, Collation, CompareSource, ComparisonOp, DataType};
+
+    #[test]
+    fn length_prefilter_rejects_fixed_string_comparison_literal() {
+        let fixed_ty = DataType::FixedString(5);
+        let fixed_lit = Value::string(b"abc\0\0");
+        let call = CompareSource::dispatch(
+            ComparisonOp::Equals,
+            Collation::Binary,
+            ArgType::column(&DataType::String),
+            ArgType::constant(&fixed_ty),
+        )
+        .unwrap();
+        let expr = EvalExpr::Compare {
+            op: ComparisonOp::Equals,
+            null_safe: false,
+            call: Arc::new(call),
+            left: Box::new(EvalExpr::Column(0)),
+            right: Box::new(EvalExpr::Literal(fixed_lit)),
+        };
+        assert!(extract_binary_string_length_filter(&expr, 0).is_none());
+
+        let str_lit = Value::string(b"abc");
+        let str_call = CompareSource::dispatch(
+            ComparisonOp::Equals,
+            Collation::Binary,
+            ArgType::column(&DataType::String),
+            ArgType::constant(&DataType::String),
+        )
+        .unwrap();
+        let str_expr = EvalExpr::Compare {
+            op: ComparisonOp::Equals,
+            null_safe: false,
+            call: Arc::new(str_call),
+            left: Box::new(EvalExpr::Column(0)),
+            right: Box::new(EvalExpr::Literal(str_lit)),
+        };
+        assert!(extract_binary_string_length_filter(&str_expr, 0).is_some());
     }
 }

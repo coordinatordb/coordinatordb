@@ -153,7 +153,7 @@ struct InboxInner {
     total_wire_bytes: u64,
     buffer_limit: u64,
     spill: Option<SpillFile>,
-    deadline: Instant,
+    deadline: Option<Instant>,
     timeout: Duration,
 }
 
@@ -191,7 +191,7 @@ impl ExchangeInbox {
                 total_wire_bytes: 0,
                 buffer_limit: buffer_limit.max(64 * 1024),
                 spill: None,
-                deadline: Instant::now() + timeout,
+                deadline: Instant::now().checked_add(timeout),
                 timeout,
             }),
             ready: Condvar::new(),
@@ -238,7 +238,7 @@ impl ExchangeInbox {
             ExchangeState::Receiving => {}
         }
 
-        guard.deadline = Instant::now() + guard.timeout;
+        guard.deadline = Instant::now().checked_add(guard.timeout);
         let item_bytes = wire_bytes.len() as u64;
         guard.total_wire_bytes = guard.total_wire_bytes.saturating_add(item_bytes);
         if guard.buffered_bytes.saturating_add(item_bytes) <= guard.buffer_limit {
@@ -282,7 +282,7 @@ impl ExchangeInbox {
                 }
                 ExchangeState::Receiving => {}
             }
-            guard.deadline = Instant::now() + guard.timeout;
+            guard.deadline = Instant::now().checked_add(guard.timeout);
             if guard.buffered_bytes.saturating_add(item_bytes) <= guard.buffer_limit {
                 guard.buffered_bytes = guard.buffered_bytes.saturating_add(item_bytes);
                 guard.queue.push_back(InboxItem::Local(block));
@@ -312,7 +312,7 @@ impl ExchangeInbox {
             }
             ExchangeState::Receiving => {}
         }
-        guard.deadline = Instant::now() + guard.timeout;
+        guard.deadline = Instant::now().checked_add(guard.timeout);
         if guard.spill.is_none() {
             guard.spill = Some(SpillFile::create(self.exchange_id, self.input_idx)?);
         }
@@ -334,7 +334,7 @@ impl ExchangeInbox {
         if matches!(guard.state, ExchangeState::Prepared) {
             guard.state = ExchangeState::Receiving;
         }
-        guard.deadline = Instant::now() + guard.timeout;
+        guard.deadline = Instant::now().checked_add(guard.timeout);
         guard.eof_senders.insert(sender_id.to_owned());
         if guard.eof_senders.len() >= guard.expected_senders {
             guard.state = ExchangeState::Completed;
@@ -367,37 +367,43 @@ impl ExchangeInbox {
                     if let Some(item) = guard.queue.pop_front() {
                         guard.buffered_bytes =
                             guard.buffered_bytes.saturating_sub(item.byte_size());
-                        guard.deadline = Instant::now() + guard.timeout;
+                        guard.deadline = Instant::now().checked_add(guard.timeout);
                         break Some(item);
                     }
                     if let Some(spill) = guard.spill.as_mut()
                         && let Some(wire) = spill.pop_wire()?
                     {
-                        guard.deadline = Instant::now() + guard.timeout;
+                        guard.deadline = Instant::now().checked_add(guard.timeout);
                         break Some(InboxItem::Wire(wire));
                     }
                     if matches!(guard.state, ExchangeState::Completed) {
                         guard.spill = None;
                         return Ok(None);
                     }
-                    let now = Instant::now();
-                    if now >= guard.deadline {
-                        let err = Error::new(
-                            ErrorCode::TimeoutExceeded,
-                            format!(
-                                "distributed shuffle exchange {:032x} input {} timed out waiting for peer blocks",
-                                self.exchange_id, self.input_idx
-                            ),
-                        );
-                        guard.state = ExchangeState::Aborted(err.clone());
-                        guard.spill = None;
-                        self.ready.notify_all();
-                        return Err(err);
-                    }
-                    let remaining = guard.deadline.saturating_duration_since(now);
+                    let wait_slice = if let Some(deadline) = guard.deadline {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            let err = Error::new(
+                                ErrorCode::TimeoutExceeded,
+                                format!(
+                                    "distributed shuffle exchange {:032x} input {} timed out waiting for peer blocks",
+                                    self.exchange_id, self.input_idx
+                                ),
+                            );
+                            guard.state = ExchangeState::Aborted(err.clone());
+                            guard.spill = None;
+                            self.ready.notify_all();
+                            return Err(err);
+                        }
+                        deadline
+                            .saturating_duration_since(now)
+                            .min(Duration::from_millis(250))
+                    } else {
+                        Duration::from_millis(250)
+                    };
                     let (next_guard, _) = self
                         .ready
-                        .wait_timeout(guard, remaining.min(Duration::from_millis(250)))
+                        .wait_timeout(guard, wait_slice)
                         .unwrap_or_else(PoisonError::into_inner);
                     guard = next_guard;
                 }
@@ -422,7 +428,7 @@ impl ExchangeInbox {
 
     fn is_expired(&self, now: Instant) -> bool {
         let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        now >= guard.deadline
+        guard.deadline.is_some_and(|deadline| now >= deadline)
     }
 }
 
@@ -802,5 +808,29 @@ mod tests {
         hub.abort(99, Error::new(ErrorCode::IoError, "peer disconnected"));
         let err = inbox.next_block(&MemoryTracker::unlimited()).unwrap_err();
         assert_eq!(err.error_code(), ErrorCode::IoError);
+    }
+
+    #[test]
+    fn inbox_handles_extreme_timeout_without_panicking() {
+        let hub = ExchangeHub::new();
+        hub.prepare(
+            123,
+            &[ShuffleInputSpec {
+                input_idx: 0,
+                expected_senders: 1,
+                types: vec![DataType::UInt64],
+            }],
+            64 * 1024,
+            Duration::from_millis(u64::MAX),
+        )
+        .unwrap();
+        let inbox = hub.inbox(123, 0).unwrap();
+        hub.mark_eof(123, 0, "shard-1").unwrap();
+        assert!(
+            inbox
+                .next_block(&MemoryTracker::unlimited())
+                .unwrap()
+                .is_none()
+        );
     }
 }

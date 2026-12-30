@@ -484,7 +484,14 @@ fn read_composite(
             Value::Array(items.into())
         }
         DataType::Map(def) => {
-            let count = read_count(input, 1, eof)?;
+            let min_size =
+                usize::from(fixed_size(&def.key) != Some(0) || fixed_size(&def.value) != Some(0));
+            let count = read_count(input, min_size, eof)?;
+            if min_size == 0 && count.saturating_mul(2) > *budget {
+                return Err(corrupt(format!(
+                    "a count of {count} exceeds the empty-element limit"
+                )));
+            }
             let mut entries = Vec::with_capacity(count);
             for _ in 0..count {
                 let key = read_node(&def.key, input, depth, eof, budget)?;
@@ -880,6 +887,10 @@ mod tests {
             &ty("Nested(a Tuple())"),
             Value::Array(vec![Value::Tuple(Box::new([Value::Tuple(Box::new([]))])); 2].into()),
         );
+        round_trip(
+            &ty("Map(Tuple(), Tuple())"),
+            Value::Map(vec![(Value::Tuple(Box::new([])), Value::Tuple(Box::new([]))); 2].into()),
+        );
         let dynamic = Value::Dynamic(Box::new((
             ty("Array(Dynamic)"),
             Value::Array(Box::new([Value::Null])),
@@ -969,6 +980,7 @@ mod tests {
             ("String", &[5, b'a']),
             ("Array(UInt64)", &[0xff, 0xff, 0xff, 0xff, 0x0f]),
             ("Array(Tuple())", &[0xff, 0xff, 0xff, 0xff, 0x0f]),
+            ("Map(Tuple(), Tuple())", &[0xff, 0xff, 0xff, 0xff, 0x0f]),
             ("Variant(String, UInt8)", &[2, 0]),
             ("Dynamic", &[0x23, 0x01, 0x00]),
             ("Dynamic", &[0x2b, 0x20, 0x00]),

@@ -676,7 +676,7 @@ fn produce_xlsx_batches(
     let default_values: Vec<Value> = schema
         .iter()
         .map(|col| {
-            if col.data_type.is_nullable() {
+            if col.data_type.holds_null() {
                 Value::Null
             } else {
                 col.data_type.default_value()
@@ -835,16 +835,13 @@ fn produce_xlsx_batches(
 
 fn convert_cell(cell: &OwnedCell, target: &DataType) -> Result<Value> {
     if cell.is_empty() {
-        return Ok(if target.is_nullable() {
+        return Ok(if target.holds_null() {
             Value::Null
         } else {
             target.default_value()
         });
     }
-    let inner = match target {
-        DataType::Nullable(inner) => inner.as_ref(),
-        other => other,
-    };
+    let inner = target.remove_low_cardinality().remove_nullable();
     let value = match (cell, inner) {
         (OwnedCell::String(s), DataType::String) => Value::string(s),
         (OwnedCell::DateTimeIso(s), DataType::String) => Value::string(s),
@@ -987,6 +984,29 @@ mod tests {
         assert_eq!(
             convert_cell(&OwnedCell::Float(two_pow_63), &DataType::UInt64).unwrap(),
             Value::UInt64(1u64 << 63)
+        );
+    }
+
+    #[test]
+    fn low_cardinality_nullable_preserves_empty_cells_as_null_and_converts_values() {
+        let lc_nullable_str = DataType::from_name("LowCardinality(Nullable(String))").unwrap();
+        assert_eq!(
+            convert_cell(&OwnedCell::Empty, &lc_nullable_str).unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            convert_cell(&OwnedCell::String("hello".into()), &lc_nullable_str).unwrap(),
+            Value::string("hello")
+        );
+
+        let lc_nullable_i64 = DataType::from_name("LowCardinality(Nullable(Int64))").unwrap();
+        assert_eq!(
+            convert_cell(&OwnedCell::Empty, &lc_nullable_i64).unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            convert_cell(&OwnedCell::Float(42.0), &lc_nullable_i64).unwrap(),
+            Value::Int64(42)
         );
     }
 }

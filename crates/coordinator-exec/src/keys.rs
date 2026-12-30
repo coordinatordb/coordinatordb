@@ -2,7 +2,8 @@ use std::cmp::Ordering;
 
 use coordinator_columns::Column;
 use coordinator_types::{
-    Collation, DataType, NullOrder, Value, compare_bytes, compare_values, sort_key_bytes,
+    Collation, DataType, NullOrder, Value, compare_bytes, compare_values, compare_with_sort_key,
+    sort_key_bytes,
 };
 
 /** One column's canonical key: a [`Value`] whose `Eq` and `Hash` tell groups apart. */
@@ -110,6 +111,12 @@ impl BlockKey {
             }
             (Self::String(a), Self::String(b)) => compare_bytes(a, b, collation),
             (Self::SortKey(a), Self::SortKey(b)) => a.cmp(b),
+            (Self::String(a), Self::SortKey(b)) => compare_with_sort_key(a, b, collation),
+            (Self::SortKey(a), Self::String(b)) => compare_with_sort_key(b, a, collation).reverse(),
+            // `BlockKey::Value` stores canonical `cell_key` values whose nested strings are
+            // already pre-computed locale sort keys; compare bytewise so non-binary collations
+            // are never applied a second time to binary sort-key bytes.
+            (Self::Value(a), Self::Value(b)) => compare_values(ty, a, b, nulls, Collation::Binary),
             _ => compare_values(ty, &self.value(), &other.value(), nulls, collation),
         }
     }
@@ -299,5 +306,61 @@ mod tests {
             join_key(&Value::Float64(-0.0), Collation::Binary)
         );
         assert_eq!(join_key(&s("A"), Collation::Binary), Some(s("A")));
+    }
+
+    #[test]
+    fn block_key_compare_does_not_double_collate_compound_values() {
+        use std::sync::Arc;
+
+        use coordinator_columns::{Column, ColumnBuffer};
+        use coordinator_types::{TextCollator, intern_collator};
+
+        struct InvertBytesCollator;
+        impl TextCollator for InvertBytesCollator {
+            fn name(&self) -> &str {
+                "test_invert_bytes_keys"
+            }
+            fn write_sort_key(&self, bytes: &[u8], out: &mut Vec<u8>) {
+                // Applying this collator twice inverts the order back, exposing double-collation.
+                out.extend(bytes.iter().map(|b| !b));
+            }
+        }
+
+        let collation = intern_collator("test_invert_bytes_keys", |_| {
+            Ok(Arc::new(InvertBytesCollator))
+        })
+        .unwrap();
+
+        let array_ty = DataType::from_name("Array(String)").unwrap();
+        let mut array_buf = ColumnBuffer::new(&array_ty);
+        array_buf
+            .push(Value::Array(Box::new([s("alpha")])))
+            .unwrap();
+        array_buf.push(Value::Array(Box::new([s("beta")]))).unwrap();
+        let array_col = Column::new(Arc::new(array_buf));
+        let ka = column_key(&array_col, 0, collation);
+        let kb = column_key(&array_col, 1, collation);
+        assert_eq!(
+            ka.compare(&kb, &array_ty, NullOrder::Greatest, collation),
+            Ordering::Greater
+        );
+        assert_eq!(
+            ka.compare(&ka, &array_ty, NullOrder::Greatest, collation),
+            Ordering::Equal
+        );
+
+        let tuple_ty = DataType::from_name("Tuple(String, Int64)").unwrap();
+        let ta = BlockKey::from_value(
+            Value::Tuple(Box::new([s("alpha"), Value::Int64(1)])),
+            collation,
+        );
+        let tb = BlockKey::from_value(
+            Value::Tuple(Box::new([s("beta"), Value::Int64(1)])),
+            collation,
+        );
+        assert_eq!(
+            ta.compare(&tb, &tuple_ty, NullOrder::Greatest, collation),
+            Ordering::Greater
+        );
     }
 }

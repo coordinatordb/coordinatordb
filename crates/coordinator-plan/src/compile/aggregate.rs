@@ -1513,36 +1513,82 @@ fn compile_aggregate(
  * `constructed_json_has_path`, `split_element`, etc.) see the full expression tree.
  */
 pub(crate) fn fold_project_into_aggregate(aggregate: &mut Aggregate) {
+    fn is_plain_number(ty: &DataType) -> bool {
+        let base = ty.remove_low_cardinality().remove_nullable();
+        base.is_number() || *base == DataType::Bool || *base == DataType::Nothing
+    }
+
+    fn is_infallible_compare_operand(ty: &DataType) -> bool {
+        let base = ty.remove_low_cardinality().remove_nullable();
+        base.is_number()
+            || base.is_string_or_fixed_string()
+            || base.is_enum()
+            || matches!(
+                base,
+                DataType::Bool
+                    | DataType::Date
+                    | DataType::Date32
+                    | DataType::DateTime(_)
+                    | DataType::DateTime64(..)
+                    | DataType::Time
+                    | DataType::Time64(_)
+                    | DataType::Uuid
+                    | DataType::IPv4
+                    | DataType::IPv6
+                    | DataType::Nothing
+            )
+    }
+
+    fn is_temporal_date_input(ty: &DataType) -> bool {
+        matches!(
+            ty.remove_low_cardinality().remove_nullable(),
+            DataType::Date | DataType::Date32 | DataType::DateTime(_) | DataType::DateTime64(..)
+        )
+    }
+
     fn infallible_project_expr(expr: &EvalExpr) -> bool {
         match expr {
             EvalExpr::Column(_) | EvalExpr::Literal(_) => true,
             EvalExpr::Concat { left, right } => {
                 infallible_project_expr(left) && infallible_project_expr(right)
             }
-            EvalExpr::Compare { left, right, .. } => {
-                infallible_project_expr(left) && infallible_project_expr(right)
+            EvalExpr::Compare {
+                call, left, right, ..
+            } => {
+                call.arg_types().iter().all(is_infallible_compare_operand)
+                    && infallible_project_expr(left)
+                    && infallible_project_expr(right)
             }
             EvalExpr::Arith {
                 op:
                     coordinator_types::ArithmeticOp::Plus
                     | coordinator_types::ArithmeticOp::Minus
                     | coordinator_types::ArithmeticOp::Multiply,
+                call,
                 left,
                 right,
-                ..
-            } => infallible_project_expr(left) && infallible_project_expr(right),
+            } => {
+                is_plain_number(call.result_type())
+                    && call.arg_types().iter().all(is_plain_number)
+                    && infallible_project_expr(left)
+                    && infallible_project_expr(right)
+            }
             EvalExpr::Arith {
                 op: coordinator_types::ArithmeticOp::Modulo,
+                call,
                 left,
                 right,
-                ..
             } => {
-                let nonzero = match right.as_ref() {
+                // Signed `MIN % -1` raises `IllegalDivision`; `Decimal` raises `DecimalOverflow`.
+                let safe_divisor = match right.as_ref() {
                     EvalExpr::Literal(coordinator_types::Value::UInt64(v)) => *v != 0,
-                    EvalExpr::Literal(coordinator_types::Value::Int64(v)) => *v != 0,
+                    EvalExpr::Literal(coordinator_types::Value::Int64(v)) => *v != 0 && *v != -1,
                     _ => false,
                 };
-                nonzero && infallible_project_expr(left)
+                safe_divisor
+                    && is_plain_number(call.result_type())
+                    && call.arg_types().iter().all(is_plain_number)
+                    && infallible_project_expr(left)
             }
             EvalExpr::Case {
                 operand: None,
@@ -1556,15 +1602,23 @@ pub(crate) fn fold_project_into_aggregate(aggregate: &mut Aggregate) {
                         && infallible_project_expr(&w.then)
                 }) && infallible_project_expr(otherwise)
             }
-            EvalExpr::Func { kernel, args, .. } => {
+            EvalExpr::Func { func, kernel, args } if func.deterministic() => {
                 let safe = match kernel.signature() {
                     Some((
                         "concat" | "to_string" | "lower" | "upper" | "length" | "char_length"
-                        | "to_date" | "day_of_week" | "hour" | "minute" | "second" | "abs"
-                        | "floor" | "ceil" | "ceiling",
+                        | "hour" | "minute" | "second",
                         _,
                         _,
                     )) => true,
+                    Some(("abs" | "floor" | "ceil" | "ceiling", arg_types, _)) => {
+                        arg_types.first().is_some_and(is_plain_number)
+                    }
+                    Some(("to_date", arg_types, _)) => {
+                        (1..=2).contains(&arg_types.len()) && is_temporal_date_input(&arg_types[0])
+                    }
+                    Some(("day_of_week", _, _)) => {
+                        args.len() <= 2 || matches!(args.get(2), Some(EvalExpr::Literal(_)))
+                    }
                     Some(("left_pad" | "right_pad", _, _)) if (2..=3).contains(&args.len()) => {
                         match &args[1] {
                             EvalExpr::Literal(coordinator_types::Value::UInt64(w)) => *w <= 4096,
@@ -1576,10 +1630,15 @@ pub(crate) fn fold_project_into_aggregate(aggregate: &mut Aggregate) {
                     }
                     Some((
                         "to_uint8" | "to_uint16" | "to_uint32" | "to_uint64" | "to_int8"
-                        | "to_int16" | "to_int32" | "to_int64" | "to_float32" | "to_float64",
+                        | "to_int16" | "to_int32" | "to_int64",
                         [ty],
                         _,
-                    )) => ty.remove_nullable().number_size().is_some(),
+                    )) => {
+                        // Float -> integer casts fail on NaN/Inf (`CannotConvertType`).
+                        let base = ty.remove_low_cardinality().remove_nullable();
+                        base.is_integer() || *base == DataType::Bool
+                    }
+                    Some(("to_float32" | "to_float64", [ty], _)) => is_plain_number(ty),
                     _ => false,
                 };
                 safe && args.iter().all(infallible_project_expr)
@@ -2895,5 +2954,58 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.error_code(), ErrorCode::TooManyGroupingSets);
+    }
+
+    #[test]
+    fn fold_project_into_aggregate_preserves_fallible_projections() {
+        let cat = TestCatalog::single(
+            coordinator_types::DatabaseId::DEFAULT,
+            vec![tdef(
+                "m",
+                vec![
+                    col("i", "Int64"),
+                    col("f", "Float64"),
+                    col("s", "String"),
+                    col("d", "Decimal(9, 2)"),
+                    col("ts", "DateTime"),
+                ],
+            )],
+        );
+
+        let keeps_project = |sql: &str| {
+            let plan = plan_sql(sql, &cat).unwrap_or_else(|e| panic!("plan `{sql}` failed: {e}"));
+            let agg = expect_aggregate(project_input(&plan.root));
+            matches!(agg.input.as_ref(), PlanNode::Project { .. })
+        };
+
+        // Fallible expressions must keep the inner Project so unused/filtered rows still fail.
+        for sql in [
+            "SELECT count() FROM (SELECT to_date(s) AS d FROM m)",
+            "SELECT count() FROM (SELECT to_int64(f) AS n FROM m)",
+            "SELECT count() FROM (SELECT i % -1 AS r FROM m)",
+            "SELECT count() FROM (SELECT d + d AS sum_d FROM m)",
+            "SELECT count() FROM (SELECT d = d AS eq_d FROM m)",
+            "SELECT count() FROM (SELECT day_of_week(ts, 0, s) AS dow FROM m)",
+        ] {
+            assert!(
+                keeps_project(sql),
+                "fallible projection must not be folded away for `{sql}`"
+            );
+        }
+
+        // Truly infallible expressions continue to fold into Aggregate.
+        for sql in [
+            "SELECT count() FROM (SELECT to_date(ts) AS d FROM m)",
+            "SELECT count() FROM (SELECT to_int64(i) AS n FROM m)",
+            "SELECT count() FROM (SELECT to_float64(i) AS n FROM m)",
+            "SELECT count() FROM (SELECT i % 7 AS r FROM m)",
+            "SELECT count() FROM (SELECT i + 1 AS p FROM m)",
+            "SELECT count() FROM (SELECT day_of_week(ts) AS dow FROM m)",
+        ] {
+            assert!(
+                !keeps_project(sql),
+                "infallible projection should still fold for `{sql}`"
+            );
+        }
     }
 }

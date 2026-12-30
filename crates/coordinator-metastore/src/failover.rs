@@ -35,7 +35,8 @@ pub struct ShardFailoverController {
     failover_timeout_ms: u64,
     suspect_after_ms: u64,
     started_at_ms: u64,
-    liveness: BTreeMap<String, NodeLiveness>,
+    /// Per-shard, per-node liveness keyed as `shard_id -> node_id -> NodeLiveness`.
+    liveness: BTreeMap<String, BTreeMap<String, NodeLiveness>>,
     shard_states: BTreeMap<String, ShardFailoverState>,
     promoted_at: BTreeMap<String, u64>,
 }
@@ -65,8 +66,9 @@ impl ShardFailoverController {
 
     /** Record an incoming liveness heartbeat from one node. */
     pub fn record_heartbeat(&mut self, heartbeat: NodeHeartbeat, now_ms: u64) {
+        let shard_id = heartbeat.shard_id.clone();
         let node_id = heartbeat.node_id.clone();
-        self.liveness.insert(
+        self.liveness.entry(shard_id).or_default().insert(
             node_id,
             NodeLiveness {
                 last_seen_ms: now_ms,
@@ -115,16 +117,22 @@ impl ShardFailoverController {
         }
 
         if !state.nodes.is_empty() {
+            for nodes in self.liveness.values_mut() {
+                nodes.retain(|node_id, _| state.nodes.contains_key(node_id));
+            }
+            self.liveness.retain(|_, nodes| !nodes.is_empty());
+        }
+        if !state.shards.is_empty() {
             self.liveness
-                .retain(|node_id, _| state.nodes.contains_key(node_id));
+                .retain(|shard_id, _| state.shards.contains_key(shard_id));
         }
 
         let mut proposals = Vec::new();
         for (shard_id, shard) in &state.shards {
             let primary_live = self
                 .liveness
-                .get(&shard.primary_node_id)
-                .filter(|l| l.heartbeat.shard_id == *shard_id);
+                .get(shard_id)
+                .and_then(|nodes| nodes.get(&shard.primary_node_id));
             let primary_alive_age = primary_live.map(|l| now_ms.saturating_sub(l.last_seen_ms));
             let primary_fenced = primary_live.is_some_and(|l| l.heartbeat.is_fenced);
             let primary_at_epoch = primary_live.is_some_and(|l| l.heartbeat.epoch >= shard.epoch);
@@ -273,12 +281,13 @@ impl ShardFailoverController {
         replicas: &[String],
         now_ms: u64,
     ) -> Option<String> {
+        let shard_nodes = self.liveness.get(shard_id)?;
         let mut best: Option<(&str, u64, u64)> = None;
         for replica_id in replicas {
-            let Some(live) = self.liveness.get(replica_id) else {
+            let Some(live) = shard_nodes.get(replica_id) else {
                 continue;
             };
-            if live.heartbeat.shard_id != shard_id || live.heartbeat.is_fenced {
+            if live.heartbeat.is_fenced {
                 continue;
             }
             if now_ms.saturating_sub(live.last_seen_ms) >= self.failover_timeout_ms {
@@ -300,5 +309,71 @@ impl ShardFailoverController {
             };
         }
         best.map(|(id, _, _)| id.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::MetaShard;
+    use coordinator_replication::NodeRoleKind;
+
+    fn hb(node_id: &str, shard_id: &str, role: NodeRoleKind, lsn: u64) -> NodeHeartbeat {
+        NodeHeartbeat {
+            node_id: node_id.to_owned(),
+            shard_id: shard_id.to_owned(),
+            role,
+            epoch: 1,
+            applied_lsn: lsn,
+            is_fenced: false,
+            free_bytes: 1_000,
+            total_bytes: 2_000,
+            applied_catalog_version: 1,
+        }
+    }
+
+    #[test]
+    fn multi_shard_node_heartbeats_do_not_clobber_each_other() {
+        let mut state = MetastoreState::default();
+        state.shards.insert(
+            "shard-0".into(),
+            MetaShard {
+                shard_id: "shard-0".into(),
+                primary_node_id: "node-1".into(),
+                epoch: 1,
+                replica_node_ids: vec!["node-2".into()],
+            },
+        );
+        state.shards.insert(
+            "shard-1".into(),
+            MetaShard {
+                shard_id: "shard-1".into(),
+                primary_node_id: "node-2".into(),
+                epoch: 1,
+                replica_node_ids: vec!["node-1".into()],
+            },
+        );
+
+        let mut ctrl = ShardFailoverController::new(1_000, 100, 0);
+        // Each node reports for both shards plus an unrelated standby probe shard_id.
+        ctrl.record_heartbeat(hb("node-1", "shard-0", NodeRoleKind::Primary, 50), 1_100);
+        ctrl.record_heartbeat(hb("node-1", "shard-1", NodeRoleKind::Replica, 45), 1_110);
+        ctrl.record_heartbeat(hb("node-1", "node-1", NodeRoleKind::Primary, 0), 1_120);
+        ctrl.record_heartbeat(hb("node-2", "shard-1", NodeRoleKind::Primary, 60), 1_100);
+        ctrl.record_heartbeat(hb("node-2", "shard-0", NodeRoleKind::Replica, 48), 1_110);
+
+        assert!(ctrl.evaluate(&state, 1_150).is_empty());
+        assert_eq!(ctrl.shard_state("shard-0"), ShardFailoverState::Healthy);
+        assert_eq!(ctrl.shard_state("shard-1"), ShardFailoverState::Healthy);
+        assert_eq!(
+            ctrl.select_best_replica("shard-0", &["node-2".into()], 1_150)
+                .as_deref(),
+            Some("node-2")
+        );
+        assert_eq!(
+            ctrl.select_best_replica("shard-1", &["node-1".into()], 1_150)
+                .as_deref(),
+            Some("node-1")
+        );
     }
 }

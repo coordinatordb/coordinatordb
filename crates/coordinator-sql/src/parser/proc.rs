@@ -663,7 +663,42 @@ impl<'a> Parser<'a> {
         }
 
         // Range form: `FOR i IN [REVERSE] start .. end [BY step] LOOP ... END LOOP`.
-        let reverse = self.at_ident_eq("reverse");
+        // Treat `reverse` as the loop direction modifier only when the next token can start
+        // the lower-bound expression (not a range separator or postfix/binary continuation).
+        let reverse = self.at_ident_eq("reverse")
+            && !matches!(
+                self.kind_at(1),
+                TokenKind::DotDot
+                    | TokenKind::Dot
+                    | TokenKind::LBracket
+                    | TokenKind::DoubleColon
+                    | TokenKind::Star
+                    | TokenKind::DoubleStar
+                    | TokenKind::Slash
+                    | TokenKind::DoubleSlash
+                    | TokenKind::Percent
+                    | TokenKind::Concat
+                    | TokenKind::Amp
+                    | TokenKind::Pipe
+                    | TokenKind::Caret
+                    | TokenKind::Shl
+                    | TokenKind::Shr
+                    | TokenKind::Eq
+                    | TokenKind::Ne
+                    | TokenKind::Lt
+                    | TokenKind::LtEq
+                    | TokenKind::Gt
+                    | TokenKind::GtEq
+                    | TokenKind::NullSafeEq
+                    | TokenKind::Keyword(
+                        Keyword::And
+                            | Keyword::Or
+                            | Keyword::In
+                            | Keyword::Is
+                            | Keyword::Like
+                            | Keyword::Between
+                    )
+            );
         if reverse {
             self.mark_keyword(self.pos);
             self.bump();
@@ -817,5 +852,19 @@ mod tests {
             }
             _ => panic!("expected statement"),
         }
+    }
+
+    #[test]
+    fn for_range_allows_variable_named_reverse_as_lower_bound() {
+        let sql = "CREATE PROCEDURE p(IN reverse Int64) AS BEGIN \
+            FOR i IN reverse..10 LOOP RETURN; END LOOP; \
+            FOR j IN reverse * 2..20 LOOP RETURN; END LOOP; \
+            FOR k IN REVERSE 5..1 LOOP RETURN; END LOOP; \
+            FOR m IN REVERSE -5..-1 LOOP RETURN; END LOOP; \
+        END";
+        let ast = parse(sql).expect("parse procedure with variable named reverse");
+        let formatted = format_statement(&ast.statements[0], Layout::OneLine).expect("format");
+        let reparsed = parse(&formatted).expect("reparse formatted procedure");
+        assert_eq!(ast.statements[0], reparsed.statements[0]);
     }
 }

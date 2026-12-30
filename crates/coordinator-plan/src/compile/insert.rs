@@ -68,6 +68,23 @@ pub fn compile_insert_with_parent(
             .unwrap_or("default");
         ctx.access
             .check_statement(crate::Privilege::Insert, db_name, &target_table.name)?;
+        if stmt.replace {
+            ctx.access
+                .check_statement(crate::Privilege::Delete, db_name, &target_table.name)?;
+        }
+        if matches!(
+            stmt.on_conflict,
+            Some(coordinator_sql::OnConflict {
+                action: coordinator_sql::ConflictAction::DoUpdate { .. },
+                ..
+            })
+        ) {
+            ctx.access
+                .check_statement(crate::Privilege::Update, db_name, &target_table.name)?;
+        }
+        if stmt.returning.is_some() {
+            ctx.access.check_table(db_name, &target_table.name)?;
+        }
     }
     if catalog.view_in(db, &target_table.name)?.is_some() {
         return Err(Error::new(
@@ -375,6 +392,28 @@ pub fn compile_insert_with_parent(
         stmt.replace,
         ret_exprs,
     )?;
+    if db != coordinator_types::DatabaseId::TEMPORARY
+        && let Some(conflict) = &on_conflict
+        && let crate::plan::ConflictActionPlan::DoUpdate {
+            assignments,
+            where_clause,
+            ..
+        } = &conflict.action
+    {
+        let reads_existing = where_clause.as_ref().is_some_and(|e| {
+            crate::compile::dml::expr_reads_column_range(e, &ctx.subqueries, 0, n)
+        }) || assignments
+            .iter()
+            .any(|(_, e)| crate::compile::dml::expr_reads_column_range(e, &ctx.subqueries, 0, n));
+        if reads_existing {
+            let db_name = target_table
+                .schema
+                .as_deref()
+                .or_else(|| catalog.database_name(db))
+                .unwrap_or("default");
+            ctx.access.check_table(db_name, &target_table.name)?;
+        }
+    }
     let (capture_batch_id, mv_plans) = compile_incremental_mvs(ctx, td)?;
     let triggers = crate::compile::trigger::compile_table_triggers(
         ctx,

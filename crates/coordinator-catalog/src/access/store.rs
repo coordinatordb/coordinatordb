@@ -671,6 +671,22 @@ mod tests {
             ErrorCode::InvalidAccessOperation
         );
 
+        // First ADMIN without a password cannot log in and would permanently lock out the server.
+        assert_eq!(
+            store
+                .apply_mutation(&AccessMutation::CreateUser {
+                    name: "lockout_admin".into(),
+                    if_not_exists: false,
+                    password_hash: None,
+                    is_admin: true,
+                    is_enabled: true,
+                    valid_until_ms: None,
+                })
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::InvalidAccessOperation
+        );
+
         store
             .apply_mutation(&AccessMutation::CreateUser {
                 name: "admin".into(),
@@ -682,7 +698,20 @@ mod tests {
             })
             .unwrap();
 
-        // Disabling last admin is blocked.
+        // A secondary passwordless ADMIN does not satisfy anti-lockout if the only
+        // password-authenticated admin is disabled or dropped.
+        store
+            .apply_mutation(&AccessMutation::CreateUser {
+                name: "unauth_admin".into(),
+                if_not_exists: false,
+                password_hash: None,
+                is_admin: true,
+                is_enabled: true,
+                valid_until_ms: None,
+            })
+            .unwrap();
+
+        // Disabling last password-authenticated admin is blocked.
         assert_eq!(
             store
                 .apply_mutation(&AccessMutation::AlterUser {

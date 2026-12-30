@@ -1538,6 +1538,22 @@ fn json_set_and_json_remove_paths_types_tables_and_errors() {
         ]],
     );
 
+    // Unreachable array-index path must remain a strict no-op (no orphan empty objects),
+    // and updating a duplicated object key collapses stale duplicates.
+    assert_rows(
+        &mut db,
+        r#"SELECT json_set('{}', '$.a.b[0]', 42),
+                  json_set('{}', '$.a.b.c[0].d', 42),
+                  json_set('{"a":{"b":1}}', '$.a.c.d[0]', 42),
+                  json_set('{"a":1,"b":2,"a":3}', '$.a', 99)"#,
+        &[vec![
+            text(r#"{}"#),
+            text(r#"{}"#),
+            text(r#"{"a":{"b":1}}"#),
+            text(r#"{"a":99,"b":2}"#),
+        ]],
+    );
+
     // json_remove: missing path no-op, multiple keys and array indices (sequential shift).
     assert_rows(
         &mut db,
@@ -1915,5 +1931,79 @@ fn catalog_introspection_lists_all_top10_functions_with_descriptions() {
             Value::UInt64(1),
             "source function '{name}' should be allowed in read-only mode"
         );
+    }
+}
+
+#[test]
+fn parallel_distinct_aggregates_preserve_collated_values_and_scan_order() {
+    let dir = TempDb::new("parallel_distinct_order");
+    let mut db = dir.open();
+    exec(
+        &mut db,
+        "CREATE TABLE items (
+            g UInt32,
+            id UInt64,
+            w String COLLATE 'en-u-ks-level1',
+            fs FixedString(8),
+            k String,
+            v UInt64
+         ) ENGINE = ColumnStore ORDER BY (g, id)",
+    );
+
+    // Insert 4 separate parts so parallel morsels split across multiple workers.
+    exec(
+        &mut db,
+        "INSERT INTO items VALUES
+            (1, 10, 'Beta',  'Beta',  'k1', 100),
+            (1, 20, 'beta',  'beta',  'k1', 100),
+            (1, 30, 'Delta', 'Delta', 'k2', 200),
+            (2, 11, 'Zeta',  'Zeta',  'k1', 10)",
+    );
+    exec(
+        &mut db,
+        "INSERT INTO items VALUES
+            (1, 40, 'Alpha', 'Alpha', 'k1', 101),
+            (1, 50, 'Gamma', 'Gamma', 'k2', 201),
+            (1, 60, 'DELTA', 'DELTA', 'k3', 300),
+            (2, 22, 'Eta',   'Eta',   'k2', 20)",
+    );
+    exec(
+        &mut db,
+        "INSERT INTO items VALUES
+            (1, 70, 'Epsilon', 'Epsilon', 'k1', 102),
+            (1, 80, 'alpha',   'alpha',   'k3', 301),
+            (2, 33, 'zeta',    'zeta',    'k1', 30),
+            (2, 44, 'Theta',   'Theta',   'k3', 40)",
+    );
+    exec(
+        &mut db,
+        "INSERT INTO items VALUES
+            (1, 90,  'Omega', 'Omega', 'k4', 400),
+            (1, 100, 'gamma', 'gamma', 'k2', 202),
+            (2, 55,  'Iota',  'Iota',  'k2', 50),
+            (2, 66,  'ETA',   'ETA',   'k4', 60)",
+    );
+
+    let queries = [
+        "SELECT count(DISTINCT w), min(DISTINCT w), max(DISTINCT w), \
+                count(DISTINCT fs), min(DISTINCT fs), max(DISTINCT fs) \
+         FROM items",
+        "SELECT g, count(DISTINCT w), min(DISTINCT w), max(DISTINCT w), \
+                count(DISTINCT fs), min(DISTINCT fs) \
+         FROM items GROUP BY g ORDER BY g",
+        "SELECT json_agg(DISTINCT id), json_agg(DISTINCT w), \
+                json_object_agg(DISTINCT k, v), argMin(DISTINCT id, k) \
+         FROM items",
+        "SELECT g, json_agg(DISTINCT id), json_agg(DISTINCT w), \
+                json_object_agg(DISTINCT k, v), argMin(DISTINCT id, k) \
+         FROM items GROUP BY g ORDER BY g",
+    ];
+
+    for sql in queries {
+        exec(&mut db, "SET max_workers = 1");
+        let sequential = query(&mut db, sql).rows;
+        exec(&mut db, "SET max_workers = 4");
+        let parallel = query(&mut db, sql).rows;
+        assert_eq!(parallel, sequential, "mismatch for query: {sql}");
     }
 }

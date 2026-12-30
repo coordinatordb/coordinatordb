@@ -894,6 +894,10 @@ fn async_insert_flush_barrier_and_too_many_backups_limit() {
         ))
         .unwrap_err();
     assert_eq!(err.error_code(), ErrorCode::TooManyBackups);
+    assert!(
+        !bk_root.join("second_blocked").exists(),
+        "rejected backup must not leave an empty destination directory behind"
+    );
 }
 
 #[test]
@@ -998,6 +1002,76 @@ fn restore_rejects_intermediate_directory_symlink_escape() {
         ))
         .unwrap_err();
     assert_eq!(err.error_code(), ErrorCode::BackupDestinationNotAllowed);
+}
+
+#[cfg(unix)]
+#[test]
+fn backup_and_remove_prefix_reject_dangling_and_intermediate_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("symlink_write_escape");
+    let src_dir = tmp.path().join("src");
+    let bk_root = tmp.path().join("backups");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&bk_root).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    let cfg = EngineConfig {
+        backups: BackupsConfig {
+            allowed_paths: vec![bk_root.clone()],
+            ..BackupsConfig::default()
+        },
+        ..EngineConfig::default()
+    };
+    let mut src = crate::open_with_config(&src_dir, cfg).unwrap();
+    src.execute(
+        "CREATE TABLE t(id Int64) ENGINE = ColumnStore ORDER BY id;
+         INSERT INTO t VALUES (1);",
+    )
+    .unwrap();
+
+    // 1. Dangling symlink under allowed root pointing outside must be rejected.
+    let dangling = bk_root.join("dangling_escape");
+    let outside_missing = outside.join("created_via_dangling");
+    symlink(&outside_missing, &dangling).unwrap();
+    let err = src
+        .query(&format!(
+            "BACKUP TABLE t TO File('{}')",
+            dangling.join("sub").display()
+        ))
+        .unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::BackupDestinationNotAllowed);
+    assert!(!outside_missing.exists());
+
+    // 2. Pre-existing directory inside allowed root with `data -> outside` symlink must not
+    //    write backup files outside allowed_paths.
+    let pre = bk_root.join("pre_existing");
+    let outside_victim = outside.join("victim_data");
+    fs::create_dir_all(&pre).unwrap();
+    fs::create_dir_all(&outside_victim).unwrap();
+    symlink(&outside_victim, pre.join("data")).unwrap();
+    let err = src
+        .query(&format!("BACKUP TABLE t TO File('{}')", pre.display()))
+        .unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::BackupDestinationNotAllowed);
+    assert_eq!(fs::read_dir(&outside_victim).unwrap().count(), 0);
+
+    // 3. `backup_remove_prefix` must refuse to follow an intermediate symlink outside root.
+    let cluster_dir = bk_root.join("cluster_cleanup");
+    let victim_shard = outside.join("victim_shards").join("shard-1");
+    fs::create_dir_all(&cluster_dir).unwrap();
+    fs::create_dir_all(&victim_shard).unwrap();
+    fs::write(victim_shard.join("keep.txt"), b"important").unwrap();
+    symlink(outside.join("victim_shards"), cluster_dir.join("shards")).unwrap();
+
+    let dest = coordinator_sql::BackupDestination::File {
+        path: cluster_dir.to_string_lossy().into_owned(),
+    };
+    let err = src
+        .backup_remove_prefix(&dest, "shards/shard-1")
+        .unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::BackupDestinationNotAllowed);
+    assert!(victim_shard.join("keep.txt").exists());
 }
 
 #[test]

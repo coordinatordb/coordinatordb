@@ -108,6 +108,7 @@ pub(crate) fn compile_remote_scan(
                         short_circuit_empty = true;
                         pushed_small = true;
                     } else if vals.len() <= MAX_PUSHED_IN_LITERALS
+                        && !vals.iter().any(value_is_nan)
                         && let Some(lits) = vals
                             .iter()
                             .map(|v| format_value_sql(v, col_ty))
@@ -125,8 +126,10 @@ pub(crate) fn compile_remote_scan(
                     match env.to_column_bounds(data.key_type(), col_ty) {
                         Some(None) => short_circuit_empty = true,
                         Some(Some((lo, hi))) => {
-                            if let (Some(lo_sql), Some(hi_sql)) =
-                                (format_value_sql(&lo, col_ty), format_value_sql(&hi, col_ty))
+                            if !value_is_nan(&lo)
+                                && !value_is_nan(&hi)
+                                && let (Some(lo_sql), Some(hi_sql)) =
+                                    (format_value_sql(&lo, col_ty), format_value_sql(&hi, col_ty))
                             {
                                 pushed_where.push(format!(
                                     "({col_sql} >= {lo_sql} AND {col_sql} <= {hi_sql})"
@@ -254,21 +257,22 @@ fn format_key_ranges_sql(
     let first_col = pk_cols[0];
     if first_col < def.columns.len() {
         let first_ty = &def.columns[first_col].data_type;
-        let all_single_eq = ranges.iter().all(|r| {
-            matches!(
-                (r.low, r.high),
-                (
-                    Some(KeyPrefix {
-                        values: [lo],
-                        inclusive: true,
-                    }),
-                    Some(KeyPrefix {
-                        values: [hi],
-                        inclusive: true,
-                    })
-                ) if !lo.is_null() && lo == hi
-            )
-        });
+        let all_single_eq = !first_ty.holds_null()
+            && ranges.iter().all(|r| {
+                matches!(
+                    (r.low, r.high),
+                    (
+                        Some(KeyPrefix {
+                            values: [lo],
+                            inclusive: true,
+                        }),
+                        Some(KeyPrefix {
+                            values: [hi],
+                            inclusive: true,
+                        })
+                    ) if !lo.is_null() && !value_is_nan(lo) && lo == hi
+                )
+            });
         if all_single_eq && ranges.len() <= MAX_PUSHED_IN_LITERALS {
             let col_sql = quote_identifier(&def.columns[first_col].name);
             if ranges.len() == 1 {
@@ -331,13 +335,18 @@ fn format_key_prefix_bound(
         (false, false) => "<",
     };
 
-    // Format every (col_sql, lit_sql) pair; abort if any value is NULL or unformattable
-    // (ColumnStore sorting-key NULL ordering can differ from SQL three-valued comparisons).
+    // Format every (col_sql, lit_sql) pair; abort if any value is NULL, nullable (including
+    // `LowCardinality(Nullable(_))`), or floating-point (ColumnStore sorting-key order places
+    // `NaN > +inf`, whereas SQL IEEE-754 comparisons evaluate `NaN` inequalities to false).
     let mut terms = Vec::with_capacity(prefix.values.len());
     for (i, val) in prefix.values.iter().enumerate() {
         let col_idx = pk_cols[i];
         let col_def = def.columns.get(col_idx)?;
-        if val.is_null() || col_def.data_type.is_nullable() {
+        if val.is_null()
+            || value_is_nan(val)
+            || col_def.data_type.holds_null()
+            || is_float_type(&col_def.data_type)
+        {
             return None;
         }
         let col_sql = quote_identifier(&col_def.name);
@@ -480,7 +489,7 @@ fn format_eval_expr_sql(def: &TableDef, expr: &EvalExpr) -> Option<String> {
             if total == 0 || total > MAX_PUSHED_IN_LITERALS {
                 return None;
             }
-            let subj = format_eval_expr_sql(def, subject)?;
+            let subj = format_typed_operand_sql(def, subject, Some(&set.ty))?;
             let mut list = Vec::with_capacity(total);
             for v in set.values.iter() {
                 list.push(format_value_sql(v, &set.ty)?);
@@ -491,8 +500,10 @@ fn format_eval_expr_sql(def: &TableDef, expr: &EvalExpr) -> Option<String> {
             let kw = if *negated { "NOT IN" } else { "IN" };
             Some(format!("({subj} {kw} ({}))", list.join(", ")))
         }
-        EvalExpr::Unary { op, operand, .. } => {
-            let inner = format_eval_expr_sql(def, operand)?;
+        EvalExpr::Unary {
+            op, call, operand, ..
+        } => {
+            let inner = format_typed_operand_sql(def, operand, call.arg_types().first())?;
             match op {
                 UnaryOp::Negate => Some(format!("(-({inner}))")),
                 UnaryOp::Abs => Some(format!("abs({inner})")),
@@ -529,7 +540,7 @@ fn format_eval_expr_sql(def: &TableDef, expr: &EvalExpr) -> Option<String> {
             escape,
             ..
         } => {
-            let ls = format_eval_expr_sql(def, subject)?;
+            let ls = format_typed_operand_sql(def, subject, call.arg_types().first())?;
             let ps = format_typed_operand_sql(def, pattern, Some(&DataType::String))?;
             let kw = if call.source().negated {
                 "NOT LIKE"
@@ -547,22 +558,41 @@ fn format_eval_expr_sql(def: &TableDef, expr: &EvalExpr) -> Option<String> {
             if caster.mode() != coordinator_types::CastMode::Cast {
                 return None;
             }
-            // Preserve casts only for plain types with unambiguous SQL syntax.
+            // Preserve casts only for types whose SQL spelling round-trips unambiguously.
             let target = caster.result_type();
-            if matches!(
-                target.remove_nullable(),
-                DataType::Variant(_)
-                    | DataType::Dynamic { .. }
-                    | DataType::Json(_)
-                    | DataType::AggregateFunction { .. }
-                    | DataType::Bitmap
-            ) {
+            if !is_pushable_cast_target(target) {
                 return None;
             }
-            let inner = format_eval_expr_sql(def, operand)?;
+            let inner = format_typed_operand_sql(def, operand, Some(caster.from_type()))?;
             Some(format!("CAST({inner} AS {target})"))
         }
         _ => None,
+    }
+}
+
+/**
+ * Returns `true` when `ty` (including any nested wrapper/element types) has an unambiguous
+ * SQL `CAST(... AS <ty>)` representation safe for remote pushdown.
+ */
+fn is_pushable_cast_target(ty: &DataType) -> bool {
+    match ty {
+        DataType::Nullable(inner) | DataType::LowCardinality(inner) | DataType::Array(inner) => {
+            is_pushable_cast_target(inner)
+        }
+        DataType::Tuple(def) | DataType::Nested(def) => {
+            def.elements.iter().all(is_pushable_cast_target)
+        }
+        DataType::Map(def) => {
+            is_pushable_cast_target(&def.key) && is_pushable_cast_target(&def.value)
+        }
+        DataType::QBit(def) => is_pushable_cast_target(&def.element),
+        DataType::Variant(_)
+        | DataType::Dynamic { .. }
+        | DataType::Json(_)
+        | DataType::AggregateFunction(_)
+        | DataType::SimpleAggregateFunction(_)
+        | DataType::Bitmap => false,
+        _ => true,
     }
 }
 
@@ -673,8 +703,8 @@ fn format_bytes_sql(bytes: &[u8]) -> Option<String> {
     {
         return Some(format!("'{}'", escape_sql_string(s)));
     }
-    let mut hex = String::with_capacity(bytes.len() * 2 + 10);
-    hex.push_str("unhex('");
+    let mut hex = String::with_capacity(bytes.len() * 2 + 14);
+    hex.push_str("hex_decode('");
     for &b in bytes {
         use std::fmt::Write;
         let _ = write!(&mut hex, "{b:02x}");
@@ -683,12 +713,24 @@ fn format_bytes_sql(bytes: &[u8]) -> Option<String> {
     Some(hex)
 }
 
+fn value_is_nan(val: &Value) -> bool {
+    matches!(val, Value::Float64(f) if f.is_nan())
+}
+
+fn is_float_type(ty: &DataType) -> bool {
+    matches!(
+        ty.base(),
+        DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64
+    )
+}
+
 fn escape_sql_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
             '\'' => out.push_str("''"),
             '\\' => out.push_str("\\\\"),
+            '\0' => out.push_str("\\0"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
@@ -854,6 +896,215 @@ mod tests {
         assert_eq!(
             with_final.sql,
             "SELECT user_id, amount FROM default.orders FINAL WHERE (user_id = 7)"
+        );
+    }
+
+    #[test]
+    fn key_range_pushdown_skips_nan_float_and_low_cardinality_nullable_bounds() {
+        let float_def = TableDef {
+            name: "metrics".to_owned(),
+            columns: vec![ColumnDef::new("score", DataType::Float64)],
+            checks: Vec::new(),
+            constraints: ConstraintDefs::default(),
+            storage: StorageBinding {
+                sorting_key: Some(SortingKey {
+                    columns: vec![0],
+                    primary_len: 1,
+                }),
+                ..StorageBinding::default()
+            },
+        };
+        let nan_val = [Value::Float64(f64::NAN)];
+        let nan_eq = [KeyRange {
+            low: Some(KeyPrefix {
+                values: &nan_val,
+                inclusive: true,
+            }),
+            high: Some(KeyPrefix {
+                values: &nan_val,
+                inclusive: true,
+            }),
+        }];
+        let plan_nan = compile_remote_scan(
+            "default",
+            &float_def,
+            &ScanRequest {
+                key_ranges: &nan_eq,
+                ..ScanRequest::default()
+            },
+        );
+        assert_eq!(
+            plan_nan.sql, "SELECT score FROM default.metrics",
+            "NaN key equality must not push `= CAST('nan' AS Float64)`"
+        );
+
+        let one = [Value::Float64(1.0)];
+        let float_ge = [KeyRange {
+            low: Some(KeyPrefix {
+                values: &one,
+                inclusive: true,
+            }),
+            high: None,
+        }];
+        let plan_ge = compile_remote_scan(
+            "default",
+            &float_def,
+            &ScanRequest {
+                key_ranges: &float_ge,
+                ..ScanRequest::default()
+            },
+        );
+        assert_eq!(
+            plan_ge.sql, "SELECT score FROM default.metrics",
+            "float range bound must not drop NaN rows ordered above +inf"
+        );
+
+        let lc_null_def = TableDef {
+            name: "tags".to_owned(),
+            columns: vec![ColumnDef::new(
+                "tag",
+                DataType::from_name("LowCardinality(Nullable(String))").unwrap(),
+            )],
+            checks: Vec::new(),
+            constraints: ConstraintDefs::default(),
+            storage: StorageBinding {
+                sorting_key: Some(SortingKey {
+                    columns: vec![0],
+                    primary_len: 1,
+                }),
+                ..StorageBinding::default()
+            },
+        };
+        let a = [Value::string("a")];
+        let lc_range = [KeyRange {
+            low: Some(KeyPrefix {
+                values: &a,
+                inclusive: true,
+            }),
+            high: None,
+        }];
+        let plan_lc = compile_remote_scan(
+            "default",
+            &lc_null_def,
+            &ScanRequest {
+                key_ranges: &lc_range,
+                ..ScanRequest::default()
+            },
+        );
+        assert_eq!(
+            plan_lc.sql, "SELECT tag FROM default.tags",
+            "LowCardinality(Nullable(String)) sorting-key bound must not push SQL inequality"
+        );
+    }
+
+    #[test]
+    fn binary_and_fixed_string_literals_use_hex_decode() {
+        let fixed = format_value_sql(
+            &Value::String(b"abc\0\0".as_slice().into()),
+            &DataType::FixedString(5),
+        )
+        .expect("FixedString literal must format");
+        assert_eq!(fixed, "CAST(hex_decode('6162630000') AS FixedString(5))");
+
+        let raw = format_value_sql(
+            &Value::String(b"\xff\x00ab".as_slice().into()),
+            &DataType::String,
+        )
+        .expect("binary String literal must format");
+        assert_eq!(raw, "hex_decode('ff006162')");
+
+        let parsed = coordinator_sql::parse(&format!("SELECT {fixed}, {raw}"));
+        assert!(parsed.is_ok(), "generated SQL must parse: {parsed:?}");
+    }
+
+    #[test]
+    fn nan_key_range_bound_skips_where_pushdown() {
+        let storage = StorageBinding {
+            sorting_key: Some(SortingKey {
+                columns: vec![0],
+                primary_len: 1,
+            }),
+            ..StorageBinding::default()
+        };
+        let def = TableDef {
+            name: "metrics".to_owned(),
+            columns: vec![ColumnDef::new("score", DataType::Float64)],
+            checks: Vec::new(),
+            constraints: ConstraintDefs::default(),
+            storage,
+        };
+        let lo = [Value::Float64(0.0)];
+        let hi = [Value::Float64(f64::NAN)];
+        let ranges = [KeyRange {
+            low: Some(KeyPrefix {
+                values: &lo,
+                inclusive: true,
+            }),
+            high: Some(KeyPrefix {
+                values: &hi,
+                inclusive: true,
+            }),
+        }];
+        let cols = [0usize];
+        let req = ScanRequest {
+            columns: Some(&cols),
+            key_ranges: &ranges,
+            ..ScanRequest::default()
+        };
+        let plan = compile_remote_scan("default", &def, &req);
+        assert_eq!(plan.sql, "SELECT score FROM default.metrics");
+    }
+
+    #[test]
+    fn cast_and_like_preserve_literal_operand_types_and_reject_nested_dynamic_cast() {
+        let def = sample_table();
+
+        let date_to_str = coordinator_types::Caster::new(
+            &DataType::Date,
+            &DataType::String,
+            coordinator_types::CastMode::Cast,
+        )
+        .unwrap();
+        let cast_expr = EvalExpr::Cast {
+            caster: Arc::new(date_to_str),
+            operand: Box::new(EvalExpr::Literal(Value::UInt64(19_723))),
+        };
+        assert_eq!(
+            format_eval_expr_sql(&def, &cast_expr).as_deref(),
+            Some("CAST(CAST('2024-01-01' AS Date) AS String)")
+        );
+
+        let array_dynamic = DataType::Array(Arc::new(DataType::Dynamic { max_types: 32 }));
+        let dyn_cast = coordinator_types::Caster::new(
+            &DataType::Array(Arc::new(DataType::String)),
+            &array_dynamic,
+            coordinator_types::CastMode::Cast,
+        )
+        .unwrap();
+        let dyn_expr = EvalExpr::Cast {
+            caster: Arc::new(dyn_cast),
+            operand: Box::new(EvalExpr::Column(2)),
+        };
+        assert!(format_eval_expr_sql(&def, &dyn_expr).is_none());
+
+        let enum_ty = DataType::from_name("Enum8('active' = 1, 'paused' = 2)").unwrap();
+        let like_call = coordinator_types::LikeSource::dispatch(
+            false,
+            coordinator_types::ArgType::constant(&enum_ty),
+            coordinator_types::ArgType::constant(&DataType::String),
+        )
+        .unwrap();
+        let like_expr = EvalExpr::Like {
+            kind: coordinator_expr::LikeKind::Like,
+            call: Arc::new(like_call),
+            subject: Box::new(EvalExpr::Literal(Value::Int64(1))),
+            pattern: Box::new(EvalExpr::Literal(Value::string("act%"))),
+            escape: None,
+            prepared: None,
+        };
+        assert_eq!(
+            format_eval_expr_sql(&def, &like_expr).as_deref(),
+            Some("(CAST('active' AS Enum8('active' = 1, 'paused' = 2)) LIKE 'act%')")
         );
     }
 }

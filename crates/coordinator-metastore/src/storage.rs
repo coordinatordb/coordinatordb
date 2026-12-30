@@ -40,6 +40,14 @@ struct SegmentFile {
     size_bytes: u64,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct WalCheckpoint {
+    segment_count: usize,
+    last_segment_size: u64,
+    last_segment_index: u64,
+    next_segment_seq: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum WalRecord {
     Append(Box<EntryOf<MetaTypeConfig>>),
@@ -154,32 +162,92 @@ impl LogStoreInner {
         })
     }
 
+    fn checkpoint(&self) -> WalCheckpoint {
+        let (last_segment_size, last_segment_index) = self
+            .segments
+            .last()
+            .map_or((0, 0), |seg| (seg.size_bytes, seg.last_index));
+        WalCheckpoint {
+            segment_count: self.segments.len(),
+            last_segment_size,
+            last_segment_index,
+            next_segment_seq: self.next_segment_seq,
+        }
+    }
+
+    /**
+     * Roll back any WAL writes and segment rollovers performed since `cp` so a failed
+     * multi-entry `append` or `truncate_after` never leaves unacknowledged records on disk.
+     */
+    fn rollback_to(&mut self, cp: WalCheckpoint) {
+        self.active_file = None;
+        let mut removed_any = false;
+        while self.segments.len() > cp.segment_count {
+            if let Some(seg) = self.segments.pop() {
+                let _ = fs::remove_file(&seg.path);
+                removed_any = true;
+            }
+        }
+        self.next_segment_seq = cp.next_segment_seq;
+        if removed_any {
+            let _ = sync_dir(&self.dir);
+        }
+        if let Some(last_seg) = self.segments.last_mut() {
+            last_seg.size_bytes = cp.last_segment_size;
+            last_seg.last_index = cp.last_segment_index;
+            if let Ok(mut file) = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&last_seg.path)
+            {
+                let _ = file.set_len(cp.last_segment_size);
+                let _ = file.seek(SeekFrom::End(0));
+                let _ = file.sync_all();
+                self.active_file = Some(file);
+            }
+        }
+    }
+
     fn ensure_active_segment(&mut self) -> io::Result<()> {
         let need_new = match self.segments.last() {
             None => true,
             Some(seg) => seg.size_bytes >= self.segment_limit_bytes,
         };
-        if !need_new && self.active_file.is_some() {
+        if !need_new {
+            if self.active_file.is_none()
+                && let Some(last_seg) = self.segments.last()
+            {
+                let mut f = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&last_seg.path)?;
+                f.seek(SeekFrom::End(0))?;
+                self.active_file = Some(f);
+            }
             return Ok(());
         }
-        if let Some(f) = self.active_file.take() {
+        if let Some(f) = self.active_file.as_ref() {
             f.sync_all()?;
         }
         let seq = self.next_segment_seq;
-        self.next_segment_seq = self.next_segment_seq.saturating_add(1);
         let path = self.dir.join(format!("raft-log-{seq:016x}.wal"));
         let file = OpenOptions::new()
             .create_new(true)
             .read(true)
             .write(true)
             .open(&path)?;
+        if let Err(err) = sync_dir(&self.dir) {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(err);
+        }
+        self.next_segment_seq = seq.saturating_add(1);
         self.segments.push(SegmentFile {
             last_index: 0,
             path,
             size_bytes: 0,
         });
         self.active_file = Some(file);
-        sync_dir(&self.dir)?;
         Ok(())
     }
 
@@ -375,10 +443,17 @@ impl RaftLogStorage<MetaTypeConfig> for FileLogStore {
         let inner = Arc::clone(&self.inner);
         let res = tokio::task::spawn_blocking(move || {
             let mut guard = inner.lock().unwrap_or_else(PoisonError::into_inner);
-            for entry in &batch {
-                guard.write_record(&WalRecord::Append(Box::new(entry.clone())))?;
+            let cp = guard.checkpoint();
+            let persist_res: io::Result<()> = (|| {
+                for entry in &batch {
+                    guard.write_record(&WalRecord::Append(Box::new(entry.clone())))?;
+                }
+                guard.sync_active()
+            })();
+            if let Err(err) = persist_res {
+                guard.rollback_to(cp);
+                return Err(err);
             }
-            guard.sync_active()?;
             for entry in batch {
                 let idx = entry.index();
                 guard.entries.insert(idx, entry);
@@ -408,8 +483,15 @@ impl RaftLogStorage<MetaTypeConfig> for FileLogStore {
         let inner = Arc::clone(&self.inner);
         tokio::task::spawn_blocking(move || {
             let mut guard = inner.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.write_record(&WalRecord::TruncateAfter(last_log_id))?;
-            guard.sync_active()?;
+            let cp = guard.checkpoint();
+            let persist_res: io::Result<()> = (|| {
+                guard.write_record(&WalRecord::TruncateAfter(last_log_id))?;
+                guard.sync_active()
+            })();
+            if let Err(err) = persist_res {
+                guard.rollback_to(cp);
+                return Err(err);
+            }
             match last_log_id {
                 Some(id) => guard.entries.retain(|idx, _| *idx <= id.index()),
                 None => guard.entries.clear(),
@@ -579,4 +661,63 @@ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     let f = File::open(dir)?;
     let _ = f.sync_all();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openraft::LogId;
+    use openraft::entry::{Entry, EntryPayload};
+    use openraft::impls::leader_id_adv::LeaderId;
+    use openraft::vote::RaftLeaderId;
+    use tempfile::TempDir;
+
+    fn blank_entry(index: u64) -> EntryOf<MetaTypeConfig> {
+        Entry {
+            log_id: LogId::new(LeaderId::new(1, 1), index),
+            payload: EntryPayload::Blank,
+        }
+    }
+
+    #[test]
+    fn wal_checkpoint_rollback_removes_rolled_segments_and_truncates_active() {
+        let dir = TempDir::new().unwrap();
+        let mut inner = LogStoreInner::open(dir.path(), 4096).unwrap();
+
+        // Persist one committed entry into segment 1.
+        inner
+            .write_record(&WalRecord::Append(Box::new(blank_entry(1))))
+            .unwrap();
+        inner.sync_active().unwrap();
+        inner.entries.insert(1, blank_entry(1));
+        let seg1_len = inner.segments[0].size_bytes;
+        assert_eq!(inner.segments.len(), 1);
+
+        // Take a checkpoint, append enough entries to roll into segment 2, then roll back.
+        let cp = inner.checkpoint();
+        for idx in 2..=120u64 {
+            inner
+                .write_record(&WalRecord::Append(Box::new(blank_entry(idx))))
+                .unwrap();
+        }
+        assert!(
+            inner.segments.len() > 1,
+            "expected WAL rollover into a second segment"
+        );
+
+        inner.rollback_to(cp);
+        assert_eq!(inner.segments.len(), 1);
+        assert_eq!(inner.segments[0].size_bytes, seg1_len);
+        assert_eq!(inner.segments[0].last_index, 1);
+        assert_eq!(inner.next_segment_seq, 2);
+
+        // Reopen from disk and confirm only entry 1 survived and rolled-over segments are gone.
+        drop(inner);
+        let reopened = LogStoreInner::open(dir.path(), 4096).unwrap();
+        assert_eq!(reopened.segments.len(), 1);
+        assert_eq!(
+            reopened.entries.keys().copied().collect::<Vec<_>>(),
+            vec![1]
+        );
+    }
 }

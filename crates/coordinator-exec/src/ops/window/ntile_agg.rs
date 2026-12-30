@@ -218,6 +218,151 @@ fn check_unsigned_order_monotonic(
 }
 
 /**
+ * Return `true` when `expr` evaluates deterministically across the two independent scan passes
+ * used by [`ParallelPresortedNtileAggCursor`].
+ *
+ * Non-deterministic expressions (such as RNG calls, clock lookups, or non-deterministic
+ * subqueries/lambdas) would produce different filtered rows or partition assignments in Pass 2
+ * than Pass 1 counted, corrupting `ntile` bucket boundaries or panicking on unseen partitions.
+ */
+fn is_deterministic_expr(expr: &EvalExpr, subqueries: &[coordinator_plan::SubPlan]) -> bool {
+    match expr {
+        EvalExpr::Column(_) | EvalExpr::Literal(_) => true,
+        EvalExpr::Now(_) => false,
+        EvalExpr::ScalarSubquery(id)
+        | EvalExpr::Exists { id, .. }
+        | EvalExpr::InSubquery { id, .. }
+        | EvalExpr::InSubqueryRow { id, .. } => {
+            let children_ok = match expr {
+                EvalExpr::InSubquery { subject, .. } => is_deterministic_expr(subject, subqueries),
+                EvalExpr::InSubqueryRow { subjects, .. } => subjects
+                    .iter()
+                    .all(|s| is_deterministic_expr(s, subqueries)),
+                _ => true,
+            };
+            children_ok && subqueries.get(*id).is_some_and(|s| s.deterministic)
+        }
+        EvalExpr::Func { func, args, .. } => {
+            func.deterministic() && args.iter().all(|a| is_deterministic_expr(a, subqueries))
+        }
+        EvalExpr::HigherOrderFunc {
+            func,
+            args,
+            lambdas,
+            ..
+        } => {
+            func.deterministic()
+                && args.iter().all(|a| is_deterministic_expr(a, subqueries))
+                && lambdas
+                    .iter()
+                    .all(|l| l.deterministic && is_deterministic_expr(&l.body, subqueries))
+        }
+        EvalExpr::Unary { operand, .. }
+        | EvalExpr::IsNull(operand)
+        | EvalExpr::NotNull(operand)
+        | EvalExpr::Cast { operand, .. }
+        | EvalExpr::Subcolumn { operand, .. } => is_deterministic_expr(operand, subqueries),
+        EvalExpr::Arith { left, right, .. }
+        | EvalExpr::Concat { left, right }
+        | EvalExpr::Compare { left, right, .. }
+        | EvalExpr::NullIf { left, right, .. }
+        | EvalExpr::And(left, right)
+        | EvalExpr::Or(left, right) => {
+            is_deterministic_expr(left, subqueries) && is_deterministic_expr(right, subqueries)
+        }
+        EvalExpr::Between {
+            subject, low, high, ..
+        } => {
+            is_deterministic_expr(subject, subqueries)
+                && is_deterministic_expr(low, subqueries)
+                && is_deterministic_expr(high, subqueries)
+        }
+        EvalExpr::Logic { args, .. }
+        | EvalExpr::Coalesce(args)
+        | EvalExpr::Array(args)
+        | EvalExpr::Tuple(args) => args.iter().all(|a| is_deterministic_expr(a, subqueries)),
+        EvalExpr::InList { subject, items, .. } => {
+            is_deterministic_expr(subject, subqueries)
+                && items.iter().all(|i| is_deterministic_expr(i, subqueries))
+        }
+        EvalExpr::Map(entries) => entries.iter().all(|(k, v)| {
+            is_deterministic_expr(k, subqueries) && is_deterministic_expr(v, subqueries)
+        }),
+        EvalExpr::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            operand
+                .as_deref()
+                .is_none_or(|e| is_deterministic_expr(e, subqueries))
+                && whens.iter().all(|w| {
+                    is_deterministic_expr(&w.when, subqueries)
+                        && is_deterministic_expr(&w.then, subqueries)
+                })
+                && else_expr
+                    .as_deref()
+                    .is_none_or(|e| is_deterministic_expr(e, subqueries))
+        }
+        EvalExpr::Like {
+            subject,
+            pattern,
+            escape,
+            ..
+        } => {
+            is_deterministic_expr(subject, subqueries)
+                && is_deterministic_expr(pattern, subqueries)
+                && escape
+                    .as_deref()
+                    .is_none_or(|e| is_deterministic_expr(e, subqueries))
+        }
+    }
+}
+
+/**
+ * Return `true` when `node` is a repeatable, deterministic parallel table scan chain
+ * (`Parallel`/`Filter`/`Project` over `SortingKeyScan`/`SeqScan`).
+ *
+ * `UNION ALL` chains (which `run_scan_workers` interleaves by arm with arm-tagged `base`
+ * prefixes), `TableFunctionScan` (which may be non-repeatable), and non-deterministic
+ * filters/projections cannot safely run the two-pass morsel-indexed `ntile` fast path.
+ */
+fn is_repeatable_ntile_scan(
+    node: &PlanNode,
+    catalog: &dyn coordinator_catalog::Catalog,
+    subqueries: &[coordinator_plan::SubPlan],
+) -> bool {
+    let serial_input = match node {
+        PlanNode::Parallel { input } => input.as_ref(),
+        other => other,
+    };
+    if !coordinator_plan::is_parallel_scan_chain(serial_input, catalog, subqueries) {
+        return false;
+    }
+    let mut leaf = serial_input;
+    loop {
+        match leaf {
+            PlanNode::Parallel { input } => leaf = input,
+            PlanNode::Filter { input, predicate } => {
+                if !is_deterministic_expr(predicate, subqueries) {
+                    return false;
+                }
+                leaf = input;
+            }
+            PlanNode::Project { input, exprs, .. } => {
+                if !exprs.iter().all(|e| is_deterministic_expr(e, subqueries)) {
+                    return false;
+                }
+                leaf = input;
+            }
+            PlanNode::SortingKeyScan(_) | PlanNode::SeqScan(_) => return true,
+            _ => return false,
+        }
+    }
+}
+
+/**
  * Two-pass parallel streaming execution for associative aggregates (`merges_in_order`) over
  * `[Project(]Window(ntile(K))[)]` when the scan input is already monotonically sorted on
  * `ntile`'s `ORDER BY` key.
@@ -284,7 +429,13 @@ pub(in crate::ops) fn try_block_window_ntile_aggregate<'e>(
     let WindowFuncKind::Ntile(n_expr) = &wf.kind else {
         return Ok(None);
     };
-    if !runs_anywhere(n_expr) || !window_runs_anywhere(wf) {
+    if !runs_anywhere(n_expr)
+        || !window_runs_anywhere(wf)
+        || !wf
+            .partition_by
+            .iter()
+            .all(|e| is_deterministic_expr(e, &env.plan.subqueries))
+    {
         return Ok(None);
     }
     let [order_key] = wf.order_by.as_slice() else {
@@ -322,23 +473,7 @@ pub(in crate::ops) fn try_block_window_ntile_aggregate<'e>(
     let mut win_types = input_schema.types().to_vec();
     win_types.push(DataType::UInt64);
     let win_schema = Arc::new(BlockSchema::new(win_types));
-    let serial_input = match window.input.as_ref() {
-        PlanNode::Parallel { input } => input.as_ref(),
-        other => other,
-    };
-    let mut leaf = serial_input;
-    let direct_scan =
-        coordinator_plan::is_parallel_scan_chain(serial_input, env.catalog, &env.plan.subqueries)
-            && loop {
-                match leaf {
-                    PlanNode::Parallel { input }
-                    | PlanNode::Filter { input, .. }
-                    | PlanNode::Project { input, .. } => leaf = input,
-                    PlanNode::SortingKeyScan(_) | PlanNode::SeqScan(_) => break true,
-                    _ => break false,
-                }
-            };
-    if !direct_scan && crate::ops::block::build(serial_input, env, &[])?.is_none() {
+    if !is_repeatable_ntile_scan(&window.input, env.catalog, &env.plan.subqueries) {
         return Ok(None);
     }
 
@@ -404,10 +539,10 @@ impl<'e> ParallelPresortedNtileAggCursor<'e> {
         &mut self,
         rt: &mut Runtime,
     ) -> Result<Option<crate::ops::aggregate::GroupRows<'e>>> {
-        let ntile_n = ranking::eval_ntile_n(self.n_expr, self.env, rt)? as u64;
         if rt.query_settings().workers() <= 1 {
             return Ok(None);
         }
+        let ntile_n = ranking::eval_ntile_n(self.n_expr, self.env, rt)? as u64;
         let order_col = self.order_col;
         let order_desc = self.order_desc;
         let part_spec = Arc::new(self.part_spec.clone());
@@ -939,5 +1074,154 @@ impl BlockCursor for ParallelPresortedNtileAggCursor<'_> {
             .next_block(rt, Arc::clone(&self.output_schema))?;
         self.done = next.is_none();
         Ok(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coordinator_catalog::{
+        Capabilities, Capability, CatalogSnapshot, ColumnDef, ConstraintDefs, StorageBinding,
+        TableDef,
+    };
+    use coordinator_expr::{BoundScalar, FnContext, NowKind, ScalarFunction, ScalarKernel};
+    use coordinator_plan::{SeqScan, SetOp, SetOpKind, SubPlan};
+    use coordinator_types::{ArgType, DatabaseId};
+
+    #[derive(Debug)]
+    struct ConstKernel;
+
+    impl ScalarKernel for ConstKernel {
+        fn call(&self, _args: &[Value], _ctx: &mut dyn FnContext) -> Result<Value> {
+            Ok(Value::UInt64(1))
+        }
+    }
+
+    #[derive(Debug)]
+    struct MockFunc {
+        det: bool,
+    }
+
+    impl ScalarFunction for MockFunc {
+        fn bind(
+            &self,
+            _name: &str,
+            _args: &[ArgType<'_>],
+            _collation: Collation,
+        ) -> Result<BoundScalar> {
+            Ok(BoundScalar {
+                return_type: DataType::UInt64,
+                kernel: Arc::new(ConstKernel),
+            })
+        }
+
+        fn deterministic(&self) -> bool {
+            self.det
+        }
+    }
+
+    fn parallel_catalog() -> CatalogSnapshot {
+        let table = TableDef {
+            name: "t".to_string(),
+            columns: vec![ColumnDef::new("id", DataType::UInt64)],
+            checks: Vec::new(),
+            constraints: ConstraintDefs::default(),
+            storage: StorageBinding {
+                capabilities: Capabilities::from(Capability::ParallelScan),
+                ..StorageBinding::default()
+            },
+        };
+        CatalogSnapshot::single(DatabaseId::DEFAULT, vec![table])
+    }
+
+    fn seq_scan() -> PlanNode {
+        PlanNode::SeqScan(SeqScan {
+            db: DatabaseId::DEFAULT,
+            table: "t".into(),
+            columns: Some(vec![0]),
+            column_count: 1,
+            source: None,
+            include_row_locator: false,
+            runtime_filters: Vec::new(),
+        })
+    }
+
+    fn func_expr(det: bool) -> EvalExpr {
+        EvalExpr::Func {
+            func: Arc::new(MockFunc { det }),
+            kernel: Arc::new(ConstKernel),
+            args: vec![EvalExpr::Column(0)],
+        }
+    }
+
+    #[test]
+    fn deterministic_expr_rejects_nondeterministic_functions_and_clock() {
+        assert!(is_deterministic_expr(&EvalExpr::Column(0), &[]));
+        assert!(is_deterministic_expr(&func_expr(true), &[]));
+        assert!(!is_deterministic_expr(&func_expr(false), &[]));
+        assert!(!is_deterministic_expr(
+            &EvalExpr::Now(NowKind::Timestamp),
+            &[]
+        ));
+
+        let sub_det = SubPlan {
+            plan: PlanNode::SingleRow,
+            correlated: false,
+            correlated_cols: Vec::new(),
+            deterministic: true,
+            reads_working_table: false,
+            outer_width: 0,
+            result_types: vec![DataType::UInt64],
+            in_key: None,
+        };
+        let mut sub_nondet = sub_det.clone();
+        sub_nondet.deterministic = false;
+        let subqueries = [sub_det, sub_nondet];
+        assert!(is_deterministic_expr(
+            &EvalExpr::ScalarSubquery(0),
+            &subqueries
+        ));
+        assert!(!is_deterministic_expr(
+            &EvalExpr::ScalarSubquery(1),
+            &subqueries
+        ));
+    }
+
+    #[test]
+    fn repeatable_ntile_scan_rejects_union_all_and_nondeterministic_steps() {
+        let catalog = parallel_catalog();
+
+        // Plain parallel SeqScan and deterministic Filter/Project are repeatable.
+        assert!(is_repeatable_ntile_scan(&seq_scan(), &catalog, &[]));
+        let det_filter = PlanNode::Filter {
+            input: Box::new(seq_scan()),
+            predicate: func_expr(true),
+        };
+        assert!(is_repeatable_ntile_scan(&det_filter, &catalog, &[]));
+
+        // Non-deterministic Filter or Project must be rejected so Pass 1 and Pass 2 cannot diverge.
+        let nondet_filter = PlanNode::Filter {
+            input: Box::new(seq_scan()),
+            predicate: func_expr(false),
+        };
+        assert!(!is_repeatable_ntile_scan(&nondet_filter, &catalog, &[]));
+
+        let nondet_project = PlanNode::Project {
+            input: Box::new(seq_scan()),
+            exprs: vec![func_expr(false)],
+            types: vec![DataType::UInt64],
+        };
+        assert!(!is_repeatable_ntile_scan(&nondet_project, &catalog, &[]));
+
+        // UNION ALL over same-table scans must be rejected (interleaved arms corrupt morsel indexing).
+        let union_all = PlanNode::SetOp(SetOp {
+            op: SetOpKind::UnionAll,
+            left: Box::new(seq_scan()),
+            right: Box::new(seq_scan()),
+            shared_input: None,
+            column_types: vec![DataType::UInt64],
+            column_collations: vec![Collation::Binary],
+        });
+        assert!(!is_repeatable_ntile_scan(&union_all, &catalog, &[]));
     }
 }

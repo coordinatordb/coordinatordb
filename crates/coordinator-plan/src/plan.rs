@@ -110,8 +110,11 @@ fn input_scan<'a>(node: &'a PlanNode, ctes: &'a [CtePlan]) -> InputScan<'a> {
         | PlanNode::Project { input, .. }
         | PlanNode::Parallel { input } => input_scan(input, ctes),
         PlanNode::Unpivot(unpivot) => input_scan(&unpivot.input, ctes),
-        PlanNode::Insert(insert) => input_scan(&insert.source, ctes),
-        PlanNode::InsertFunction(insert) => input_scan(&insert.source, ctes),
+        PlanNode::Insert(insert) => insert_input_scan(insert, ctes),
+        PlanNode::InsertFunction(insert) => {
+            let scan = input_scan(&insert.source, ctes);
+            (scan.0, false, scan.2)
+        }
         PlanNode::Update(update) => {
             let scan = input_scan(&update.input, ctes);
             (scan.0, false, scan.2)
@@ -180,6 +183,36 @@ fn input_scan<'a>(node: &'a PlanNode, ctes: &'a [CtePlan]) -> InputScan<'a> {
         }
         _ => (None, true, 0),
     }
+}
+
+/**
+ * Check `input(...)` usage and batch composability for an [`Insert`] node and any
+ * downstream incremental materialized views it triggers.
+ *
+ * Independent payload batches compose into the exact result of one input only when:
+ * - the insert source itself is row-wise;
+ * - there is no `ON CONFLICT` / `REPLACE INTO` clause (whose conflict state is built
+ *   against the pinned pre-statement snapshot on each batch execution);
+ * - there are no statement-level triggers (which would fire once per batch instead of
+ *   once per statement); and
+ * - every triggered incremental materialized view is itself batch-composable.
+ */
+fn insert_input_scan<'a>(insert: &'a Insert, ctes: &'a [CtePlan]) -> InputScan<'a> {
+    let mut scan = input_scan(&insert.source, ctes);
+    let has_statement_triggers = !insert.triggers.before_statement.is_empty()
+        || !insert.triggers.after_statement.is_empty()
+        || !insert.conflict_update_triggers.before_statement.is_empty()
+        || !insert.conflict_update_triggers.after_statement.is_empty()
+        || !insert.conflict_delete_triggers.before_statement.is_empty()
+        || !insert.conflict_delete_triggers.after_statement.is_empty();
+    if insert.on_conflict.is_some() || has_statement_triggers {
+        scan.1 = false;
+    }
+    for mv in &insert.mv_plans {
+        let mv_scan = insert_input_scan(&mv.insert, ctes);
+        scan.1 &= mv_scan.1;
+    }
+    scan
 }
 
 fn scan_inputs<'a>(
@@ -1745,5 +1778,151 @@ mod tests {
         assert_eq!(cloned.checks.len(), 1, "the check survives the clone");
         assert_eq!(cloned.checks[0].detail, "t");
         assert!(!format!("{insert:?}").is_empty());
+    }
+
+    fn sample_input_insert() -> Insert {
+        let input = PlanNode::Input {
+            columns: vec![coordinator_functions::TableFunctionColumn {
+                name: "a".to_string(),
+                data_type: DataType::Int64,
+                hidden: false,
+            }],
+        };
+        Insert {
+            table: "t".to_string(),
+            db: DatabaseId::DEFAULT,
+            column_count: 1,
+            columns: None,
+            source: Box::new(input),
+            source_width: 1,
+            checks: Vec::new(),
+            rls_check: None,
+            nested: Vec::new(),
+            nested_fills: Vec::new(),
+            fills: Vec::new(),
+            on_conflict: None,
+            returning: None,
+            capture_batch_id: None,
+            mv_plans: Vec::new(),
+            triggers: TriggerHooks::default(),
+            conflict_update_triggers: TriggerHooks::default(),
+            conflict_delete_triggers: TriggerHooks::default(),
+        }
+    }
+
+    fn wrap_insert_plan(insert: Insert) -> Plan {
+        Plan {
+            root: PlanNode::Insert(insert),
+            result_columns: Vec::new(),
+            result_types: Vec::new(),
+            ctes: Vec::new(),
+            subqueries: Vec::new(),
+            mutates: true,
+            generated: Vec::new(),
+            triggers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn input_supports_batches_rejects_non_composable_insert_features() {
+        // Plain row-wise INSERT over input(...) supports streaming batches.
+        let plain = wrap_insert_plan(sample_input_insert());
+        assert!(plain.input_columns().is_some());
+        assert!(plain.input_supports_batches());
+        assert_eq!(
+            count_input_scans(&plain.root, &plain.ctes, &plain.subqueries),
+            1
+        );
+
+        // Row-level triggers compose across batches; statement-level triggers do not.
+        let mut row_trig = sample_input_insert();
+        row_trig.triggers.before_row.push(0);
+        row_trig.triggers.after_row.push(1);
+        assert!(wrap_insert_plan(row_trig).input_supports_batches());
+
+        let mut before_stmt = sample_input_insert();
+        before_stmt.triggers.before_statement.push(0);
+        assert!(!wrap_insert_plan(before_stmt).input_supports_batches());
+
+        let mut after_stmt = sample_input_insert();
+        after_stmt.triggers.after_statement.push(0);
+        assert!(!wrap_insert_plan(after_stmt).input_supports_batches());
+
+        // ON CONFLICT / REPLACE INTO cannot compose across independent snapshot batches.
+        let mut with_conflict = sample_input_insert();
+        with_conflict.on_conflict = Some(ConflictPlan {
+            mode: ConflictMode::SnapshotHash {
+                key_columns: vec![0],
+                key_types: vec![DataType::Int64],
+                key_collations: vec![Collation::Binary],
+            },
+            action: ConflictActionPlan::DoNothing,
+            rls_update_using: None,
+            rls_update_check: None,
+            rls_delete_using: None,
+        });
+        let conflict_plan = wrap_insert_plan(with_conflict);
+        assert!(conflict_plan.input_columns().is_some());
+        assert!(!conflict_plan.input_supports_batches());
+        assert_eq!(
+            count_input_scans(
+                &conflict_plan.root,
+                &conflict_plan.ctes,
+                &conflict_plan.subqueries
+            ),
+            1
+        );
+
+        // Row-wise incremental MV still composes; aggregating MV does not.
+        let mv_batch = PlanNode::InsertedBatch {
+            batch_id: 0,
+            types: vec![DataType::Int64],
+        };
+        let mut row_mv = sample_input_insert();
+        row_mv.mv_plans.push(MaterializedViewPlan {
+            mv_name: "mv_row".to_string(),
+            input_batch_id: 0,
+            insert: Box::new(Insert {
+                source: Box::new(PlanNode::Project {
+                    input: Box::new(mv_batch.clone()),
+                    exprs: vec![EvalExpr::Column(0)],
+                    types: vec![DataType::Int64],
+                }),
+                ..sample_input_insert()
+            }),
+        });
+        assert!(wrap_insert_plan(row_mv).input_supports_batches());
+
+        let mut agg_mv = sample_input_insert();
+        agg_mv.mv_plans.push(MaterializedViewPlan {
+            mv_name: "mv_agg".to_string(),
+            input_batch_id: 0,
+            insert: Box::new(Insert {
+                source: Box::new(PlanNode::Aggregate(Aggregate {
+                    input: Box::new(mv_batch),
+                    phase: AggregatePhase::Single,
+                    group_by: vec![EvalExpr::Column(0)],
+                    key_limit: None,
+                    group_types: vec![DataType::Int64],
+                    group_collations: vec![Collation::Binary],
+                    grouping_sets: Vec::new(),
+                    totals_set_id: None,
+                    aggregates: Vec::new(),
+                    having: None,
+                })),
+                ..sample_input_insert()
+            }),
+        });
+        let agg_mv_plan = wrap_insert_plan(agg_mv);
+        assert!(agg_mv_plan.input_columns().is_some());
+        assert!(!agg_mv_plan.input_supports_batches());
+        assert_eq!(
+            count_input_scans(
+                &agg_mv_plan.root,
+                &agg_mv_plan.ctes,
+                &agg_mv_plan.subqueries
+            ),
+            1
+        );
     }
 }

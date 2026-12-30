@@ -267,13 +267,15 @@ fn align_temporal_ns(
         | IntervalKind::Microsecond
         | IntervalKind::Millisecond
         | IntervalKind::Second
-        | IntervalKind::Minute => {
+        | IntervalKind::Minute
+        | IntervalKind::Hour => {
             let unit_ns: i128 = match unit {
                 IntervalKind::Nanosecond => 1,
                 IntervalKind::Microsecond => 1_000,
                 IntervalKind::Millisecond => 1_000_000,
                 IntervalKind::Second => NS_PER_SEC,
                 IntervalKind::Minute => 60 * NS_PER_SEC,
+                IntervalKind::Hour => 3_600 * NS_PER_SEC,
                 _ => unreachable!(),
             };
             let step_ns = unit_ns
@@ -285,38 +287,6 @@ fn align_temporal_ns(
                     + i128::from(ons)
                     + i128::from(zone.offset_at(os)) * NS_PER_SEC
             });
-            let aligned_local_ns = (local_ns - origin_local_ns)
-                .div_euclid(step_ns)
-                .checked_mul(step_ns)
-                .and_then(|v| v.checked_add(origin_local_ns))
-                .ok_or_else(overflow_err)?;
-            let aligned_local_sec = i64::try_from(aligned_local_ns.div_euclid(NS_PER_SEC))
-                .map_err(|_| overflow_err())?;
-            let aligned_rem_ns = aligned_local_ns.rem_euclid(NS_PER_SEC) as i64;
-            let aligned_utc_sec = zone.local_to_utc(aligned_local_sec);
-            Ok((aligned_utc_sec, aligned_rem_ns))
-        }
-        IntervalKind::Hour => {
-            let local_sec = utc_sec
-                .checked_add(i64::from(zone.offset_at(utc_sec)))
-                .ok_or_else(overflow_err)?;
-            let local_ns = i128::from(local_sec) * NS_PER_SEC + i128::from(subsec_ns);
-            let step_ns = (3_600 * NS_PER_SEC)
-                .checked_mul(i128::from(count))
-                .ok_or_else(overflow_err)?;
-            let origin_local_ns = match origin {
-                Some((os, ons)) => {
-                    let olocal = os
-                        .checked_add(i64::from(zone.offset_at(os)))
-                        .ok_or_else(overflow_err)?;
-                    i128::from(olocal) * NS_PER_SEC + i128::from(ons)
-                }
-                None => {
-                    // Align relative to local midnight when no explicit origin is supplied.
-                    let (days, _) = split_seconds(local_sec);
-                    i128::from(days) * i128::from(SECONDS_PER_DAY) * NS_PER_SEC
-                }
-            };
             let aligned_local_ns = (local_ns - origin_local_ns)
                 .div_euclid(step_ns)
                 .checked_mul(step_ns)
@@ -765,4 +735,42 @@ fn hop_start(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
 /** `hop_end(ts, hop_interval, window_interval [, timezone])` — exclusive upper bound of the earliest hopping window containing `ts`. */
 fn hop_end(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
     hop_impl(call, args, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hour_buckets_partition_time_without_midnight_reset() {
+        let utc = TimeZone::utc();
+        // 48-hour buckets must span two full days rather than resetting every midnight.
+        // 2024-01-02 is day 19_724 (even), so 2024-01-02 and 2024-01-03 share one 48h bucket.
+        let day1_noon = days_from_civil(2024, 1, 2) * SECONDS_PER_DAY + 12 * 3_600;
+        let day2_noon = days_from_civil(2024, 1, 3) * SECONDS_PER_DAY + 12 * 3_600;
+        let b1 = align_temporal_ns(day1_noon, 0, IntervalKind::Hour, 48, None, &utc).unwrap();
+        let b2 = align_temporal_ns(day2_noon, 0, IntervalKind::Hour, 48, None, &utc).unwrap();
+        assert_eq!(b1, b2);
+        assert_eq!(b1.0, days_from_civil(2024, 1, 2) * SECONDS_PER_DAY);
+
+        // 5-hour buckets across midnight must not overlap or shorten to 4 hours.
+        let t1 = 23 * 3_600; // 1970-01-01 23:00:00 -> bucket [20:00, 01:00 next day)
+        let t2 = 24 * 3_600 + 1_800; // 1970-01-02 00:30:00 -> same bucket [20:00, 01:00)
+        let t3 = 25 * 3_600; // 1970-01-02 01:00:00 -> next bucket [01:00, 06:00)
+        let a1 = align_temporal_ns(t1, 0, IntervalKind::Hour, 5, None, &utc).unwrap();
+        let a2 = align_temporal_ns(t2, 0, IntervalKind::Hour, 5, None, &utc).unwrap();
+        let a3 = align_temporal_ns(t3, 0, IntervalKind::Hour, 5, None, &utc).unwrap();
+        assert_eq!(a1.0, 20 * 3_600);
+        assert_eq!(a2.0, 20 * 3_600);
+        assert_eq!(a3.0, 25 * 3_600);
+
+        // Divisors of 24 still align to local midnight even in half-hour offset zones (UTC+05:30).
+        let kolkata = TimeZone::get("Asia/Kolkata").unwrap();
+        // 2024-01-01 07:30:00 +05:30 == 2024-01-01 02:00:00 UTC -> 6h bucket 06:00 +05:30 == 00:30 UTC
+        let local_0730_utc = days_from_civil(2024, 1, 1) * SECONDS_PER_DAY + 2 * 3_600;
+        let expected_0600_utc = days_from_civil(2024, 1, 1) * SECONDS_PER_DAY + 1_800;
+        let aligned =
+            align_temporal_ns(local_0730_utc, 0, IntervalKind::Hour, 6, None, &kolkata).unwrap();
+        assert_eq!(aligned.0, expected_0600_utc);
+    }
 }

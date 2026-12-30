@@ -916,12 +916,7 @@ pub(super) fn ingest_grouped_block_seq<C: EvalContext>(
             if matches!(
                 call.arg_types.as_slice(),
                 [DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64]
-            ) && call
-                .arg_collations
-                .first()
-                .copied()
-                .unwrap_or(Collation::Binary)
-                == Collation::Binary
+            ) && !super::state::preserves_distinct_order(call)
             {
                 // The argument has no nulls. Charge newly retained integer keys together
                 // at the block boundary, as for the grouping table itself.

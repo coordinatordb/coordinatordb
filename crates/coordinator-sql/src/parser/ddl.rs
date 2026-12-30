@@ -2754,8 +2754,14 @@ impl<'a> Parser<'a> {
                 let mut inner = Parser::new(&text)?;
                 inner.depth = self.depth;
                 let actions = inner.parse_trigger_body_root()?;
+                // Optional trailing semicolon inside a quoted/dollar-quoted trigger string
+                // (for both `BEGIN ... END;` and single-action bodies like `INSERT ...;`).
+                let _ = inner.eat(&TokenKind::Semicolon);
                 if inner.kind() != &TokenKind::Eof {
                     return inner.error("unexpected token after trigger body");
+                }
+                if self.collation_error.is_none() {
+                    self.collation_error = inner.collation_error.take();
                 }
                 actions
             } else {
@@ -2790,10 +2796,7 @@ impl<'a> Parser<'a> {
     /** Parse either a `BEGIN ... END` compound block or a single trigger action. */
     fn parse_trigger_body_root(&mut self) -> Result<Vec<TriggerAction>> {
         if self.check_kw(Keyword::Begin) {
-            let actions = self.parse_trigger_block()?;
-            // Optional trailing semicolon inside a dollar-quoted trigger string.
-            let _ = self.eat(&TokenKind::Semicolon);
-            Ok(actions)
+            self.parse_trigger_block()
         } else {
             let action = self.parse_trigger_action()?;
             Ok(vec![action])
@@ -3011,5 +3014,42 @@ impl<'a> Parser<'a> {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::parse;
+    use coordinator_types::ErrorCode;
+
+    #[test]
+    fn trigger_execute_begin_end_preserves_statement_separator_in_scripts() {
+        let ast = parse(
+            "CREATE TRIGGER tr AFTER INSERT ON t EXECUTE BEGIN INSERT INTO log VALUES (NEW.id); END; SELECT 1;",
+        )
+        .expect("script with EXECUTE BEGIN ... END; followed by another statement");
+        assert_eq!(ast.statements.len(), 2);
+        assert!(
+            !ast.statement_sources[0].ends_with(';'),
+            "trigger source span must not swallow the terminating semicolon"
+        );
+    }
+
+    #[test]
+    fn trigger_dollar_quoted_single_action_accepts_optional_trailing_semicolon() {
+        let ast = parse(
+            "CREATE TRIGGER tr AFTER INSERT ON t EXECUTE $$ INSERT INTO log VALUES (NEW.id); $$",
+        )
+        .expect("dollar-quoted single trigger action with trailing semicolon");
+        assert_eq!(ast.statements.len(), 1);
+    }
+
+    #[test]
+    fn trigger_dollar_quoted_body_propagates_collation_validation_errors() {
+        let err = parse(
+            "CREATE TRIGGER tr AFTER INSERT ON t EXECUTE $$ INSERT INTO log SELECT a FROM src ORDER BY a COLLATE 'not_a_real_locale' $$",
+        )
+        .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::UnsupportedCollationLocale);
     }
 }

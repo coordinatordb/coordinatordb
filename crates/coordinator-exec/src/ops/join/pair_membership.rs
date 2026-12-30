@@ -111,6 +111,18 @@ pub(super) fn build<'a>(
         || column_collations != &[Collation::Binary, Collation::Binary]
         || (*left_int).max(*left_text) >= 2
         || left_int == left_text
+        // `TextIntRowSet::insert_block` skips NULL keys; in a LEFT ANTI JOIN, left rows
+        // with NULL join keys never match the right side and must be preserved.
+        || (matches!(join.join_type, JoinType::Anti)
+            && (column_types[*left_int].holds_null() || column_types[*left_text].holds_null()))
+    {
+        return Ok(None);
+    }
+    // `TextIntRowSet::insert_block` skips rows with a NULL key component. That is sound for
+    // `SEMI` (a NULL key can never match the right side), but for `ANTI` unmatched NULL-keyed
+    // left rows must survive and be counted.
+    if matches!(join.join_type, JoinType::Anti)
+        && (column_types[*left_int].holds_null() || column_types[*left_text].holds_null())
     {
         return Ok(None);
     }

@@ -73,7 +73,16 @@ pub(crate) fn optional_zone(call: &Call, args: &[DataType], index: usize) -> Res
             format!("time zone of function {} must be constant", call.name),
         ));
     };
-    TimeZone::get(&String::from_utf8_lossy(name))
+    let bytes = if matches!(args[index].base(), DataType::FixedString(_)) {
+        let trimmed_len = name
+            .iter()
+            .rposition(|&b| b != 0)
+            .map_or(0, |last| last + 1);
+        &name[..trimmed_len]
+    } else {
+        name.as_ref()
+    };
+    TimeZone::get(&String::from_utf8_lossy(bytes))
 }
 
 pub(super) fn parts(ty: &DataType, value: &Value, zone: &TimeZone) -> Result<Parts> {
@@ -163,4 +172,40 @@ fn time_diff(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
         }),
         DataType::Int64,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use coordinator_types::{DataType, ErrorCode, Value};
+
+    use crate::testing::{call, column, constant};
+
+    #[test]
+    fn fixed_string_timezone_trims_trailing_nul_padding() {
+        // 2024-01-01 00:00:00 UTC in Etc/GMT-5 is 2024-01-01 05:00:00 -> hour 5.
+        let ts = || column("DateTime", Value::UInt64(1_704_067_200));
+        let fixed_tz = constant(
+            "FixedString(12)",
+            Value::String(b"Etc/GMT-5\0\0\0".to_vec().into_boxed_slice()),
+        );
+        let (val, ty) = call("hour", &[ts(), fixed_tz]).unwrap();
+        assert_eq!(ty, DataType::UInt8);
+        assert_eq!(val, Value::UInt64(5));
+
+        // Embedded NUL inside FixedString remains rejected as an invalid time zone.
+        let embedded_nul = constant(
+            "FixedString(12)",
+            Value::String(b"UTC\0x\0\0\0\0\0\0\0".to_vec().into_boxed_slice()),
+        );
+        let err = call("hour", &[ts(), embedded_nul]).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::UnknownTimezone);
+
+        // Plain String keeps strict rejection of trailing NUL bytes.
+        let string_nul = constant(
+            "String",
+            Value::String(b"UTC\0".to_vec().into_boxed_slice()),
+        );
+        let err = call("hour", &[ts(), string_nul]).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::UnknownTimezone);
+    }
 }

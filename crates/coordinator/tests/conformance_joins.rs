@@ -1121,3 +1121,76 @@ fn parallel_integer_build_preserves_sparse_duplicate_chains() {
         );
     }
 }
+
+#[test]
+fn ordered_aggregates_and_correlated_subqueries_keep_required_join_columns() {
+    let mut db = mem();
+    exec(&mut db, "CREATE TABLE a(id UInt64, tag String)");
+    exec(
+        &mut db,
+        "CREATE TABLE b(id UInt64, seq UInt64, name String, tag String)",
+    );
+    exec(&mut db, "CREATE TABLE c(tag String, v UInt64)");
+    exec(&mut db, "INSERT INTO a VALUES (1, 'x'), (2, 'y')");
+    exec(
+        &mut db,
+        "INSERT INTO b VALUES (1, 20, 'second', 'keep'), (1, 10, 'first', 'drop'), (2, 5, 'only', 'keep')",
+    );
+    exec(&mut db, "INSERT INTO c VALUES ('keep', 100), ('x', 7)");
+
+    // 1. Ordered aggregate over INNER JOIN whose ORDER BY column (`b.seq`) is not otherwise referenced.
+    assert_rows(
+        &mut db,
+        "SELECT a.id, string_agg(b.name, ',' ORDER BY b.seq) \
+         FROM a JOIN b ON a.id = b.id \
+         GROUP BY a.id ORDER BY a.id",
+        &[
+            vec![int(1), text("first,second")],
+            vec![int(2), text("only")],
+        ],
+    );
+
+    // 2. Ordered-set aggregate over INNER JOIN and CROSS JOIN (`b.seq` only in WITHIN GROUP ORDER BY).
+    assert_scalar(
+        &mut db,
+        "SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY b.seq) FROM a JOIN b ON a.id = b.id",
+        int(10),
+    );
+    assert_scalar(
+        &mut db,
+        "SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY b.seq) FROM a CROSS JOIN b",
+        int(10),
+    );
+
+    // 3. Correlated EXISTS / scalar subquery inside Aggregate over JOIN reading an unprojected join column (`b.tag`).
+    assert_scalar(
+        &mut db,
+        "SELECT count() FILTER (WHERE EXISTS (SELECT 1 FROM c WHERE c.tag = b.tag)) \
+         FROM a JOIN b ON a.id = b.id",
+        int(2),
+    );
+    assert_scalar(
+        &mut db,
+        "SELECT sum((SELECT max(c.v) FROM c WHERE c.tag = b.tag)) \
+         FROM a JOIN b ON a.id = b.id",
+        int(200),
+    );
+
+    // 4. Correlated EXISTS inside residual JOIN ON reading an unprojected join column (`b.tag`).
+    assert_rows(
+        &mut db,
+        "SELECT a.id, b.seq \
+         FROM a JOIN b ON a.id = b.id AND EXISTS (SELECT 1 FROM c WHERE c.tag = b.tag) \
+         ORDER BY a.id, b.seq",
+        &[vec![int(1), int(20)], vec![int(2), int(5)]],
+    );
+
+    // 5. Correlated scalar subquery inside Project over Window Top-N reading outer column (`a.tag`).
+    assert_rows(
+        &mut db,
+        "SELECT (SELECT max(c.v) FROM c WHERE c.tag = a.tag) AS mv \
+         FROM (SELECT a.id, a.tag, row_number() OVER (ORDER BY a.id) AS rn FROM a) AS a \
+         WHERE rn <= 1",
+        &[vec![int(7)]],
+    );
+}

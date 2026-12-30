@@ -7,12 +7,13 @@
  */
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use coordinator_catalog::{Catalog, UserFunctionDef, UserFunctionKind, UserFunctionParam};
 use coordinator_expr::{AggregateCall, EvalExpr, SortKey};
 use coordinator_functions::{
     FUNCTION_NAMES, FunctionKind, FunctionRegistry, SqlUserAggregateFunction, SqlUserAggregateSpec,
-    canonical_function_name,
+    TableFunctionBindResources, canonical_function_name,
 };
 use coordinator_sql::{
     CreateFunction, CreateFunctionBody, Distinct, Expr, FunctionArgs, FunctionParam,
@@ -63,6 +64,32 @@ pub fn validate_user_function(
     create: &CreateFunction,
     registry: &FunctionRegistry,
     catalog: &dyn Catalog,
+) -> Result<()> {
+    validate_user_function_with_access(
+        create,
+        registry,
+        catalog,
+        Arc::default(),
+        crate::StatementAccess::allow_all(),
+    )
+}
+
+/**
+ * Validate a `CREATE [OR REPLACE] [TEMPORARY] FUNCTION` definition under the caller's
+ * statement access policy and external-input resources so `RETURNS TABLE` bodies cannot
+ * probe unauthorized tables, views, dictionaries, or external table functions at creation time.
+ *
+ * # Errors
+ *
+ * Same as [`validate_user_function`], plus `ACCESS_DENIED` when the function body references
+ * an object the caller is not permitted to read.
+ */
+pub fn validate_user_function_with_access(
+    create: &CreateFunction,
+    registry: &FunctionRegistry,
+    catalog: &dyn Catalog,
+    input_resources: Arc<TableFunctionBindResources>,
+    access: crate::StatementAccess<'_>,
 ) -> Result<()> {
     if registry.is_builtin_name(&create.name) {
         return Err(Error::new(
@@ -121,8 +148,9 @@ pub fn validate_user_function(
             }
 
             // Compile the defining SELECT with sample typed literals for all parameters to verify
-            // table/column resolution, expression types, output width, and return-type castability.
-            let mut ctx = PlanCtx::new(registry, catalog);
+            // table/column resolution, access privileges, expression types, output width, and
+            // return-type castability.
+            let mut ctx = PlanCtx::with_access(registry, catalog, input_resources, access);
             let dummy_bindings: Vec<(String, Bound)> = typed_params
                 .iter()
                 .map(|p| {
@@ -221,7 +249,7 @@ pub fn validate_user_function(
 
             // Type-check and compile the complete UDAF spec (verifies constant INIT, state
             // convergence, STEP/MERGE compatibility, and FINALIZE castability to RETURNS R).
-            let mut ctx = PlanCtx::new(registry, catalog);
+            let mut ctx = PlanCtx::with_access(registry, catalog, input_resources, access);
             let _spec = compile_sql_udaf_parts(
                 &mut ctx,
                 &create.name,
@@ -272,6 +300,13 @@ pub fn validate_user_function(
 pub fn called_user_function_names(udf: &UserFunctionDef) -> BTreeSet<String> {
     let mut called = BTreeSet::new();
     collect_udf_called_functions(udf, &mut called);
+    called
+}
+
+/** Return all function names directly invoked anywhere inside `select` (including table functions). */
+pub fn select_called_function_names(select: &Select) -> BTreeSet<String> {
+    let mut called = BTreeSet::new();
+    collect_select_called_functions(select, &mut called);
     called
 }
 
@@ -1595,5 +1630,127 @@ fn collect_window_spec_called_functions(
                 collect_called_functions(e, out);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use coordinator_catalog::{CatalogSnapshot, table_def_from_ast};
+    use coordinator_sql::{Statement, parse};
+    use coordinator_types::{DatabaseId, ErrorCode};
+
+    use crate::{QueryParams, QueryPlanner, SelectAccess, StatementAccess};
+
+    struct DenyAllSelect;
+
+    impl SelectAccess for DenyAllSelect {
+        fn table_allowed(&self, _user: &str, _database: &str, _object: &str) -> bool {
+            false
+        }
+        fn dictionary_allowed(&self, _user: &str, _database: &str, _object: &str) -> bool {
+            false
+        }
+    }
+
+    struct AllowAllSelect;
+
+    impl SelectAccess for AllowAllSelect {
+        fn table_allowed(&self, _user: &str, _database: &str, _object: &str) -> bool {
+            true
+        }
+        fn dictionary_allowed(&self, _user: &str, _database: &str, _object: &str) -> bool {
+            true
+        }
+    }
+
+    fn secrets_catalog() -> CatalogSnapshot {
+        let mut ast = parse("CREATE TABLE secrets (id Int64, secret String)").unwrap();
+        let Statement::CreateTable(create) = ast.statements.remove(0) else {
+            panic!("expected CREATE TABLE");
+        };
+        let def = table_def_from_ast(&create, None).unwrap();
+        CatalogSnapshot::single(DatabaseId::DEFAULT, vec![def])
+    }
+
+    #[test]
+    fn udtf_and_execute_arg_enforce_select_access_policy() {
+        let planner = QueryPlanner::new();
+        let catalog = secrets_catalog();
+
+        let ast = parse(
+            "CREATE TEMPORARY FUNCTION probe() RETURNS TABLE (s String) AS $$ SELECT secret FROM secrets $$",
+        )
+        .unwrap();
+        let Statement::CreateFunction(create) = &ast.statements[0] else {
+            panic!("expected CREATE FUNCTION");
+        };
+
+        let deny = DenyAllSelect;
+        let err = planner
+            .validate_user_function_with_access(
+                create,
+                &catalog,
+                Arc::default(),
+                StatementAccess::new("alice", &deny),
+            )
+            .expect_err("unauthorized UDTF validation must fail closed");
+        assert_eq!(err.error_code(), ErrorCode::AccessDenied);
+
+        // Even probing a non-existent column on a restricted table must fail with ACCESS_DENIED
+        // rather than leaking column existence via UNKNOWN_COLUMN.
+        let probe_col = parse(
+            "CREATE TEMPORARY FUNCTION probe_col() RETURNS TABLE (s String) AS $$ SELECT nope FROM secrets $$",
+        )
+        .unwrap();
+        let Statement::CreateFunction(create_probe_col) = &probe_col.statements[0] else {
+            panic!("expected CREATE FUNCTION");
+        };
+        let err = planner
+            .validate_user_function_with_access(
+                create_probe_col,
+                &catalog,
+                Arc::default(),
+                StatementAccess::new("alice", &deny),
+            )
+            .expect_err("unauthorized UDTF column probe must fail with ACCESS_DENIED");
+        assert_eq!(err.error_code(), ErrorCode::AccessDenied);
+
+        let allow = AllowAllSelect;
+        planner
+            .validate_user_function_with_access(
+                create,
+                &catalog,
+                Arc::default(),
+                StatementAccess::new("alice", &allow),
+            )
+            .expect("authorized UDTF validation must succeed");
+
+        // EXECUTE argument evaluation must enforce SELECT access before rejecting subqueries,
+        // preventing column/table probing through `(SELECT ... FROM restricted)`.
+        let exec_arg = parse("SELECT (SELECT nope FROM secrets)").unwrap();
+        let Statement::Select(sel) = &exec_arg.statements[0] else {
+            panic!("expected SELECT");
+        };
+        let coordinator_sql::SelectBody::Select(coordinator_sql::SelectCore::Query {
+            columns, ..
+        }) = &sel.body
+        else {
+            panic!("expected query");
+        };
+        let coordinator_sql::ResultColumn::Expr { expr, .. } = &columns[0] else {
+            panic!("expected expr column");
+        };
+        let err = planner
+            .eval_constant_arg_with_access(
+                expr,
+                &catalog,
+                &QueryParams::default(),
+                Arc::default(),
+                StatementAccess::new("alice", &deny),
+            )
+            .expect_err("unauthorized subquery in EXECUTE arg must fail with ACCESS_DENIED");
+        assert_eq!(err.error_code(), ErrorCode::AccessDenied);
     }
 }

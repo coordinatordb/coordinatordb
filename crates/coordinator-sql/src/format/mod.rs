@@ -905,6 +905,7 @@ impl Writer {
         }
         if !alter.settings.is_empty() {
             self.clause_break();
+            self.push("SETTINGS ");
             self.settings(&alter.settings);
         }
     }
@@ -1025,5 +1026,16 @@ mod tests {
         ] {
             assert_eq!(type_text(name), name);
         }
+    }
+
+    #[test]
+    fn alter_table_with_settings_formats_and_round_trips() {
+        let sql = "ALTER TABLE t DELETE WHERE a = 1 SETTINGS wait_for_mutations = 1";
+        let ast = crate::parse(sql).unwrap();
+        let formatted = crate::format_statement(&ast.statements[0], crate::Layout::OneLine)
+            .expect("ALTER TABLE formats");
+        assert_eq!(formatted, sql);
+        let reparsed = crate::parse(&formatted).expect("formatted ALTER TABLE must reparse");
+        assert_eq!(reparsed.statements[0], ast.statements[0]);
     }
 }

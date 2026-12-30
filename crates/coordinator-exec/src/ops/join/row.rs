@@ -19,6 +19,14 @@ use crate::runtime::Runtime;
 use super::NO_OUTER;
 use super::runtime_filter::JoinRuntimeFilters;
 
+/**
+ * Bitmask for periodic cancellation/deadline checks inside tight inner join loops
+ * (every 1024 iterations) so large non-matching scans and skewed buckets respond
+ * promptly to `KILL QUERY`, `max_query_time`, and live quotas without per-pair
+ * clock overhead.
+ */
+const DEADLINE_CHECK_MASK: usize = 1023;
+
 // ---- shared row helpers ---------------------------------------------------
 
 /**
@@ -208,6 +216,11 @@ fn outer_fills(t: &JoinType) -> (bool, bool) {
  * row that matched no left and return it NULL-filled on the left (with the `outer`
  * prefix re-prepended, via [`fill_left`]), or `None` once the unmatched-right rows are
  * exhausted. Keeps the `Right`/`Full` emission identical across the two strategies.
+ *
+ * # Errors
+ *
+ * Propagates cancellation, deadline, or quota errors checked periodically while
+ * scanning `right_rows`.
  */
 fn next_unmatched_right(
     emit_pos: &mut usize,
@@ -216,15 +229,24 @@ fn next_unmatched_right(
     right_matched: &[bool],
     left_fill: &[Value],
     right_width: usize,
-) -> Option<Row> {
+    rt: &Runtime,
+) -> Result<Option<Row>> {
     while *emit_pos < right_rows.len() {
         let idx = *emit_pos;
+        if (idx & DEADLINE_CHECK_MASK) == 0 {
+            rt.check_deadline()?;
+        }
         *emit_pos += 1;
         if !right_matched[idx] {
-            return Some(fill_left(outer, &right_rows[idx], left_fill, right_width));
+            return Ok(Some(fill_left(
+                outer,
+                &right_rows[idx],
+                left_fill,
+                right_width,
+            )));
         }
     }
-    None
+    Ok(None)
 }
 
 // ---- NestedLoop -----------------------------------------------------------
@@ -365,6 +387,7 @@ impl RowCursor for NestedLoopCursor<'_> {
                 if self.left_done {
                     break;
                 }
+                rt.check_deadline()?;
                 match self.left.next_row(rt)? {
                     None => {
                         self.left_done = true;
@@ -381,6 +404,9 @@ impl RowCursor for NestedLoopCursor<'_> {
             // Emit the next kept pair for the current left row over the buffered right.
             while self.right_pos < self.right_rows.len() {
                 let idx = self.right_pos;
+                if (idx & DEADLINE_CHECK_MASK) == 0 {
+                    rt.check_deadline()?;
+                }
                 self.right_pos += 1;
                 let pair = {
                     let l = self.cur_left.as_ref().expect("cur_left present");
@@ -431,14 +457,15 @@ impl RowCursor for NestedLoopCursor<'_> {
 
         // Phase B: right rows that matched no left (Right/Full).
         if self.need_right_fill {
-            return Ok(next_unmatched_right(
+            return next_unmatched_right(
                 &mut self.emit_right_pos,
                 self.outer,
                 &self.right_rows,
                 &self.right_matched,
                 self.left_fill,
                 self.right_width,
-            ));
+                rt,
+            );
         }
         Ok(None)
     }
@@ -641,7 +668,10 @@ impl HashJoinCursor<'_> {
         // up in one allocation the probe side borrows by range.
         let mut flat_buckets: Vec<usize> = Vec::with_capacity(rows.len());
         let mut table: HashMap<Vec<CellKey>, (usize, usize)> = HashMap::with_capacity(groups.len());
-        for (key, mut idxs) in groups {
+        for (i, (key, mut idxs)) in groups.into_iter().enumerate() {
+            if (i & DEADLINE_CHECK_MASK) == 0 {
+                rt.check_deadline()?;
+            }
             let start = flat_buckets.len();
             let len = idxs.len();
             flat_buckets.append(&mut idxs);
@@ -677,6 +707,7 @@ impl HashJoinCursor<'_> {
      * Propagates the left child's pull error and left-key evaluation errors.
      */
     fn load_next_probe(&mut self, rt: &mut Runtime) -> Result<bool> {
+        rt.check_deadline()?;
         match self.left.next_row(rt)? {
             Some(l) => {
                 // A NULL left key, or a key absent from the table, matches nothing (an
@@ -710,6 +741,7 @@ impl HashJoinCursor<'_> {
 
 impl RowCursor for HashJoinCursor<'_> {
     fn next_row(&mut self, rt: &mut Runtime) -> Result<Option<Row>> {
+        rt.check_deadline()?;
         if !self.built {
             self.build(rt)?;
         }
@@ -720,6 +752,9 @@ impl RowCursor for HashJoinCursor<'_> {
             // borrow across `try_pair`'s `&mut rt` pulls (the range fields are `usize`),
             // so there is no per-probe bucket clone.
             while self.cur_pos < self.cur_len {
+                if (self.cur_pos & DEADLINE_CHECK_MASK) == 0 {
+                    rt.check_deadline()?;
+                }
                 let idx = self.flat_buckets[self.cur_start + self.cur_pos];
                 self.cur_pos += 1;
                 let pair = {
@@ -779,14 +814,15 @@ impl RowCursor for HashJoinCursor<'_> {
 
         // Phase B: right rows that matched no left (Right/Full).
         if self.need_right_fill {
-            return Ok(next_unmatched_right(
+            return next_unmatched_right(
                 &mut self.emit_right_pos,
                 self.outer,
                 &self.right_rows,
                 &self.right_matched,
                 self.left_fill,
                 self.right_width,
-            ));
+                rt,
+            );
         }
         Ok(None)
     }
@@ -805,6 +841,7 @@ impl RowCursor for HashJoinCursor<'_> {
      * returned count is identical — this changes cost, not results.
      */
     fn count_rows(&mut self, rt: &mut Runtime) -> Result<usize> {
+        rt.check_deadline()?;
         if self.need_left_fill
             || self.need_right_fill
             || matches!(
@@ -846,6 +883,9 @@ impl RowCursor for HashJoinCursor<'_> {
                     // path cannot drift from `next_row`/`try_pair`.
                     Some(_) => {
                         while self.cur_pos < self.cur_len {
+                            if (self.cur_pos & DEADLINE_CHECK_MASK) == 0 {
+                                rt.check_deadline()?;
+                            }
                             let idx = self.flat_buckets[self.cur_start + self.cur_pos];
                             self.cur_pos += 1;
                             scratch.clear();
@@ -866,5 +906,282 @@ impl RowCursor for HashJoinCursor<'_> {
         }
         self.cur_left = None;
         Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use coordinator_catalog::CatalogSnapshot;
+    use coordinator_expr::EvalExpr;
+    use coordinator_plan::{Plan, PlanNode};
+    use coordinator_system::{ClientInfo, QueryCancellation, QueryId};
+    use coordinator_types::{DatabaseId, ErrorCode, Value};
+
+    use super::*;
+
+    /**
+     * Synthetic row cursor that emits `total` single-column integer rows without
+     * checking `rt.check_deadline()`, triggering `cancel` on pull `cancel_on_pull`
+     * (1-based). Lets tests isolate the join cursor's own cancellation checks.
+     */
+    struct CancelOnPullSource {
+        next: usize,
+        total: usize,
+        cancel_on_pull: Option<usize>,
+        cancel: QueryCancellation,
+    }
+
+    impl RowCursor for CancelOnPullSource {
+        fn next_row(&mut self, _rt: &mut Runtime) -> Result<Option<Row>> {
+            if self.next >= self.total {
+                return Ok(None);
+            }
+            self.next += 1;
+            if self.cancel_on_pull == Some(self.next) {
+                self.cancel.cancel();
+            }
+            Ok(Some(vec![Value::Int64(self.next as i64)]))
+        }
+    }
+
+    fn make_runtime(cancel: QueryCancellation) -> Runtime {
+        let mut rt = Runtime::new();
+        rt.set_query_context(QueryId::random(), ClientInfo::default(), cancel);
+        rt
+    }
+
+    fn empty_plan() -> Plan {
+        Plan {
+            root: PlanNode::SingleRow,
+            result_columns: Vec::new(),
+            result_types: Vec::new(),
+            ctes: Vec::new(),
+            subqueries: Vec::new(),
+            mutates: false,
+            generated: Vec::new(),
+            triggers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn nested_loop_next_row_checks_cancellation_across_non_matching_rows() {
+        let cat = CatalogSnapshot::single(DatabaseId::DEFAULT, vec![]);
+        let plan = empty_plan();
+        let session = coordinator_storage::StorageSession::new(
+            Arc::new(coordinator_storage::EngineRegistry::new()),
+            Arc::new(coordinator_files::MemFiles::new()),
+        );
+        let env = Env::new(
+            &cat,
+            coordinator_storage::StorageSet { session: &session }.view(),
+            &plan,
+        );
+        let cancel = QueryCancellation::default();
+        let mut rt = make_runtime(cancel.clone());
+        let on_false = EvalExpr::Literal(Value::UInt64(0));
+        let mut cursor = NestedLoopCursor {
+            left: Box::new(CancelOnPullSource {
+                next: 0,
+                total: 4,
+                cancel_on_pull: Some(2),
+                cancel,
+            }),
+            right_node: &plan.root,
+            on: Some(&on_false),
+            join_type: &JoinType::Inner,
+            env,
+            outer: NO_OUTER,
+            left_width: 1,
+            right_width: 1,
+            left_fill: &[],
+            right_fill: &[],
+            need_left_fill: false,
+            need_right_fill: false,
+            cur_left: None,
+            cur_left_matched: false,
+            right_rows: vec![vec![Value::Int64(1)], vec![Value::Int64(2)]],
+            right_matched: Vec::new(),
+            right_pos: 0,
+            right_materialized: true,
+            left_done: false,
+            emit_right_pos: 0,
+            held: None,
+        };
+
+        let err = cursor
+            .next_row(&mut rt)
+            .expect_err("mid-scan cancellation must abort NestedLoopCursor::next_row");
+        assert_eq!(err.error_code(), ErrorCode::QueryWasCancelled);
+    }
+
+    #[test]
+    fn hash_join_next_row_checks_cancellation_on_entry_and_mid_probe() {
+        let cat = CatalogSnapshot::single(DatabaseId::DEFAULT, vec![]);
+        let plan = empty_plan();
+        let session = coordinator_storage::StorageSession::new(
+            Arc::new(coordinator_storage::EngineRegistry::new()),
+            Arc::new(coordinator_files::MemFiles::new()),
+        );
+        let env = Env::new(
+            &cat,
+            coordinator_storage::StorageSet { session: &session }.view(),
+            &plan,
+        );
+        let left_keys = [EvalExpr::Column(0)];
+        let right_keys = [EvalExpr::Column(0)];
+        let collations = [Collation::Binary];
+
+        // Case 1: already cancelled before `next_row` is called (even with empty probe).
+        let pre_cancel = QueryCancellation::default();
+        pre_cancel.cancel();
+        let mut pre_rt = make_runtime(pre_cancel.clone());
+        let mut pre_cursor = HashJoinCursor {
+            left: Box::new(CancelOnPullSource {
+                next: 0,
+                total: 0,
+                cancel_on_pull: None,
+                cancel: pre_cancel,
+            }),
+            right_node: &plan.root,
+            on: None,
+            join_type: &JoinType::Inner,
+            env,
+            outer: NO_OUTER,
+            left_keys: &left_keys,
+            right_keys: &right_keys,
+            key_collations: &collations,
+            left_width: 1,
+            right_width: 1,
+            left_fill: &[],
+            right_fill: &[],
+            need_left_fill: false,
+            need_right_fill: false,
+            built: true,
+            right_rows: Vec::new(),
+            table: HashMap::new(),
+            flat_buckets: Vec::new(),
+            right_matched: Vec::new(),
+            cur_left: None,
+            cur_left_matched: false,
+            cur_start: 0,
+            cur_len: 0,
+            cur_pos: 0,
+            probe_key: Vec::new(),
+            emit_right_pos: 0,
+            held: None,
+            runtime_filters: &[],
+        };
+        let err = pre_cursor
+            .next_row(&mut pre_rt)
+            .expect_err("pre-cancelled runtime must abort HashJoinCursor::next_row");
+        assert_eq!(err.error_code(), ErrorCode::QueryWasCancelled);
+
+        // Case 2: cancelled mid-probe while scanning non-matching left rows.
+        let mid_cancel = QueryCancellation::default();
+        let mut mid_rt = make_runtime(mid_cancel.clone());
+        let mut mid_cursor = HashJoinCursor {
+            left: Box::new(CancelOnPullSource {
+                next: 0,
+                total: 4,
+                cancel_on_pull: Some(2),
+                cancel: mid_cancel,
+            }),
+            right_node: &plan.root,
+            on: None,
+            join_type: &JoinType::Inner,
+            env,
+            outer: NO_OUTER,
+            left_keys: &left_keys,
+            right_keys: &right_keys,
+            key_collations: &collations,
+            left_width: 1,
+            right_width: 1,
+            left_fill: &[],
+            right_fill: &[],
+            need_left_fill: false,
+            need_right_fill: false,
+            built: true,
+            right_rows: Vec::new(),
+            table: HashMap::new(),
+            flat_buckets: Vec::new(),
+            right_matched: Vec::new(),
+            cur_left: None,
+            cur_left_matched: false,
+            cur_start: 0,
+            cur_len: 0,
+            cur_pos: 0,
+            probe_key: Vec::new(),
+            emit_right_pos: 0,
+            held: None,
+            runtime_filters: &[],
+        };
+        let err = mid_cursor
+            .next_row(&mut mid_rt)
+            .expect_err("mid-probe cancellation must abort HashJoinCursor::next_row");
+        assert_eq!(err.error_code(), ErrorCode::QueryWasCancelled);
+    }
+
+    #[test]
+    fn hash_join_count_rows_checks_cancellation_before_build() {
+        let cat = CatalogSnapshot::single(DatabaseId::DEFAULT, vec![]);
+        let plan = empty_plan();
+        let session = coordinator_storage::StorageSession::new(
+            Arc::new(coordinator_storage::EngineRegistry::new()),
+            Arc::new(coordinator_files::MemFiles::new()),
+        );
+        let env = Env::new(
+            &cat,
+            coordinator_storage::StorageSet { session: &session }.view(),
+            &plan,
+        );
+        let left_keys = [EvalExpr::Column(0)];
+        let right_keys = [EvalExpr::Column(0)];
+        let collations = [Collation::Binary];
+        let cancel = QueryCancellation::default();
+        cancel.cancel();
+        let mut rt = make_runtime(cancel.clone());
+        let mut cursor = HashJoinCursor {
+            left: Box::new(CancelOnPullSource {
+                next: 0,
+                total: 1,
+                cancel_on_pull: None,
+                cancel,
+            }),
+            right_node: &plan.root,
+            on: None,
+            join_type: &JoinType::Inner,
+            env,
+            outer: NO_OUTER,
+            left_keys: &left_keys,
+            right_keys: &right_keys,
+            key_collations: &collations,
+            left_width: 1,
+            right_width: 1,
+            left_fill: &[],
+            right_fill: &[],
+            need_left_fill: false,
+            need_right_fill: false,
+            built: false,
+            right_rows: Vec::new(),
+            table: HashMap::new(),
+            flat_buckets: Vec::new(),
+            right_matched: Vec::new(),
+            cur_left: None,
+            cur_left_matched: false,
+            cur_start: 0,
+            cur_len: 0,
+            cur_pos: 0,
+            probe_key: Vec::new(),
+            emit_right_pos: 0,
+            held: None,
+            runtime_filters: &[],
+        };
+
+        let err = cursor
+            .count_rows(&mut rt)
+            .expect_err("pre-cancelled runtime must abort HashJoinCursor::count_rows");
+        assert_eq!(err.error_code(), ErrorCode::QueryWasCancelled);
     }
 }

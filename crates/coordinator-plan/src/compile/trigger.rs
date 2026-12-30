@@ -8,10 +8,18 @@
  * once and enforce `MAX_TRIGGER_DEPTH = 16` (`ErrorCode::TriggerRecursionLimit`) at runtime.
  */
 
-use coordinator_catalog::TableDef;
+use std::path::Path;
+use std::sync::Arc;
+
+use coordinator_catalog::{
+    Catalog, DictionaryDef, IndexDef, MaterializedViewDef, ProcedureDef, SequenceDef, TableDef,
+    TriggerDef, UserFunctionDef, ViewDef,
+};
 use coordinator_expr::EvalExpr;
 use coordinator_sql::{CreateTrigger, TriggerAction, TriggerEvent, TriggerLevel, TriggerTiming};
-use coordinator_types::{Collation, DataType, DatabaseId, Error, ErrorCode, Result};
+use coordinator_types::{
+    Collation, DataType, DatabaseId, DatabaseInfo, Error, ErrorCode, QueryParams, Result,
+};
 
 use crate::bind::operators::convert_written;
 use crate::bind::scope::SynthCol;
@@ -43,12 +51,12 @@ pub(crate) enum TriggerEventKind<'a> {
  */
 pub fn validate_trigger(
     ctx: &mut PlanCtx,
-    _db: DatabaseId,
+    db: DatabaseId,
     td: &TableDef,
     create: &CreateTrigger,
 ) -> Result<()> {
     validate_trigger_events(td, &create.events)?;
-    let _ = compile_trigger_ast(ctx, td, create)?;
+    let _ = compile_trigger_ast_in_db(ctx, db, td, create)?;
     Ok(())
 }
 
@@ -100,7 +108,7 @@ pub(crate) fn compile_table_triggers(
                 body: Vec::new(),
             });
             ctx.trigger_slots.insert(trig.uuid, slot);
-            let compiled = compile_trigger_ast(ctx, td, &ast)?;
+            let compiled = compile_trigger_ast_in_db(ctx, trig.db, td, &ast)?;
             ctx.triggers[slot] = compiled;
             slot
         };
@@ -232,6 +240,263 @@ fn build_row_trigger_sources<'a>(
         n,
     );
     Ok(vec![old_src, new_src])
+}
+
+/**
+ * Catalog view scoped to a persistent trigger's owning database.
+ *
+ * Unqualified tables, views, materialized views, sequences, dictionaries, and indexes inside
+ * a persistent trigger resolve in `db` rather than the caller's session database or session
+ * temporary catalog, preventing cross-database resolution failures and temporary-table hijacking.
+ */
+struct TriggerDbCatalog<'a> {
+    inner: &'a dyn Catalog,
+    db: DatabaseId,
+}
+
+impl Catalog for TriggerDbCatalog<'_> {
+    fn table(&self, name: &str) -> Result<Option<&TableDef>> {
+        self.inner.table_in(self.db, name)
+    }
+
+    fn table_in(&self, database: DatabaseId, name: &str) -> Result<Option<&TableDef>> {
+        self.inner.table_in(database, name)
+    }
+
+    fn view(&self, name: &str) -> Result<Option<&ViewDef>> {
+        self.inner.view_in(self.db, name)
+    }
+
+    fn view_in(&self, database: DatabaseId, name: &str) -> Result<Option<&ViewDef>> {
+        self.inner.view_in(database, name)
+    }
+
+    fn tables(&self) -> Result<Vec<&TableDef>> {
+        self.inner.tables_in(self.db)
+    }
+
+    fn tables_in(&self, database: DatabaseId) -> Result<Vec<&TableDef>> {
+        self.inner.tables_in(database)
+    }
+
+    fn views(&self) -> Result<Vec<&ViewDef>> {
+        self.inner.views_in(self.db)
+    }
+
+    fn views_in(&self, database: DatabaseId) -> Result<Vec<&ViewDef>> {
+        self.inner.views_in(database)
+    }
+
+    fn dictionary(&self, name: &str) -> Result<Option<&DictionaryDef>> {
+        self.inner.dictionary_in(self.db, name)
+    }
+
+    fn dictionary_in(&self, database: DatabaseId, name: &str) -> Result<Option<&DictionaryDef>> {
+        self.inner.dictionary_in(database, name)
+    }
+
+    fn dictionaries(&self) -> Result<Vec<&DictionaryDef>> {
+        self.inner.dictionaries()
+    }
+
+    fn dictionaries_in(&self, database: DatabaseId) -> Result<Vec<&DictionaryDef>> {
+        self.inner.dictionaries_in(database)
+    }
+
+    fn dictionary_by_uuid(&self, uuid: u128) -> Option<&DictionaryDef> {
+        self.inner.dictionary_by_uuid(uuid)
+    }
+
+    fn owner_db(&self, name: &str) -> Result<Option<DatabaseId>> {
+        let present = self.inner.table_in(self.db, name)?.is_some()
+            || self.inner.view_in(self.db, name)?.is_some()
+            || self.inner.materialized_view_in(self.db, name)?.is_some();
+        Ok(present.then_some(self.db))
+    }
+
+    fn db_of_schema(&self, name: &str) -> Result<Option<DatabaseId>> {
+        self.inner.db_of_schema(name)
+    }
+
+    fn databases(&self) -> &[DatabaseInfo] {
+        self.inner.databases()
+    }
+
+    fn current_database(&self) -> DatabaseId {
+        self.db
+    }
+
+    fn database_name(&self, database: DatabaseId) -> Option<&str> {
+        self.inner.database_name(database)
+    }
+
+    fn data_path(&self) -> Option<&Path> {
+        self.inner.data_path()
+    }
+
+    fn table_by_uuid(&self, uuid: u128) -> Option<&TableDef> {
+        self.inner.table_by_uuid(uuid)
+    }
+
+    fn index(&self, name: &str) -> Result<Option<&IndexDef>> {
+        self.inner.index_in(self.db, name)
+    }
+
+    fn index_in(&self, database: DatabaseId, name: &str) -> Result<Option<&IndexDef>> {
+        self.inner.index_in(database, name)
+    }
+
+    fn indexes_on(&self, table: &str) -> Result<Vec<&IndexDef>> {
+        self.inner.indexes_on_in(self.db, table)
+    }
+
+    fn indexes_on_in(&self, database: DatabaseId, table: &str) -> Result<Vec<&IndexDef>> {
+        self.inner.indexes_on_in(database, table)
+    }
+
+    fn user_function(&self, name: &str) -> Result<Option<&UserFunctionDef>> {
+        self.inner.user_function(name)
+    }
+
+    fn user_functions(&self) -> Result<Vec<&UserFunctionDef>> {
+        self.inner.user_functions()
+    }
+
+    fn sequence(&self, name: &str) -> Result<Option<&SequenceDef>> {
+        self.inner.sequence_in(self.db, name)
+    }
+
+    fn sequence_in(&self, database: DatabaseId, name: &str) -> Result<Option<&SequenceDef>> {
+        self.inner.sequence_in(database, name)
+    }
+
+    fn sequences(&self) -> Result<Vec<&SequenceDef>> {
+        self.inner.sequences()
+    }
+
+    fn sequences_in(&self, database: DatabaseId) -> Result<Vec<&SequenceDef>> {
+        self.inner.sequences_in(database)
+    }
+
+    fn sequence_by_uuid(&self, uuid: u128) -> Option<&SequenceDef> {
+        self.inner.sequence_by_uuid(uuid)
+    }
+
+    fn database_of_sequence(&self, uuid: u128) -> Option<DatabaseId> {
+        self.inner.database_of_sequence(uuid)
+    }
+
+    fn materialized_view(&self, name: &str) -> Result<Option<&MaterializedViewDef>> {
+        self.inner.materialized_view_in(self.db, name)
+    }
+
+    fn materialized_view_in(
+        &self,
+        database: DatabaseId,
+        name: &str,
+    ) -> Result<Option<&MaterializedViewDef>> {
+        self.inner.materialized_view_in(database, name)
+    }
+
+    fn materialized_view_by_uuid(&self, uuid: u128) -> Option<&MaterializedViewDef> {
+        self.inner.materialized_view_by_uuid(uuid)
+    }
+
+    fn materialized_views(&self) -> Result<Vec<&MaterializedViewDef>> {
+        self.inner.materialized_views()
+    }
+
+    fn materialized_views_in(&self, database: DatabaseId) -> Result<Vec<&MaterializedViewDef>> {
+        self.inner.materialized_views_in(database)
+    }
+
+    fn incremental_mvs_for_source(&self, source_table_uuid: u128) -> Vec<&MaterializedViewDef> {
+        self.inner.incremental_mvs_for_source(source_table_uuid)
+    }
+
+    fn trigger_in(&self, database: DatabaseId, name: &str) -> Result<Option<&TriggerDef>> {
+        self.inner.trigger_in(database, name)
+    }
+
+    fn triggers(&self) -> Result<Vec<&TriggerDef>> {
+        self.inner.triggers()
+    }
+
+    fn triggers_in(&self, database: DatabaseId) -> Result<Vec<&TriggerDef>> {
+        self.inner.triggers_in(database)
+    }
+
+    fn triggers_on_table(&self, table_uuid: u128) -> Vec<&TriggerDef> {
+        self.inner.triggers_on_table(table_uuid)
+    }
+
+    fn procedure_in(&self, database: DatabaseId, name: &str) -> Result<Option<&ProcedureDef>> {
+        self.inner.procedure_in(database, name)
+    }
+
+    fn procedures(&self) -> Result<Vec<&ProcedureDef>> {
+        self.inner.procedures()
+    }
+
+    fn procedures_in(&self, database: DatabaseId) -> Result<Vec<&ProcedureDef>> {
+        self.inner.procedures_in(database)
+    }
+}
+
+/**
+ * Compile `create` with unqualified object references scoped to `db` for persistent triggers.
+ * Temporary triggers (`DatabaseId::TEMPORARY`) keep the caller's session catalog intact.
+ */
+fn compile_trigger_ast_in_db(
+    ctx: &mut PlanCtx,
+    db: DatabaseId,
+    td: &TableDef,
+    create: &CreateTrigger,
+) -> Result<CompiledTrigger> {
+    if db == DatabaseId::TEMPORARY {
+        return compile_trigger_ast(ctx, td, create);
+    }
+    let scoped_catalog = TriggerDbCatalog {
+        inner: ctx.catalog,
+        db,
+    };
+    let view_database = ctx.catalog.database_name(db).map(str::to_owned);
+    let mut scoped = PlanCtx {
+        registry: ctx.registry,
+        catalog: &scoped_catalog,
+        storage: ctx.storage,
+        cluster_stats: ctx.cluster_stats,
+        stats_provider: ctx.stats_provider,
+        settings: ctx.settings,
+        access: ctx.access,
+        view_database,
+        insert_source: ctx.insert_source,
+        schema_only: ctx.schema_only,
+        schema_seed: ctx.schema_seed,
+        input_resources: Arc::clone(&ctx.input_resources),
+        subqueries: std::mem::take(&mut ctx.subqueries),
+        ctes: std::mem::take(&mut ctx.ctes),
+        udf_stack: std::mem::take(&mut ctx.udf_stack),
+        udtf_params: std::mem::take(&mut ctx.udtf_params),
+        params: std::mem::replace(&mut ctx.params, QueryParams::empty()),
+        mv_stack: std::mem::take(&mut ctx.mv_stack),
+        next_mv_batch_id: ctx.next_mv_batch_id,
+        inserted_batch_override: ctx.inserted_batch_override.take(),
+        triggers: std::mem::take(&mut ctx.triggers),
+        trigger_slots: std::mem::take(&mut ctx.trigger_slots),
+    };
+    let result = compile_trigger_ast(&mut scoped, td, create);
+    ctx.subqueries = scoped.subqueries;
+    ctx.ctes = scoped.ctes;
+    ctx.udf_stack = scoped.udf_stack;
+    ctx.udtf_params = scoped.udtf_params;
+    ctx.params = scoped.params;
+    ctx.mv_stack = scoped.mv_stack;
+    ctx.next_mv_batch_id = scoped.next_mv_batch_id;
+    ctx.inserted_batch_override = scoped.inserted_batch_override;
+    ctx.triggers = scoped.triggers;
+    ctx.trigger_slots = scoped.trigger_slots;
+    result
 }
 
 /** Compile one parsed `CreateTrigger` AST into a [`CompiledTrigger`]. */
@@ -514,5 +779,252 @@ pub(crate) fn visit_trigger_actions(
             | CompiledTriggerAction::Return
             | CompiledTriggerAction::RaiseException(_) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coordinator_catalog::{ColumnDef, StorageBinding};
+    use coordinator_functions::FunctionRegistry;
+    use coordinator_sql::{Statement, parse};
+    use coordinator_types::DatabaseInfo;
+
+    use crate::plan::PlanNode;
+    use crate::{Planner, QueryPlanner};
+
+    struct MultiDbCatalog {
+        current: DatabaseId,
+        databases: Vec<DatabaseInfo>,
+        tables: Vec<(DatabaseId, TableDef)>,
+        triggers: Vec<TriggerDef>,
+    }
+
+    impl Catalog for MultiDbCatalog {
+        fn table(&self, name: &str) -> Result<Option<&TableDef>> {
+            if let Some(t) = self.table_in(DatabaseId::TEMPORARY, name)? {
+                return Ok(Some(t));
+            }
+            self.table_in(self.current, name)
+        }
+
+        fn table_in(&self, database: DatabaseId, name: &str) -> Result<Option<&TableDef>> {
+            Ok(self
+                .tables
+                .iter()
+                .find(|(db, t)| *db == database && t.name.eq_ignore_ascii_case(name))
+                .map(|(_, t)| t))
+        }
+
+        fn view(&self, _name: &str) -> Result<Option<&ViewDef>> {
+            Ok(None)
+        }
+
+        fn view_in(&self, _database: DatabaseId, _name: &str) -> Result<Option<&ViewDef>> {
+            Ok(None)
+        }
+
+        fn tables(&self) -> Result<Vec<&TableDef>> {
+            self.tables_in(self.current)
+        }
+
+        fn tables_in(&self, database: DatabaseId) -> Result<Vec<&TableDef>> {
+            Ok(self
+                .tables
+                .iter()
+                .filter(|(db, _)| *db == database)
+                .map(|(_, t)| t)
+                .collect())
+        }
+
+        fn views(&self) -> Result<Vec<&ViewDef>> {
+            Ok(Vec::new())
+        }
+
+        fn views_in(&self, _database: DatabaseId) -> Result<Vec<&ViewDef>> {
+            Ok(Vec::new())
+        }
+
+        fn owner_db(&self, name: &str) -> Result<Option<DatabaseId>> {
+            if self.table_in(DatabaseId::TEMPORARY, name)?.is_some() {
+                return Ok(Some(DatabaseId::TEMPORARY));
+            }
+            if self.table_in(self.current, name)?.is_some() {
+                return Ok(Some(self.current));
+            }
+            Ok(None)
+        }
+
+        fn db_of_schema(&self, name: &str) -> Result<Option<DatabaseId>> {
+            Ok(self
+                .databases
+                .iter()
+                .find(|d| d.name.eq_ignore_ascii_case(name))
+                .map(|d| d.id))
+        }
+
+        fn databases(&self) -> &[DatabaseInfo] {
+            &self.databases
+        }
+
+        fn current_database(&self) -> DatabaseId {
+            self.current
+        }
+
+        fn database_name(&self, database: DatabaseId) -> Option<&str> {
+            self.databases
+                .iter()
+                .find(|d| d.id == database)
+                .map(|d| d.name.as_str())
+        }
+
+        fn triggers_on_table(&self, table_uuid: u128) -> Vec<&TriggerDef> {
+            self.triggers
+                .iter()
+                .filter(|t| t.table_uuid == table_uuid)
+                .collect()
+        }
+    }
+
+    fn db_info(id: DatabaseId, name: &str) -> DatabaseInfo {
+        DatabaseInfo {
+            id,
+            uuid: id.0,
+            name: name.to_string(),
+            metadata_path: String::new(),
+            data_path: String::new(),
+            temporary: false,
+        }
+    }
+
+    fn int_table(name: &str, table_id: u128) -> TableDef {
+        let storage = StorageBinding {
+            table_id,
+            ..Default::default()
+        };
+        TableDef {
+            name: name.to_string(),
+            columns: vec![ColumnDef::new("id", DataType::Int64)],
+            checks: Vec::new(),
+            constraints: Default::default(),
+            storage,
+        }
+    }
+
+    fn parse_trigger(sql: &str) -> CreateTrigger {
+        let ast = parse(sql).expect("trigger SQL parses");
+        let Statement::CreateTrigger(ct) = ast.statements.into_iter().next().unwrap() else {
+            panic!("expected CreateTrigger");
+        };
+        *ct
+    }
+
+    #[test]
+    fn persistent_trigger_resolves_unqualified_tables_in_owning_database() {
+        let app_db = DatabaseId(2);
+        let create = parse_trigger(
+            "CREATE TRIGGER tr_audit AFTER INSERT ON orders FOR EACH ROW \
+             BEGIN INSERT INTO audit VALUES (NEW.id); END",
+        );
+        let trig = TriggerDef::from_create_ast(&create, 100, app_db, 10, "orders".to_string());
+        let catalog = MultiDbCatalog {
+            current: DatabaseId::DEFAULT,
+            databases: vec![
+                db_info(DatabaseId::DEFAULT, "default"),
+                db_info(app_db, "app"),
+            ],
+            tables: vec![
+                (DatabaseId::DEFAULT, int_table("audit", 1)),
+                (app_db, int_table("orders", 10)),
+                (app_db, int_table("audit", 11)),
+            ],
+            triggers: vec![trig],
+        };
+
+        let ast = parse("INSERT INTO app.orders VALUES (42)").unwrap();
+        let plan = QueryPlanner::new()
+            .plan(&ast.statements[0], &catalog)
+            .expect("cross-database insert with trigger must plan");
+        assert_eq!(plan.triggers.len(), 1);
+        match &plan.triggers[0].body[0] {
+            CompiledTriggerAction::Dml(node) => match node.as_ref() {
+                PlanNode::Insert(ins) => {
+                    assert_eq!(
+                        ins.db, app_db,
+                        "trigger must write to app.audit, not default.audit"
+                    );
+                    assert_eq!(ins.table, "audit");
+                }
+                other => panic!("expected Insert node, got {other:?}"),
+            },
+            other => panic!("expected DML action, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn persistent_trigger_ignores_session_temporary_table_shadowing() {
+        let create = parse_trigger(
+            "CREATE TRIGGER tr_audit AFTER INSERT ON orders FOR EACH ROW \
+             BEGIN INSERT INTO audit VALUES (NEW.id); END",
+        );
+        let trig = TriggerDef::from_create_ast(
+            &create,
+            101,
+            DatabaseId::DEFAULT,
+            10,
+            "orders".to_string(),
+        );
+        let catalog = MultiDbCatalog {
+            current: DatabaseId::DEFAULT,
+            databases: vec![db_info(DatabaseId::DEFAULT, "default")],
+            tables: vec![
+                (DatabaseId::DEFAULT, int_table("orders", 10)),
+                (DatabaseId::DEFAULT, int_table("audit", 11)),
+                (DatabaseId::TEMPORARY, int_table("audit", 99)),
+            ],
+            triggers: vec![trig],
+        };
+
+        let ast = parse("INSERT INTO orders VALUES (42)").unwrap();
+        let plan = QueryPlanner::new()
+            .plan(&ast.statements[0], &catalog)
+            .expect("insert with persistent trigger must plan");
+        assert_eq!(plan.triggers.len(), 1);
+        match &plan.triggers[0].body[0] {
+            CompiledTriggerAction::Dml(node) => match node.as_ref() {
+                PlanNode::Insert(ins) => {
+                    assert_eq!(
+                        ins.db,
+                        DatabaseId::DEFAULT,
+                        "persistent trigger must not be hijacked by TEMPORARY table `audit`"
+                    );
+                }
+                other => panic!("expected Insert node, got {other:?}"),
+            },
+            other => panic!("expected DML action, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_trigger_resolves_unqualified_tables_in_target_database() {
+        let app_db = DatabaseId(2);
+        let orders = int_table("orders", 10);
+        let catalog = MultiDbCatalog {
+            current: DatabaseId::DEFAULT,
+            databases: vec![
+                db_info(DatabaseId::DEFAULT, "default"),
+                db_info(app_db, "app"),
+            ],
+            tables: vec![(app_db, orders.clone()), (app_db, int_table("audit", 11))],
+            triggers: Vec::new(),
+        };
+        let create = parse_trigger(
+            "CREATE TRIGGER tr_audit AFTER INSERT ON app.orders FOR EACH ROW \
+             BEGIN INSERT INTO audit VALUES (NEW.id); END",
+        );
+        let registry = FunctionRegistry::builtins();
+        let mut ctx = PlanCtx::new(&registry, &catalog);
+        validate_trigger(&mut ctx, app_db, &orders, &create)
+            .expect("trigger validation must resolve unqualified tables in target database");
     }
 }

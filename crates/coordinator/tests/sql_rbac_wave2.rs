@@ -980,3 +980,299 @@ fn settings_profile_max_only_readonly_bool_and_max_zero_tightening() {
         ErrorCode::SettingConstraintViolation
     );
 }
+
+#[test]
+fn rls_acts_as_security_barrier_against_error_oracle_predicates() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute("CREATE USER admin WITH PASSWORD 'admin-pw' ADMIN")
+        .unwrap();
+    db.set_user("admin");
+    db.execute(
+        "CREATE USER alice WITH PASSWORD 'alice-pw';
+         CREATE TABLE cs_secrets(
+             id Int64,
+             owner Nullable(String),
+             secret Int64,
+             val Int64
+         ) ENGINE = ColumnStore ORDER BY id;
+         CREATE TABLE mem_secrets(
+             id Int64,
+             owner Nullable(String),
+             secret Int64,
+             val Int64
+         ) ENGINE = MemoryStore;
+         CREATE TABLE probe_ids(id Int64) ENGINE = MemoryStore;
+         INSERT INTO cs_secrets VALUES
+             (1, 'alice', 10, 1),
+             (2, 'bob', 42, 2),
+             (3, NULL, 42, 3);
+         INSERT INTO mem_secrets VALUES
+             (1, 'alice', 10, 1),
+             (2, 'bob', 42, 2),
+             (3, NULL, 42, 3);
+         INSERT INTO probe_ids VALUES (1), (2), (3);
+         GRANT SELECT, UPDATE, DELETE ON default.cs_secrets TO alice;
+         GRANT SELECT, UPDATE, DELETE ON default.mem_secrets TO alice;
+         GRANT SELECT ON default.probe_ids TO alice;
+         CREATE ROW POLICY p_cs_sel ON default.cs_secrets FOR SELECT USING owner = 'alice' TO alice;
+         CREATE ROW POLICY p_cs_upd ON default.cs_secrets FOR UPDATE USING owner = 'alice' WITH CHECK owner = 'alice' TO alice;
+         CREATE ROW POLICY p_cs_del ON default.cs_secrets FOR DELETE USING owner = 'alice' TO alice;
+         CREATE ROW POLICY p_mem_sel ON default.mem_secrets FOR SELECT USING owner = 'alice' TO alice;
+         CREATE ROW POLICY p_mem_upd ON default.mem_secrets FOR UPDATE USING owner = 'alice' WITH CHECK owner = 'alice' TO alice;
+         CREATE ROW POLICY p_mem_del ON default.mem_secrets FOR DELETE USING owner = 'alice' TO alice;",
+    )
+    .unwrap();
+
+    db.set_user("alice");
+
+    // 1. SELECT: error-raising user predicates must never execute on hidden rows (neither
+    //    `owner = 'bob'` nor `owner IS NULL` where a nullable RLS predicate yields NULL).
+    for table in ["cs_secrets", "mem_secrets"] {
+        let res = db
+            .query(&format!(
+                "SELECT id FROM {table} WHERE int_div(100, secret - 42) = -3 ORDER BY id"
+            ))
+            .unwrap();
+        assert_eq!(col_i64s(&res, 0), vec![1], "SELECT barrier on {table}");
+
+        // 2. Plain UPDATE and UPDATE ... FROM must evaluate RLS before user WHERE/JOIN predicates.
+        db.execute(&format!(
+            "UPDATE {table} SET val = val + 1 WHERE int_div(100, secret - 42) = -3"
+        ))
+        .unwrap();
+        db.execute(&format!(
+            "UPDATE {table} SET val = val + 1 FROM probe_ids WHERE {table}.id = probe_ids.id AND int_div(100, {table}.secret - 42) = -3"
+        ))
+        .unwrap();
+
+        // 3. Plain DELETE and DELETE ... USING must evaluate RLS before user WHERE/JOIN predicates.
+        db.execute(&format!(
+            "DELETE FROM {table} WHERE int_div(100, secret - 42) = 999"
+        ))
+        .unwrap();
+        db.execute(&format!(
+            "DELETE FROM {table} USING probe_ids WHERE {table}.id = probe_ids.id AND int_div(100, {table}.secret - 42) = 999"
+        ))
+        .unwrap();
+    }
+
+    // Admin verifies only Alice's row was updated twice (1 -> 3) and Bob/NULL rows stayed untouched.
+    db.set_user("admin");
+    for table in ["cs_secrets", "mem_secrets"] {
+        let vals = db
+            .query(&format!("SELECT val FROM {table} ORDER BY id"))
+            .unwrap();
+        assert_eq!(col_i64s(&vals, 0), vec![3, 2, 3], "intact rows on {table}");
+    }
+
+    // 4. CREATE ROW POLICY must also reject table / table-function IN subqueries
+    //    (e.g. `id IN probe_ids`, `id IN (probe_ids)`, `id IN numbers(5)`).
+    for bad_policy in [
+        "CREATE ROW POLICY p_bad_tbl ON default.cs_secrets FOR SELECT USING id IN probe_ids TO alice",
+        "CREATE ROW POLICY p_bad_paren ON default.cs_secrets FOR SELECT USING id IN (probe_ids) TO alice",
+        "CREATE ROW POLICY p_bad_fn ON default.cs_secrets FOR SELECT USING id IN numbers(5) TO alice",
+    ] {
+        assert_eq!(
+            db.execute(bad_policy).unwrap_err().error_code(),
+            ErrorCode::InvalidAccessOperation,
+            "expected InvalidAccessOperation for: {bad_policy}"
+        );
+    }
+
+    // 5. Non-admin users with ALTER/CREATE privileges must not bypass RLS via RENAME TABLE,
+    //    DROP/DETACH/ATTACH PARTITION, TTL mutations, or column schema forging.
+    db.execute(
+        "CREATE TABLE part_secrets(
+             id Int64,
+             tenant String,
+             val Int64
+         ) ENGINE = ColumnStore PARTITION BY tenant ORDER BY id;
+         INSERT INTO part_secrets VALUES (1, 'alice', 10), (2, 'bob', 20);
+         CREATE ROW POLICY p_part_sel ON default.part_secrets FOR SELECT USING tenant = 'alice' TO alice;
+         GRANT SELECT, ALTER, CREATE ON default.* TO alice;",
+    )
+    .unwrap();
+    db.set_user("alice");
+    for bypass_sql in [
+        "RENAME TABLE default.part_secrets TO default.part_secrets_open",
+        "ALTER TABLE default.part_secrets DROP PARTITION 'bob'",
+        "ALTER TABLE default.part_secrets DETACH PARTITION 'bob'",
+        "ALTER TABLE default.part_secrets ATTACH PARTITION 'bob'",
+        "ALTER TABLE default.part_secrets DROP COLUMN tenant",
+        "ALTER TABLE default.part_secrets RENAME COLUMN tenant TO old_tenant",
+        "ALTER TABLE default.part_secrets ADD COLUMN fake String DEFAULT 'alice'",
+    ] {
+        assert_eq!(
+            db.execute(bypass_sql).unwrap_err().error_code(),
+            ErrorCode::RowPolicyViolation,
+            "expected RowPolicyViolation for RLS bypass attempt: {bypass_sql}"
+        );
+    }
+}
+
+#[test]
+fn backup_and_restore_respect_row_policies_and_inline_base_backup_rbac() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute("CREATE USER admin WITH PASSWORD 'admin-pw' ADMIN")
+        .unwrap();
+    db.set_user("admin");
+    db.execute(
+        "CREATE USER alice WITH PASSWORD 'alice-pw';
+         CREATE TABLE tenants(id Int64, tenant String) ENGINE = MemoryStore;
+         CREATE TABLE open_tbl(id Int64) ENGINE = MemoryStore;
+         INSERT INTO tenants VALUES (1, 'acme'), (2, 'globex');
+         GRANT BACKUP, RESTORE ON *.* TO alice;
+         CREATE ROW POLICY acme_only ON tenants USING (tenant = 'acme') TO alice;",
+    )
+    .unwrap();
+
+    db.set_user("alice");
+    for sql in [
+        "BACKUP TABLE tenants TO File('/tmp/rls_b1')",
+        "BACKUP DATABASE default TO File('/tmp/rls_b2')",
+        "BACKUP ALL TO File('/tmp/rls_b3')",
+        "RESTORE TABLE tenants FROM File('/tmp/rls_b1')",
+        "RESTORE TABLE open_tbl AS tenants FROM File('/tmp/rls_b1')",
+        "RESTORE DATABASE default FROM File('/tmp/rls_b2')",
+        "RESTORE ALL FROM File('/tmp/rls_b3')",
+    ] {
+        assert_eq!(
+            db.query(sql).unwrap_err().error_code(),
+            ErrorCode::RowPolicyViolation,
+            "expected RowPolicyViolation for: {sql}"
+        );
+    }
+
+    for sql in [
+        "BACKUP TABLE open_tbl TO File('/tmp/rls_inc1') SETTINGS base_backup = 'S3(''http://127.0.0.1:9000/b/p'', ''ak'', ''sk'')'",
+        "BACKUP TABLE open_tbl TO File('/tmp/rls_inc2') SETTINGS base_backup = 'R2(''http://127.0.0.1:9000/b/p'', ''ak'', ''sk'')'",
+    ] {
+        assert_eq!(
+            db.query(sql).unwrap_err().error_code(),
+            ErrorCode::AccessDenied,
+            "expected AccessDenied for inline base_backup: {sql}"
+        );
+    }
+}
+
+#[test]
+fn conflict_dml_enforces_update_delete_privileges_and_select_rls_including_subqueries() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute("CREATE USER admin WITH PASSWORD 'admin-pw' ADMIN")
+        .unwrap();
+    db.set_user("admin");
+    db.execute(
+        "CREATE USER inserter WITH PASSWORD 'ins-pw';
+         CREATE USER alice WITH PASSWORD 'alice-pw';
+         CREATE TABLE docs(id Int64 UNIQUE, tenant String, region String, val Int64)
+             ENGINE = MemoryStore;
+         INSERT INTO docs VALUES
+             (1, 'alice', 'us', 10),
+             (2, 'alice', 'eu', 20);
+         GRANT INSERT ON default.docs TO inserter;
+         GRANT SELECT, INSERT, UPDATE, DELETE ON default.docs TO alice;",
+    )
+    .unwrap();
+
+    db.set_user("inserter");
+    assert_eq!(
+        db.execute(
+            "INSERT INTO docs VALUES (1, 'alice', 'us', 999) \
+             ON CONFLICT (id) DO UPDATE SET val = excluded.val"
+        )
+        .unwrap_err()
+        .error_code(),
+        ErrorCode::AccessDenied
+    );
+    assert_eq!(
+        db.execute("REPLACE INTO docs VALUES (1, 'alice', 'us', 999)")
+            .unwrap_err()
+            .error_code(),
+        ErrorCode::AccessDenied
+    );
+
+    db.set_user("admin");
+    db.execute(
+        "CREATE ROW POLICY tenant_all ON docs
+             AS PERMISSIVE FOR ALL
+             USING (tenant = current_user())
+             WITH CHECK (tenant = current_user())
+             TO ALL;
+         CREATE ROW POLICY us_only_select ON docs
+             AS RESTRICTIVE FOR SELECT
+             USING (region = 'us')
+             TO alice;",
+    )
+    .unwrap();
+
+    db.set_user("alice");
+    db.execute("DELETE FROM docs WHERE EXISTS (SELECT 1 WHERE docs.id = 2)")
+        .unwrap();
+    db.execute("UPDATE docs SET val = 777 WHERE EXISTS (SELECT 1 WHERE docs.id = 2)")
+        .unwrap();
+    db.execute("UPDATE docs SET val = (SELECT docs.val + 5) WHERE true")
+        .unwrap();
+
+    assert_eq!(
+        db.execute(
+            "INSERT INTO docs VALUES (2, 'alice', 'us', 999) \
+             ON CONFLICT (id) DO UPDATE SET val = docs.val + 1 RETURNING val"
+        )
+        .unwrap_err()
+        .error_code(),
+        ErrorCode::RowPolicyViolation
+    );
+    assert_eq!(
+        db.execute("REPLACE INTO docs VALUES (2, 'alice', 'us', 999)")
+            .unwrap_err()
+            .error_code(),
+        ErrorCode::RowPolicyViolation
+    );
+
+    db.set_user("admin");
+    let rows = db.query("SELECT id, val FROM docs ORDER BY id").unwrap();
+    assert_eq!(col_i64s(&rows, 0), vec![1, 2]);
+    assert_eq!(col_i64s(&rows, 1), vec![15, 20]);
+}
+
+#[test]
+fn non_admin_cannot_bypass_rls_via_materialized_view_or_trigger() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute("CREATE USER admin WITH PASSWORD 'admin-pw' ADMIN")
+        .unwrap();
+    db.set_user("admin");
+    db.execute(
+        "CREATE USER alice WITH PASSWORD 'alice-pw';
+         CREATE TABLE orders(id Int64, tenant String, amount Int64) ENGINE = MemoryStore;
+         CREATE TABLE alice_sink(id Int64, tenant String, amount Int64) ENGINE = MemoryStore;
+         CREATE VIEW orders_view AS SELECT id, tenant, amount FROM orders;
+         INSERT INTO orders VALUES (1, 'acme', 10), (2, 'globex', 99);
+         GRANT SELECT, CREATE ON default.orders TO alice;
+         GRANT SELECT ON default.orders_view TO alice;
+         GRANT CREATE, INSERT, SELECT ON default.* TO alice;
+         CREATE ROW POLICY acme_only ON orders USING (tenant = 'acme') TO alice;",
+    )
+    .unwrap();
+
+    db.set_user("alice");
+    for sql in [
+        "CREATE MATERIALIZED VIEW alice_mv_refresh REFRESH EVERY 1 HOUR AS SELECT * FROM orders",
+        "CREATE MATERIALIZED VIEW alice_mv_inc AS SELECT * FROM orders",
+        "CREATE MATERIALIZED VIEW alice_mv_via_view REFRESH EVERY 1 HOUR AS SELECT * FROM orders_view",
+        "CREATE MATERIALIZED VIEW alice_mv_to TO orders AS SELECT id, tenant, amount FROM alice_sink",
+        "CREATE TRIGGER steal AFTER INSERT ON orders FOR EACH ROW EXECUTE INSERT INTO alice_sink VALUES (NEW.id, NEW.tenant, NEW.amount)",
+    ] {
+        assert_eq!(
+            db.execute(sql).unwrap_err().error_code(),
+            ErrorCode::RowPolicyViolation,
+            "expected RowPolicyViolation for: {sql}"
+        );
+    }
+
+    db.set_user("admin");
+    db.execute(
+        "CREATE MATERIALIZED VIEW admin_mv REFRESH EVERY 1 HOUR AS SELECT count() AS n FROM orders",
+    )
+    .unwrap();
+    db.execute("REFRESH MATERIALIZED VIEW admin_mv").unwrap();
+}

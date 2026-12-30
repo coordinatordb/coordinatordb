@@ -63,9 +63,12 @@ pub fn data_version(name: PartName) -> u64 {
  * have it. `hint` is where it probably is ([`PartMeta::find_column`]).
  *
  * The commands are walked newest first, from the name the table has now back to the one the part
- * was written with. A `RENAME` counts only for a part holding the old name: a merge since the
- * command wrote the new one. A `DROP` of the name means the column of that name now is another,
- * added after it, which the part does not have.
+ * was written with. Chained and swapped renames are followed all the way back to the part's
+ * original column name. If the full walk does not match (for example, when a merge already
+ * rewrote the part under a newer name while keeping an older `data_version`), the deepest
+ * matching post-merge name is used unless an earlier `DROP` or `RENAME` proves that stored name
+ * belonged to a different pre-alter column. A `DROP` of the tracked name means the current column
+ * was added later and is absent from the part.
  */
 pub fn locate(
     meta: &PartMeta,
@@ -76,22 +79,39 @@ pub fn locate(
     hint: usize,
 ) -> Option<usize> {
     let mut current = name;
+    let mut fallback: Option<(&str, usize)> = None;
     for pending in pending
         .iter()
         .rev()
         .filter(|p| p.version > version && p.version < upto)
     {
         match &pending.command {
-            ColumnCommand::Rename { from, to }
-                if current == to && meta.columns.iter().any(|c| c.name == *from) =>
-            {
-                current = from
+            ColumnCommand::Rename { from, to } => {
+                if fallback.is_some_and(|(fb_name, _)| fb_name == from) {
+                    // An earlier rename moved this name away, so a column of that name in `meta`
+                    // belongs to the pre-rename column rather than a post-merge rewrite.
+                    fallback = None;
+                }
+                if current == to {
+                    if let Some(idx) = meta.find_column(current, hint) {
+                        fallback = Some((current, idx));
+                    }
+                    current = from;
+                }
             }
-            ColumnCommand::Drop(dropped) if current == dropped => return None,
+            ColumnCommand::Drop(dropped) => {
+                if fallback.is_some_and(|(fb_name, _)| fb_name == dropped) {
+                    fallback = None;
+                }
+                if current == dropped {
+                    return None;
+                }
+            }
             _ => {}
         }
     }
     meta.find_column(current, hint)
+        .or_else(|| fallback.map(|(_, idx)| idx))
 }
 
 /**
@@ -514,6 +534,46 @@ mod tests {
         let part = meta(&["a", "b"]);
         let pending = [drop_column(5, "b"), rename(6, "a", "b")];
         assert_eq!(locate(&part, "b", &pending, 1, u64::MAX, 0), Some(0));
+    }
+
+    #[test]
+    fn chained_renames_resolve_back_to_original_stored_column() {
+        let pending = [rename(5, "a", "b"), rename(6, "b", "c")];
+        assert_eq!(
+            locate(&meta(&["k", "a"]), "c", &pending, 1, u64::MAX, 1),
+            Some(1),
+            "unmerged part still holds original name a"
+        );
+        assert_eq!(
+            locate(&meta(&["k", "b"]), "c", &pending, 1, u64::MAX, 1),
+            Some(1),
+            "part merged between the two renames holds intermediate name b"
+        );
+        assert_eq!(
+            locate(&meta(&["k", "c"]), "c", &pending, 1, u64::MAX, 1),
+            Some(1),
+            "part merged after both renames already holds c"
+        );
+    }
+
+    #[test]
+    fn swapped_renames_resolve_each_column_to_its_pre_swap_source() {
+        let part = meta(&["a", "b"]);
+        let pending = [
+            rename(5, "a", "tmp"),
+            rename(6, "b", "a"),
+            rename(7, "tmp", "b"),
+        ];
+        assert_eq!(locate(&part, "a", &pending, 1, u64::MAX, 0), Some(1));
+        assert_eq!(locate(&part, "b", &pending, 1, u64::MAX, 1), Some(0));
+    }
+
+    #[test]
+    fn drop_then_rename_new_column_onto_dropped_name_does_not_read_dropped_data() {
+        // Old part has dropped `b`, not newly added `c` which was later renamed to `b`.
+        let part = meta(&["a", "b"]);
+        let pending = [drop_column(5, "b"), rename(6, "c", "b")];
+        assert_eq!(locate(&part, "b", &pending, 1, u64::MAX, 1), None);
     }
 
     #[test]

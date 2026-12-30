@@ -111,10 +111,10 @@ fn write_json(f: &mut fmt::Formatter<'_>, def: &JsonDef) -> fmt::Result {
         parts.push(format!("max_dynamic_paths={}", def.max_dynamic_paths));
     }
     for (path, t) in def.typed_paths.iter() {
-        parts.push(format!("{} {t}", identifier(path)));
+        parts.push(format!("{} {t}", json_path(path, "skip")));
     }
     for path in def.skip_paths.iter() {
-        parts.push(format!("SKIP {}", identifier(path)));
+        parts.push(format!("SKIP {}", json_path(path, "regexp")));
     }
     for re in def.skip_regexps.iter() {
         parts.push(format!("SKIP REGEXP {}", quoted(re.as_str())));
@@ -133,7 +133,7 @@ fn write_signature(f: &mut fmt::Formatter<'_>, sig: &AggregateSignature) -> fmt:
     {
         write!(f, "{version}, ")?;
     }
-    f.write_str(&sig.function)?;
+    write_identifier(f, &sig.function)?;
     if !sig.params.is_empty() {
         f.write_str("(")?;
         for (i, p) in sig.params.iter().enumerate() {
@@ -143,7 +143,7 @@ fn write_signature(f: &mut fmt::Formatter<'_>, sig: &AggregateSignature) -> fmt:
             match p {
                 AggregateParam::UInt(v) => write!(f, "{v}")?,
                 AggregateParam::Int(v) => write!(f, "{v}")?,
-                AggregateParam::Float(v) => write!(f, "{v}")?,
+                AggregateParam::Float(v) => write_float_param(f, *v)?,
                 AggregateParam::String(s) => write_quoted(f, s)?,
                 AggregateParam::Bool(v) => write!(f, "{v}")?,
                 AggregateParam::Null => f.write_str("NULL")?,
@@ -155,6 +155,33 @@ fn write_signature(f: &mut fmt::Formatter<'_>, sig: &AggregateSignature) -> fmt:
         write!(f, ", {t}")?;
     }
     f.write_str(")")
+}
+
+/**
+ * Print a float aggregate parameter so parsing it back produces [`AggregateParam::Float`]
+ * rather than an integer literal (for example `1.0` instead of `1`).
+ */
+fn write_float_param(f: &mut fmt::Formatter<'_>, v: f64) -> fmt::Result {
+    let text = v.to_string();
+    if v.is_finite() && !text.contains(['.', 'e', 'E']) {
+        write!(f, "{text}.0")
+    } else {
+        f.write_str(&text)
+    }
+}
+
+/**
+ * `s` as a JSON path identifier, back-quoting a contextual keyword (`SKIP` in a
+ * typed-path position, `REGEXP` right after `SKIP`) so parsing it back keeps its role.
+ */
+fn json_path(s: &str, keyword: &str) -> String {
+    if is_plain_identifier(s) && !s.eq_ignore_ascii_case(keyword) {
+        s.to_owned()
+    } else {
+        let mut out = String::with_capacity(s.len() + 2);
+        write_escaped(&mut out, s, '`');
+        out
+    }
 }
 
 /**
@@ -248,5 +275,51 @@ mod tests {
         let mut s = String::new();
         write!(s, "{}", DataType::Dynamic { max_types: 32 }).unwrap();
         assert_eq!(s, "Dynamic");
+    }
+
+    #[test]
+    fn json_contextual_keyword_paths_round_trip() {
+        for (input, expected) in [
+            ("JSON(`SKIP` UInt8)", "JSON(`SKIP` UInt8)"),
+            ("JSON(`skip` Array(UInt8))", "JSON(`skip` Array(UInt8))"),
+            ("JSON(SKIP `REGEXP`)", "JSON(SKIP `REGEXP`)"),
+            ("JSON(SKIP `regexp`)", "JSON(SKIP `regexp`)"),
+        ] {
+            let parsed = DataType::from_name(input).unwrap();
+            let printed = parsed.to_string();
+            assert_eq!(printed, expected);
+            assert_eq!(DataType::from_name(&printed).unwrap(), parsed);
+        }
+    }
+
+    #[test]
+    fn aggregate_float_params_round_trip() {
+        for (input, expected) in [
+            (
+                "AggregateFunction(quantile(1.0), Float64)",
+                "AggregateFunction(quantile(1.0), Float64)",
+            ),
+            (
+                "AggregateFunction(quantile(0.0), Float64)",
+                "AggregateFunction(quantile(0.0), Float64)",
+            ),
+            (
+                "AggregateFunction(quantile(-0.0), Float64)",
+                "AggregateFunction(quantile(-0.0), Float64)",
+            ),
+            (
+                "AggregateFunction(quantile(-1.0), Float64)",
+                "AggregateFunction(quantile(-1.0), Float64)",
+            ),
+            (
+                "AggregateFunction(quantiles(0.5, 0.9), Float64)",
+                "AggregateFunction(quantiles(0.5, 0.9), Float64)",
+            ),
+        ] {
+            let parsed = DataType::from_name(input).unwrap();
+            let printed = parsed.to_string();
+            assert_eq!(printed, expected);
+            assert_eq!(DataType::from_name(&printed).unwrap(), parsed);
+        }
     }
 }

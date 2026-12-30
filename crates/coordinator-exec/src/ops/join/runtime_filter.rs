@@ -425,6 +425,21 @@ fn column_has_nan(col: &Column) -> bool {
                     let key_is_nan: Box<dyn Fn(usize) -> bool> = match keys.as_ref() {
                         ColumnView::Float64(vals) => Box::new(|k| k >= start && vals[k].is_nan()),
                         ColumnView::Float32(vals) => Box::new(|k| k >= start && vals[k].is_nan()),
+                        ColumnView::Fixed { ty, width, bytes } if *width == 2 => match ty {
+                            DataType::Float16 => Box::new(move |k| {
+                                k >= start && {
+                                    let bits = u16::from_le_bytes([bytes[k * 2], bytes[k * 2 + 1]]);
+                                    f16_to_f64(bits).is_nan()
+                                }
+                            }),
+                            DataType::BFloat16 => Box::new(move |k| {
+                                k >= start && {
+                                    let bits = u16::from_le_bytes([bytes[k * 2], bytes[k * 2 + 1]]);
+                                    bf16_to_f32(bits).is_nan()
+                                }
+                            }),
+                            _ => return false,
+                        },
                         ColumnView::Values(vals) => Box::new(|k| {
                             k >= start && matches!(vals[k], Value::Float64(f) if f.is_nan())
                         }),
@@ -442,6 +457,42 @@ fn column_has_nan(col: &Column) -> bool {
                 }
                 _ => false,
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coordinator_columns::ColumnBuffer;
+
+    #[test]
+    fn column_has_nan_detects_low_cardinality_float16_and_bfloat16_nans() {
+        for elem in [DataType::Float16, DataType::BFloat16] {
+            let lc = DataType::LowCardinality(Arc::new(elem.clone()));
+            let mut clean = ColumnBuffer::new(&lc);
+            clean.push(Value::Float64(1.5)).unwrap();
+            clean.push(Value::Float64(-2.0)).unwrap();
+            assert!(!column_has_nan(&Column::new(Arc::new(clean))));
+
+            let mut with_nan = ColumnBuffer::new(&lc);
+            with_nan.push(Value::Float64(1.5)).unwrap();
+            with_nan.push(Value::Float64(f64::NAN)).unwrap();
+            assert!(
+                column_has_nan(&Column::new(Arc::new(with_nan))),
+                "LowCardinality({elem}) NaN must be detected so bitwise hash joins bypass runtime filters"
+            );
+
+            let lc_null = DataType::LowCardinality(Arc::new(DataType::Nullable(Arc::new(elem))));
+            let mut only_null = ColumnBuffer::new(&lc_null);
+            only_null.push(Value::Null).unwrap();
+            only_null.push(Value::Float64(3.0)).unwrap();
+            assert!(!column_has_nan(&Column::new(Arc::new(only_null))));
+
+            let mut null_and_nan = ColumnBuffer::new(&lc_null);
+            null_and_nan.push(Value::Null).unwrap();
+            null_and_nan.push(Value::Float64(f64::NAN)).unwrap();
+            assert!(column_has_nan(&Column::new(Arc::new(null_and_nan))));
         }
     }
 }

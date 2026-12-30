@@ -53,6 +53,7 @@ pub(super) fn partition_aggregates(
     held: &mut Reservation,
     input: &Block,
 ) -> Result<Option<Block>> {
+    rt.check_deadline()?;
     let Some(first) = w.functions.first() else {
         return Ok(None);
     };
@@ -241,6 +242,7 @@ pub(super) fn peer_range_aggregates(
     held: &mut Reservation,
     input: &Block,
 ) -> Result<Option<Block>> {
+    rt.check_deadline()?;
     let [wf] = w.functions.as_slice() else {
         return Ok(None);
     };
@@ -324,24 +326,43 @@ pub(super) fn peer_range_aggregates(
     let mut part_ids: Vec<u32> = Vec::with_capacity(n);
     let num_parts: usize = if is_string_part {
         let mut labels = hashbrown::HashMap::<Box<[u8]>, u32>::new();
-        if let Some(mapped) = part_column.map_string_cycles(|_, bytes| {
+        let mut label_cap = 0usize;
+        if let Some(mapped) = part_column.map_string_cycles(|row, bytes| {
+            if row & 8191 == 0 {
+                rt.check_deadline()?;
+            }
             if let Some(&id) = labels.get(bytes) {
                 return Ok(id);
             }
             let id = labels.len() as u32;
+            scratch.grow(bytes.len() as u64)?;
             labels.insert(Box::from(bytes), id);
+            if labels.capacity() > label_cap {
+                let delta = labels.capacity() - label_cap;
+                label_cap = labels.capacity();
+                scratch.grow((delta * (size_of::<(Box<[u8]>, u32)>() + 1)) as u64)?;
+            }
             Ok(id)
         })? {
             part_ids = mapped;
         } else {
             let reader = part_column.string_reader();
             for row in 0..n {
+                if row & 8191 == 0 {
+                    rt.check_deadline()?;
+                }
                 let bytes = reader(row).expect("non-null string partition");
                 let id = if let Some(&id) = labels.get(bytes) {
                     id
                 } else {
                     let id = labels.len() as u32;
+                    scratch.grow(bytes.len() as u64)?;
                     labels.insert(Box::from(bytes), id);
+                    if labels.capacity() > label_cap {
+                        let delta = labels.capacity() - label_cap;
+                        label_cap = labels.capacity();
+                        scratch.grow((delta * (size_of::<(Box<[u8]>, u32)>() + 1)) as u64)?;
+                    }
                     id
                 };
                 part_ids.push(id);
@@ -350,9 +371,18 @@ pub(super) fn peer_range_aggregates(
         labels.len()
     } else {
         let mut map = hashbrown::HashMap::<u64, u32>::new();
-        visit_unsigned_window_keys(part_column, |_, k| {
+        let mut map_cap = 0usize;
+        visit_unsigned_window_keys(part_column, |row, k| {
+            if row & 8191 == 0 {
+                rt.check_deadline()?;
+            }
             let next = map.len() as u32;
             let id = *map.entry(k).or_insert(next);
+            if map.capacity() > map_cap {
+                let delta = map.capacity() - map_cap;
+                map_cap = map.capacity();
+                scratch.grow((delta * (size_of::<(u64, u32)>() + 1)) as u64)?;
+            }
             part_ids.push(id);
             Ok(())
         })?;
@@ -374,6 +404,9 @@ pub(super) fn peer_range_aggregates(
             scratch.grow((cells * size_of::<(f64, u32)>()) as u64)?;
             let mut acc = vec![(0.0f64, 0u32); cells];
             for r in 0..n {
+                if r & 8191 == 0 {
+                    rt.check_deadline()?;
+                }
                 let idx = (part_ids[r] as usize) * span + ((order_vals[r] - min_ord) as usize);
                 acc[idx].0 += values[r];
                 acc[idx].1 += 1;
@@ -384,6 +417,9 @@ pub(super) fn peer_range_aggregates(
                 }
             }
             for r in 0..n {
+                if r & 8191 == 0 {
+                    rt.check_deadline()?;
+                }
                 let idx = (part_ids[r] as usize) * span + ((order_vals[r] - min_ord) as usize);
                 output[r] = acc[idx].0;
             }
@@ -391,43 +427,65 @@ pub(super) fn peer_range_aggregates(
             scratch.grow((cells * size_of::<f64>()) as u64)?;
             let mut sums = vec![0.0f64; cells];
             for r in 0..n {
+                if r & 8191 == 0 {
+                    rt.check_deadline()?;
+                }
                 let idx = (part_ids[r] as usize) * span + ((order_vals[r] - min_ord) as usize);
                 sums[idx] += values[r];
             }
             for r in 0..n {
+                if r & 8191 == 0 {
+                    rt.check_deadline()?;
+                }
                 let idx = (part_ids[r] as usize) * span + ((order_vals[r] - min_ord) as usize);
                 output[r] = sums[idx];
             }
         }
     } else if is_mean {
         let mut acc = hashbrown::HashMap::<(u32, u64), (f64, u32)>::new();
+        let mut acc_cap = 0usize;
         for r in 0..n {
-            if r % 8192 == 0 {
+            if r & 8191 == 0 {
                 rt.check_deadline()?;
             }
             let e = acc.entry((part_ids[r], order_vals[r])).or_insert((0.0, 0));
             e.0 += values[r];
             e.1 += 1;
+            if acc.capacity() > acc_cap {
+                let delta = acc.capacity() - acc_cap;
+                acc_cap = acc.capacity();
+                scratch.grow((delta * (size_of::<((u32, u64), (f64, u32))>() + 1)) as u64)?;
+            }
         }
-        scratch.grow((acc.capacity() * (size_of::<((u32, u64), (f64, u32))>() + 1)) as u64)?;
         for (sum, cnt) in acc.values_mut() {
             if *cnt != 0 {
                 *sum /= f64::from(*cnt);
             }
         }
         for r in 0..n {
+            if r & 8191 == 0 {
+                rt.check_deadline()?;
+            }
             output[r] = acc[&(part_ids[r], order_vals[r])].0;
         }
     } else {
         let mut sums = hashbrown::HashMap::<(u32, u64), f64>::new();
+        let mut sums_cap = 0usize;
         for r in 0..n {
-            if r % 8192 == 0 {
+            if r & 8191 == 0 {
                 rt.check_deadline()?;
             }
             *sums.entry((part_ids[r], order_vals[r])).or_insert(0.0) += values[r];
+            if sums.capacity() > sums_cap {
+                let delta = sums.capacity() - sums_cap;
+                sums_cap = sums.capacity();
+                scratch.grow((delta * (size_of::<((u32, u64), f64)>() + 1)) as u64)?;
+            }
         }
-        scratch.grow((sums.capacity() * (size_of::<((u32, u64), f64)>() + 1)) as u64)?;
         for r in 0..n {
+            if r & 8191 == 0 {
+                rt.check_deadline()?;
+            }
             output[r] = sums[&(part_ids[r], order_vals[r])];
         }
     }
@@ -452,6 +510,7 @@ pub(super) fn presorted_ntile(
     held: &mut Reservation,
     input: &Block,
 ) -> Result<Option<Block>> {
+    rt.check_deadline()?;
     let [wf] = w.functions.as_slice() else {
         return Ok(None);
     };
@@ -553,10 +612,17 @@ pub(super) fn presorted_ntile(
             OffsetsView::U32(v) => v.len(),
             OffsetsView::U64(v) => v.len(),
         };
+        let mut dict_scratch = Reservation::batched(rt.memory());
+        dict_scratch.grow(
+            (dict_len * (size_of::<usize>() * 2 + size_of::<(usize, usize, usize)>())) as u64,
+        )?;
         let mut part_counts = vec![0usize; dict_len];
         macro_rules! run_dict_ntile {
             ($codes:expr) => {{
-                for &c in $codes {
+                for (i, &c) in $codes.iter().enumerate() {
+                    if i & 8191 == 0 {
+                        rt.check_deadline()?;
+                    }
                     part_counts[c as usize] += 1;
                 }
                 let params: Vec<(usize, usize, usize)> = part_counts
@@ -571,7 +637,10 @@ pub(super) fn presorted_ntile(
                 let mut seen = vec![0usize; dict_len];
                 held.grow((n * size_of::<u64>()) as u64)?;
                 let mut output = Vec::with_capacity(n);
-                for &c in $codes {
+                for (i, &c) in $codes.iter().enumerate() {
+                    if i & 8191 == 0 {
+                        rt.check_deadline()?;
+                    }
                     let p = c as usize;
                     let pos = seen[p];
                     seen[p] = pos + 1;
@@ -606,32 +675,65 @@ pub(super) fn presorted_ntile(
     scratch.grow((n * size_of::<u32>()) as u64)?;
     let mut part_ids: Vec<u32> = Vec::with_capacity(n);
     let mut part_counts: Vec<usize> = Vec::new();
+    let mut counts_cap = 0usize;
 
     if is_string_part {
         let mut labels = hashbrown::HashMap::<Box<[u8]>, u32>::new();
-        if let Some(mapped) = part_column.map_string_cycles(|_, bytes| {
+        let mut label_cap = 0usize;
+        if let Some(mapped) = part_column.map_string_cycles(|row, bytes| {
+            if row & 8191 == 0 {
+                rt.check_deadline()?;
+            }
             if let Some(&id) = labels.get(bytes) {
                 return Ok(id);
             }
             let id = labels.len() as u32;
+            scratch.grow(bytes.len() as u64)?;
             labels.insert(Box::from(bytes), id);
+            if labels.capacity() > label_cap {
+                let delta = labels.capacity() - label_cap;
+                label_cap = labels.capacity();
+                scratch.grow((delta * (size_of::<(Box<[u8]>, u32)>() + 1)) as u64)?;
+            }
             part_counts.push(0);
+            if part_counts.capacity() > counts_cap {
+                let delta = part_counts.capacity() - counts_cap;
+                counts_cap = part_counts.capacity();
+                scratch.grow((delta * size_of::<usize>()) as u64)?;
+            }
             Ok(id)
         })? {
-            for &id in &mapped {
+            for (i, &id) in mapped.iter().enumerate() {
+                if i & 8191 == 0 {
+                    rt.check_deadline()?;
+                }
                 part_counts[id as usize] += 1;
             }
             part_ids = mapped;
         } else {
             let reader = part_column.string_reader();
             for row in 0..n {
+                if row & 8191 == 0 {
+                    rt.check_deadline()?;
+                }
                 let bytes = reader(row).expect("non-null string partition");
                 let id = if let Some(&id) = labels.get(bytes) {
                     id
                 } else {
                     let id = labels.len() as u32;
+                    scratch.grow(bytes.len() as u64)?;
                     labels.insert(Box::from(bytes), id);
+                    if labels.capacity() > label_cap {
+                        let delta = labels.capacity() - label_cap;
+                        label_cap = labels.capacity();
+                        scratch.grow((delta * (size_of::<(Box<[u8]>, u32)>() + 1)) as u64)?;
+                    }
                     part_counts.push(0);
+                    if part_counts.capacity() > counts_cap {
+                        let delta = part_counts.capacity() - counts_cap;
+                        counts_cap = part_counts.capacity();
+                        scratch.grow((delta * size_of::<usize>()) as u64)?;
+                    }
                     id
                 };
                 part_counts[id as usize] += 1;
@@ -640,13 +742,27 @@ pub(super) fn presorted_ntile(
         }
     } else {
         let mut map = hashbrown::HashMap::<u64, u32>::new();
-        visit_unsigned_window_keys(&part_column, |_, k| {
+        let mut map_cap = 0usize;
+        visit_unsigned_window_keys(&part_column, |row, k| {
+            if row & 8191 == 0 {
+                rt.check_deadline()?;
+            }
             let id = if let Some(&id) = map.get(&k) {
                 id
             } else {
                 let id = map.len() as u32;
                 map.insert(k, id);
+                if map.capacity() > map_cap {
+                    let delta = map.capacity() - map_cap;
+                    map_cap = map.capacity();
+                    scratch.grow((delta * (size_of::<(u64, u32)>() + 1)) as u64)?;
+                }
                 part_counts.push(0);
+                if part_counts.capacity() > counts_cap {
+                    let delta = part_counts.capacity() - counts_cap;
+                    counts_cap = part_counts.capacity();
+                    scratch.grow((delta * size_of::<usize>()) as u64)?;
+                }
                 id
             };
             part_counts[id as usize] += 1;
@@ -656,6 +772,9 @@ pub(super) fn presorted_ntile(
     }
 
     // Precompute (width, extra, split) per partition once, then assign buckets in one linear pass.
+    scratch.grow(
+        (part_counts.len() * (size_of::<(usize, usize, usize)>() + size_of::<usize>())) as u64,
+    )?;
     let params: Vec<(usize, usize, usize)> = part_counts
         .iter()
         .map(|&len| {
@@ -668,7 +787,10 @@ pub(super) fn presorted_ntile(
     let mut seen = vec![0usize; part_counts.len()];
     held.grow((n * size_of::<u64>()) as u64)?;
     let mut output = Vec::with_capacity(n);
-    for &pid in &part_ids {
+    for (i, &pid) in part_ids.iter().enumerate() {
+        if i & 8191 == 0 {
+            rt.check_deadline()?;
+        }
         let p = pid as usize;
         let pos = seen[p];
         seen[p] = pos + 1;
@@ -776,4 +898,176 @@ fn partition_endpoints(
         }),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use coordinator_catalog::CatalogSnapshot;
+    use coordinator_columns::BlockSchema;
+    use coordinator_expr::{AggregateCall, SortKey};
+    use coordinator_functions::FunctionRegistry;
+    use coordinator_plan::{Plan, PlanNode, WindowFrame, WindowFunc};
+    use coordinator_system::{ClientInfo, QueryCancellation, QueryId};
+    use coordinator_types::{DatabaseId, ErrorCode, Value};
+
+    use super::*;
+    use crate::settings::QuerySettings;
+
+    fn dummy_plan() -> Plan {
+        Plan {
+            root: PlanNode::SingleRow,
+            result_columns: Vec::new(),
+            result_types: Vec::new(),
+            ctes: Vec::new(),
+            subqueries: Vec::new(),
+            mutates: false,
+            generated: Vec::new(),
+            triggers: Vec::new(),
+        }
+    }
+
+    fn string_order_float_block(n: usize) -> Block {
+        let schema = Arc::new(BlockSchema::new(vec![
+            DataType::String,
+            DataType::UInt64,
+            DataType::Float64,
+        ]));
+        let part_col = Column::new(Arc::new(ColumnBuffer::from_string_rows(n, |i, out| {
+            out.extend_from_slice(
+                format!("partition-key-payload-{i:08}-padding-0123456789").as_bytes(),
+            );
+        })));
+        let ord_col = Column::new(Arc::new(ColumnBuffer::from_u64(
+            (0..n as u64).map(|i| i * 1_000_000).collect(),
+        )));
+        let val_col = Column::new(Arc::new(ColumnBuffer::from_f64(
+            (0..n).map(|i| i as f64).collect(),
+        )));
+        Block::new(
+            schema,
+            vec![Some(part_col), Some(ord_col), Some(val_col)],
+            n,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn peer_range_aggregates_enforces_memory_limit_and_cancellation() {
+        let registry = FunctionRegistry::builtins();
+        let func = registry.resolve_aggregate("sum", 1).unwrap();
+        let bound = func
+            .bind("sum", &[DataType::Float64], Collation::Binary)
+            .unwrap();
+        let window = Window {
+            input: Box::new(PlanNode::SingleRow),
+            functions: vec![WindowFunc {
+                kind: WindowFuncKind::Aggregate(AggregateCall {
+                    func,
+                    bound,
+                    params: Vec::new(),
+                    args: vec![EvalExpr::Column(2)],
+                    arg_types: vec![DataType::Float64],
+                    arg_collations: vec![Collation::Binary],
+                    distinct: false,
+                    filter: None,
+                    order_by: Vec::new(),
+                }),
+                return_type: DataType::Float64,
+                partition_by: vec![EvalExpr::Column(0)],
+                partition_collations: vec![Collation::Binary],
+                partition_types: vec![DataType::String],
+                order_by: vec![SortKey {
+                    expr: EvalExpr::Column(1),
+                    ty: DataType::UInt64,
+                    desc: false,
+                    nulls_first: Some(false),
+                    collation: Collation::Binary,
+                }],
+                frame: WindowFrame {
+                    units: PlanUnits::Range,
+                    start: PlanBound::CurrentRow,
+                    end: PlanBound::CurrentRow,
+                    exclude: FrameExclude::NoOthers,
+                },
+            }],
+        };
+        let block = string_order_float_block(2048);
+
+        // Cancelled runtime must fail immediately with QueryWasCancelled.
+        let cancellation = QueryCancellation::default();
+        cancellation.cancel();
+        let mut rt = Runtime::new();
+        rt.set_query_context(QueryId::random(), ClientInfo::default(), cancellation);
+        let mut held = Reservation::new(rt.memory());
+        let err = peer_range_aggregates(&window, &rt, &mut held, &block).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::QueryWasCancelled);
+
+        // Tight memory limit must trip during partition/hash-map accumulation (not bypass it).
+        let mut rt = Runtime::new();
+        rt.set_query_settings(QuerySettings {
+            max_query_memory: 32 * 1024,
+            ..QuerySettings::default()
+        });
+        rt.start_statement_memory();
+        let mut held = Reservation::new(rt.memory());
+        let err = peer_range_aggregates(&window, &rt, &mut held, &block).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::QueryMemoryLimitExceeded);
+    }
+
+    #[test]
+    fn presorted_ntile_enforces_memory_limit_and_cancellation() {
+        let cat = CatalogSnapshot::single(DatabaseId::DEFAULT, vec![]);
+        let plan = dummy_plan();
+        let session = coordinator_storage::StorageSession::new(
+            Arc::new(coordinator_storage::EngineRegistry::new()),
+            Arc::new(coordinator_files::MemFiles::new()),
+        );
+        let env = Env::new(
+            &cat,
+            coordinator_storage::StorageSet { session: &session }.view(),
+            &plan,
+        );
+        let window = Window {
+            input: Box::new(PlanNode::SingleRow),
+            functions: vec![WindowFunc {
+                kind: WindowFuncKind::Ntile(EvalExpr::Literal(Value::UInt64(4))),
+                return_type: DataType::UInt64,
+                partition_by: vec![EvalExpr::Column(0)],
+                partition_collations: vec![Collation::Binary],
+                partition_types: vec![DataType::String],
+                order_by: vec![SortKey {
+                    expr: EvalExpr::Column(1),
+                    ty: DataType::UInt64,
+                    desc: false,
+                    nulls_first: Some(false),
+                    collation: Collation::Binary,
+                }],
+                frame: WindowFrame {
+                    units: PlanUnits::Rows,
+                    start: PlanBound::UnboundedPreceding,
+                    end: PlanBound::UnboundedFollowing,
+                    exclude: FrameExclude::NoOthers,
+                },
+            }],
+        };
+        let block = string_order_float_block(2048);
+
+        let cancellation = QueryCancellation::default();
+        cancellation.cancel();
+        let mut rt = Runtime::new();
+        rt.set_query_context(QueryId::random(), ClientInfo::default(), cancellation);
+        let mut held = Reservation::new(rt.memory());
+        let err = presorted_ntile(&window, env, &mut rt, &mut held, &block).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::QueryWasCancelled);
+
+        let mut rt = Runtime::new();
+        rt.set_query_settings(QuerySettings {
+            max_query_memory: 32 * 1024,
+            ..QuerySettings::default()
+        });
+        rt.start_statement_memory();
+        let mut held = Reservation::new(rt.memory());
+        let err = presorted_ntile(&window, env, &mut rt, &mut held, &block).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::QueryMemoryLimitExceeded);
+    }
 }

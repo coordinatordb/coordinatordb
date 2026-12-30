@@ -409,9 +409,9 @@ impl MergePlan {
                         for mut row in block.to_rows()? {
                             if *distinct && !defer_distinct {
                                 let dedup_key = if *hidden_sort_count > 0 {
-                                    row[..visible_cols].to_vec()
+                                    canonical_key_row(&row[..visible_cols])
                                 } else {
-                                    row.clone()
+                                    canonical_key_row(&row)
                                 };
                                 if !seen.insert(dedup_key) {
                                     continue;
@@ -434,7 +434,7 @@ impl MergePlan {
                         }
                     }
                     if defer_distinct {
-                        rows.retain(|row| seen.insert(row.clone()));
+                        rows.retain(|row| seen.insert(canonical_key_row(row)));
                     }
                 }
                 let out_cols = columns[..visible_cols].to_vec();
@@ -619,8 +619,10 @@ fn plan_core(
 
     let (limit_val, offset_val) = parse_limit_offset(limit.as_deref())?;
 
-    let is_aggregate =
-        !group_by.is_empty() || having.is_some() || columns.iter().any(result_column_has_aggregate);
+    let is_aggregate = !group_by.is_empty()
+        || having.is_some()
+        || columns.iter().any(result_column_has_aggregate)
+        || order_by.iter().any(|o| expr_has_aggregate(&o.expr));
 
     if is_aggregate {
         plan_aggregate_query(
@@ -677,6 +679,14 @@ fn plan_row_query(
         let target = match target {
             Some(found) => found,
             None => {
+                // Never append an unresolved integer ordinal as a synthetic hidden column:
+                // doing so widens the shard SELECT list and can make invalid SQL like
+                // `SELECT a, b FROM t ORDER BY 3` silently succeed on shards.
+                if is_ordinal_literal(&term.expr) {
+                    return Err(unsupported(
+                        "ORDER BY ordinal is out of range for Level-1 peer merge",
+                    ));
+                }
                 let hidden_idx = hidden_sort_count;
                 hidden_sort_count += 1;
                 node_columns.push(ResultColumn::Expr {
@@ -824,6 +834,14 @@ fn plan_aggregate_query(
             group_key_indices.push(*existing_idx);
             node_group_by.push(g_expr.clone());
         } else {
+            // Unresolved bare integer ordinals (e.g. out-of-range `GROUP BY 2` or
+            // `GROUP BY 1` targeting an aggregate) must fall back to the SQL binder
+            // rather than appending a synthetic hidden column that makes them valid.
+            if is_ordinal_literal(g_expr) {
+                return Err(unsupported(
+                    "GROUP BY ordinal is invalid for Level-1 peer merge",
+                ));
+            }
             let node_idx = node_columns.len();
             let hidden_alias = format!("{HIDDEN_GROUP_PREFIX}{g_pos}");
             node_columns.push(ResultColumn::Expr {
@@ -1014,7 +1032,7 @@ fn merge_rows(
 
     if distinct {
         let mut seen: HashSet<Row> = HashSet::with_capacity(rows.len());
-        rows.retain(|row| seen.insert(row.clone()));
+        rows.retain(|row| seen.insert(canonical_key_row(row)));
     }
 
     let rows = apply_offset_limit(rows, offset, limit);
@@ -1086,7 +1104,7 @@ fn merge_aggregates_streaming<'a>(
             | AggOutputKind::Min { node_idx }
             | AggOutputKind::Max { node_idx } => node_types[node_idx].clone(),
             AggOutputKind::Avg { sum_idx, .. } => {
-                if node_types[sum_idx].is_nullable() {
+                if node_types[sum_idx].holds_null() {
                     DataType::Float64.make_nullable()
                 } else {
                     DataType::Float64
@@ -1150,7 +1168,7 @@ fn merge_aggregates_streaming<'a>(
                     | AggOutputKind::Min { node_idx }
                     | AggOutputKind::Max { node_idx } => empty_row[node_idx].clone(),
                     AggOutputKind::Avg { sum_idx, .. } => {
-                        if node_types[sum_idx].is_nullable() {
+                        if node_types[sum_idx].holds_null() {
                             Value::Null
                         } else {
                             Value::Float64(f64::NAN)
@@ -1203,7 +1221,10 @@ fn merge_aggregates_streaming<'a>(
                 ));
             }
             for row in block.to_rows()? {
-                let key: Vec<Value> = group_key_indices.iter().map(|&i| row[i].clone()).collect();
+                let key: Vec<Value> = group_key_indices
+                    .iter()
+                    .map(|&i| canonical_key_value(&row[i]))
+                    .collect();
                 let states = if let Some(existing) = groups.get_mut(&key) {
                     existing
                 } else {
@@ -1238,7 +1259,7 @@ fn merge_aggregates_streaming<'a>(
     }
     if distinct {
         let mut seen: HashSet<Row> = HashSet::with_capacity(rows.len());
-        rows.retain(|row| seen.insert(row.clone()));
+        rows.retain(|row| seen.insert(canonical_key_row(row)));
     }
     let rows = apply_offset_limit(rows, offset, limit);
     Ok(QueryResult {
@@ -1282,7 +1303,7 @@ fn merge_aggregates(
             | AggOutputKind::Min { node_idx }
             | AggOutputKind::Max { node_idx } => node_types[node_idx].clone(),
             AggOutputKind::Avg { sum_idx, .. } => {
-                if node_types[sum_idx].is_nullable() {
+                if node_types[sum_idx].holds_null() {
                     DataType::Float64.make_nullable()
                 } else {
                     DataType::Float64
@@ -1331,7 +1352,10 @@ fn merge_aggregates(
             ));
         }
         for row in partial.rows {
-            let key: Vec<Value> = group_key_indices.iter().map(|&i| row[i].clone()).collect();
+            let key: Vec<Value> = group_key_indices
+                .iter()
+                .map(|&i| canonical_key_value(&row[i]))
+                .collect();
             let states = if let Some(existing) = groups.get_mut(&key) {
                 existing
             } else {
@@ -1364,7 +1388,7 @@ fn merge_aggregates(
 
     if distinct {
         let mut seen: HashSet<Row> = HashSet::with_capacity(rows.len());
-        rows.retain(|row| seen.insert(row.clone()));
+        rows.retain(|row| seen.insert(canonical_key_row(row)));
     }
 
     let rows = apply_offset_limit(rows, offset, limit);
@@ -1423,7 +1447,7 @@ fn merge_ungrouped_rows(
                 | AggOutputKind::Min { node_idx }
                 | AggOutputKind::Max { node_idx } => out.push(empty_row[node_idx].clone()),
                 AggOutputKind::Avg { sum_idx, .. } => {
-                    if node_types[sum_idx].is_nullable() {
+                    if node_types[sum_idx].holds_null() {
                         out.push(Value::Null);
                     } else {
                         out.push(Value::Float64(f64::NAN));
@@ -1509,10 +1533,17 @@ fn accumulate_row(
                 let val = &row[node_idx];
                 if !val.is_null() {
                     let ty = &node_types[node_idx];
+                    // Match `minmax.rs`: any finite/infinite float displaces `NaN` in `max()`,
+                    // so `NaN` must sort least (`nulls_first = true`) during `max` merging.
+                    const MAX_ORDER: SortOrder = SortOrder {
+                        descending: false,
+                        nulls_first: true,
+                        collation: Collation::Binary,
+                    };
                     *acc = Some(match acc.take() {
                         None => val.clone(),
                         Some(prev) => {
-                            if SortOrder::ASC.compare(ty, val, &prev).is_gt() {
+                            if MAX_ORDER.compare(ty, val, &prev).is_gt() {
                                 val.clone()
                             } else {
                                 prev
@@ -1559,7 +1590,7 @@ fn finalize_agg_states(
             }
             (AggState::Avg { sum, count }, AggOutputKind::Avg { sum_idx, .. }) => {
                 if count == 0 {
-                    if node_types[sum_idx].is_nullable() {
+                    if node_types[sum_idx].holds_null() {
                         Value::Null
                     } else {
                         Value::Float64(f64::NAN)
@@ -1573,8 +1604,35 @@ fn finalize_agg_states(
         .collect()
 }
 
+/**
+ * Canonicalize any `NaN` bit pattern to `f64::NAN` (recursively inside containers), matching
+ * `coordinator-exec/src/keys.rs::cell_key` so `-NaN` and `+NaN` collapse to one `DISTINCT` or
+ * `GROUP BY` key across shards while signed zeros remain distinct.
+ */
+fn canonical_key_value(v: &Value) -> Value {
+    match v {
+        Value::Float64(f) if f.is_nan() => Value::Float64(f64::NAN),
+        Value::Array(items) => Value::Array(items.iter().map(canonical_key_value).collect()),
+        Value::Tuple(items) => Value::Tuple(items.iter().map(canonical_key_value).collect()),
+        Value::Map(entries) => Value::Map(
+            entries
+                .iter()
+                .map(|(k, val)| (canonical_key_value(k), canonical_key_value(val)))
+                .collect(),
+        ),
+        Value::Variant(member) => {
+            Value::Variant(Box::new((member.0, canonical_key_value(&member.1))))
+        }
+        other => other.clone(),
+    }
+}
+
+fn canonical_key_row(row: &[Value]) -> Row {
+    row.iter().map(canonical_key_value).collect()
+}
+
 fn default_or_null(ty: &DataType) -> Value {
-    if ty.is_nullable() {
+    if ty.holds_null() {
         Value::Null
     } else {
         ty.default_value()
@@ -1606,7 +1664,7 @@ fn add_numeric_values(a: &Value, b: &Value) -> Value {
 }
 
 fn value_as_f64(v: &Value, ty: Option<&DataType>) -> Option<f64> {
-    if let Some(DataType::Decimal { scale, .. }) = ty.map(DataType::remove_nullable) {
+    if let Some(DataType::Decimal { scale, .. }) = ty.map(DataType::base) {
         let unscaled = match v {
             Value::Int64(x) => Some(I256::from_i64(*x)),
             Value::Int128(_) => v.as_i128().map(I256::from_i128),
@@ -1731,6 +1789,18 @@ fn to_sort_order(term: &OrderingTerm) -> Result<SortOrder> {
         nulls_first,
         collation: Collation::Binary,
     })
+}
+
+/**
+ * Return `true` when `expr` is a bare non-negative integer literal that SQL treats as a
+ * 1-based column ordinal in `ORDER BY` / `GROUP BY`.
+ */
+fn is_ordinal_literal(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Literal(Literal::Number(num))
+            if !num.is_negative() && matches!(num.value, NumberValue::UInt64(_))
+    )
 }
 
 fn resolve_row_sort_target(
@@ -2759,19 +2829,19 @@ fn compare_having_values(
     // Exact integer comparison when both sides are integers without float precision loss.
     let ord = match (lv, rv) {
         (Value::UInt64(a), Value::UInt64(b))
-            if lt.is_none_or(|t| !matches!(t.remove_nullable(), DataType::Decimal { .. }))
-                && rt.is_none_or(|t| !matches!(t.remove_nullable(), DataType::Decimal { .. })) =>
+            if lt.is_none_or(|t| !matches!(t.base(), DataType::Decimal { .. }))
+                && rt.is_none_or(|t| !matches!(t.base(), DataType::Decimal { .. })) =>
         {
             Some(a.cmp(b))
         }
         (Value::Int64(a), Value::Int64(b))
-            if lt.is_none_or(|t| !matches!(t.remove_nullable(), DataType::Decimal { .. }))
-                && rt.is_none_or(|t| !matches!(t.remove_nullable(), DataType::Decimal { .. })) =>
+            if lt.is_none_or(|t| !matches!(t.base(), DataType::Decimal { .. }))
+                && rt.is_none_or(|t| !matches!(t.base(), DataType::Decimal { .. })) =>
         {
             Some(a.cmp(b))
         }
         (Value::Int64(a), Value::UInt64(b))
-            if lt.is_none_or(|t| !matches!(t.remove_nullable(), DataType::Decimal { .. })) =>
+            if lt.is_none_or(|t| !matches!(t.base(), DataType::Decimal { .. })) =>
         {
             if *a < 0 {
                 Some(std::cmp::Ordering::Less)
@@ -2780,7 +2850,7 @@ fn compare_having_values(
             }
         }
         (Value::UInt64(a), Value::Int64(b))
-            if rt.is_none_or(|t| !matches!(t.remove_nullable(), DataType::Decimal { .. })) =>
+            if rt.is_none_or(|t| !matches!(t.base(), DataType::Decimal { .. })) =>
         {
             if *b < 0 {
                 Some(std::cmp::Ordering::Greater)
@@ -3158,5 +3228,91 @@ mod tests {
             merged.rows[0][2],
             Value::UInt256(Box::new(U256::from_u64(350)))
         );
+    }
+
+    #[test]
+    fn max_and_min_displace_nan_and_distinct_and_group_by_canonicalize_nan_bits() {
+        // 1. Both min(f) and max(f) must displace NaN with any real number regardless of shard order.
+        let agg_plan = plan_sql("SELECT min(x), max(x) FROM floats").unwrap();
+        let make_part = |min_v: f64, max_v: f64| QueryResult {
+            columns: vec!["min(x)".into(), "max(x)".into(), HIDDEN_COUNT_COL.into()],
+            types: vec![DataType::Float64, DataType::Float64, DataType::UInt64],
+            rows: vec![vec![
+                Value::Float64(min_v),
+                Value::Float64(max_v),
+                Value::UInt64(1),
+            ]],
+        };
+        let merged_ab = agg_plan
+            .merge(vec![make_part(10.0, 10.0), make_part(f64::NAN, f64::NAN)])
+            .unwrap();
+        assert_eq!(
+            merged_ab.rows,
+            vec![vec![Value::Float64(10.0), Value::Float64(10.0)]]
+        );
+        let merged_ba = agg_plan
+            .merge(vec![make_part(f64::NAN, f64::NAN), make_part(10.0, 10.0)])
+            .unwrap();
+        assert_eq!(
+            merged_ba.rows,
+            vec![vec![Value::Float64(10.0), Value::Float64(10.0)]]
+        );
+        let merged_nan = agg_plan
+            .merge(vec![
+                make_part(f64::NAN, f64::NAN),
+                make_part(-f64::NAN, -f64::NAN),
+            ])
+            .unwrap();
+        assert!(matches!(
+            merged_nan.rows[0].as_slice(),
+            [Value::Float64(a), Value::Float64(b)] if a.is_nan() && b.is_nan()
+        ));
+
+        // 2. DISTINCT collapses -NaN and +NaN across shards into a single row.
+        let dist_plan = plan_sql("SELECT DISTINCT x FROM floats").unwrap();
+        let d1 = QueryResult {
+            columns: vec!["x".into()],
+            types: vec![DataType::Float64],
+            rows: vec![vec![Value::Float64(-f64::NAN)]],
+        };
+        let d2 = QueryResult {
+            columns: vec!["x".into()],
+            types: vec![DataType::Float64],
+            rows: vec![vec![Value::Float64(f64::NAN)]],
+        };
+        let d_merged = dist_plan.merge(vec![d1, d2]).unwrap();
+        assert_eq!(d_merged.rows.len(), 1);
+        assert!(matches!(d_merged.rows[0][0], Value::Float64(v) if v.is_nan()));
+
+        // 3. GROUP BY collapses -NaN and +NaN across shards into one group.
+        let grp_plan = plan_sql("SELECT x, count() FROM floats GROUP BY x").unwrap();
+        let g1 = QueryResult {
+            columns: vec!["x".into(), "count()".into()],
+            types: vec![DataType::Float64, DataType::UInt64],
+            rows: vec![vec![Value::Float64(-f64::NAN), Value::UInt64(2)]],
+        };
+        let g2 = QueryResult {
+            columns: vec!["x".into(), "count()".into()],
+            types: vec![DataType::Float64, DataType::UInt64],
+            rows: vec![vec![Value::Float64(f64::NAN), Value::UInt64(3)]],
+        };
+        let g_merged = grp_plan.merge(vec![g1, g2]).unwrap();
+        assert_eq!(g_merged.rows.len(), 1);
+        assert_eq!(g_merged.rows[0][1], Value::UInt64(5));
+    }
+
+    #[test]
+    fn order_by_aggregate_and_invalid_ordinals_fall_back_safely() {
+        for sql in [
+            "SELECT 1 FROM t ORDER BY count()",
+            "SELECT 1 FROM t ORDER BY sum(v) DESC",
+            "SELECT a, b FROM t ORDER BY 3",
+            "SELECT a, b FROM t ORDER BY 0",
+            "SELECT count() FROM t GROUP BY 2",
+            "SELECT avg(v) FROM t GROUP BY 1",
+        ] {
+            let err = plan_sql(sql).expect_err(sql);
+            assert_eq!(err.error_code(), ErrorCode::UnsupportedFeature, "{sql}");
+        }
     }
 }

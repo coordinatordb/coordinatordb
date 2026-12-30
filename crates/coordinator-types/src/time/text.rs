@@ -1068,18 +1068,16 @@ fn best_effort(
                         if day != 0 || month != 0 {
                             return None;
                         }
-                        if us {
-                            month = value;
-                        } else {
-                            day = value;
-                        }
                         let mut month_in_letters = false;
                         match c.digits(&mut digits) {
                             k @ (1 | 2) => {
+                                let second_num = number(&digits[..k]);
                                 if us {
-                                    day = number(&digits[..k]);
+                                    month = value;
+                                    day = second_num;
                                 } else {
-                                    month = number(&digits[..k]);
+                                    day = value;
+                                    month = second_num;
                                 }
                             }
                             0 => {
@@ -1089,6 +1087,9 @@ fn best_effort(
                                 if len < 3 {
                                     return None;
                                 }
+                                // A leading number followed by a named month (e.g. `05-Jan-2024`)
+                                // is always the day, even under US numeric month-first ordering.
+                                day = value;
                                 month = month_of(&word[..len])? as i64;
                                 if c.peek().is_some_and(|b| b.is_ascii_alphabetic())
                                     || (len > 3 && !is_full_name(&word[..len]))
@@ -1529,6 +1530,29 @@ mod tests {
         let mut out = Vec::new();
         write_time64(3_599_999_500, 3, &mut out);
         assert_eq!(out, b"999:59:59.500");
+    }
+
+    #[test]
+    fn us_best_effort_preserves_day_before_named_month() {
+        let utc = TimeZone::utc();
+        assert_eq!(
+            parse_best_effort(b"05-Jan-2024", &utc, true, 0).unwrap(),
+            parse_date_time(b"2024-01-05 00:00:00", &utc).unwrap()
+        );
+        assert_eq!(
+            parse_best_effort(b"25/Dec/2024 10:20:30", &utc, true, 0).unwrap(),
+            parse_date_time(b"2024-12-25 10:20:30", &utc).unwrap()
+        );
+        assert_eq!(
+            parse_best_effort(b"05/12/2024", &utc, true, 0).unwrap(),
+            parse_date_time(b"2024-05-12 00:00:00", &utc).unwrap()
+        );
+        assert_eq!(
+            parse_best_effort(b"31-Feb-2024", &utc, true, 0)
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::CannotParseDatetime
+        );
     }
 
     #[test]

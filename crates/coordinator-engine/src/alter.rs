@@ -119,7 +119,25 @@ impl SqlEngine {
         params: &QueryParams,
     ) -> Result<()> {
         let initial = self.table_now(db, &at.name)?;
-        if db != DatabaseId::TEMPORARY {
+        if db != DatabaseId::TEMPORARY && db != DatabaseId::SYSTEM {
+            let db_name = self
+                .snapshot
+                .database(db)
+                .map(|d| d.name.as_str())
+                .unwrap_or(&self.current_name);
+            if at.commands.iter().any(alter_command_bypasses_rls)
+                && self
+                    .statement_access()
+                    .has_row_policies(db_name, &initial.name)
+            {
+                return Err(Error::new(
+                    ErrorCode::RowPolicyViolation,
+                    format!(
+                        "ALTER TABLE data, partition, TTL, or column mutations are not permitted on table '{}' while row-level security policies apply",
+                        initial.name
+                    ),
+                ));
+            }
             self.flush_async_insert_table_barrier(initial.storage.table_id)?;
         }
         let mut first = true;
@@ -229,6 +247,31 @@ impl SqlEngine {
     ) -> Result<()> {
         let def = self.table_now(db, &at.name)?;
         def.require(Capability::Partitioning)?;
+        if db != DatabaseId::TEMPORARY
+            && db != DatabaseId::SYSTEM
+            && matches!(
+                command,
+                AlterCommand::DropPartition { .. }
+                    | AlterCommand::DetachPartition { .. }
+                    | AlterCommand::AttachPartition { .. }
+                    | AlterCommand::AttachPart { .. }
+            )
+        {
+            let db_name = self
+                .snapshot
+                .database(db)
+                .map(|d| d.name.as_str())
+                .unwrap_or(&self.current_name);
+            if self.statement_access().has_row_policies(db_name, &def.name) {
+                return Err(Error::new(
+                    ErrorCode::RowPolicyViolation,
+                    format!(
+                        "ALTER TABLE partition commands are not permitted on table '{}' while row-level security policies apply",
+                        def.name
+                    ),
+                ));
+            }
+        }
         let table_id = def.storage.table_id;
         let opened = self.session.table(&self.snapshot, db, &def)?;
         crate::background::cancel_table_maintenance(&self.session, table_id);
@@ -584,8 +627,10 @@ impl SqlEngine {
             &at.name.name,
             commands,
         )?;
-        self.planner.computed_columns(&plan.def)?;
-        self.planner.ttl(&plan.def)?;
+        let validate_snap = self.snapshot.without_temporary();
+        self.planner
+            .computed_columns_in(&validate_snap, &plan.def)?;
+        self.planner.ttl_in(&validate_snap, &plan.def)?;
         for change in &plan.changes {
             if let ColumnChange::Modify { name, ty } = change
                 && let Some(old) = before.columns.iter().find(|c| c.name == *name)
@@ -675,15 +720,26 @@ impl SqlEngine {
             return Ok(true);
         }
         let plan = if db == DatabaseId::TEMPORARY {
-            self.temporary
-                .plan_column_commands(&self.catalog, &at.name.name, commands)?
+            self.temporary.plan_column_commands(
+                &self.catalog,
+                self.current,
+                &at.name.name,
+                commands,
+            )?
         } else {
             self.catalog
                 .plan_column_commands(db, &at.name.name, commands)?
         };
         // The checks of the new definition, so nothing is waited for what cannot be done.
-        self.planner.computed_columns(&plan.def)?;
-        self.planner.ttl(&plan.def)?;
+        let validate_snap;
+        let table_snap = if db == DatabaseId::TEMPORARY {
+            &self.snapshot
+        } else {
+            validate_snap = self.snapshot.without_temporary();
+            &validate_snap
+        };
+        self.planner.computed_columns_in(table_snap, &plan.def)?;
+        self.planner.ttl_in(table_snap, &plan.def)?;
         for change in &plan.changes {
             if let ColumnChange::Modify { name, ty } = change
                 && let Some(old) = before.columns.iter().find(|c| c.name == *name)
@@ -762,8 +818,13 @@ impl SqlEngine {
                 Ok(())
             };
         let changed = if db == DatabaseId::TEMPORARY {
-            self.temporary
-                .alter_columns(&self.catalog, &at.name.name, commands, prepare)
+            self.temporary.alter_columns(
+                &self.catalog,
+                self.current,
+                &at.name.name,
+                commands,
+                prepare,
+            )
         } else {
             self.catalog
                 .alter_columns(db, &at.name.name, commands, prepare)
@@ -1136,5 +1197,83 @@ impl SqlEngine {
         self.snapshot = snapshot;
         self.rt.set_current_database(&current);
         compiled
+    }
+}
+
+/**
+ * Whether an `ALTER TABLE` subcommand could destroy, inject, or forge rows hidden by
+ * row-level security (row mutations, partition drop/detach/attach, TTL lifecycle changes,
+ * or column schema changes).
+ */
+pub(crate) fn alter_command_bypasses_rls(command: &AlterCommand) -> bool {
+    matches!(
+        command,
+        AlterCommand::Delete { .. }
+            | AlterCommand::Update { .. }
+            | AlterCommand::DropPartition { .. }
+            | AlterCommand::DetachPartition { .. }
+            | AlterCommand::AttachPartition { .. }
+            | AlterCommand::AttachPart { .. }
+            | AlterCommand::ModifyTtl(_)
+            | AlterCommand::RealizeTtl
+            | AlterCommand::DropColumn { .. }
+            | AlterCommand::RenameColumn { .. }
+            | AlterCommand::ModifyColumn { .. }
+            | AlterCommand::AddColumn { .. }
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alter_columns_validates_computed_and_ttl_udfs_against_catalog() {
+        let mut db = SqlEngine::open_in_memory().unwrap();
+        db.run_program(
+            "CREATE FUNCTION double_it AS (x) -> x * 2;
+             CREATE TABLE t (
+                 a Int64,
+                 b Int64 REALIZED double_it(a)
+             ) ENGINE = ColumnStore ORDER BY a;
+             ALTER TABLE t ADD COLUMN c Int64;
+             BEGIN;
+             ALTER TABLE t ADD COLUMN d Int64;
+             COMMIT;",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn rls_blocks_non_admin_rename_and_partition_bypass_commands() {
+        let mut db = SqlEngine::open_in_memory().unwrap();
+        db.run_program("CREATE USER admin WITH PASSWORD 'admin123' ADMIN;")
+            .unwrap();
+        db.set_user("admin");
+        db.run_program(
+            "CREATE TABLE secrets (
+                 p UInt64,
+                 tenant String,
+                 val String
+             ) ENGINE = ColumnStore PARTITION BY p ORDER BY (p, tenant);
+             INSERT INTO secrets VALUES (1, 'alice', 'a1'), (1, 'bob', 'b1');
+             CREATE USER alice WITH PASSWORD 'secret123';
+             GRANT SELECT, ALTER, CREATE ON default.* TO alice;
+             CREATE ROW POLICY alice_only ON default.secrets FOR ALL USING tenant = 'alice' TO alice;",
+        )
+        .unwrap();
+
+        db.set_user("alice");
+        for sql in [
+            "RENAME TABLE secrets TO secrets_exposed",
+            "ALTER TABLE secrets DROP PARTITION 1",
+            "ALTER TABLE secrets DETACH PARTITION 1",
+            "ALTER TABLE secrets ATTACH PARTITION 1",
+        ] {
+            let err = db
+                .run_program(sql)
+                .expect_err(&format!("expected `{sql}` to be rejected under RLS"));
+            assert_eq!(err.error_code(), ErrorCode::RowPolicyViolation, "`{sql}`");
+        }
     }
 }

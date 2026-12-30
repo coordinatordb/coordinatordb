@@ -28,7 +28,7 @@ pub(super) fn grouped<'e>(
     let PlanNode::SortingKeyScan(scan) = input else {
         return Ok(None);
     };
-    if scan.final_merge {
+    if scan.final_merge || !scan.runtime_filters.is_empty() {
         return Ok(None);
     }
     if aggregate.group_by.is_empty()

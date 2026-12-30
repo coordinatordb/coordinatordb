@@ -2050,6 +2050,23 @@ impl AtomicCatalog {
                         ));
                     }
                 }
+                for (seq_key, seq) in snapshot.state.sequences.iter() {
+                    if seq_key.0 == from_db
+                        && seq.owned_by_table_uuid == Some(renamed_uuid)
+                        && snapshot
+                            .state
+                            .sequences
+                            .contains_key(&(to_db, seq.name.to_ascii_lowercase()))
+                    {
+                        return Err(Error::new(
+                            ErrorCode::ObjectAlreadyExists,
+                            format!(
+                                "Cannot rename table to {to_database}.{to}: owned sequence {} already exists in database {to_database}",
+                                seq.name
+                            ),
+                        ));
+                    }
+                }
             }
             if let Some((_, base_entry)) = overlay.base_state.tables.by_uuid(renamed_uuid) {
                 overlay
@@ -2181,20 +2198,10 @@ impl AtomicCatalog {
                     .map(|(k, _)| k.clone())
                     .collect();
                 for seq_key in owned_seq_keys {
-                    let Some(seq) = state.sequences.get(&seq_key).cloned() else {
+                    let Some(seq) = state.sequences.remove(&seq_key) else {
                         continue;
                     };
                     let new_key = (to_db, seq.name.to_ascii_lowercase());
-                    if state.sequences.contains_key(&new_key) {
-                        return Err(Error::new(
-                            ErrorCode::ObjectAlreadyExists,
-                            format!(
-                                "Cannot rename table to {to_database}.{to}: owned sequence {} already exists in database {to_database}",
-                                seq.name
-                            ),
-                        ));
-                    }
-                    state.sequences.remove(&seq_key);
                     state.sequences.insert(new_key.clone(), seq);
                     overlay.touched_sequences.insert(seq_key);
                     overlay.touched_sequences.insert(new_key);
@@ -2427,8 +2434,47 @@ impl AtomicCatalog {
                 crate::constraints::check_mv_target_available(&final_snapshot, drop_obj.uuid)?;
             }
         }
-        // Re-validate dictionary sources, materialized view targets, and triggers against
-        // `final_snapshot` so concurrent `DROP TABLE`/`RENAME TABLE` never leaves dangling metadata.
+        // Re-validate foreign keys, dictionary sources, materialized view targets/sources,
+        // and triggers against `final_snapshot` so concurrent `DROP TABLE`/`RENAME TABLE`
+        // never leaves dangling UUIDs or stale parent/source names.
+        for entry in new_state.tables.values() {
+            for fk in &entry.table.constraints.foreign_keys {
+                let Some(parent_uuid) = fk.parent_uuid else {
+                    continue;
+                };
+                let Some((parent_db, parent_entry)) = new_state.tables.by_uuid(parent_uuid) else {
+                    return Err(Error::new(
+                        ErrorCode::TransactionConflict,
+                        format!(
+                            "Transaction conflicted with a concurrent DROP TABLE on foreign key parent of {}",
+                            entry.table.name
+                        ),
+                    ));
+                };
+                let parent_db_name = new_state
+                    .database_ids
+                    .get(&parent_db)
+                    .map(|&i| new_state.databases[i].name.as_str());
+                if !parent_entry
+                    .table
+                    .name
+                    .eq_ignore_ascii_case(&fk.parent.name)
+                    || fk
+                        .parent
+                        .schema
+                        .as_deref()
+                        .is_some_and(|s| Some(s) != parent_db_name)
+                {
+                    return Err(Error::new(
+                        ErrorCode::TransactionConflict,
+                        format!(
+                            "Transaction conflicted with a concurrent RENAME TABLE on foreign key parent of {}",
+                            entry.table.name
+                        ),
+                    ));
+                }
+            }
+        }
         for dict in new_state.dictionaries.values() {
             let Some((src_db, src_entry)) = new_state.tables.by_uuid(dict.source_uuid) else {
                 return Err(Error::new(
@@ -2479,6 +2525,42 @@ impl AtomicCatalog {
                         mv.name
                     ),
                 ));
+            }
+            if let MaterializedViewKind::Incremental {
+                source_db: Some(src_db),
+                source_table: Some(src_table),
+                source_table_uuid: Some(src_uuid),
+            } = &mv.kind
+            {
+                match new_state.tables.by_uuid(*src_uuid) {
+                    Some((live_src_db, live_src_entry)) => {
+                        if live_src_db != *src_db
+                            || !live_src_entry.table.name.eq_ignore_ascii_case(src_table)
+                        {
+                            return Err(Error::new(
+                                ErrorCode::TransactionConflict,
+                                format!(
+                                    "Transaction conflicted with a concurrent RENAME TABLE on materialized view {} source",
+                                    mv.name
+                                ),
+                            ));
+                        }
+                    }
+                    None => {
+                        let mv_key = (mv.db, mv.name.to_ascii_lowercase());
+                        if overlay.touched_names.contains(&mv_key)
+                            && overlay.tx_state.tables.by_uuid(*src_uuid).is_some()
+                        {
+                            return Err(Error::new(
+                                ErrorCode::TransactionConflict,
+                                format!(
+                                    "Transaction conflicted with a concurrent DROP TABLE on materialized view {} source",
+                                    mv.name
+                                ),
+                            ));
+                        }
+                    }
+                }
             }
         }
         for trig in new_state.triggers.values() {

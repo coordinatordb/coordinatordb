@@ -372,9 +372,7 @@ pub fn coerce_param_value(value: Value, from_ty: &DataType, target: &DataType) -
     if matches!(from_base, DataType::String | DataType::FixedString(_)) {
         let raw_bytes = value.as_bytes().unwrap_or_default();
         let target_base = target.base();
-        let bytes = if matches!(from_base, DataType::FixedString(_))
-            && !matches!(target_base, DataType::String)
-        {
+        let bytes = if matches!(from_base, DataType::FixedString(_)) {
             let end = raw_bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
             &raw_bytes[..end]
         } else {
@@ -384,7 +382,7 @@ pub fn coerce_param_value(value: Value, from_ty: &DataType, target: &DataType) -
             return Ok(Value::Null);
         }
         if matches!(target_base, DataType::String) {
-            return Ok(Value::String(raw_bytes.into()));
+            return Ok(Value::String(bytes.into()));
         }
         if target.is_nullable_or_lc_nullable() {
             return read_text_checked(target_base, bytes);
@@ -392,4 +390,39 @@ pub fn coerce_param_value(value: Value, from_ty: &DataType, target: &DataType) -
         return read_text_checked(target, bytes);
     }
     Caster::new(from_ty, target, CastMode::Accurate)?.cast(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_string_param_trims_zero_padding_for_string_and_null_targets() {
+        let fixed4 = DataType::FixedString(4);
+        assert_eq!(
+            coerce_param_value(Value::string("ab\0\0"), &fixed4, &DataType::String).unwrap(),
+            Value::string("ab")
+        );
+        assert_eq!(
+            coerce_param_value(Value::string("a\0b\0"), &fixed4, &DataType::String).unwrap(),
+            Value::string("a\0b")
+        );
+        assert_eq!(
+            coerce_param_value(
+                Value::string("\\N\0\0"),
+                &fixed4,
+                &DataType::String.make_nullable()
+            )
+            .unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            coerce_param_value(Value::string("ab\0\0"), &fixed4, &fixed4).unwrap(),
+            Value::string("ab\0\0")
+        );
+        assert_eq!(
+            coerce_param_value(Value::string("ab\0\0"), &fixed4, &fixed4.make_nullable()).unwrap(),
+            Value::string("ab\0\0")
+        );
+    }
 }

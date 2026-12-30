@@ -378,6 +378,24 @@ impl DistributedSearchPlan {
             }
         }
 
+        // Collect bare unqualified identifiers referenced by ORDER BY expressions or by any
+        // non-direct-column SELECT expression so we never defer an aliased column that Phase-1
+        // expressions still reference by its SELECT alias (e.g. `title AS t, length(t)` or
+        // `ORDER BY score DESC, lower(t)`).
+        let mut referenced_aliases: HashSet<String> = HashSet::new();
+        for term in &sb.order_by {
+            collect_bare_column_refs(&term.expr, &mut referenced_aliases);
+        }
+        if let Some(def) = table_def {
+            for col in &expanded_cols {
+                if let ResultColumn::Expr { expr, .. } = col
+                    && match_direct_table_column(expr, def, sb.table_alias.as_deref()).is_none()
+                {
+                    collect_bare_column_refs(expr, &mut referenced_aliases);
+                }
+            }
+        }
+
         // Candidate deferrable columns when two-phase is eligible.
         let mut defer_info: Vec<Option<(usize, String, DataType)>> =
             vec![None; expanded_cols.len()];
@@ -397,16 +415,22 @@ impl DistributedSearchPlan {
                 let ResultColumn::Expr { expr, alias } = col else {
                     continue;
                 };
-                if let Some(a) = alias
-                    && sort_names.contains(&a.to_ascii_lowercase())
-                {
-                    continue;
+                if let Some(a) = alias {
+                    let lower = a.to_ascii_lowercase();
+                    if sort_names.contains(&lower) || referenced_aliases.contains(&lower) {
+                        continue;
+                    }
                 }
                 let Some((col_idx, col_def)) =
                     match_direct_table_column(expr, def, sb.table_alias.as_deref())
                 else {
                     continue;
                 };
+                // Virtual `ALIAS` columns and computed-default columns cannot be fetched
+                // directly by `RowLocator` in Phase 2; keep them evaluated in Phase 1.
+                if !def.stores_column(col_idx) || col_def.has_computed_default() {
+                    continue;
+                }
                 if alias.is_none() && sort_names.contains(&col_def.name.to_ascii_lowercase()) {
                     continue;
                 }
@@ -597,7 +621,10 @@ impl DistributedSearchPlan {
                 else {
                     continue;
                 };
-                if let Some((col_idx, col_def)) = lookup_table_column(def, source_column) {
+                if let Some((col_idx, col_def)) = lookup_table_column(def, source_column)
+                    && def.stores_column(col_idx)
+                    && !col_def.has_computed_default()
+                {
                     if is_heavy_payload_type(&col_def.data_type) {
                         has_heavy_defer = true;
                     }
@@ -2405,6 +2432,9 @@ fn expand_star_columns(
         match col {
             ResultColumn::Star(mods) if mods.is_empty() => {
                 for c in &def.columns {
+                    if c.generated.is_some() {
+                        continue;
+                    }
                     out.push(ResultColumn::Expr {
                         expr: Expr::Column {
                             schema: None,
@@ -2421,6 +2451,9 @@ fn expand_star_columns(
                         || table_alias.is_some_and(|a| tbl.eq_ignore_ascii_case(a))) =>
             {
                 for c in &def.columns {
+                    if c.generated.is_some() {
+                        continue;
+                    }
                     out.push(ResultColumn::Expr {
                         expr: Expr::Column {
                             schema: None,
@@ -2707,5 +2740,172 @@ fn visit_expr_children(expr: &Expr, f: &mut dyn FnMut(&Expr)) {
         | Expr::Default
         | Expr::Subquery(_)
         | Expr::Exists { .. } => {}
+    }
+}
+
+fn collect_bare_column_refs(expr: &Expr, out: &mut HashSet<String>) {
+    if let Expr::Column {
+        schema: None,
+        table: None,
+        name,
+    } = expr
+    {
+        out.insert(name.to_ascii_lowercase());
+        return;
+    }
+    visit_expr_children(expr, &mut |child| {
+        collect_bare_column_refs(child, out);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coordinator_catalog::{ColumnDef, ConstraintDefs, GeneratedColumn, StorageBinding};
+    use coordinator_sql::{Statement, parse};
+
+    fn sample_docs_table() -> TableDef {
+        let mut realized_col = ColumnDef::new("body_len_stored", DataType::UInt64);
+        realized_col.generated = Some(GeneratedColumn {
+            expr: Expr::Literal(Literal::number(0u64)),
+            stored: true,
+        });
+        let mut alias_col = ColumnDef::new("summary_alias", DataType::String);
+        alias_col.generated = Some(GeneratedColumn {
+            expr: Expr::Column {
+                schema: None,
+                table: None,
+                name: "body".to_owned(),
+            },
+            stored: false,
+        });
+        TableDef {
+            name: "docs".to_owned(),
+            columns: vec![
+                ColumnDef::new("id", DataType::UInt64),
+                ColumnDef::new("title", DataType::String),
+                ColumnDef::new("body", DataType::String),
+                realized_col,
+                alias_col,
+            ],
+            checks: Vec::new(),
+            constraints: ConstraintDefs::default(),
+            storage: StorageBinding::default(),
+        }
+    }
+
+    fn plan_select(sql: &str) -> DistributedSearchPlan {
+        let ast = parse(sql).unwrap();
+        let Statement::Select(sel) = &ast.statements[0] else {
+            panic!("expected SELECT");
+        };
+        try_plan_distributed_search(sel, "default", &|_| false, &|_, _| false)
+            .unwrap()
+            .expect("expected distributed search plan")
+    }
+
+    #[test]
+    fn two_phase_star_expansion_omits_generated_columns_and_never_defers_virtual_aliases() {
+        let def = sample_docs_table();
+        let eff = EffectiveSearchSettings {
+            two_phase: true,
+            ..EffectiveSearchSettings::default()
+        };
+
+        // `SELECT *, bm25(...) AS score` must only project the 3 non-generated columns + score.
+        let star_plan = plan_select(
+            "SELECT *, bm25(body, 'rust') AS score FROM docs ORDER BY score DESC LIMIT 5",
+        );
+        let star_exec = star_plan.resolve_execution(Some(&def), &eff, 2, true);
+        assert!(star_exec.two_phase);
+        assert_eq!(star_exec.output_sources.len(), 4);
+        assert!(
+            !star_exec
+                .phase2_column_names
+                .iter()
+                .any(|n| n == "body_len_stored" || n == "summary_alias"),
+            "generated columns must not leak into star expansion: {:?}",
+            star_exec.phase2_column_names
+        );
+
+        // Explicit virtual `ALIAS` column must stay in Phase 1 (cannot be fetched by RowLocator).
+        let alias_plan = plan_select(
+            "SELECT id, summary_alias, body, bm25(body, 'rust') AS score FROM docs ORDER BY score DESC LIMIT 5",
+        );
+        let alias_exec = alias_plan.resolve_execution(Some(&def), &eff, 2, true);
+        assert!(alias_exec.two_phase);
+        assert_eq!(alias_exec.phase2_column_names, vec!["body".to_owned()]);
+        assert!(
+            alias_exec.branches[0].sql.contains("summary_alias"),
+            "virtual ALIAS column must stay in Phase-1 SQL: {}",
+            alias_exec.branches[0].sql
+        );
+    }
+
+    #[test]
+    fn two_phase_keeps_aliased_columns_referenced_by_phase1_expressions_or_order_by() {
+        let def = sample_docs_table();
+        let eff = EffectiveSearchSettings {
+            two_phase: true,
+            ..EffectiveSearchSettings::default()
+        };
+
+        // Alias `t` used in another SELECT expression `length(t)`.
+        let sel_ref = plan_select(
+            "SELECT id, title AS t, length(t) AS t_len, body, bm25(body, 'rust') AS score FROM docs ORDER BY score DESC LIMIT 5",
+        );
+        let sel_exec = sel_ref.resolve_execution(Some(&def), &eff, 2, true);
+        assert!(sel_exec.two_phase);
+        assert_eq!(sel_exec.phase2_column_names, vec!["body".to_owned()]);
+        assert!(
+            sel_exec.branches[0].sql.contains("title AS t"),
+            "aliased column referenced by SELECT expression must stay in Phase-1 SQL: {}",
+            sel_exec.branches[0].sql
+        );
+
+        // Alias `t` used inside a compound ORDER BY expression `lower(t)`.
+        let ord_ref = plan_select(
+            "SELECT id, title AS t, body, bm25(body, 'rust') AS score FROM docs ORDER BY score DESC, lower(t) ASC LIMIT 5",
+        );
+        let ord_exec = ord_ref.resolve_execution(Some(&def), &eff, 2, true);
+        assert!(ord_exec.two_phase);
+        assert_eq!(ord_exec.phase2_column_names, vec!["body".to_owned()]);
+        assert!(
+            ord_exec.branches[0].sql.contains("title AS t"),
+            "aliased column referenced by ORDER BY expression must stay in Phase-1 SQL: {}",
+            ord_exec.branches[0].sql
+        );
+    }
+
+    #[test]
+    fn two_phase_skips_computed_default_columns() {
+        let mut def = sample_docs_table();
+        let mut comp_def_col = ColumnDef::new("tag_def", DataType::String);
+        comp_def_col.default = Some("concat('t:', body)".into());
+        comp_def_col.default_value = None;
+        def.columns.push(comp_def_col);
+
+        let eff = EffectiveSearchSettings {
+            two_phase: true,
+            ..EffectiveSearchSettings::default()
+        };
+        let explicit_plan = plan_select(
+            "SELECT id, summary_alias, tag_def, body FROM docs ORDER BY bm25(body, 'rust') DESC LIMIT 5",
+        );
+        let explicit_exec = explicit_plan.resolve_execution(Some(&def), &eff, 2, true);
+        assert!(explicit_exec.two_phase);
+        assert_eq!(explicit_exec.phase2_column_names, vec!["body"]);
+        assert!(matches!(
+            explicit_exec.output_sources[1],
+            OutputColumnSource::Phase1 { .. }
+        ));
+        assert!(matches!(
+            explicit_exec.output_sources[2],
+            OutputColumnSource::Phase1 { .. }
+        ));
+        assert!(matches!(
+            explicit_exec.output_sources[3],
+            OutputColumnSource::Phase2 { .. }
+        ));
     }
 }

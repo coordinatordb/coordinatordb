@@ -377,6 +377,9 @@ impl<'a> GatherStream<'a> {
             if block.rows() == 0 {
                 continue;
             }
+            // Validate schema before OFFSET/LIMIT skipping so mismatched shard blocks
+            // never silently satisfy OFFSET (matching sorted mode's `pull_non_empty`).
+            self.validate_block(&block)?;
             if self.remaining_offset > 0 {
                 if block.rows() <= self.remaining_offset {
                     self.remaining_offset -= block.rows();
@@ -562,10 +565,16 @@ impl LocalBlockStream for GatherStream<'_> {
         if self.state != GatherState::Streaming {
             return Ok(None);
         }
-        match &self.mode {
+        let res = match &self.mode {
             GatherMode::Unsorted { .. } => self.next_unsorted(),
             GatherMode::Sorted { .. } => self.next_sorted(),
+        };
+        if let Err(err) = &res
+            && self.state == GatherState::Streaming
+        {
+            self.terminate(GatherState::Failed, false, err.message());
         }
+        res
     }
 }
 
@@ -1133,5 +1142,72 @@ mod tests {
         assert_eq!(res.rows, vec![vec![Value::Int64(42)]]);
         assert!(!aborted.load(AtomicOrdering::SeqCst));
         assert!(hub.inbox(102, 0).is_err());
+    }
+
+    #[test]
+    fn gather_unsorted_validates_schema_before_offset_and_fails_cleanly() {
+        let hub = Arc::new(ExchangeHub::new());
+        let aborted = Arc::new(AtomicBool::new(false));
+        let transport: Arc<dyn NodeTransport> = Arc::new(AbortRecordingTransport {
+            aborted: Arc::clone(&aborted),
+        });
+        let worker = NodeEndpoint {
+            id: "w1".into(),
+            address: "127.0.0.1:9999".into(),
+            auth: NodeAuth::Anonymous,
+            tls: NodeTls::default(),
+            weight: 1,
+            max_disk_usage_percent: 80,
+            timeout_ms: 1000,
+        };
+        hub.prepare(
+            103,
+            &[crate::transport::ShuffleInputSpec {
+                input_idx: 0,
+                expected_senders: 1,
+                types: vec![DataType::Int64],
+            }],
+            64 * 1024,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let cleanup =
+            ShuffleStreamCleanup::new(Arc::clone(&hub), 103, Arc::clone(&transport), vec![worker]);
+
+        let pulls_s2 = Arc::new(AtomicUsize::new(0));
+        // Shard 1 emits a schema-mismatched block whose row count is smaller than OFFSET.
+        let bad_s1 = CountingStream::new(
+            vec!["x"],
+            vec![DataType::String],
+            vec![vec![vec![Value::string("bad")], vec![Value::string("row")]]],
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let good_s2 = CountingStream::new(
+            vec!["x"],
+            vec![DataType::Int64],
+            vec![vec![vec![Value::Int64(1)]]],
+            Arc::clone(&pulls_s2),
+        );
+
+        let mut gather = GatherStream::new(
+            vec!["x".into()],
+            vec![DataType::Int64],
+            vec![Box::new(bad_s1), Box::new(good_s2)],
+            GatherSpec {
+                sort_keys: Vec::new(),
+                hidden_sort_count: 0,
+                offset: 5,
+                limit: None,
+            },
+            Some(cleanup),
+        );
+
+        let err = gather.next_block().unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::ProtocolError);
+        assert_eq!(gather.state(), GatherState::Failed);
+        assert!(aborted.load(AtomicOrdering::SeqCst));
+        assert!(hub.inbox(103, 0).is_err());
+        assert!(gather.next_block().unwrap().is_none());
+        assert_eq!(pulls_s2.load(AtomicOrdering::SeqCst), 0);
     }
 }

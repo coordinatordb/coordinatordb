@@ -163,11 +163,13 @@ fn explicit_uuids_are_unique_across_databases_tables_views_and_temporary_tables(
     let Statement::CreateTable(temp) = &ast.statements[0] else {
         unreachable!()
     };
-    temporary.create_table(&catalog, temp).unwrap();
+    temporary
+        .create_table(&catalog, DatabaseId::DEFAULT, temp)
+        .unwrap();
     let mut another_session = TemporaryCatalog::default();
     assert_eq!(
         another_session
-            .create_table(&catalog, temp)
+            .create_table(&catalog, DatabaseId::DEFAULT, temp)
             .unwrap_err()
             .error_code(),
         ErrorCode::ObjectAlreadyExists
@@ -756,4 +758,293 @@ fn process_abort_at_each_metadata_write_step_recovers_complete_objects() {
             }
         }
     }
+}
+
+#[test]
+fn persistent_fk_ignores_and_rejects_temporary_parent_tables() {
+    let dir = Directory::new();
+    let files: Arc<dyn FileStore> = Arc::new(DiskFiles::new(&dir.0));
+    let catalog = open(files, Some(dir.0.clone()));
+
+    let parent_sql =
+        parse("CREATE TABLE p (id Int64, CONSTRAINT uq_p UNIQUE (id)) ENGINE = Test").unwrap();
+    let Statement::CreateTable(parent_ast) = &parent_sql.statements[0] else {
+        unreachable!()
+    };
+    let persistent_parent = catalog
+        .create_table(DatabaseId::DEFAULT, parent_ast)
+        .unwrap();
+
+    let child_sql = parse(
+        "CREATE TABLE c (pid Int64, CONSTRAINT fk_p FOREIGN KEY (pid) REFERENCES p (id)) ENGINE = Test",
+    )
+    .unwrap();
+    let Statement::CreateTable(child_ast) = &child_sql.statements[0] else {
+        unreachable!()
+    };
+    catalog
+        .create_table(DatabaseId::DEFAULT, child_ast)
+        .unwrap();
+
+    // Create a temporary table with the same name `p` but incompatible schema (no UNIQUE).
+    let mut temporary = TemporaryCatalog::default();
+    let temp_sql = parse("CREATE TEMPORARY TABLE p (label String) ENGINE = Test").unwrap();
+    let Statement::CreateTable(temp_ast) = &temp_sql.statements[0] else {
+        unreachable!()
+    };
+    let temp_parent = temporary
+        .create_table(&catalog, DatabaseId::DEFAULT, temp_ast)
+        .unwrap();
+
+    // Planning ALTER TABLE on persistent `c` against a snapshot containing temporary `p`
+    // must keep resolving unqualified `p` to persistent `default.p`, not temporary `p`.
+    let alter_sql = parse("ALTER TABLE c ADD COLUMN note String").unwrap();
+    let Statement::AlterTable(alter_ast) = &alter_sql.statements[0] else {
+        unreachable!()
+    };
+    let snap = catalog.snapshot(DatabaseId::DEFAULT, &temporary);
+    let plan = catalog
+        .plan_column_commands_in_snapshot(&snap, DatabaseId::DEFAULT, "c", &alter_ast.commands)
+        .unwrap();
+    assert_eq!(plan.def.constraints.foreign_keys.len(), 1);
+    assert_eq!(
+        plan.def.constraints.foreign_keys[0].parent_uuid,
+        Some(persistent_parent.storage.table_id)
+    );
+    assert_eq!(
+        plan.def.constraints.foreign_keys[0]
+            .parent
+            .schema
+            .as_deref(),
+        Some("default")
+    );
+
+    // An explicit persistent FK pointing at a temporary parent UUID must be rejected.
+    let mut direct_def = plan.def.clone();
+    direct_def.constraints.foreign_keys[0].parent_uuid = Some(temp_parent.storage.table_id);
+    let err = crate::constraints::link_constraints(&snap, DatabaseId::DEFAULT, &mut direct_def)
+        .unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::UnsupportedFeature);
+}
+
+#[test]
+fn temporary_table_fk_resolves_unqualified_parent_in_current_database() {
+    let dir = Directory::new();
+    let files: Arc<dyn FileStore> = Arc::new(DiskFiles::new(&dir.0));
+    let catalog = open(files, Some(dir.0.clone()));
+    let app_db = database(&catalog, "app");
+
+    let default_parent_sql =
+        parse("CREATE TABLE p (id Int64, CONSTRAINT uq_p UNIQUE (id)) ENGINE = Test").unwrap();
+    let Statement::CreateTable(default_parent_ast) = &default_parent_sql.statements[0] else {
+        unreachable!()
+    };
+    catalog
+        .create_table(DatabaseId::DEFAULT, default_parent_ast)
+        .unwrap();
+
+    let app_parent_sql =
+        parse("CREATE TABLE p (id Int64, CONSTRAINT uq_p UNIQUE (id)) ENGINE = Test").unwrap();
+    let Statement::CreateTable(app_parent_ast) = &app_parent_sql.statements[0] else {
+        unreachable!()
+    };
+    let app_parent = catalog.create_table(app_db, app_parent_ast).unwrap();
+
+    let mut temporary = TemporaryCatalog::default();
+    let temp_child_sql = parse(
+        "CREATE TEMPORARY TABLE c (pid Int64, CONSTRAINT fk_p FOREIGN KEY (pid) REFERENCES p (id)) ENGINE = Test",
+    )
+    .unwrap();
+    let Statement::CreateTable(temp_child_ast) = &temp_child_sql.statements[0] else {
+        unreachable!()
+    };
+    let temp_child = temporary
+        .create_table(&catalog, app_db, temp_child_ast)
+        .unwrap();
+    assert_eq!(temp_child.constraints.foreign_keys.len(), 1);
+    assert_eq!(
+        temp_child.constraints.foreign_keys[0].parent_uuid,
+        Some(app_parent.storage.table_id)
+    );
+    assert_eq!(
+        temp_child.constraints.foreign_keys[0]
+            .parent
+            .schema
+            .as_deref(),
+        Some("app")
+    );
+
+    // Altering a temporary table must also keep resolving its unqualified FK parent in `current = app_db`.
+    let alter_sql = parse("ALTER TABLE c ADD COLUMN note String").unwrap();
+    let Statement::AlterTable(alter_ast) = &alter_sql.statements[0] else {
+        unreachable!()
+    };
+    let planned = temporary
+        .plan_column_commands(&catalog, app_db, "c", &alter_ast.commands)
+        .unwrap();
+    assert_eq!(planned.def.constraints.foreign_keys.len(), 1);
+    assert_eq!(
+        planned.def.constraints.foreign_keys[0].parent_uuid,
+        Some(app_parent.storage.table_id)
+    );
+    assert_eq!(
+        planned.def.constraints.foreign_keys[0]
+            .parent
+            .schema
+            .as_deref(),
+        Some("app")
+    );
+
+    let altered = temporary
+        .alter_columns(&catalog, app_db, "c", &alter_ast.commands, |_, _| Ok(()))
+        .unwrap();
+    assert_eq!(
+        altered.constraints.foreign_keys[0].parent_uuid,
+        Some(app_parent.storage.table_id)
+    );
+}
+
+#[test]
+fn stage_cross_db_rename_with_colliding_owned_sequence_leaves_overlay_clean() {
+    let catalog = open(Arc::new(MemFiles::new()), None);
+    let other = database(&catalog, "other");
+    let Statement::CreateTable(src_ast) =
+        &parse("CREATE TABLE t (id Int64 GENERATED ALWAYS AS IDENTITY, v Int64) ENGINE = Test")
+            .unwrap()
+            .statements[0]
+    else {
+        unreachable!()
+    };
+    catalog.create_table(DatabaseId::DEFAULT, src_ast).unwrap();
+    let owned_seq_name = snapshot(&catalog)
+        .sequences_in(DatabaseId::DEFAULT)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap()
+        .name
+        .clone();
+    let Statement::CreateSequence(seq_ast) = &parse(&format!("CREATE SEQUENCE `{owned_seq_name}`"))
+        .unwrap()
+        .statements[0]
+    else {
+        unreachable!()
+    };
+    catalog.create_sequence(other, seq_ast).unwrap();
+
+    let mut overlay = catalog.begin_tx_overlay();
+    let err = catalog
+        .stage_rename_table_with_validation(
+            &mut overlay,
+            DatabaseId::DEFAULT,
+            "t",
+            other,
+            "moved",
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::ObjectAlreadyExists);
+    assert!(!overlay.is_dirty());
+    let snap = overlay.snapshot(
+        &catalog,
+        DatabaseId::DEFAULT,
+        None,
+        &TemporaryCatalog::default(),
+    );
+    assert!(snap.table_in(DatabaseId::DEFAULT, "t").unwrap().is_some());
+    assert!(snap.table_in(other, "moved").unwrap().is_none());
+}
+
+#[test]
+fn prepare_tx_catalog_detects_concurrent_fk_parent_and_mv_source_conflicts() {
+    let catalog = open(Arc::new(MemFiles::new()), None);
+    let Statement::CreateTable(parent_ast) =
+        &parse("CREATE TABLE parent (id Int64 UNIQUE) ENGINE = Test")
+            .unwrap()
+            .statements[0]
+    else {
+        unreachable!()
+    };
+    let parent = catalog
+        .create_table(DatabaseId::DEFAULT, parent_ast)
+        .unwrap();
+
+    // Case 1: tx creates child FK referencing `parent`, concurrent tx renames `parent`.
+    let mut overlay = catalog.begin_tx_overlay();
+    let Statement::CreateTable(child_ast) = &parse(
+        "CREATE TABLE child (pid Int64, FOREIGN KEY (pid) REFERENCES parent (id)) ENGINE = Test",
+    )
+    .unwrap()
+    .statements[0] else {
+        unreachable!()
+    };
+    catalog
+        .stage_create_table(&mut overlay, DatabaseId::DEFAULT, child_ast)
+        .unwrap();
+    catalog
+        .rename_table(
+            DatabaseId::DEFAULT,
+            "parent",
+            DatabaseId::DEFAULT,
+            "parent2",
+        )
+        .unwrap();
+    {
+        let _ddl = catalog.lock_ddl();
+        let err = match catalog.prepare_tx_catalog(1, &overlay, false) {
+            Ok(_) => panic!("expected TransactionConflict on renamed FK parent"),
+            Err(err) => err,
+        };
+        assert_eq!(err.error_code(), ErrorCode::TransactionConflict);
+    }
+    catalog.abort_tx_overlay(&mut overlay);
+
+    // Case 2: tx creates incremental MV reading `parent2`, concurrent tx drops `parent2`.
+    let dst = create(&catalog, DatabaseId::DEFAULT, "mv_dst", 901).unwrap();
+    let mut mv_overlay = catalog.begin_tx_overlay();
+    let Statement::CreateMaterializedView(mv_ast) =
+        &parse("CREATE MATERIALIZED VIEW mv TO mv_dst AS SELECT id FROM parent2")
+            .unwrap()
+            .statements[0]
+    else {
+        unreachable!()
+    };
+    let mv_def = crate::MaterializedViewDef {
+        uuid: 902,
+        db: DatabaseId::DEFAULT,
+        name: "mv".into(),
+        target_db: DatabaseId::DEFAULT,
+        target_table: dst.name.clone(),
+        target_table_uuid: dst.storage.table_id,
+        owns_inner_table: false,
+        kind: crate::MaterializedViewKind::Incremental {
+            source_db: Some(DatabaseId::DEFAULT),
+            source_table: Some("parent2".into()),
+            source_table_uuid: Some(parent.storage.table_id),
+        },
+        dependencies: Vec::new(),
+        definer: String::new(),
+        sql: String::new(),
+    };
+    catalog
+        .stage_create_materialized_view(
+            &mut mv_overlay,
+            DatabaseId::DEFAULT,
+            mv_ast,
+            mv_def,
+            "default",
+        )
+        .unwrap();
+    catalog
+        .drop_table(DatabaseId::DEFAULT, "parent2", false, false)
+        .unwrap();
+    {
+        let _ddl = catalog.lock_ddl();
+        let err = match catalog.prepare_tx_catalog(2, &mv_overlay, false) {
+            Ok(_) => panic!("expected TransactionConflict on dropped incremental MV source"),
+            Err(err) => err,
+        };
+        assert_eq!(err.error_code(), ErrorCode::TransactionConflict);
+    }
+    catalog.abort_tx_overlay(&mut mv_overlay);
 }

@@ -425,6 +425,12 @@ pub fn build_distributed_dag(
     };
     builder.stages.push(root_stage);
 
+    // Ensure every upstream channel's `target_placement` matches the actual placement of its
+    // consuming stage (e.g. when a `Replicated` CTE broadcast collapses to `CoordinatorOnly`
+    // via `ensure_single`, `plan_aggregate`, or the root stage) so remote shards never receive
+    // unconsumed broadcast frames that would stall backpressure.
+    reconcile_channel_placements(&mut builder.stages);
+
     // Assign topological waves (`wave = 0` for leaves, `max(upstream.wave) + 1` for consumers)
     // and sort stages deterministically by `(wave, id)`.
     let total_waves = assign_waves(&mut builder.stages);
@@ -1847,7 +1853,7 @@ impl<'a> DagBuilder<'a> {
                 (ExchangeRouting::HashPartition { .. }, _) => Distribution::HashPartitioned {
                     keys: vec![PartitionKeySpec {
                         column: 0,
-                        data_type: types[0].clone(),
+                        data_type: types[0].base().clone(),
                         collation: Collation::Binary,
                     }],
                     null_policy: NullKeyPolicy::HashNull,
@@ -1938,6 +1944,7 @@ impl<'a> DagBuilder<'a> {
         if let Some(ref on) = join.on {
             collect_expr_subqueries(on, &mut on_subs);
         }
+        collect_join_strategy_subqueries(&join.strategy, &mut on_subs);
         self.require_no_correlated_user_subqueries(&on_subs)?;
 
         let out_types = join_output_types(&left.types, &right.types, &join);
@@ -2074,7 +2081,6 @@ impl<'a> DagBuilder<'a> {
                     };
                     let dist = match join.join_type {
                         JoinType::Semi | JoinType::Anti => Distribution::Arbitrary,
-                        JoinType::RightSemi | JoinType::RightAnti => right.dist.clone(),
                         _ => shift_distribution(&right.dist, join.left_width),
                     };
                     let mut inputs = left_bcast.inputs;
@@ -2142,8 +2148,9 @@ impl<'a> DagBuilder<'a> {
                 right_null,
             )?;
             let out_dist = match join.join_type {
-                JoinType::RightSemi | JoinType::RightAnti => right_part.dist.clone(),
-                JoinType::Right => shift_distribution(&right_part.dist, join.left_width),
+                JoinType::Right | JoinType::RightSemi | JoinType::RightAnti => {
+                    shift_distribution(&right_part.dist, join.left_width)
+                }
                 JoinType::Full => Distribution::Arbitrary,
                 _ => left_part.dist.clone(),
             };
@@ -2885,34 +2892,32 @@ fn join_null_policies(kind: &JoinType) -> (NullKeyPolicy, NullKeyPolicy) {
 }
 
 fn join_output_types(left: &[DataType], right: &[DataType], join: &Join) -> Vec<DataType> {
-    match join.join_type {
-        JoinType::Semi | JoinType::Anti => left.to_vec(),
-        JoinType::RightSemi | JoinType::RightAnti => right.to_vec(),
-        _ => {
-            let mut out = Vec::with_capacity(left.len() + right.len());
-            for (i, ty) in left.iter().enumerate() {
-                if matches!(join.join_type, JoinType::Right | JoinType::Full)
-                    && join.left_fill.get(i).is_some_and(|v| v.is_null())
-                {
-                    out.push(ty.make_nullable());
-                } else {
-                    out.push(ty.clone());
-                }
-            }
-            for (i, ty) in right.iter().enumerate() {
-                if matches!(
-                    join.join_type,
-                    JoinType::Left | JoinType::Full | JoinType::AsofLeft
-                ) && join.right_fill.get(i).is_some_and(|v| v.is_null())
-                {
-                    out.push(ty.make_nullable());
-                } else {
-                    out.push(ty.clone());
-                }
-            }
-            out
+    // Every `PlanNode::Join` — including `Semi`, `Anti`, `RightSemi`, and `RightAnti` —
+    // emits the full `left ++ right` register layout (`left_width + right_width`).
+    let mut out = Vec::with_capacity(left.len() + right.len());
+    for (i, ty) in left.iter().enumerate() {
+        if matches!(
+            join.join_type,
+            JoinType::Right | JoinType::Full | JoinType::RightAnti
+        ) && join.left_fill.get(i).is_some_and(|v| v.is_null())
+        {
+            out.push(ty.make_nullable());
+        } else {
+            out.push(ty.clone());
         }
     }
+    for (i, ty) in right.iter().enumerate() {
+        if matches!(
+            join.join_type,
+            JoinType::Left | JoinType::Full | JoinType::AsofLeft | JoinType::Anti
+        ) && join.right_fill.get(i).is_some_and(|v| v.is_null())
+        {
+            out.push(ty.make_nullable());
+        } else {
+            out.push(ty.clone());
+        }
+    }
+    out
 }
 
 fn aggregate_output_types(agg: &Aggregate, phase: AggregatePhase) -> Vec<DataType> {
@@ -3094,18 +3099,12 @@ fn materialized_register_mask(node: &PlanNode, width: usize) -> Vec<bool> {
         PlanNode::DistinctOn(d) => materialized_register_mask(&d.input, width),
         PlanNode::LimitBy(lb) => materialized_register_mask(&lb.input, width),
         PlanNode::Fill(fill) => materialized_register_mask(&fill.input, width),
-        PlanNode::Join(join) => match join.join_type {
-            JoinType::Semi | JoinType::Anti => materialized_register_mask(&join.left, width),
-            JoinType::RightSemi | JoinType::RightAnti => {
-                materialized_register_mask(&join.right, width)
-            }
-            _ => {
-                let mut mask = materialized_register_mask(&join.left, join.left_width);
-                mask.extend(materialized_register_mask(&join.right, join.right_width));
-                mask.resize(width, true);
-                mask
-            }
-        },
+        PlanNode::Join(join) => {
+            let mut mask = materialized_register_mask(&join.left, join.left_width);
+            mask.extend(materialized_register_mask(&join.right, join.right_width));
+            mask.resize(width, true);
+            mask
+        }
         _ => vec![true; width],
     }
 }
@@ -3615,6 +3614,7 @@ fn rewrite_node_subquery_id(node: &mut PlanNode, old_id: usize, new_id: usize) {
             if let Some(ref mut on) = j.on {
                 rewrite_expr_subquery_id(on, old_id, new_id);
             }
+            rewrite_join_strategy_subquery_id(&mut j.strategy, old_id, new_id);
             rewrite_node_subquery_id(&mut j.left, old_id, new_id);
             rewrite_node_subquery_id(&mut j.right, old_id, new_id);
         }
@@ -3857,6 +3857,7 @@ fn node_touches_user_table(
             if let Some(ref on) = j.on {
                 collect_expr_subqueries(on, &mut ids);
             }
+            collect_join_strategy_subqueries(&j.strategy, &mut ids);
             subqueries_touch_user_table(&ids, ctes, subqueries)
         }
         PlanNode::LateralJoin(lj) => {
@@ -4188,6 +4189,86 @@ fn strip_parallel(node: PlanNode) -> PlanNode {
             column_count,
         },
         other => other,
+    }
+}
+
+/** Collect subquery IDs from `JoinStrategy` key expressions (`Hash` and `Asof`). */
+fn collect_join_strategy_subqueries(strategy: &JoinStrategy, out: &mut BTreeSet<usize>) {
+    match strategy {
+        JoinStrategy::NestedLoop => {}
+        JoinStrategy::Hash {
+            left_keys,
+            right_keys,
+            ..
+        } => {
+            for expr in left_keys.iter().chain(right_keys.iter()) {
+                collect_expr_subqueries(expr, out);
+            }
+        }
+        JoinStrategy::Asof {
+            left_eq_keys,
+            right_eq_keys,
+            left_ineq_key,
+            right_ineq_key,
+            ..
+        } => {
+            for expr in left_eq_keys.iter().chain(right_eq_keys.iter()) {
+                collect_expr_subqueries(expr, out);
+            }
+            collect_expr_subqueries(left_ineq_key, out);
+            collect_expr_subqueries(right_ineq_key, out);
+        }
+    }
+}
+
+/** Rewrite subquery ID `old_id` to `new_id` inside `JoinStrategy` key expressions. */
+fn rewrite_join_strategy_subquery_id(strategy: &mut JoinStrategy, old_id: usize, new_id: usize) {
+    match strategy {
+        JoinStrategy::NestedLoop => {}
+        JoinStrategy::Hash {
+            left_keys,
+            right_keys,
+            ..
+        } => {
+            for expr in left_keys.iter_mut().chain(right_keys.iter_mut()) {
+                rewrite_expr_subquery_id(expr, old_id, new_id);
+            }
+        }
+        JoinStrategy::Asof {
+            left_eq_keys,
+            right_eq_keys,
+            left_ineq_key,
+            right_ineq_key,
+            ..
+        } => {
+            for expr in left_eq_keys.iter_mut().chain(right_eq_keys.iter_mut()) {
+                rewrite_expr_subquery_id(expr, old_id, new_id);
+            }
+            rewrite_expr_subquery_id(left_ineq_key, old_id, new_id);
+            rewrite_expr_subquery_id(right_ineq_key, old_id, new_id);
+        }
+    }
+}
+
+/**
+ * Synchronize every `OutputChannel::target_placement` to the actual `placement` of the stage
+ * consuming `channel.input_idx`.
+ */
+fn reconcile_channel_placements(stages: &mut [DagStage]) {
+    let mut consumer_placement: HashMap<u16, StagePlacement> = HashMap::new();
+    for stage in stages.iter() {
+        for inp in &stage.inputs {
+            consumer_placement.insert(inp.input_idx, stage.placement);
+        }
+    }
+    for stage in stages.iter_mut() {
+        if let StageOutput::Distribute(channels) = &mut stage.output {
+            for ch in channels {
+                if let Some(&placement) = consumer_placement.get(&ch.input_idx) {
+                    ch.target_placement = placement;
+                }
+            }
+        }
     }
 }
 
@@ -5188,5 +5269,212 @@ mod tests {
             dag_explicit_final.plan_fingerprint,
             dag_setting_final.plan_fingerprint
         );
+    }
+
+    #[test]
+    fn replicated_cte_collapsed_to_coordinator_updates_upstream_channel_placement() {
+        let stats = large_stats();
+        let cfg = DagPlanConfig {
+            shard_count: 3,
+            ..DagPlanConfig::default()
+        };
+        // Small `products` CTE is broadcast-fanned out as `Replicated`, then both arms of
+        // `UNION ALL` collapse to `CoordinatorOnly`. Every upstream channel's `target_placement`
+        // must match its consuming stage's placement so remote shards never receive unconsumed data.
+        let dag = plan_dag(
+            "WITH p AS (SELECT id, price FROM products) \
+             SELECT sum(price) FROM (SELECT price FROM p UNION ALL SELECT price FROM p)",
+            &stats,
+            cfg,
+        );
+        let mut consumer_placement: HashMap<u16, StagePlacement> = HashMap::new();
+        for stage in &dag.stages {
+            for inp in &stage.inputs {
+                consumer_placement.insert(inp.input_idx, stage.placement);
+            }
+        }
+        let mut checked_channels = 0usize;
+        for stage in &dag.stages {
+            if let StageOutput::Distribute(channels) = &stage.output {
+                for ch in channels {
+                    checked_channels += 1;
+                    assert_eq!(
+                        consumer_placement.get(&ch.input_idx).copied(),
+                        Some(ch.target_placement),
+                        "channel inbox #{} target_placement {:?} disagrees with consumer placement",
+                        ch.input_idx,
+                        ch.target_placement
+                    );
+                }
+            }
+        }
+        assert!(checked_channels > 0, "expected distributed CTE channels");
+    }
+
+    #[test]
+    fn join_hash_key_subquery_is_preplanned_broadcast_and_rewritten() {
+        let stats = large_stats();
+        let cfg = DagPlanConfig {
+            shard_count: 3,
+            ..DagPlanConfig::default()
+        };
+        // Broadcast join (`products` is small) with a scalar subquery inside the Hash join key:
+        // the subquery over sharded `users` must be pre-planned into an upstream stage and wired
+        // as an `ExchangeScan` inbox into the join stage rather than evaluating shard-locally.
+        let dag_bcast = plan_dag(
+            "SELECT o.order_id FROM orders o \
+             INNER JOIN products p ON o.product_id + (SELECT max(id) FROM users) = p.id",
+            &stats,
+            cfg,
+        );
+        assert!(
+            !dag_bcast.subqueries.is_empty(),
+            "expected scalar subquery in join key"
+        );
+        assert!(
+            dag_bcast
+                .subqueries
+                .iter()
+                .all(|sub| matches!(sub.plan, PlanNode::ExchangeScan { .. })),
+            "every uncorrelated user-table subquery in join keys must be rewritten to ExchangeScan"
+        );
+
+        // Shuffle join (`orders` JOIN `users`, both large) with a scalar subquery inside the Hash
+        // join key: the subquery is pre-planned into an upstream stage and wired via `ExchangeScan`
+        // (and when consumed by multiple stages, each stage gets its own distinct inbox).
+        let dag_shuffle = plan_dag(
+            "SELECT o.order_id FROM orders o \
+             INNER JOIN users u ON o.user_id + (SELECT max(id) FROM products) = u.id",
+            &stats,
+            cfg,
+        );
+        let exchange_inboxes: BTreeSet<u16> = dag_shuffle
+            .subqueries
+            .iter()
+            .filter_map(|sub| match sub.plan {
+                PlanNode::ExchangeScan { input_idx, .. } => Some(input_idx),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            exchange_inboxes.len(),
+            dag_shuffle.subqueries.len(),
+            "each stage consuming the join-key subquery must have its own ExchangeScan inbox"
+        );
+        assert!(
+            !exchange_inboxes.is_empty(),
+            "expected ExchangeScan inbox for shuffle join-key subquery"
+        );
+    }
+
+    #[test]
+    fn right_semi_and_right_anti_preserve_full_join_width_and_shifted_distribution_in_dag() {
+        let left_table = tdef("l", vec![col("id", "UInt64"), col("tag", "String")]);
+        let right_table = tdef("r", vec![col("id", "UInt64"), col("val", "Int64")]);
+        let catalog = CatalogSnapshot::single(DatabaseId::DEFAULT, vec![left_table, right_table]);
+        let planner = QueryPlanner::new();
+        let mut stats = ClusterStats::new();
+        for name in ["l", "r"] {
+            stats.insert(
+                ("default".to_owned(), name.to_owned()),
+                TableStatsSnapshot {
+                    rows: 100_000,
+                    bytes: 64 * 1024 * 1024,
+                },
+            );
+        }
+        let cfg = DagPlanConfig {
+            shard_count: 3,
+            join_mode: DagJoinMode::Shuffle,
+            ..DagPlanConfig::default()
+        };
+
+        for sql in [
+            "SELECT r.id, count() FROM l RIGHT SEMI JOIN r ON l.id = r.id GROUP BY r.id",
+            "SELECT r.id, count() FROM l RIGHT ANTI JOIN r ON l.id = r.id GROUP BY r.id",
+        ] {
+            let ast = parse(sql).unwrap();
+            let dag = planner
+                .plan_distributed_dag(
+                    &ast.statements[0],
+                    &catalog,
+                    Arc::new(coordinator_functions::TableFunctionBindResources::default()),
+                    crate::StatementAccess::allow_all(),
+                    &QueryParams::empty(),
+                    &stats,
+                    cfg,
+                )
+                .unwrap();
+
+            let join_stage = dag
+                .stages
+                .iter()
+                .find(|stage| {
+                    let mut has_join = false;
+                    crate::plan::walk_plan_nodes(&stage.root, &mut |n| {
+                        if matches!(n, PlanNode::Join(_)) {
+                            has_join = true;
+                        }
+                    });
+                    has_join
+                })
+                .expect("expected a distributed stage containing the join");
+            let mut has_agg = false;
+            crate::plan::walk_plan_nodes(&join_stage.root, &mut |n| {
+                if matches!(n, PlanNode::Aggregate(_)) {
+                    has_agg = true;
+                }
+            });
+            assert!(
+                has_agg,
+                "GROUP BY r.id should be co-located in the RIGHT SEMI/ANTI shuffle join stage for: {sql}"
+            );
+        }
+
+        let left_types = vec![DataType::UInt64, DataType::String];
+        let right_types = vec![DataType::UInt64, DataType::Int64];
+        let mut join = Join {
+            left: Box::new(PlanNode::SeqScan(crate::SeqScan {
+                db: DatabaseId::DEFAULT,
+                table: "l".to_owned(),
+                source: None,
+                column_count: 2,
+                columns: Some(vec![0]),
+                include_row_locator: false,
+                runtime_filters: Vec::new(),
+            })),
+            right: Box::new(PlanNode::SeqScan(crate::SeqScan {
+                db: DatabaseId::DEFAULT,
+                table: "r".to_owned(),
+                source: None,
+                column_count: 2,
+                columns: Some(vec![0, 1]),
+                include_row_locator: false,
+                runtime_filters: Vec::new(),
+            })),
+            join_type: JoinType::RightAnti,
+            strategy: JoinStrategy::NestedLoop,
+            on: None,
+            left_width: 2,
+            right_width: 2,
+            left_fill: vec![
+                coordinator_types::Value::Null,
+                coordinator_types::Value::Null,
+            ],
+            right_fill: Vec::new(),
+            runtime_filters: Vec::new(),
+        };
+        let out = join_output_types(&left_types, &right_types, &join);
+        assert_eq!(out.len(), 4);
+        assert!(out[0].holds_null() && out[1].holds_null());
+        assert!(!out[2].holds_null() && !out[3].holds_null());
+
+        let mask = materialized_register_mask(&PlanNode::Join(join.clone()), 4);
+        assert_eq!(mask, vec![true, false, true, true]);
+
+        join.join_type = JoinType::RightSemi;
+        join.left_fill.clear();
+        let out_semi = join_output_types(&left_types, &right_types, &join);
+        assert_eq!(out_semi.len(), 4);
     }
 }

@@ -527,3 +527,164 @@ fn committed_transaction_survives_database_reopen() {
     );
     assert_eq!(ints(&mut reopened, "SELECT k FROM created_in_tx"), vec![55]);
 }
+
+#[test]
+fn columnstore_extrema_respects_uncommitted_tx_deletes() {
+    let dir = TempDir::new("extrema_tx_delete");
+    let mut db = Connection::open(&dir.0).unwrap();
+    db.execute("CREATE TABLE t(id UInt64, v Int64) ENGINE = ColumnStore ORDER BY id")
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1, 10), (2, 50), (3, 100)")
+        .unwrap();
+
+    db.execute("BEGIN").unwrap();
+    // Delete the max row inside the transaction (`tx_mask`, no `tx_patch`).
+    db.execute("DELETE FROM t WHERE id = 3").unwrap();
+    assert_eq!(
+        db.query("SELECT min(v), max(v), argMin(id, v), argMax(id, v) FROM t")
+            .unwrap()
+            .rows,
+        vec![vec![
+            Value::Int64(10),
+            Value::Int64(50),
+            Value::UInt64(1),
+            Value::UInt64(2),
+        ]]
+    );
+
+    // Delete the min row as well; only (2, 50) remains visible in the transaction.
+    db.execute("DELETE FROM t WHERE id = 1").unwrap();
+    assert_eq!(
+        db.query("SELECT min(v), max(v), argMin(id, v), argMax(id, v) FROM t")
+            .unwrap()
+            .rows,
+        vec![vec![
+            Value::Int64(50),
+            Value::Int64(50),
+            Value::UInt64(2),
+            Value::UInt64(2),
+        ]]
+    );
+
+    // Delete every remaining row; min/max on an empty non-nullable table must return 0.
+    db.execute("DELETE FROM t WHERE id = 2").unwrap();
+    assert_eq!(
+        db.query("SELECT min(v), max(v) FROM t").unwrap().rows,
+        vec![vec![Value::Int64(0), Value::Int64(0)]]
+    );
+
+    // Rolling back restores all original extrema.
+    db.execute("ROLLBACK").unwrap();
+    assert_eq!(
+        db.query("SELECT min(v), max(v), argMin(id, v), argMax(id, v) FROM t")
+            .unwrap()
+            .rows,
+        vec![vec![
+            Value::Int64(10),
+            Value::Int64(100),
+            Value::UInt64(1),
+            Value::UInt64(3),
+        ]]
+    );
+}
+
+#[test]
+fn tx_columnstore_alter_drop_add_and_rename_preserve_post_alter_inserts() {
+    let dir = TempDir::new("tx_alter_epoch");
+    {
+        let mut db = Connection::open(&dir.0).unwrap();
+        db.execute("CREATE TABLE t(k Int64, a Int64) ENGINE = ColumnStore ORDER BY k")
+            .unwrap();
+        db.execute("INSERT INTO t VALUES (1, 10)").unwrap();
+
+        db.execute("BEGIN").unwrap();
+        db.execute("ALTER TABLE t DROP COLUMN a").unwrap();
+        db.execute("ALTER TABLE t ADD COLUMN a Int64 DEFAULT 0")
+            .unwrap();
+        db.execute("INSERT INTO t (k, a) VALUES (2, 20)").unwrap();
+        let in_tx: Vec<(i64, i64)> = db
+            .query("SELECT k, a FROM t ORDER BY k")
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| match r.as_slice() {
+                [Value::Int64(k), Value::Int64(a)] => (*k, *a),
+                other => panic!("unexpected row {other:?}"),
+            })
+            .collect();
+        assert_eq!(in_tx, vec![(1, 0), (2, 20)]);
+        db.execute("COMMIT").unwrap();
+
+        let post_commit: Vec<(i64, i64)> = db
+            .query("SELECT k, a FROM t ORDER BY k")
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| match r.as_slice() {
+                [Value::Int64(k), Value::Int64(a)] => (*k, *a),
+                other => panic!("unexpected row {other:?}"),
+            })
+            .collect();
+        assert_eq!(post_commit, vec![(1, 0), (2, 20)]);
+
+        db.execute("BEGIN").unwrap();
+        db.execute("ALTER TABLE t RENAME COLUMN a TO b").unwrap();
+        db.execute("INSERT INTO t (k, b) VALUES (3, 30)").unwrap();
+        let renamed_in_tx: Vec<(i64, i64)> = db
+            .query("SELECT k, b FROM t ORDER BY k")
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| match r.as_slice() {
+                [Value::Int64(k), Value::Int64(b)] => (*k, *b),
+                other => panic!("unexpected row {other:?}"),
+            })
+            .collect();
+        assert_eq!(renamed_in_tx, vec![(1, 0), (2, 20), (3, 30)]);
+        db.execute("COMMIT").unwrap();
+    }
+
+    let mut reopened = Connection::open(&dir.0).unwrap();
+    let after_reopen: Vec<(i64, i64)> = reopened
+        .query("SELECT k, b FROM t ORDER BY k")
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|r| match r.as_slice() {
+            [Value::Int64(k), Value::Int64(b)] => (*k, *b),
+            other => panic!("unexpected row {other:?}"),
+        })
+        .collect();
+    assert_eq!(after_reopen, vec![(1, 0), (2, 20), (3, 30)]);
+}
+
+#[test]
+fn tx_columnstore_non_patchable_update_reads_alias_column() {
+    let dir = TempDir::new("tx_alias_update");
+    let mut db = Connection::open(&dir.0).unwrap();
+    db.execute(
+        "CREATE TABLE t(k Int64, a Int64, dbl Int64 ALIAS a * 2) ENGINE = ColumnStore ORDER BY k",
+    )
+    .unwrap();
+    db.execute("INSERT INTO t (k, a) VALUES (1, 10), (2, 20)")
+        .unwrap();
+    db.execute("ALTER TABLE t ADD COLUMN tag Int64 DEFAULT 0")
+        .unwrap();
+
+    db.execute("BEGIN").unwrap();
+    db.execute("UPDATE t SET tag = dbl + 1 WHERE dbl = 40")
+        .unwrap();
+    db.execute("COMMIT").unwrap();
+
+    let got: Vec<(i64, i64)> = db
+        .query("SELECT k, tag FROM t ORDER BY k")
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|r| match r.as_slice() {
+            [Value::Int64(k), Value::Int64(tag)] => (*k, *tag),
+            other => panic!("unexpected row {other:?}"),
+        })
+        .collect();
+    assert_eq!(got, vec![(1, 0), (2, 41)]);
+}

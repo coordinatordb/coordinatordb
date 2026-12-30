@@ -305,8 +305,13 @@ pub(crate) fn compile_conflict(
         ));
     }
 
-    // Check engine capabilities for mutating conflict actions.
+    // Enforce RBAC privileges and engine capabilities for mutating conflict actions.
     if replace {
+        if db != DatabaseId::TEMPORARY {
+            let db_name = ctx.catalog.database_name(db).unwrap_or("default");
+            ctx.access
+                .check_statement(crate::Privilege::Delete, db_name, &td.name)?;
+        }
         if !td
             .storage
             .capabilities
@@ -320,12 +325,19 @@ pub(crate) fn compile_conflict(
             action: ConflictAction::DoUpdate { .. },
             ..
         })
-    ) && !td
-        .storage
-        .capabilities
-        .contains(Capability::LightweightUpdate)
-    {
-        return Err(td.storage.refusal(Capability::LightweightUpdate, &td.name));
+    ) {
+        if db != DatabaseId::TEMPORARY {
+            let db_name = ctx.catalog.database_name(db).unwrap_or("default");
+            ctx.access
+                .check_statement(crate::Privilege::Update, db_name, &td.name)?;
+        }
+        if !td
+            .storage
+            .capabilities
+            .contains(Capability::LightweightUpdate)
+        {
+            return Err(td.storage.refusal(Capability::LightweightUpdate, &td.name));
+        }
     }
 
     let mode = if uses_unique_probe {
@@ -418,13 +430,33 @@ pub(crate) fn compile_conflict(
     let mut rls_delete_using = None;
 
     let action = if replace {
-        rls_delete_using = crate::compile::rls::compile_rls_check(
+        let del_pred = crate::compile::rls::compile_rls_predicate(
             ctx,
             td,
             db,
+            0,
+            None,
             coordinator_types::RowPolicyOp::Delete,
             coordinator_types::RowPolicyPhase::Using,
         )?;
+        // REPLACE matches existing rows by key (and may emit RETURNING), so SELECT USING
+        // policies apply alongside DELETE USING to prevent overwriting/probing hidden rows.
+        let sel_pred = crate::compile::rls::compile_rls_predicate(
+            ctx,
+            td,
+            db,
+            0,
+            None,
+            coordinator_types::RowPolicyOp::Select,
+            coordinator_types::RowPolicyPhase::Using,
+        )?;
+        rls_delete_using = crate::compile::rls::and_opt(del_pred, sel_pred).map(|expr| {
+            crate::plan::RowPolicyCheck {
+                expr,
+                table: td.name.clone(),
+                operation: coordinator_types::RowPolicyOp::Delete,
+            }
+        });
         ConflictActionPlan::Replace
     } else {
         match &on_conflict.as_ref().expect("checked above").action {
@@ -448,13 +480,31 @@ pub(crate) fn compile_conflict(
                         bind_condition(&scope, ctx, cond, "ON CONFLICT WHERE")
                     })
                     .transpose()?;
-                rls_update_using = crate::compile::rls::compile_rls_check(
+                let upd_pred = crate::compile::rls::compile_rls_predicate(
                     ctx,
                     td,
                     db,
+                    0,
+                    None,
                     coordinator_types::RowPolicyOp::Update,
                     coordinator_types::RowPolicyPhase::Using,
                 )?;
+                let sel_pred = crate::compile::rls::compile_rls_predicate(
+                    ctx,
+                    td,
+                    db,
+                    0,
+                    None,
+                    coordinator_types::RowPolicyOp::Select,
+                    coordinator_types::RowPolicyPhase::Using,
+                )?;
+                rls_update_using = crate::compile::rls::and_opt(upd_pred, sel_pred).map(|expr| {
+                    crate::plan::RowPolicyCheck {
+                        expr,
+                        table: td.name.clone(),
+                        operation: coordinator_types::RowPolicyOp::Update,
+                    }
+                });
                 rls_update_check = crate::compile::rls::compile_rls_check(
                     ctx,
                     td,
@@ -581,12 +631,21 @@ pub(crate) fn compile_update_with_parent(
     // or RETURNING), SELECT USING policies apply alongside UPDATE USING policies so
     // RESTRICTIVE FOR SELECT policies cannot be bypassed or probed.
     let reads_target = stmt.returning.is_some()
-        || bound_where
-            .as_ref()
-            .is_some_and(|e| expr_reads_column_range(e, target_base, target_base + n))
-        || assignments
-            .iter()
-            .any(|(_, e)| expr_reads_column_range(e, target_base, target_base + n));
+        || bound_where.as_ref().is_some_and(|e| {
+            expr_reads_column_range(e, &ctx.subqueries, target_base, target_base + n)
+        })
+        || assignments.iter().any(|(_, e)| {
+            expr_reads_column_range(e, &ctx.subqueries, target_base, target_base + n)
+        });
+    if reads_target && db != DatabaseId::TEMPORARY {
+        let db_name = stmt
+            .table
+            .schema
+            .as_deref()
+            .or_else(|| catalog.database_name(db))
+            .unwrap_or("default");
+        ctx.access.check_table(db_name, &stmt.table.name)?;
+    }
     let rls_select = if reads_target {
         crate::compile::rls::compile_rls_predicate(
             ctx,
@@ -609,8 +668,7 @@ pub(crate) fn compile_update_with_parent(
         coordinator_types::RowPolicyOp::Update,
         coordinator_types::RowPolicyPhase::Using,
     )?;
-    let bound_where = crate::compile::rls::and_opt(bound_where, rls_select);
-    let bound_where = crate::compile::rls::and_opt(bound_where, rls_using);
+    let rls_where = crate::compile::rls::and_opt(rls_select, rls_using);
 
     let checks = compile_checks(ctx, td)?;
     let rls_check = crate::compile::rls::compile_rls_check(
@@ -668,6 +726,7 @@ pub(crate) fn compile_update_with_parent(
         target_base,
         from_built,
         bound_where,
+        rls_where,
         &combined_sources[1..],
     )?;
 
@@ -783,9 +842,18 @@ pub(crate) fn compile_delete_with_parent(
     // SELECT USING policies apply alongside DELETE USING policies so RESTRICTIVE FOR SELECT
     // policies cannot be bypassed or probed.
     let reads_target = stmt.returning.is_some()
-        || bound_where
-            .as_ref()
-            .is_some_and(|e| expr_reads_column_range(e, target_base, target_base + n));
+        || bound_where.as_ref().is_some_and(|e| {
+            expr_reads_column_range(e, &ctx.subqueries, target_base, target_base + n)
+        });
+    if reads_target && db != DatabaseId::TEMPORARY {
+        let db_name = stmt
+            .table
+            .schema
+            .as_deref()
+            .or_else(|| catalog.database_name(db))
+            .unwrap_or("default");
+        ctx.access.check_table(db_name, &stmt.table.name)?;
+    }
     let rls_select = if reads_target {
         crate::compile::rls::compile_rls_predicate(
             ctx,
@@ -808,8 +876,7 @@ pub(crate) fn compile_delete_with_parent(
         coordinator_types::RowPolicyOp::Delete,
         coordinator_types::RowPolicyPhase::Using,
     )?;
-    let bound_where = crate::compile::rls::and_opt(bound_where, rls_select);
-    let bound_where = crate::compile::rls::and_opt(bound_where, rls_using);
+    let rls_where = crate::compile::rls::and_opt(rls_select, rls_using);
 
     let (returning, result_columns, result_types) = if let Some(ret_cols) = &stmt.returning {
         let (plan, names, types) = compile_returning(ctx, &scope, ret_cols)?;
@@ -831,6 +898,7 @@ pub(crate) fn compile_delete_with_parent(
         target_base,
         using_built,
         bound_where,
+        rls_where,
         &combined_sources[1..],
     )?;
 
@@ -1216,6 +1284,41 @@ pub(crate) fn compile_merge_with_parent(
             action,
         });
     }
+    if db != DatabaseId::TEMPORARY {
+        let has_write_action = needs_update || needs_delete || needs_insert;
+        let reads_target = !has_write_action
+            || stmt.returning.is_some()
+            || expr_reads_column_range(&bound_on, &ctx.subqueries, target_base, target_base + n)
+            || compiled_clauses.iter().any(|c| {
+                c.condition.as_ref().is_some_and(|e| {
+                    expr_reads_column_range(e, &ctx.subqueries, target_base, target_base + n)
+                }) || match &c.action {
+                    MergeActionPlan::Update { assignments, .. } => {
+                        assignments.iter().any(|(_, e)| {
+                            expr_reads_column_range(
+                                e,
+                                &ctx.subqueries,
+                                target_base,
+                                target_base + n,
+                            )
+                        })
+                    }
+                    MergeActionPlan::Insert { values, .. } => values.iter().any(|e| {
+                        expr_reads_column_range(e, &ctx.subqueries, target_base, target_base + n)
+                    }),
+                    MergeActionPlan::Delete | MergeActionPlan::DoNothing => false,
+                }
+            });
+        if reads_target {
+            let db_name = stmt
+                .target
+                .schema
+                .as_deref()
+                .or_else(|| catalog.database_name(db))
+                .unwrap_or("default");
+            ctx.access.check_table(db_name, &stmt.target.name)?;
+        }
+    }
     let update_triggers = if needs_update {
         let col_names: Vec<&str> = all_update_col_indices
             .iter()
@@ -1535,7 +1638,12 @@ fn resolve_and_build_extra_from<'a>(
 /**
  * Build the DML input pipeline: target locator scan (with key/index pushdown when single-table),
  * optionally joined with `extra` (`FROM` / `USING`) using `HashJoin` when equi-predicates exist.
+ *
+ * Any `rls_where` predicate is enforced directly on the target scan as a security barrier
+ * strictly below `bound_where` and any `FROM`/`USING` join so hidden rows never reach user
+ * expressions.
  */
+#[allow(clippy::too_many_arguments)]
 fn build_dml_input(
     ctx: &mut PlanCtx,
     td: &TableDef,
@@ -1543,35 +1651,34 @@ fn build_dml_input(
     target_base: usize,
     extra: Option<(PlanNode, usize, Vec<DataType>)>,
     bound_where: Option<EvalExpr>,
+    rls_where: Option<EvalExpr>,
     extra_sources: &[Source],
 ) -> Result<PlanNode> {
     let left_width = td.columns.len() + 1;
     match extra {
         None => {
-            if target_base > 0 {
-                let mut access = plan_table_access(ctx.catalog, td, db, None)?;
-                enable_locator_on_scan(&mut access.node);
+            if let Some(rls) = rls_where {
+                let target_scan = build_target_locator_scan_with_key_hint(
+                    ctx,
+                    td,
+                    db,
+                    target_base,
+                    Some(rls),
+                    bound_where.as_ref(),
+                )?;
                 return Ok(match bound_where {
                     Some(predicate) => PlanNode::Filter {
-                        input: Box::new(access.node),
+                        input: Box::new(target_scan),
                         predicate,
                     },
-                    None => access.node,
+                    None => target_scan,
                 });
             }
-            let mut access = plan_table_access(ctx.catalog, td, db, bound_where)?;
-            enable_locator_on_scan(&mut access.node);
-            Ok(match access.residual {
-                Some(predicate) => PlanNode::Filter {
-                    input: Box::new(access.node),
-                    predicate,
-                },
-                None => access.node,
-            })
+            build_target_locator_scan(ctx, td, db, target_base, bound_where)
         }
         Some((mut extra_node, right_width, _)) => {
             finalize_scan_columns(&mut extra_node, extra_sources);
-            let target_scan = build_target_locator_scan(ctx, td, db, target_base, None)?;
+            let target_scan = build_target_locator_scan(ctx, td, db, target_base, rls_where)?;
             let (strategy, residual_on) =
                 choose_join_strategy(bound_where, target_base, left_width, right_width);
             let join_type =
@@ -1603,6 +1710,17 @@ fn build_target_locator_scan(
     target_base: usize,
     pred: Option<EvalExpr>,
 ) -> Result<PlanNode> {
+    build_target_locator_scan_with_key_hint(ctx, td, db, target_base, pred, None)
+}
+
+fn build_target_locator_scan_with_key_hint(
+    ctx: &PlanCtx,
+    td: &TableDef,
+    db: DatabaseId,
+    target_base: usize,
+    pred: Option<EvalExpr>,
+    key_hint: Option<&EvalExpr>,
+) -> Result<PlanNode> {
     if target_base > 0 {
         let mut access = plan_table_access(ctx.catalog, td, db, None)?;
         enable_locator_on_scan(&mut access.node);
@@ -1614,7 +1732,16 @@ fn build_target_locator_scan(
             None => access.node,
         });
     }
+    let bounds_pred = match (&pred, key_hint) {
+        (Some(p), Some(hint)) => Some(EvalExpr::And(Box::new(p.clone()), Box::new(hint.clone()))),
+        _ => None,
+    };
     let mut access = plan_table_access(ctx.catalog, td, db, pred)?;
+    if let Some(bp) = &bounds_pred
+        && let PlanNode::SortingKeyScan(scan) = &mut access.node
+    {
+        scan.key = crate::access_path::sorting_key_bounds(td, bp, 0, false);
+    }
     enable_locator_on_scan(&mut access.node);
     Ok(match access.residual {
         Some(predicate) => PlanNode::Filter {
@@ -1828,9 +1955,463 @@ pub(crate) fn compile_update_derived_with_extra(
     Ok((derived, updated))
 }
 
-/** Whether `expr` references any column slot in `[start, end)`. */
-fn expr_reads_column_range(expr: &EvalExpr, start: usize, end: usize) -> bool {
+/**
+ * Whether `expr` references any column slot in `[start, end)`, including through correlated
+ * subqueries bound against the same outer DML row layout.
+ */
+pub(crate) fn expr_reads_column_range(
+    expr: &EvalExpr,
+    subqueries: &[crate::SubPlan],
+    start: usize,
+    end: usize,
+) -> bool {
+    let mut visited_subs = Vec::new();
+    expr_reads_column_range_inner(expr, subqueries, start, end, &mut visited_subs)
+}
+
+fn expr_reads_column_range_inner(
+    expr: &EvalExpr,
+    subqueries: &[crate::SubPlan],
+    start: usize,
+    end: usize,
+    visited_subs: &mut Vec<usize>,
+) -> bool {
     let mut cols = Vec::new();
     collect_column_refs(expr, &mut cols);
-    cols.into_iter().any(|col| col >= start && col < end)
+    if cols.into_iter().any(|col| col >= start && col < end) {
+        return true;
+    }
+    let mut sub_ids = Vec::new();
+    collect_expr_subquery_ids(expr, &mut sub_ids);
+    for id in sub_ids {
+        if visited_subs.contains(&id) {
+            continue;
+        }
+        visited_subs.push(id);
+        let Some(sub) = subqueries.get(id) else {
+            continue;
+        };
+        if sub.correlated
+            && plan_node_reads_column_range(&sub.plan, subqueries, start, end, visited_subs)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_expr_subquery_ids(expr: &EvalExpr, out: &mut Vec<usize>) {
+    match expr {
+        EvalExpr::ScalarSubquery(id) | EvalExpr::Exists { id, .. } => out.push(*id),
+        EvalExpr::InSubquery { subject, id, .. } => {
+            out.push(*id);
+            collect_expr_subquery_ids(subject, out);
+        }
+        EvalExpr::InSubqueryRow { subjects, id, .. } => {
+            out.push(*id);
+            for s in subjects {
+                collect_expr_subquery_ids(s, out);
+            }
+        }
+        EvalExpr::Unary { operand, .. }
+        | EvalExpr::Cast { operand, .. }
+        | EvalExpr::Subcolumn { operand, .. }
+        | EvalExpr::IsNull(operand)
+        | EvalExpr::NotNull(operand) => collect_expr_subquery_ids(operand, out),
+        EvalExpr::Arith { left, right, .. }
+        | EvalExpr::Concat { left, right }
+        | EvalExpr::Compare { left, right, .. }
+        | EvalExpr::And(left, right)
+        | EvalExpr::Or(left, right)
+        | EvalExpr::NullIf { left, right, .. } => {
+            collect_expr_subquery_ids(left, out);
+            collect_expr_subquery_ids(right, out);
+        }
+        EvalExpr::Logic { args, .. }
+        | EvalExpr::Coalesce(args)
+        | EvalExpr::Func { args, .. }
+        | EvalExpr::Array(args)
+        | EvalExpr::Tuple(args) => {
+            for arg in args {
+                collect_expr_subquery_ids(arg, out);
+            }
+        }
+        EvalExpr::HigherOrderFunc { args, lambdas, .. } => {
+            for arg in args {
+                collect_expr_subquery_ids(arg, out);
+            }
+            for lambda in lambdas {
+                collect_expr_subquery_ids(&lambda.body, out);
+            }
+        }
+        EvalExpr::Between {
+            subject, low, high, ..
+        } => {
+            collect_expr_subquery_ids(subject, out);
+            collect_expr_subquery_ids(low, out);
+            collect_expr_subquery_ids(high, out);
+        }
+        EvalExpr::InList { subject, items, .. } => {
+            collect_expr_subquery_ids(subject, out);
+            for item in items {
+                collect_expr_subquery_ids(item, out);
+            }
+        }
+        EvalExpr::Like {
+            subject,
+            pattern,
+            escape,
+            ..
+        } => {
+            collect_expr_subquery_ids(subject, out);
+            collect_expr_subquery_ids(pattern, out);
+            if let Some(esc) = escape {
+                collect_expr_subquery_ids(esc, out);
+            }
+        }
+        EvalExpr::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            if let Some(op) = operand {
+                collect_expr_subquery_ids(op, out);
+            }
+            for w in whens {
+                collect_expr_subquery_ids(&w.when, out);
+                collect_expr_subquery_ids(&w.then, out);
+            }
+            if let Some(el) = else_expr {
+                collect_expr_subquery_ids(el, out);
+            }
+        }
+        EvalExpr::Map(entries) => {
+            for (k, v) in entries {
+                collect_expr_subquery_ids(k, out);
+                collect_expr_subquery_ids(v, out);
+            }
+        }
+        EvalExpr::Literal(_) | EvalExpr::Column(_) | EvalExpr::Now(_) => {}
+    }
+}
+
+fn plan_node_reads_column_range(
+    node: &PlanNode,
+    subqueries: &[crate::SubPlan],
+    start: usize,
+    end: usize,
+    visited_subs: &mut Vec<usize>,
+) -> bool {
+    let check_expr = |e: &EvalExpr, vis: &mut Vec<usize>| {
+        expr_reads_column_range_inner(e, subqueries, start, end, vis)
+    };
+    match node {
+        PlanNode::SortingKeyScan(scan) => {
+            scan.prewhere
+                .as_ref()
+                .is_some_and(|e| check_expr(e, visited_subs))
+                || scan.key.iter().any(|term| {
+                    key_term_reads_column_range(term, subqueries, start, end, visited_subs)
+                })
+        }
+        PlanNode::Filter { input, predicate } => {
+            check_expr(predicate, visited_subs)
+                || plan_node_reads_column_range(input, subqueries, start, end, visited_subs)
+        }
+        PlanNode::Project { input, exprs, .. } | PlanNode::Expand { input, exprs, .. } => {
+            exprs.iter().any(|e| check_expr(e, visited_subs))
+                || plan_node_reads_column_range(input, subqueries, start, end, visited_subs)
+        }
+        PlanNode::Sort { input, keys, .. } => {
+            keys.iter().any(|k| check_expr(&k.expr, visited_subs))
+                || plan_node_reads_column_range(input, subqueries, start, end, visited_subs)
+        }
+        PlanNode::Limit {
+            input,
+            limit,
+            offset,
+            tie_keys,
+        } => {
+            matches!(limit, Some(crate::RowBound::Deferred(e)) if check_expr(e, visited_subs))
+                || matches!(offset, Some(crate::RowBound::Deferred(e)) if check_expr(e, visited_subs))
+                || tie_keys.iter().any(|k| check_expr(&k.expr, visited_subs))
+                || plan_node_reads_column_range(input, subqueries, start, end, visited_subs)
+        }
+        PlanNode::Distinct { input, .. }
+        | PlanNode::Loop { input, .. }
+        | PlanNode::Parallel { input } => {
+            plan_node_reads_column_range(input, subqueries, start, end, visited_subs)
+        }
+        PlanNode::DistinctOn(d) => {
+            d.keys.iter().any(|k| check_expr(k, visited_subs))
+                || plan_node_reads_column_range(&d.input, subqueries, start, end, visited_subs)
+        }
+        PlanNode::LimitBy(lb) => {
+            lb.keys.iter().any(|k| check_expr(k, visited_subs))
+                || plan_node_reads_column_range(&lb.input, subqueries, start, end, visited_subs)
+        }
+        PlanNode::Fill(f) => {
+            plan_node_reads_column_range(&f.input, subqueries, start, end, visited_subs)
+        }
+        PlanNode::Unpivot(u) => {
+            plan_node_reads_column_range(&u.input, subqueries, start, end, visited_subs)
+        }
+        PlanNode::Aggregate(a) => {
+            a.group_by.iter().any(|e| check_expr(e, visited_subs))
+                || a.aggregates.iter().any(|c| {
+                    c.args.iter().any(|e| check_expr(e, visited_subs))
+                        || c.filter
+                            .as_ref()
+                            .is_some_and(|e| check_expr(e, visited_subs))
+                        || c.order_by.iter().any(|k| check_expr(&k.expr, visited_subs))
+                })
+                || a.having
+                    .as_ref()
+                    .is_some_and(|e| check_expr(e, visited_subs))
+                || plan_node_reads_column_range(&a.input, subqueries, start, end, visited_subs)
+        }
+        PlanNode::Window(w) => {
+            w.functions.iter().any(|wf| {
+                wf.partition_by.iter().any(|e| check_expr(e, visited_subs))
+                    || wf
+                        .order_by
+                        .iter()
+                        .any(|k| check_expr(&k.expr, visited_subs))
+            }) || plan_node_reads_column_range(&w.input, subqueries, start, end, visited_subs)
+        }
+        PlanNode::Join(j) => {
+            j.on.as_ref().is_some_and(|e| check_expr(e, visited_subs))
+                || match &j.strategy {
+                    crate::JoinStrategy::NestedLoop => false,
+                    crate::JoinStrategy::Hash {
+                        left_keys,
+                        right_keys,
+                        ..
+                    } => left_keys
+                        .iter()
+                        .chain(right_keys.iter())
+                        .any(|e| check_expr(e, visited_subs)),
+                    crate::JoinStrategy::Asof {
+                        left_eq_keys,
+                        right_eq_keys,
+                        left_ineq_key,
+                        right_ineq_key,
+                        ..
+                    } => {
+                        left_eq_keys
+                            .iter()
+                            .chain(right_eq_keys.iter())
+                            .any(|e| check_expr(e, visited_subs))
+                            || check_expr(left_ineq_key, visited_subs)
+                            || check_expr(right_ineq_key, visited_subs)
+                    }
+                }
+                || plan_node_reads_column_range(&j.left, subqueries, start, end, visited_subs)
+                || plan_node_reads_column_range(&j.right, subqueries, start, end, visited_subs)
+        }
+        PlanNode::LateralJoin(lj) => {
+            lj.on.as_ref().is_some_and(|e| check_expr(e, visited_subs))
+                || plan_node_reads_column_range(&lj.left, subqueries, start, end, visited_subs)
+                || match &lj.right {
+                    crate::LateralRight::Subquery(sub) => {
+                        plan_node_reads_column_range(sub, subqueries, start, end, visited_subs)
+                    }
+                    crate::LateralRight::TableFunction { .. } => false,
+                }
+        }
+        PlanNode::SetOp(s) => {
+            plan_node_reads_column_range(&s.left, subqueries, start, end, visited_subs)
+                || plan_node_reads_column_range(&s.right, subqueries, start, end, visited_subs)
+        }
+        PlanNode::Values { rows } => rows
+            .iter()
+            .any(|row| row.iter().any(|e| check_expr(e, visited_subs))),
+        _ => false,
+    }
+}
+
+fn key_term_reads_column_range(
+    term: &crate::KeyTerm,
+    subqueries: &[crate::SubPlan],
+    start: usize,
+    end: usize,
+    visited_subs: &mut Vec<usize>,
+) -> bool {
+    match term {
+        crate::KeyTerm::Union(branches) => branches.iter().any(|terms| {
+            terms
+                .iter()
+                .any(|t| key_term_reads_column_range(t, subqueries, start, end, visited_subs))
+        }),
+        crate::KeyTerm::Values(vals) => vals
+            .iter()
+            .any(|e| expr_reads_column_range_inner(e, subqueries, start, end, visited_subs)),
+        crate::KeyTerm::Range { low, high } => {
+            low.as_ref().is_some_and(|b| {
+                expr_reads_column_range_inner(&b.value, subqueries, start, end, visited_subs)
+            }) || high.as_ref().is_some_and(|b| {
+                expr_reads_column_range_inner(&b.value, subqueries, start, end, visited_subs)
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use coordinator_catalog::{
+        Capability, CatalogSnapshot, SortingKey, TableDef, table_def_from_ast,
+    };
+    use coordinator_sql::parse;
+    use coordinator_types::{
+        ActiveRoleSet, DatabaseId, ErrorCode, Privilege, RowPolicyDecision, RowPolicyOp,
+        RowPolicyPhase,
+    };
+
+    use crate::access_control::{SelectAccess, StatementAccess};
+    use crate::{PlanNode, QueryPlanner};
+
+    fn target_table() -> TableDef {
+        let mut ast = parse(
+            "CREATE TABLE t (id UInt64, tenant String, secret String) ENGINE = ColumnStore ORDER BY id",
+        )
+        .unwrap();
+        let coordinator_sql::Statement::CreateTable(create) = ast.statements.remove(0) else {
+            panic!("expected CREATE TABLE");
+        };
+        let mut def = table_def_from_ast(&create, None).unwrap();
+        def.storage.capabilities =
+            Capability::SortingKey | Capability::LightweightUpdate | Capability::LightweightDelete;
+        def.storage.sorting_key = Some(SortingKey {
+            columns: vec![0],
+            primary_len: 1,
+        });
+        def
+    }
+
+    struct InsertOnlyAccess {
+        restrict_select: bool,
+        allow_update: bool,
+        allow_delete: bool,
+        allow_select: bool,
+    }
+
+    impl SelectAccess for InsertOnlyAccess {
+        fn table_allowed(&self, _user: &str, _database: &str, _object: &str) -> bool {
+            self.allow_select
+        }
+        fn dictionary_allowed(&self, _user: &str, _database: &str, _object: &str) -> bool {
+            true
+        }
+        fn statement_allowed(
+            &self,
+            _user: &str,
+            privilege: Privilege,
+            _database: &str,
+            _object: &str,
+        ) -> bool {
+            match privilege {
+                Privilege::Insert => true,
+                Privilege::Update => self.allow_update,
+                Privilege::Delete => self.allow_delete,
+                Privilege::Select => self.allow_select,
+                _ => false,
+            }
+        }
+        fn row_policy_decision(
+            &self,
+            _user: &str,
+            _roles: &ActiveRoleSet,
+            _database: &str,
+            _table: &str,
+            op: RowPolicyOp,
+            _phase: RowPolicyPhase,
+        ) -> RowPolicyDecision {
+            if !self.restrict_select {
+                return RowPolicyDecision::Bypass;
+            }
+            match op {
+                RowPolicyOp::Select => RowPolicyDecision::Filter {
+                    permissive: vec!["1".to_owned()],
+                    restrictive: vec!["tenant = 'alice'".to_owned()],
+                },
+                _ => RowPolicyDecision::Filter {
+                    permissive: vec!["1".to_owned()],
+                    restrictive: vec![],
+                },
+            }
+        }
+    }
+
+    #[test]
+    fn conflict_insert_replace_and_merge_enforce_required_privileges_and_select_rls() {
+        let planner = QueryPlanner::new();
+        let catalog = CatalogSnapshot::single(DatabaseId::DEFAULT, vec![target_table()]);
+
+        let insert_only = InsertOnlyAccess {
+            restrict_select: false,
+            allow_update: false,
+            allow_delete: false,
+            allow_select: false,
+        };
+        for sql in [
+            "INSERT INTO t VALUES (1, 'a', 'x') ON CONFLICT (id) DO UPDATE SET secret = excluded.secret",
+            "REPLACE INTO t VALUES (1, 'a', 'x')",
+            "MERGE INTO t USING (SELECT 1 AS id) s ON t.id = s.id WHEN MATCHED THEN DO NOTHING",
+        ] {
+            let ast = parse(sql).unwrap();
+            let err = planner
+                .plan_for_snapshot(
+                    &ast.statements[0],
+                    &catalog,
+                    Arc::default(),
+                    StatementAccess::new("alice", &insert_only),
+                    None,
+                )
+                .expect_err(&format!("expected `{sql}` to be denied"));
+            assert_eq!(err.error_code(), ErrorCode::AccessDenied, "`{sql}`");
+        }
+
+        let with_rls = InsertOnlyAccess {
+            restrict_select: true,
+            allow_update: true,
+            allow_delete: true,
+            allow_select: true,
+        };
+        for (sql, expect_update) in [
+            (
+                "INSERT INTO t VALUES (1, 'b', 'x') ON CONFLICT (id) DO UPDATE SET secret = t.secret RETURNING secret",
+                true,
+            ),
+            ("REPLACE INTO t VALUES (1, 'b', 'x')", false),
+        ] {
+            let ast = parse(sql).unwrap();
+            let plan = planner
+                .plan_for_snapshot(
+                    &ast.statements[0],
+                    &catalog,
+                    Arc::default(),
+                    StatementAccess::new("alice", &with_rls),
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("expected `{sql}` to plan, got: {e}"));
+            let PlanNode::Insert(ins) = plan.root else {
+                panic!("expected Insert plan for `{sql}`");
+            };
+            let conflict = ins.on_conflict.expect("conflict plan");
+            let check = if expect_update {
+                conflict.rls_update_using.expect("rls_update_using")
+            } else {
+                conflict.rls_delete_using.expect("rls_delete_using")
+            };
+            let mut refs = Vec::new();
+            super::collect_column_refs(&check.expr, &mut refs);
+            assert!(
+                refs.contains(&1),
+                "`{sql}` must enforce SELECT USING predicate on `tenant` (col 1), got refs {refs:?}"
+            );
+        }
+    }
 }

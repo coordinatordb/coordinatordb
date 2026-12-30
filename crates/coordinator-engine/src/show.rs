@@ -410,8 +410,11 @@ impl SqlEngine {
                 .as_deref()
                 .or_else(|| catalog.database_name(db))
                 .unwrap_or(&self.current_name);
-            self.statement_access()
-                .check_table(db_name, &object.name.name)?;
+            self.statement_access().check_procedure(
+                coordinator_types::Privilege::Execute,
+                db_name,
+                &object.name.name,
+            )?;
             let def = catalog
                 .procedure_in(db, &object.name.name)?
                 .ok_or_else(|| {
@@ -650,8 +653,11 @@ impl SqlEngine {
                     .as_deref()
                     .or_else(|| db.and_then(|id| catalog.database_name(id)))
                     .unwrap_or(&self.current_name);
-                self.statement_access()
-                    .check_table(db_name, &object.name.name)?;
+                self.statement_access().check_procedure(
+                    coordinator_types::Privilege::Execute,
+                    db_name,
+                    &object.name.name,
+                )?;
                 db.is_some_and(|db| {
                     catalog
                         .procedure_in(db, &object.name.name)

@@ -5,12 +5,12 @@
  */
 
 use coordinator_catalog::TableDef;
-use coordinator_files::FileStore;
+use coordinator_files::{FileStore, TxCommitLog};
 use coordinator_types::{Error, Result, table_data_path};
 
 use crate::format::{self, BASE_SIZE, INDEX_ENTRY_SIZE};
 use crate::persistence::{FILE_NAME, TEMP_FILE_NAME};
-use crate::store::MemoryStoreRegistry;
+use crate::store::{MemTable, MemoryStoreRegistry};
 
 /** Apply one replicated delta frame to `table_id` (idempotent by `sequence`). */
 pub fn apply_replicated_frame(
@@ -20,6 +20,7 @@ pub fn apply_replicated_frame(
     frame_bytes: &[u8],
 ) -> Result<bool> {
     let store = files.caches().get::<MemoryStoreRegistry>();
+    store.bind_tx_log(TxCommitLog::of(files));
     let table = store.table(table_id);
     table.apply_replicated_frame(sequence, frame_bytes)
 }
@@ -29,13 +30,16 @@ pub fn apply_replicated_group(
     files: &dyn FileStore,
     frames: &[(u128, u64, Vec<u8>)],
 ) -> Result<bool> {
-    let mut applied_any = false;
-    for (table_id, sequence, frame_bytes) in frames {
-        if apply_replicated_frame(files, *table_id, *sequence, frame_bytes)? {
-            applied_any = true;
-        }
+    if frames.is_empty() {
+        return Ok(false);
     }
-    Ok(applied_any)
+    if frames.len() == 1 {
+        let (table_id, sequence, frame_bytes) = &frames[0];
+        return apply_replicated_frame(files, *table_id, *sequence, frame_bytes);
+    }
+    let store = files.caches().get::<MemoryStoreRegistry>();
+    store.bind_tx_log(TxCommitLog::of(files));
+    MemTable::apply_replicated_group(files, &store, frames)
 }
 
 /**
@@ -111,4 +115,70 @@ pub fn import_table_snapshot(
     crate::constraints::register(files, table, &shared);
     crate::constraints::sync_version(files, table_id, &shared);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use coordinator_columns::ColumnBuffer;
+    use coordinator_files::MemFiles;
+    use coordinator_types::{DataType, ErrorCode, Value};
+
+    use super::*;
+    use crate::block::{Block, BlockRef, BlockSchema};
+    use crate::version::{Version, VersionChange};
+
+    fn make_add_frame(commit: u64, block_id: u64, val: i64) -> Vec<u8> {
+        let base = Version {
+            next_block: block_id,
+            ..Version::default()
+        };
+        let mut change = VersionChange::new(&base);
+        let mut col = ColumnBuffer::new(&DataType::Int64);
+        col.push(Value::Int64(val)).unwrap();
+        change.adds.push(BlockRef::whole(Block::new(
+            block_id,
+            Arc::new(BlockSchema {
+                names: vec!["id".to_string()],
+                types: vec![DataType::Int64],
+            }),
+            vec![col],
+        )));
+        change.next_block = block_id + 1;
+        format::encode_frame(commit, &change).unwrap()
+    }
+
+    #[test]
+    fn apply_replicated_frame_rejects_sequence_gap() {
+        let files = MemFiles::new();
+        let frame2 = make_add_frame(2, 1, 10);
+        let err = apply_replicated_frame(&files, 101, 2, &frame2).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::FormatError);
+        let store = files.caches().get::<MemoryStoreRegistry>();
+        assert_eq!(store.table(101).commit_sequence(), 0);
+        assert_eq!(store.table(101).current().rows, 0);
+    }
+
+    #[test]
+    fn apply_replicated_group_is_atomic_on_validation_failure() {
+        let files = MemFiles::new();
+        let valid_t1 = make_add_frame(1, 1, 10);
+        let gap_t2 = make_add_frame(2, 1, 20);
+        let err = apply_replicated_group(&files, &[(201, 1, valid_t1.clone()), (202, 2, gap_t2)])
+            .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::FormatError);
+
+        // Table 201 must remain completely untouched because table 202 failed validation.
+        let store = files.caches().get::<MemoryStoreRegistry>();
+        assert_eq!(store.table(201).commit_sequence(), 0);
+        assert_eq!(store.table(201).current().rows, 0);
+        assert_eq!(store.table(202).commit_sequence(), 0);
+
+        // Now apply a valid two-table group atomically.
+        let valid_t2 = make_add_frame(1, 1, 20);
+        assert!(apply_replicated_group(&files, &[(201, 1, valid_t1), (202, 1, valid_t2)]).unwrap());
+        assert_eq!(store.table(201).current().rows, 1);
+        assert_eq!(store.table(202).current().rows, 1);
+    }
 }

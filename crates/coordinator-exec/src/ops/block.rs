@@ -126,7 +126,7 @@ pub(crate) fn build<'e>(
                 && let Some(bound) =
                     super::window::top_n::row_number_filter_bound(predicate, win_reg)
             {
-                let required = window_required_columns(window, exprs, input_schema.len());
+                let required = window_required_columns(window, exprs, input_schema.len(), env);
                 if let Some(cursor) = super::window::top_n::block_window_top_n(
                     window,
                     env,
@@ -527,8 +527,12 @@ pub(crate) fn build<'e>(
                         input_schema.len(),
                     )
                 {
-                    top_n.required =
-                        Some(window_required_columns(window, exprs, input_schema.len()));
+                    top_n.required = Some(window_required_columns(
+                        window,
+                        exprs,
+                        input_schema.len(),
+                        env,
+                    ));
                     if let Some(top_cursor) =
                         super::window::top_n::block_window_top_n(window, env, input_schema, top_n)?
                     {
@@ -778,10 +782,18 @@ pub(crate) fn plan_sorted_by(node: &PlanNode, keys: &[SortKey]) -> bool {
 }
 
 /** Compute the bitmask of `window.input` registers needed by the window and a direct projection. */
+/** Whether `expr` references any correlated subquery whose inner plan reads outer columns. */
+pub(super) fn has_correlated_subquery(expr: &EvalExpr, env: Env<'_>) -> bool {
+    coordinator_expr::subquery_refs(expr)
+        .into_iter()
+        .any(|id| env.plan.subqueries.get(id).is_none_or(|sub| sub.correlated))
+}
+
 fn window_required_columns(
     window: &coordinator_plan::Window,
     project_exprs: &[EvalExpr],
     input_width: usize,
+    env: Env<'_>,
 ) -> Vec<bool> {
     let mut required = vec![false; input_width];
     for expr in project_exprs
@@ -792,6 +804,10 @@ fn window_required_columns(
                 .chain(wf.order_by.iter().map(|k| &k.expr))
         }))
     {
+        if has_correlated_subquery(expr, env) {
+            required.fill(true);
+            return required;
+        }
         for r in coordinator_expr::column_refs(expr) {
             if r < input_width {
                 required[r] = true;
@@ -885,41 +901,33 @@ pub(super) fn plan_schema(node: &PlanNode, env: Env<'_>) -> Result<Option<Arc<Bl
         )))),
         PlanNode::ExchangeScan { types, .. } => Ok(Some(Arc::new(BlockSchema::new(types.clone())))),
         PlanNode::Join(join) => {
-            use coordinator_plan::JoinType;
             let Some(left) = plan_schema(&join.left, env)? else {
                 return Ok(None);
             };
-            match join.join_type {
-                JoinType::Semi | JoinType::Anti => Ok(Some(left)),
-                JoinType::RightSemi | JoinType::RightAnti => plan_schema(&join.right, env),
-                _ => {
-                    let Some(right) = plan_schema(&join.right, env)? else {
-                        return Ok(None);
-                    };
-                    let left_null = matches!(join.join_type, JoinType::Right | JoinType::Full)
-                        && !join.left_fill.is_empty();
-                    let right_null = matches!(
-                        join.join_type,
-                        JoinType::Left | JoinType::Full | JoinType::AsofLeft
-                    ) && !join.right_fill.is_empty();
-                    let mut types = Vec::with_capacity(left.len() + right.len());
-                    for ty in left.types() {
-                        types.push(if left_null {
-                            ty.clone().make_nullable()
-                        } else {
-                            ty.clone()
-                        });
-                    }
-                    for ty in right.types() {
-                        types.push(if right_null {
-                            ty.clone().make_nullable()
-                        } else {
-                            ty.clone()
-                        });
-                    }
-                    Ok(Some(Arc::new(BlockSchema::new(types))))
-                }
+            let Some(right) = plan_schema(&join.right, env)? else {
+                return Ok(None);
+            };
+            // Every `PlanNode::Join` — including `Semi`, `Anti`, `RightSemi`, and `RightAnti` —
+            // preserves the flat `left ++ right` register layout (`left_width + right_width`),
+            // matching `BlockHashJoin::output_schema`, `MembershipJoin`, and row-mode joins.
+            let left_null = !join.left_fill.is_empty();
+            let right_null = !join.right_fill.is_empty();
+            let mut types = Vec::with_capacity(left.len() + right.len());
+            for ty in left.types() {
+                types.push(if left_null {
+                    ty.clone().make_nullable()
+                } else {
+                    ty.clone()
+                });
             }
+            for ty in right.types() {
+                types.push(if right_null {
+                    ty.clone().make_nullable()
+                } else {
+                    ty.clone()
+                });
+            }
+            Ok(Some(Arc::new(BlockSchema::new(types))))
         }
         PlanNode::SingleRow => Ok(Some(Arc::new(BlockSchema::new(Vec::new())))),
         PlanNode::Parallel { input } => plan_schema(input, env),
@@ -1892,9 +1900,19 @@ fn try_fused_sort_filter_window_top_n<'e>(
     };
     top_n.per_partition = top_n.per_partition.min(k);
     if let Some(&(exprs, _)) = inner_projs.last() {
-        top_n.required = Some(window_required_columns(window, exprs, input_schema.len()));
+        top_n.required = Some(window_required_columns(
+            window,
+            exprs,
+            input_schema.len(),
+            env,
+        ));
     } else if let Some(&(exprs, _)) = outer_projs.last() {
-        top_n.required = Some(window_required_columns(window, exprs, input_schema.len()));
+        top_n.required = Some(window_required_columns(
+            window,
+            exprs,
+            input_schema.len(),
+            env,
+        ));
     }
     let Some(mut cursor) =
         super::window::top_n::block_window_top_n(window, env, input_schema, top_n)?

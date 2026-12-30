@@ -1014,11 +1014,15 @@ impl ColumnWriter {
         macro_rules! track {
             ($values:expr, $decode:expr, $encode:expr, $invalid:expr) => {{
                 let values = $values;
-                let [mut lo, mut hi] = self
-                    .bounds
-                    .map(|pair| pair.map($decode))
-                    .unwrap_or([values[first as usize]; 2]);
+                let [mut lo, mut hi] = match self.bounds {
+                    Some(pair) => pair.map($decode),
+                    None => {
+                        self.bound_rows = [start, start];
+                        [values[first as usize]; 2]
+                    }
+                };
                 if $invalid(lo) {
+                    self.bounds = Some([$encode(lo); 2]);
                     return;
                 }
                 for (offset, &source) in rows.iter().enumerate() {

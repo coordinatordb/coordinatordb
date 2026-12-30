@@ -753,6 +753,37 @@ impl SequenceDef {
     }
 
     /**
+     * Validate that a sequence step `increment` is non-zero and fits within the signed step
+     * range of `data_type` (`type_min..=type_max` for signed types, `-type_max..=type_max`
+     * for unsigned `UInt64` so descending unsigned sequences are supported).
+     *
+     * # Errors
+     *
+     * `INVALID_DEFINITION` when `increment` is `0` or outside the valid step bounds.
+     */
+    fn validate_increment(
+        increment: i128,
+        data_type: &DataType,
+        type_min: i128,
+        type_max: i128,
+    ) -> Result<()> {
+        if increment == 0 {
+            return Err(Error::new(
+                ErrorCode::InvalidDefinition,
+                "INCREMENT must not be zero",
+            ));
+        }
+        let min_increment = if type_min < 0 { type_min } else { -type_max };
+        if increment < min_increment || increment > type_max {
+            return Err(Error::new(
+                ErrorCode::InvalidDefinition,
+                format!("INCREMENT ({increment}) is out of range for type {data_type}"),
+            ));
+        }
+        Ok(())
+    }
+
+    /**
      * Resolve a sequence's `AS <type>` name to a supported integer [`DataType`].
      *
      * # Errors
@@ -819,18 +850,7 @@ impl SequenceDef {
         };
         let (type_min, type_max) = Self::type_bounds(&data_type)?;
         let increment = options.increment.unwrap_or(1);
-        if increment == 0 {
-            return Err(Error::new(
-                ErrorCode::InvalidDefinition,
-                "INCREMENT must not be zero",
-            ));
-        }
-        if increment < type_min || increment > type_max {
-            return Err(Error::new(
-                ErrorCode::InvalidDefinition,
-                format!("INCREMENT ({increment}) is out of range for type {data_type}"),
-            ));
-        }
+        Self::validate_increment(increment, &data_type, type_min, type_max)?;
         let default_min = if increment > 0 { 1 } else { type_min };
         let default_max = if increment > 0 {
             type_max
@@ -916,18 +936,7 @@ impl SequenceDef {
         };
         let (type_min, type_max) = Self::type_bounds(&data_type)?;
         let increment = opts.increment.unwrap_or(self.increment);
-        if increment == 0 {
-            return Err(Error::new(
-                ErrorCode::InvalidDefinition,
-                "INCREMENT must not be zero",
-            ));
-        }
-        if increment < type_min || increment > type_max {
-            return Err(Error::new(
-                ErrorCode::InvalidDefinition,
-                format!("INCREMENT ({increment}) is out of range for type {data_type}"),
-            ));
-        }
+        Self::validate_increment(increment, &data_type, type_min, type_max)?;
         let default_min = if increment > 0 { 1 } else { type_min };
         let default_max = if increment > 0 {
             type_max
@@ -1407,5 +1416,86 @@ impl ProcedureDef {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SequenceStateStore;
+    use coordinator_sql::{Statement, parse};
+
+    #[test]
+    fn descending_uint64_sequence_create_alter_and_advance() {
+        let ast = parse("CREATE SEQUENCE s AS UInt64 INCREMENT BY -1").unwrap();
+        let [Statement::CreateSequence(create)] = ast.statements.as_slice() else {
+            panic!("expected CREATE SEQUENCE");
+        };
+        let def = SequenceDef::from_create_ast(create, 101).unwrap();
+        assert_eq!(def.data_type, DataType::UInt64);
+        assert_eq!(def.increment, -1);
+        assert_eq!(def.min_value, 0);
+        assert_eq!(def.max_value, i128::from(u64::MAX));
+        assert_eq!(def.start_value, i128::from(u64::MAX));
+
+        let store = SequenceStateStore::new_in_memory();
+        let first = store.nextval(None, None, &def).unwrap();
+        assert_eq!(def.value_from_i128(first).unwrap(), Value::UInt64(u64::MAX));
+        let second = store.nextval(None, None, &def).unwrap();
+        assert_eq!(
+            def.value_from_i128(second).unwrap(),
+            Value::UInt64(u64::MAX - 1)
+        );
+
+        let bounded_ast = parse(
+            "CREATE SEQUENCE s2 AS UInt64 INCREMENT BY -5 MINVALUE 0 MAXVALUE 10 START WITH 10",
+        )
+        .unwrap();
+        let [Statement::CreateSequence(create2)] = bounded_ast.statements.as_slice() else {
+            panic!("expected CREATE SEQUENCE");
+        };
+        let def2 = SequenceDef::from_create_ast(create2, 102).unwrap();
+        assert_eq!(store.nextval(None, None, &def2).unwrap(), 10);
+        assert_eq!(store.nextval(None, None, &def2).unwrap(), 5);
+        assert_eq!(store.nextval(None, None, &def2).unwrap(), 0);
+        assert_eq!(
+            store.nextval(None, None, &def2).unwrap_err().error_code(),
+            ErrorCode::SequenceExhausted
+        );
+
+        let alter_ast = parse("ALTER SEQUENCE s INCREMENT BY -10").unwrap();
+        let [Statement::AlterSequence(alter)] = alter_ast.statements.as_slice() else {
+            panic!("expected ALTER SEQUENCE");
+        };
+        let (altered, restart) = def.apply_change(alter).unwrap();
+        assert_eq!(altered.increment, -10);
+        assert_eq!(restart, None);
+
+        let extreme_ok = SequenceDef::from_options(
+            103,
+            "s3".into(),
+            DataType::UInt64,
+            &SequenceOptions {
+                increment: Some(-i128::from(u64::MAX)),
+                ..SequenceOptions::default()
+            },
+            None,
+            None,
+        );
+        assert!(extreme_ok.is_ok());
+
+        let extreme_oob = SequenceDef::from_options(
+            104,
+            "s4".into(),
+            DataType::UInt64,
+            &SequenceOptions {
+                increment: Some(-i128::from(u64::MAX) - 1),
+                ..SequenceOptions::default()
+            },
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(extreme_oob.error_code(), ErrorCode::InvalidDefinition);
     }
 }

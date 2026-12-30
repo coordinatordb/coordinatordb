@@ -429,16 +429,27 @@ impl BinaryBlockDecoder {
                     .expect("block progress was initialized")
                     .column_reserved = reserved;
             }
-            let mut values = Vec::with_capacity(rows);
-            let used = if rows == 0 {
-                0
+            let (values, used) = if rows == 0 {
+                (Vec::new(), 0)
             } else {
                 if !finish && self.retry_at > self.buffer.len() {
                     return Ok(());
                 }
+                // Every column encoding requires at least one byte per row; wait for more input
+                // (or report EOF on finish) before allocating per-row storage.
+                if self.buffer.len() < rows {
+                    return self.incomplete(
+                        finish,
+                        Error::new(
+                            ErrorCode::AttemptToReadAfterEof,
+                            "binary_column_blocks input ends before its declared column rows",
+                        ),
+                    );
+                }
+                let mut values = Vec::with_capacity(rows);
                 let mut input = self.buffer.as_slice();
                 let mem_before = self.memory.bytes();
-                match read_column_with_budget(
+                let used = match read_column_with_budget(
                     &data_type,
                     rows,
                     &mut input,
@@ -457,7 +468,8 @@ impl BinaryBlockDecoder {
                             .shrink(self.memory.bytes().saturating_sub(mem_before));
                         return Err(error);
                     }
-                }
+                };
+                (values, used)
             };
             if rows != 0 {
                 let reserved = std::mem::take(
@@ -1107,5 +1119,23 @@ mod tests {
             .push(&bytes)
             .unwrap_err();
         assert_eq!(error.error_code(), ErrorCode::FormatError);
+    }
+
+    #[test]
+    fn truncated_high_row_count_column_fails_eof_without_preallocating_rows() {
+        let mut bytes = Vec::new();
+        write_var_uint(1, &mut bytes);
+        write_var_uint(1_000_000, &mut bytes);
+        write_header_string("pair", &mut bytes);
+        write_header_string("Tuple(UInt8, String)", &mut bytes);
+
+        let config = InputConfig {
+            max_record_bytes: 2 * 1024 * 1024,
+            ..InputConfig::default()
+        };
+        let mut decoder = BinaryBlockDecoder::infer(config);
+        assert!(decoder.push(&bytes).unwrap().is_empty());
+        let error = decoder.finish().unwrap_err();
+        assert_eq!(error.error_code(), ErrorCode::AttemptToReadAfterEof);
     }
 }

@@ -85,6 +85,30 @@ impl QueryPlanner {
     }
 
     /**
+     * Validate a `CREATE [OR REPLACE] [TEMPORARY] FUNCTION` definition under the caller's
+     * statement access policy and external-input resources.
+     *
+     * # Errors
+     *
+     * See [`crate::bind::validate_user_function_with_access`].
+     */
+    pub fn validate_user_function_with_access(
+        &self,
+        create: &coordinator_sql::CreateFunction,
+        catalog: &dyn Catalog,
+        input_resources: Arc<coordinator_functions::TableFunctionBindResources>,
+        access: crate::StatementAccess<'_>,
+    ) -> Result<()> {
+        crate::bind::validate_user_function_with_access(
+            create,
+            &self.registry,
+            catalog,
+            input_resources,
+            access,
+        )
+    }
+
+    /**
      * Return names of user-defined functions in `catalog` whose body calls `target`.
      *
      * # Errors
@@ -766,7 +790,29 @@ impl QueryPlanner {
         catalog: &dyn Catalog,
         params: &QueryParams,
     ) -> Result<Option<(Value, DataType)>> {
-        let mut ctx = PlanCtx::new(&self.registry, catalog);
+        self.eval_constant_arg_with_access(
+            expr,
+            catalog,
+            params,
+            Arc::default(),
+            crate::StatementAccess::allow_all(),
+        )
+    }
+
+    /**
+     * Same as [`Self::eval_constant_arg`], enforcing `access` and `input_resources` while
+     * binding so unauthorized subqueries or external table functions fail with `ACCESS_DENIED`
+     * instead of probing schema metadata before subquery rejection.
+     */
+    pub fn eval_constant_arg_with_access(
+        &self,
+        expr: &coordinator_sql::Expr,
+        catalog: &dyn Catalog,
+        params: &QueryParams,
+        input_resources: Arc<coordinator_functions::TableFunctionBindResources>,
+        access: crate::StatementAccess<'_>,
+    ) -> Result<Option<(Value, DataType)>> {
+        let mut ctx = PlanCtx::with_access(&self.registry, catalog, input_resources, access);
         ctx.params = params.clone();
         let bound = crate::bind::bind_typed(&crate::bind::Scope::empty(), &mut ctx, expr)?;
         if !ctx.subqueries.is_empty() {

@@ -188,6 +188,22 @@ fn extract_i128(val: &Value) -> Result<Option<i128>> {
                 )
             })
         }
+        Value::Int256(n) => n.to_i128().map(Some).ok_or_else(|| {
+            Error::new(
+                ErrorCode::InvalidArgument,
+                "setval value is out of supported integer range",
+            )
+        }),
+        Value::UInt256(n) => n
+            .to_u128()
+            .and_then(|u| i128::try_from(u).ok())
+            .map(Some)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::InvalidArgument,
+                    "setval value is out of supported integer range",
+                )
+            }),
         _ => Err(Error::new(
             ErrorCode::IllegalTypeOfArgument,
             "setval value must be an integer",
@@ -204,6 +220,8 @@ fn extract_bool(val: &Value) -> Result<Option<bool>> {
         Value::UInt64(u) => Ok(Some(*u != 0)),
         Value::Int128(_) => Ok(Some(val.as_i128().unwrap_or(0) != 0)),
         Value::UInt128(_) => Ok(Some(val.as_u128().unwrap_or(0) != 0)),
+        Value::Int256(n) => Ok(Some(!n.is_zero())),
+        Value::UInt256(n) => Ok(Some(!n.is_zero())),
         _ => Err(Error::new(
             ErrorCode::IllegalTypeOfArgument,
             "setval is_called flag must be Bool or integer",
@@ -464,5 +482,51 @@ impl ScalarFunction for SetVal {
 
     fn allow_constant_folding(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coordinator_types::{I256, U256};
+
+    #[test]
+    fn extract_i128_and_bool_handle_256_bit_integers() {
+        assert_eq!(
+            extract_i128(&Value::Int256(Box::new(I256::from_i128(-42)))).unwrap(),
+            Some(-42)
+        );
+        assert_eq!(
+            extract_i128(&Value::UInt256(Box::new(U256::from_u128(99)))).unwrap(),
+            Some(99)
+        );
+        assert_eq!(
+            extract_i128(&Value::Int256(Box::new(I256::MAX)))
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            extract_i128(&Value::UInt256(Box::new(U256::from_u128(u128::MAX))))
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            extract_bool(&Value::Int256(Box::new(I256::ZERO))).unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            extract_bool(&Value::Int256(Box::new(I256::from_i64(-1)))).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            extract_bool(&Value::UInt256(Box::new(U256::ZERO))).unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            extract_bool(&Value::UInt256(Box::new(U256::from_u64(1)))).unwrap(),
+            Some(true)
+        );
     }
 }

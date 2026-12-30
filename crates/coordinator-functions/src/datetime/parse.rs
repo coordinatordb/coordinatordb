@@ -345,6 +345,7 @@ struct ParsedFields {
     second: Option<i64>,
     micros: i64,
     epoch_seconds: Option<i64>,
+    epoch_negative: bool,
     tz_offset: Option<i32>,
     tz_zone: Option<TimeZone>,
 }
@@ -645,6 +646,7 @@ fn parse_with_tokens(input: &[u8], tokens: &[Token], zone: &TimeZone) -> Result<
             }
             Token::EpochSeconds => {
                 let start = pos;
+                let negative = input.get(pos) == Some(&b'-');
                 if matches!(input.get(pos), Some(b'+' | b'-')) {
                     pos += 1;
                 }
@@ -663,6 +665,7 @@ fn parse_with_tokens(input: &[u8], tokens: &[Token], zone: &TimeZone) -> Result<
                     .parse::<i64>()
                     .map_err(|_| parse_err("Epoch seconds value out of range"))?;
                 fields.epoch_seconds = Some(secs);
+                fields.epoch_negative = negative;
             }
             Token::Fraction => {
                 let start = pos;
@@ -721,7 +724,12 @@ fn parse_with_tokens(input: &[u8], tokens: &[Token], zone: &TimeZone) -> Result<
     }
 
     if let Some(epoch_secs) = fields.epoch_seconds {
-        let total = i128::from(epoch_secs) * 1_000_000 + i128::from(fields.micros);
+        let micros = if fields.epoch_negative {
+            -i128::from(fields.micros)
+        } else {
+            i128::from(fields.micros)
+        };
+        let total = i128::from(epoch_secs) * 1_000_000 + micros;
         return i64::try_from(total)
             .map_err(|_| parse_err("Parsed timestamp exceeds DateTime64(6) range"));
     }
@@ -831,4 +839,25 @@ fn parse_with_tokens(input: &[u8], tokens: &[Token], zone: &TimeZone) -> Result<
 
     let total = utc_secs * 1_000_000 + i128::from(fields.micros);
     i64::try_from(total).map_err(|_| parse_err("Parsed timestamp exceeds DateTime64(6) range"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_negative_epoch_with_fraction_preserves_sign() {
+        let tokens = compile_format(b"%s.%f").unwrap();
+        let utc = TimeZone::utc();
+        assert_eq!(
+            parse_with_tokens(b"-1.25", &tokens, &utc).unwrap(),
+            -1_250_000
+        );
+        assert_eq!(parse_with_tokens(b"-0.5", &tokens, &utc).unwrap(), -500_000);
+        assert_eq!(
+            parse_with_tokens(b"1.25", &tokens, &utc).unwrap(),
+            1_250_000
+        );
+        assert_eq!(parse_with_tokens(b"+0.5", &tokens, &utc).unwrap(), 500_000);
+    }
 }

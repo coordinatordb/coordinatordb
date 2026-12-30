@@ -338,6 +338,7 @@ pub(crate) fn read_data(
             let ends = read_offsets(rows, input, eof)?;
             let total = ends.last().copied().unwrap_or(0);
             check_count_with_eof(element, total, input.len(), eof)?;
+            let before = memory_bytes(memory);
             reserve_values(total as usize, memory)?;
             let mut items = Vec::new();
             read_data(
@@ -349,7 +350,7 @@ pub(crate) fn read_data(
                 eof,
                 memory,
             )?;
-            align_values(total as usize, &items, memory)?;
+            settle_values(before, &items, memory)?;
             split_arrays(&ends, items, out);
             Ok(())
         }
@@ -366,6 +367,7 @@ pub(crate) fn read_data(
         DataType::Tuple(def) => {
             let mut columns = Vec::with_capacity(def.elements.len());
             for (i, element) in def.elements.iter().enumerate() {
+                let before = memory_bytes(memory);
                 reserve_values(rows, memory)?;
                 let mut column = Vec::with_capacity(rows);
                 read_data(
@@ -377,7 +379,7 @@ pub(crate) fn read_data(
                     eof,
                     memory,
                 )?;
-                align_values(rows, &column, memory)?;
+                settle_values(before, &column, memory)?;
                 columns.push(column.into_iter());
             }
             zip_tuples(rows, columns, out);
@@ -388,6 +390,7 @@ pub(crate) fn read_data(
             let total = ends.last().copied().unwrap_or(0);
             check_count_with_eof(&def.key, total, input.len(), eof)?;
             let (mut keys, mut entries) = (Vec::new(), Vec::new());
+            let before_keys = memory_bytes(memory);
             reserve_values(total as usize, memory)?;
             read_data(
                 &def.key,
@@ -398,8 +401,9 @@ pub(crate) fn read_data(
                 eof,
                 memory,
             )?;
-            align_values(total as usize, &keys, memory)?;
+            settle_values(before_keys, &keys, memory)?;
             check_count_with_eof(&def.value, total, input.len(), eof)?;
+            let before_entries = memory_bytes(memory);
             reserve_values(total as usize, memory)?;
             read_data(
                 &def.value,
@@ -410,7 +414,7 @@ pub(crate) fn read_data(
                 eof,
                 memory,
             )?;
-            align_values(total as usize, &entries, memory)?;
+            settle_values(before_entries, &entries, memory)?;
             split_maps(&ends, keys, entries, out);
             Ok(())
         }
@@ -498,15 +502,18 @@ fn read_arrays(
         prefix = nested(prefix, 0)?;
         rows = total as usize;
     }
+    let before = memory_bytes(memory);
     reserve_values(rows, memory)?;
     let mut items = Vec::new();
     read_data(ty, prefix, rows, input, &mut items, eof, memory)?;
-    align_values(rows, &items, memory)?;
+    settle_values(before, &items, memory)?;
     for ends in layers.into_iter().rev() {
         reserve_values(ends.len(), memory)?;
         let mut arrays = Vec::with_capacity(ends.len());
         split_arrays(&ends, items, &mut arrays);
-        align_values(ends.len(), &arrays, memory)?;
+        // `items` were moved into `arrays`, so settle against `before` rather than
+        // re-charging nested element payloads on every array layer.
+        settle_values(before, &arrays, memory)?;
         items = arrays;
     }
     out.extend(items);
@@ -539,6 +546,11 @@ pub(crate) fn read_nullable(
     Ok(())
 }
 
+/** Current reserved bytes tracked by `memory`, or `0` when untracked. */
+pub(crate) fn memory_bytes(memory: &Option<&mut Reservation>) -> u64 {
+    memory.as_deref().map_or(0, |m| m.bytes())
+}
+
 /** Reserve the top-level values of a nested column before its vector is allocated. */
 pub(crate) fn reserve_values(rows: usize, memory: &mut Option<&mut Reservation>) -> Result<()> {
     if let Some(memory) = memory {
@@ -555,19 +567,37 @@ pub(crate) fn reserve_values(rows: usize, memory: &mut Option<&mut Reservation>)
     Ok(())
 }
 
-/** Settle a nested vector reservation to the actual values, including heap payloads. */
-pub(crate) fn align_values(
-    rows: usize,
+/**
+ * Settle the reservation delta accumulated since `before` to the actual footprint of
+ * `values` (including heap payloads).
+ *
+ * Measuring against `before` prevents nested readers (`Array`, `Tuple`, `Map`, `Dynamic`,
+ * `LowCardinality`) from charging child payloads once per nesting level.
+ *
+ * # Errors
+ *
+ * Returns `FORMAT_ERROR` if summing `value_bytes` overflows `usize`, or
+ * `MEMORY_LIMIT_EXCEEDED` if the tracker rejects the growth.
+ */
+pub(crate) fn settle_values(
+    before: u64,
     values: &[Value],
     memory: &mut Option<&mut Reservation>,
 ) -> Result<()> {
     if let Some(memory) = memory {
-        let reserved = rows * std::mem::size_of::<Value>();
-        let actual = values.iter().map(value_bytes).sum::<usize>();
-        if actual > reserved {
-            memory.grow((actual - reserved) as u64)?;
-        } else {
-            memory.shrink((reserved - actual) as u64);
+        let actual = values.iter().try_fold(0usize, |total, value| {
+            total.checked_add(value_bytes(value)).ok_or_else(|| {
+                coordinator_types::Error::new(
+                    ErrorCode::FormatError,
+                    "Native column memory size overflows usize",
+                )
+            })
+        })? as u64;
+        let charged = memory.bytes().saturating_sub(before);
+        if actual > charged {
+            memory.grow(actual - charged)?;
+        } else if charged > actual {
+            memory.shrink(charged - actual);
         }
     }
     Ok(())

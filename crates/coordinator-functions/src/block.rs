@@ -736,7 +736,8 @@ pub(crate) fn call(
         && matches!(types[0], DataType::String | DataType::FixedString(_))
         && let Some(width) = args[1].constant_value().and_then(|value| match value {
             Value::Int64(n) => Some(*n),
-            Value::UInt64(n) => Some(*n as i64),
+            // Unsigned widths past i64::MAX exceed any slice length; clamp instead of wrapping negative.
+            Value::UInt64(n) => Some((*n).min(i64::MAX as u64) as i64),
             _ => None,
         })
     {
@@ -1111,7 +1112,17 @@ pub(crate) fn call(
             }
             Ok(Some(Column::new(Arc::new(output))))
         }
-        "upper" | "lower" if args.len() == 1 => {
+        "upper" | "lower"
+            if args.len() == 1
+                && types[0]
+                    .remove_low_cardinality_recursive()
+                    .remove_nullable()
+                    .is_string_or_fixed_string()
+                && result
+                    .remove_low_cardinality_recursive()
+                    .remove_nullable()
+                    .is_string_or_fixed_string() =>
+        {
             let upper = call.name.as_ref() == "upper";
             let mut output = ColumnBuffer::new(result);
             output.reserve(rows);
@@ -1963,6 +1974,84 @@ mod tests {
                 &[str_col]
             ),
             vec![Value::UInt64(ts), Value::Null]
+        );
+    }
+
+    #[test]
+    fn string_blocks_handle_float16_substring_wide_right_and_nullable_or_dynamic_case() {
+        let str_ty = DataType::String;
+        let f16_ty = DataType::Float16;
+        let strings = col(&str_ty, &[Value::string("abcdef"), Value::string("hello")]);
+        let offsets = col(&f16_ty, &[Value::Float64(2.0), Value::Float64(3.0)]);
+        assert_eq!(
+            eval_block(
+                "substring",
+                &[ArgType::column(&str_ty), ArgType::column(&f16_ty)],
+                &[strings.clone(), offsets.clone()],
+            ),
+            vec![Value::string("bcdef"), Value::string("llo")]
+        );
+        let const_offset = Value::Float64(2.0);
+        let lengths = col(&f16_ty, &[Value::Float64(3.0), Value::Float64(2.0)]);
+        assert_eq!(
+            eval_block(
+                "substring",
+                &[
+                    ArgType::column(&str_ty),
+                    ArgType::known(&f16_ty, &const_offset),
+                    ArgType::column(&f16_ty),
+                ],
+                &[
+                    strings.clone(),
+                    Column::constant(f16_ty.clone(), const_offset.clone(), 2),
+                    lengths,
+                ],
+            ),
+            vec![Value::string("bcd"), Value::string("el")]
+        );
+
+        let wide = Value::UInt64(u64::MAX - 1);
+        assert_eq!(
+            eval_block(
+                "right",
+                &[
+                    ArgType::column(&str_ty),
+                    ArgType::known(&DataType::UInt64, &wide),
+                ],
+                &[strings, Column::constant(DataType::UInt64, wide.clone(), 2)],
+            ),
+            vec![Value::string("abcdef"), Value::string("hello")]
+        );
+
+        let nullable_fixed = DataType::FixedString(4).make_nullable();
+        let fixed_col = col(
+            &nullable_fixed,
+            &[Value::string("abCd"), Value::Null, Value::string("XyZz")],
+        );
+        assert_eq!(
+            eval_block(
+                "upper",
+                &[ArgType::column(&nullable_fixed)],
+                std::slice::from_ref(&fixed_col),
+            ),
+            vec![Value::string("ABCD"), Value::Null, Value::string("XYZZ")]
+        );
+        assert_eq!(
+            eval_block("lower", &[ArgType::column(&nullable_fixed)], &[fixed_col]),
+            vec![Value::string("abcd"), Value::Null, Value::string("xyzz")]
+        );
+
+        let dynamic_ty = DataType::from_name("Dynamic").unwrap();
+        let dynamic_col = col(
+            &dynamic_ty,
+            &[
+                Value::Dynamic(Box::new((DataType::String, Value::string("ab")))),
+                Value::Null,
+            ],
+        );
+        assert_eq!(
+            eval_block("upper", &[ArgType::column(&dynamic_ty)], &[dynamic_col]),
+            vec![Value::string("AB"), Value::Null]
         );
     }
 }

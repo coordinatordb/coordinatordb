@@ -304,13 +304,17 @@ fn shared_set_scan(set: &SetOp, catalog: &dyn Catalog) -> Option<(Box<PlanNode>,
         (!scan.final_merge
             && scan.key.is_empty()
             && scan.indexes.is_empty()
+            && scan.partition_filter.is_empty()
             && scan.projection_keys.is_empty()
             && scan.aggregate_projection.is_none()
             && scan.vector.is_none()
             && scan.text.is_none()
             && scan.qbit.is_none()
-            && scan.runtime_filters.is_empty())
-        .then_some((*key, scan))
+            && scan.runtime_filters.is_empty()
+            && scan.null_maps.is_empty()
+            && scan.lengths.is_empty()
+            && !scan.include_row_locator)
+            .then_some((*key, scan))
     }
 
     fn comparisons(predicate: &EvalExpr, output: &mut Vec<EvalExpr>) -> Option<()> {
@@ -351,6 +355,7 @@ fn shared_set_scan(set: &SetOp, catalog: &dyn Catalog) -> Option<(Box<PlanNode>,
         .storage
         .capabilities
         .contains(coordinator_catalog::Capability::DataSkippingIndex)
+        || def.columns.get(key).map(|c| &c.data_type) != Some(&DataType::UInt64)
     {
         return None;
     }
@@ -546,10 +551,17 @@ fn aggregate_splits(a: &Aggregate, prepared_scalars: &[bool]) -> bool {
                 .first()
                 .copied()
                 .unwrap_or(Collation::Binary);
-            call.order_by.is_empty()
-                && call
-                    .func
+            let mergeable = if call.distinct {
+                // Partial DISTINCT histories merge as unordered sets, so order-sensitive
+                // aggregates cannot preserve row order across parallel workers.
+                call.func
+                    .merges_in_any_order_with_params(&call.params, &call.arg_types, collation)
+            } else {
+                call.func
                     .merges_in_order_with_params(&call.params, &call.arg_types, collation)
+            };
+            call.order_by.is_empty()
+                && mergeable
                 && call
                     .args
                     .iter()
@@ -685,5 +697,73 @@ fn runs_anywhere_impl(expr: &EvalExpr, prepared_scalars: Option<&[bool]>) -> boo
             escape,
             ..
         } => runs(subject) && runs(pattern) && escape.as_deref().is_none_or(runs),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use coordinator_catalog::{
+        Capability, CatalogSnapshot, PartitionKey, SortingKey, TableDef, table_def_from_ast,
+    };
+    use coordinator_sql::{Expr, Statement, parse};
+    use coordinator_types::{DataType, DatabaseId};
+
+    use crate::{PlanNode, Planner, QueryPlanner};
+
+    fn partitioned_table() -> TableDef {
+        let ast = parse(
+            "CREATE TABLE t (id UInt64, p UInt32, x Int64) ENGINE = ColumnStore PARTITION BY p ORDER BY id",
+        )
+        .unwrap();
+        let Statement::CreateTable(create) = &ast.statements[0] else {
+            unreachable!()
+        };
+        let mut def = table_def_from_ast(create, None).unwrap();
+        def.storage.capabilities =
+            Capability::SortingKey | Capability::ParallelScan | Capability::DataSkippingIndex;
+        def.storage.sorting_key = Some(SortingKey {
+            columns: vec![0],
+            primary_len: 1,
+        });
+        def.storage.partition_key = Some(PartitionKey {
+            exprs: vec![Expr::Column {
+                schema: None,
+                table: None,
+                name: "p".to_owned(),
+            }],
+            data_types: vec![DataType::UInt32],
+            columns: vec![1],
+        });
+        def
+    }
+
+    fn plan_setop(sql: &str) -> crate::SetOp {
+        let ast = parse(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let catalog = CatalogSnapshot::single(DatabaseId::DEFAULT, vec![partitioned_table()]);
+        let plan = QueryPlanner::new()
+            .plan(&ast.statements[0], &catalog)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        match plan.root {
+            PlanNode::SetOp(set) => set,
+            other => panic!("expected SetOp root for `{sql}`, got {other:#?}"),
+        }
+    }
+
+    #[test]
+    fn shared_set_scan_skips_arms_with_partition_pruning_filters() {
+        // Non-partition predicates can safely share one physical scan.
+        let shared =
+            plan_setop("SELECT id FROM t WHERE x = 1 UNION DISTINCT SELECT id FROM t WHERE x = 2");
+        assert!(shared.shared_input.is_some());
+
+        // Partition-pruned arms must NOT reuse `left`'s `partition_filter` for both arms.
+        for op in ["UNION DISTINCT", "INTERSECT DISTINCT", "EXCEPT DISTINCT"] {
+            let sql = format!("SELECT id FROM t WHERE p = 1 {op} SELECT id FROM t WHERE p = 2");
+            let set = plan_setop(&sql);
+            assert!(
+                set.shared_input.is_none(),
+                "{sql} must not share left.partition_filter across arms"
+            );
+        }
     }
 }

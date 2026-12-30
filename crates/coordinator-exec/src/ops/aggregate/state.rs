@@ -58,13 +58,47 @@ impl GroupState {
 }
 
 type DistinctHashSet<T> = hashbrown::HashSet<T, foldhash::fast::FixedState>;
+type DistinctHashMap<K, V> = hashbrown::HashMap<K, V, foldhash::fast::FixedState>;
 
 pub(super) enum DistinctValues {
     U64(DistinctHashSet<u64>),
     I64(DistinctHashSet<i64>),
     F64(DistinctHashSet<u64>),
     String(DistinctHashSet<Box<[u8]>>),
-    Generic(DistinctHashSet<Vec<BlockKey>>),
+    /** Canonical keys mapped to the original first-seen argument tuple so merging
+     * collated or composite DISTINCT histories replays original values, not sort keys. */
+    Generic(DistinctHashMap<Vec<BlockKey>, Vec<Value>>),
+    /** Deduplicates by canonical `BlockKey` tuples while retaining original `Value`s in
+     *  first-seen order for non-binary collations and order-sensitive `DISTINCT` merges. */
+    Ordered {
+        seen: DistinctHashSet<Vec<BlockKey>>,
+        entries: Vec<(Vec<BlockKey>, Vec<Value>)>,
+    },
+}
+
+/**
+ * Whether `DISTINCT` tracking for `call` must preserve original `Value`s and first-seen
+ * insertion order across parallel partial merges:
+ * - Any non-binary argument collation (`BlockKey::SortKey` / collated `cell_key`) discards
+ *   the original string bytes, so merging by `BlockKey::value()` would feed raw ICU sort-key
+ *   bytes into the accumulator or fail `FixedString(N)` width checks.
+ * - Any order-sensitive associative aggregate (`!merges_in_any_order_with_params`, such as
+ *   `json_agg`, `json_object_agg`, `arg_min`, `arg_max`, or `min`/`max` on floats/collated
+ *   strings) depends on scan order, which hash-set iteration in [`DistinctSet::merge`] would
+ *   otherwise scramble.
+ */
+pub(super) fn preserves_distinct_order(call: &AggregateCall) -> bool {
+    let first_collation = call
+        .arg_collations
+        .first()
+        .copied()
+        .unwrap_or(Collation::Binary);
+    call.arg_collations.iter().any(|c| !c.is_binary())
+        || !call.func.merges_in_any_order_with_params(
+            &call.params,
+            &call.arg_types,
+            first_collation,
+        )
 }
 
 /** Exact distinct history with primitive/string paths and a tuple fallback. */
@@ -84,13 +118,12 @@ pub(in crate::ops) fn is_distinct_count(call: &AggregateCall) -> bool {
 
 impl DistinctSet {
     fn new(call: &AggregateCall) -> Self {
-        let binary = call
-            .arg_collations
-            .first()
-            .copied()
-            .unwrap_or(Collation::Binary)
-            == Collation::Binary;
-        let values = if call.args.len() == 1 && binary {
+        let values = if preserves_distinct_order(call) {
+            DistinctValues::Ordered {
+                seen: DistinctHashSet::default(),
+                entries: Vec::new(),
+            }
+        } else if call.args.len() == 1 {
             match call.arg_types[0].base() {
                 DataType::Bool
                 | DataType::UInt8
@@ -117,10 +150,10 @@ impl DistinctSet {
                 DataType::String | DataType::FixedString(_) => {
                     DistinctValues::String(DistinctHashSet::default())
                 }
-                _ => DistinctValues::Generic(DistinctHashSet::default()),
+                _ => DistinctValues::Generic(DistinctHashMap::default()),
             }
         } else {
-            DistinctValues::Generic(DistinctHashSet::default())
+            DistinctValues::Generic(DistinctHashMap::default())
         };
         Self {
             values,
@@ -418,9 +451,49 @@ impl DistinctSet {
                             )
                         })
                         .collect::<Vec<_>>();
-                    let bytes = key.iter().map(BlockKey::bytes).sum::<u64>();
-                    if values.insert(key) {
-                        held.grow(bytes)?;
+                    if let hashbrown::hash_map::Entry::Vacant(entry) = values.entry(key) {
+                        let key_bytes = entry.key().iter().map(BlockKey::bytes).sum::<u64>();
+                        let raw = if RETAIN {
+                            args.iter()
+                                .map(|column| column.value(row))
+                                .collect::<Result<Vec<_>>>()?
+                        } else {
+                            Vec::new()
+                        };
+                        let raw_bytes = row_bytes(&raw);
+                        entry.insert(raw);
+                        held.grow(key_bytes + raw_bytes)?;
+                        if RETAIN {
+                            retained.push(row as u32);
+                        }
+                    }
+                }
+            }
+            DistinctValues::Ordered { seen, entries } => {
+                for row in 0..rows {
+                    let key = args
+                        .iter()
+                        .enumerate()
+                        .map(|(index, column)| {
+                            crate::keys::column_key(
+                                column,
+                                row,
+                                call.arg_collations
+                                    .get(index)
+                                    .copied()
+                                    .unwrap_or(Collation::Binary),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    if !seen.contains(&key) {
+                        let row_vals = args
+                            .iter()
+                            .map(|column| column.value(row))
+                            .collect::<Result<Vec<_>>>()?;
+                        let key_bytes = key.iter().map(BlockKey::bytes).sum::<u64>();
+                        held.grow(key_bytes.saturating_mul(2) + row_bytes(&row_vals))?;
+                        seen.insert(key.clone());
+                        entries.push((key, row_vals));
                         if RETAIN {
                             retained.push(row as u32);
                         }
@@ -501,17 +574,21 @@ impl DistinctSet {
                         )
                     })
                     .collect::<Vec<_>>();
-                values.insert(key)
-            }
-        };
-        if inserted {
-            let bytes = match &self.values {
-                DistinctValues::U64(_) => size_of::<u64>(),
-                DistinctValues::I64(_) | DistinctValues::F64(_) => size_of::<u64>(),
-                DistinctValues::String(_) => {
-                    size_of::<Box<[u8]>>() + args[0].as_bytes(row).unwrap_or_default().len()
+                if let hashbrown::hash_map::Entry::Vacant(entry) = values.entry(key) {
+                    let raw = args
+                        .iter()
+                        .map(|column| column.value(row))
+                        .collect::<Result<Vec<_>>>()?;
+                    let bytes =
+                        entry.key().iter().map(BlockKey::bytes).sum::<u64>() + row_bytes(&raw);
+                    entry.insert(raw);
+                    held.grow(bytes)?;
+                    return Ok(true);
                 }
-                DistinctValues::Generic(_) => args
+                return Ok(false);
+            }
+            DistinctValues::Ordered { seen, entries } => {
+                let key = args
                     .iter()
                     .enumerate()
                     .map(|(index, column)| {
@@ -523,9 +600,32 @@ impl DistinctSet {
                                 .copied()
                                 .unwrap_or(Collation::Binary),
                         )
-                        .bytes()
                     })
-                    .sum::<u64>() as usize,
+                    .collect::<Vec<_>>();
+                if seen.contains(&key) {
+                    return Ok(false);
+                }
+                let row_vals = args
+                    .iter()
+                    .map(|column| column.value(row))
+                    .collect::<Result<Vec<_>>>()?;
+                let key_bytes = key.iter().map(BlockKey::bytes).sum::<u64>();
+                held.grow(key_bytes.saturating_mul(2) + row_bytes(&row_vals))?;
+                seen.insert(key.clone());
+                entries.push((key, row_vals));
+                return Ok(true);
+            }
+        };
+        if inserted {
+            let bytes = match &self.values {
+                DistinctValues::U64(_) => size_of::<u64>(),
+                DistinctValues::I64(_) | DistinctValues::F64(_) => size_of::<u64>(),
+                DistinctValues::String(_) => {
+                    size_of::<Box<[u8]>>() + args[0].as_bytes(row).unwrap_or_default().len()
+                }
+                DistinctValues::Generic(_) | DistinctValues::Ordered { .. } => {
+                    unreachable!("returned above")
+                }
             };
             held.grow(bytes as u64)?;
         }
@@ -535,11 +635,17 @@ impl DistinctSet {
     /** Insert a key materialized by the compatibility row evaluator. */
     #[inline]
     pub(super) fn insert_key(&mut self, mut key: Vec<BlockKey>) -> bool {
-        if matches!(self.values, DistinctValues::Generic(_)) {
-            let DistinctValues::Generic(values) = &mut self.values else {
-                unreachable!()
+        if let DistinctValues::Generic(values) = &mut self.values {
+            return match values.entry(key) {
+                hashbrown::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(Vec::new());
+                    true
+                }
+                hashbrown::hash_map::Entry::Occupied(_) => false,
             };
-            return values.insert(key);
+        }
+        if let DistinctValues::Ordered { seen, .. } = &mut self.values {
+            return seen.insert(key);
         }
         let key = key.pop();
         match (&mut self.values, key) {
@@ -592,7 +698,7 @@ impl DistinctSet {
             DistinctValues::F64(values) => values.len(),
             DistinctValues::I64(values) => values.len(),
             DistinctValues::String(values) => values.len(),
-            DistinctValues::Generic(_) => return None,
+            DistinctValues::Generic(_) | DistinctValues::Ordered { .. } => return None,
         })
     }
 
@@ -666,11 +772,38 @@ impl DistinctSet {
                 }
             }
             (DistinctValues::Generic(to), DistinctValues::Generic(from)) => {
-                for key in from {
-                    let bytes = key.iter().map(BlockKey::bytes).sum::<u64>();
-                    if to.insert(key.clone()) {
+                for (key, raw) in from {
+                    let bytes = key.iter().map(BlockKey::bytes).sum::<u64>() + row_bytes(&raw);
+                    if let hashbrown::hash_map::Entry::Vacant(entry) = to.entry(key) {
                         held.grow(bytes)?;
-                        added.push(key.into_iter().map(|key| key.value()).collect());
+                        let value = if raw.is_empty() {
+                            entry.key().iter().map(BlockKey::value).collect()
+                        } else {
+                            raw.clone()
+                        };
+                        entry.insert(raw);
+                        added.push(value);
+                    }
+                }
+            }
+            (
+                DistinctValues::Ordered {
+                    seen: to_seen,
+                    entries: to_entries,
+                },
+                DistinctValues::Ordered {
+                    entries: from_entries,
+                    ..
+                },
+            ) => {
+                for (key, row_vals) in from_entries {
+                    if !to_seen.contains(&key) {
+                        let key_bytes = key.iter().map(BlockKey::bytes).sum::<u64>();
+                        let bytes = key_bytes.saturating_mul(2) + row_bytes(&row_vals);
+                        held.grow(bytes)?;
+                        to_seen.insert(key.clone());
+                        to_entries.push((key, row_vals.clone()));
+                        added.push(row_vals);
                     }
                 }
             }
@@ -848,7 +981,26 @@ impl AggState {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use coordinator_columns::{Column, ColumnBuffer};
+    use coordinator_types::{TextCollator, intern_collator};
+
     use super::*;
+    use crate::memory::MemoryTracker;
+
+    struct PrefixLowerCollator;
+
+    impl TextCollator for PrefixLowerCollator {
+        fn name(&self) -> &str {
+            "test-prefix-lower"
+        }
+
+        fn write_sort_key(&self, bytes: &[u8], out: &mut Vec<u8>) {
+            out.push(0x01);
+            out.extend(bytes.iter().map(u8::to_ascii_lowercase));
+        }
+    }
 
     #[test]
     fn distinct_set_insert_key_admits_first_wrapped_null_once() {
@@ -869,5 +1021,146 @@ mod tests {
             !set.insert_key(vec![BlockKey::Null]),
             "BlockKey::Null shares the same NULL slot"
         );
+    }
+
+    #[test]
+    fn distinct_set_ordered_merge_preserves_original_collated_values_and_order() {
+        let collation = intern_collator("test-prefix-lower", |_| Ok(Arc::new(PrefixLowerCollator)))
+            .expect("intern test collator");
+        let tracker = MemoryTracker::new(0);
+        let mut held = Reservation::new(&tracker);
+
+        let make_col = |ty: &DataType, vals: &[&[u8]]| -> Column {
+            let mut buf = ColumnBuffer::new(ty);
+            for &bytes in vals {
+                buf.push(Value::String(bytes.into())).expect("push string");
+            }
+            Column::new(Arc::new(buf))
+        };
+
+        let mut left = DistinctSet {
+            values: DistinctValues::Ordered {
+                seen: DistinctHashSet::default(),
+                entries: Vec::new(),
+            },
+            dense_unsigned: None,
+            null: false,
+        };
+        let mut right = DistinctSet {
+            values: DistinctValues::Ordered {
+                seen: DistinctHashSet::default(),
+                entries: Vec::new(),
+            },
+            dense_unsigned: None,
+            null: false,
+        };
+
+        let dummy_call = AggregateCall {
+            func: Arc::new(DummyOrderedAgg),
+            params: Vec::new(),
+            args: Vec::new(),
+            arg_types: vec![DataType::FixedString(8)],
+            arg_collations: vec![collation],
+            distinct: true,
+            filter: None,
+            order_by: Vec::new(),
+            bound: coordinator_expr::BoundAggregate {
+                return_type: DataType::UInt64,
+                kernel: Arc::new(DummyKernel),
+            },
+        };
+
+        let left_col = make_col(&DataType::FixedString(8), &[b"Alpha\0\0\0", b"ALPHA\0\0\0"]);
+        let right_col = make_col(
+            &DataType::FixedString(8),
+            &[
+                b"alpha\0\0\0",
+                b"Gamma\0\0\0",
+                b"Beta\0\0\0\0",
+                b"Delta\0\0\0",
+            ],
+        );
+
+        let left_retained = left
+            .insert_block::<true>(&[left_col], &dummy_call, &mut held)
+            .expect("left insert_block");
+        assert_eq!(left_retained, vec![0]);
+
+        let right_retained = right
+            .insert_block::<true>(&[right_col], &dummy_call, &mut held)
+            .expect("right insert_block");
+        assert_eq!(right_retained, vec![0, 1, 2, 3]);
+
+        let added = left.merge(right, &mut held).expect("merge ordered sets");
+        // "alpha\0\0\0" matches "Alpha\0\0\0" under the test collator and must be skipped;
+        // the remaining values must keep their exact original 8-byte FixedString payloads
+        // (not the 9-byte synthetic sort key) in first-seen scan order.
+        assert_eq!(
+            added,
+            vec![
+                vec![Value::String(b"Gamma\0\0\0".to_vec().into_boxed_slice())],
+                vec![Value::String(b"Beta\0\0\0\0".to_vec().into_boxed_slice())],
+                vec![Value::String(b"Delta\0\0\0".to_vec().into_boxed_slice())],
+            ]
+        );
+    }
+
+    #[derive(Debug)]
+    struct DummyOrderedAgg;
+
+    impl coordinator_expr::AggregateFunction for DummyOrderedAgg {
+        fn bind(
+            &self,
+            _: &str,
+            _: &[DataType],
+            _: Collation,
+        ) -> Result<coordinator_expr::BoundAggregate> {
+            Ok(coordinator_expr::BoundAggregate {
+                return_type: DataType::UInt64,
+                kernel: Arc::new(DummyKernel),
+            })
+        }
+
+        fn merges_in_any_order(&self, _: &[DataType], _: Collation) -> bool {
+            false
+        }
+
+        fn merges_in_order(&self, _: &[DataType], _: Collation) -> bool {
+            true
+        }
+    }
+
+    #[derive(Debug)]
+    struct DummyKernel;
+
+    impl coordinator_expr::AggregateKernel for DummyKernel {
+        fn new_accumulator(&self) -> Box<dyn AggregateAccumulator> {
+            Box::new(DummyAcc)
+        }
+    }
+
+    #[derive(Debug)]
+    struct DummyAcc;
+
+    impl AggregateAccumulator for DummyAcc {
+        fn step(&mut self, _: &[Value], _: &mut dyn coordinator_expr::FnContext) -> Result<()> {
+            Ok(())
+        }
+
+        fn finalize(&mut self, _: &mut dyn coordinator_expr::FnContext) -> Result<Value> {
+            Ok(Value::UInt64(0))
+        }
+
+        fn write_state(&self, _: &mut Vec<u8>) -> Result<()> {
+            Ok(())
+        }
+
+        fn merge_state(&mut self, _: &mut &[u8]) -> Result<()> {
+            Ok(())
+        }
+
+        fn heap_bytes(&self) -> usize {
+            0
+        }
     }
 }

@@ -234,6 +234,51 @@ impl DiskRegistry {
             .retain(|candidate, _| !path_within(candidate, path));
     }
 
+    /** Return the cached disk for `path` or its nearest cached ancestor directory. */
+    fn cached_disk(&self, path: &str) -> Option<String> {
+        let locations = self.locations();
+        if let Some(disk) = locations.get(path) {
+            return Some(disk.clone());
+        }
+        let mut parent = path;
+        while let Some((prefix, _)) = parent.rsplit_once('/') {
+            if let Some(disk) = locations.get(prefix) {
+                return Some(disk.clone());
+            }
+            parent = prefix;
+        }
+        None
+    }
+
+    /** Cancel any unfinished moves inside `path` before deleting `path` across disks. */
+    fn cancel_moves_within(&self, path: &str) -> Result<()> {
+        let pending: Vec<(String, String)> = self
+            .moves()
+            .iter()
+            .filter(|(moved_dir, _)| path_within(moved_dir, path))
+            .map(|(moved_dir, (_, intent))| (moved_dir.clone(), intent.clone()))
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        for (_, intent) in &pending {
+            if self.default.exists(intent)? {
+                self.default.remove_file(intent)?;
+            }
+        }
+        self.default.sync_dir(MOVE_JOURNAL)?;
+        let mut moves = self.moves();
+        for (moved_dir, intent) in pending {
+            if moves
+                .get(&moved_dir)
+                .is_some_and(|(_, current)| current == &intent)
+            {
+                moves.remove(&moved_dir);
+            }
+        }
+        Ok(())
+    }
+
     /** Route a moved tree through its root, discarding every cached child location. */
     fn mark_moved(&self, path: &str, disk: &str) {
         let mut locations = self.locations();
@@ -357,7 +402,7 @@ impl FileStore for DiskRegistry {
         if self.disks.len() == 1 {
             return self.default.open(path);
         }
-        if let Some(disk) = self.locations().get(path).cloned() {
+        if let Some(disk) = self.cached_disk(path) {
             return self.store(&disk)?.open(path);
         }
         if self.default.exists(path)? {
@@ -380,7 +425,7 @@ impl FileStore for DiskRegistry {
         if self.disks.len() == 1 {
             return self.default.open_read(path);
         }
-        if let Some(disk) = self.locations().get(path).cloned() {
+        if let Some(disk) = self.cached_disk(path) {
             return self.store(&disk)?.open_read(path);
         }
         if self.default.exists(path)? {
@@ -407,7 +452,7 @@ impl FileStore for DiskRegistry {
         if self.disks.len() == 1 {
             return self.default.exists(path);
         }
-        if let Some(disk) = self.locations().get(path).cloned() {
+        if let Some(disk) = self.cached_disk(path) {
             return self.store(&disk)?.exists(path);
         }
         if self.default.exists(path)? {
@@ -427,7 +472,10 @@ impl FileStore for DiskRegistry {
     }
 
     fn is_dir(&self, path: &str) -> Result<bool> {
-        if let Some(disk) = self.locations().get(path).cloned() {
+        if self.disks.len() == 1 {
+            return self.default.is_dir(path);
+        }
+        if let Some(disk) = self.cached_disk(path) {
             return self.store(&disk)?.is_dir(path);
         }
         if self.default.is_dir(path)? {
@@ -459,6 +507,9 @@ impl FileStore for DiskRegistry {
     }
 
     fn remove_dir(&self, path: &str) -> Result<()> {
+        // Clear pending move intents before removing destination directories so a crash or
+        // subsequent restart never sees an intent pointing to a deleted destination.
+        self.cancel_moves_within(path)?;
         if self.disks.len() == 1 {
             self.default.remove_dir(path)?;
             self.forget(path);
@@ -572,6 +623,15 @@ impl FileStore for DiskRegistry {
     }
 
     fn rename_dir(&self, from: &str, to: &str) -> Result<()> {
+        let pending: Vec<String> = self
+            .moves()
+            .keys()
+            .filter(|moved_dir| path_within(moved_dir, from))
+            .cloned()
+            .collect();
+        for moved_dir in pending {
+            self.finish_move(&moved_dir)?;
+        }
         let source = self.disk_of(from)?;
         self.store(&source)?.rename_dir(from, to)?;
         self.forget(from);
@@ -604,18 +664,8 @@ impl FileStore for DiskRegistry {
     }
 
     fn disk_of(&self, path: &str) -> Result<String> {
-        {
-            let locations = self.locations();
-            if let Some(disk) = locations.get(path) {
-                return Ok(disk.clone());
-            }
-            let mut parent = path;
-            while let Some((prefix, _)) = parent.rsplit_once('/') {
-                if let Some(disk) = locations.get(prefix) {
-                    return Ok(disk.clone());
-                }
-                parent = prefix;
-            }
+        if let Some(disk) = self.cached_disk(path) {
+            return Ok(disk);
         }
         // On cache miss (e.g. after clean restart), probe non-default disks for non-shared
         // paths and their non-shared ancestors before defaulting to `"default"`.
@@ -933,6 +983,7 @@ impl FileStore for DiskRegistry {
             if !target.exists(dir).unwrap_or(false) {
                 let _ = target.remove_dir(&tmp);
                 let _ = self.default.remove_file(&intent);
+                let _ = self.default.sync_dir(MOVE_JOURNAL);
             }
             self.forget(&tmp);
             return Err(err);
@@ -951,6 +1002,7 @@ impl FileStore for DiskRegistry {
         };
         self.store(&source)?.remove_dir(dir)?;
         self.default.remove_file(&intent)?;
+        self.default.sync_dir(MOVE_JOURNAL)?;
         self.moves().remove(dir);
         Ok(())
     }
@@ -1268,5 +1320,118 @@ mod tests {
 
         let wrapped = RecoveryFiles::new(Arc::new(registry), None);
         assert_eq!(wrapped.remote_io_counters(), Some(expected));
+    }
+
+    #[test]
+    fn child_reads_during_pending_move_route_to_destination_without_cache_poisoning() {
+        let root = std::env::temp_dir().join(format!(
+            "disk_pending_move_routing_root_{}",
+            std::process::id()
+        ));
+        let cold1 = std::env::temp_dir().join(format!(
+            "disk_pending_move_routing_cold1_{}",
+            std::process::id()
+        ));
+        let cold2 = std::env::temp_dir().join(format!(
+            "disk_pending_move_routing_cold2_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&cold1);
+        let _ = std::fs::remove_dir_all(&cold2);
+
+        let default: Arc<dyn FileStore> = Arc::new(DiskFiles::new(&root));
+        let cold1_store: Arc<dyn FileStore> = Arc::new(DiskFiles::new(&cold1));
+        let cold2_store: Arc<dyn FileStore> = Arc::new(DiskFiles::new(&cold2));
+        let files = DiskRegistry::new(
+            Arc::clone(&default),
+            BTreeMap::from([
+                ("cold1".to_string(), Arc::clone(&cold1_store)),
+                ("cold2".to_string(), Arc::clone(&cold2_store)),
+            ]),
+        )
+        .unwrap();
+
+        files.place_on_disk("cold1", "7/part").unwrap();
+        files.create_dir("7/part").unwrap();
+        files
+            .create("7/part/meta")
+            .unwrap()
+            .write_all_at(b"v1", 0)
+            .unwrap();
+
+        // Start a move from cold1 -> cold2 without finishing yet so both copies exist on disk.
+        files.move_dir_to_disk("cold2", "7/part").unwrap();
+        assert!(cold1_store.exists("7/part/meta").unwrap());
+        assert!(cold2_store.exists("7/part/meta").unwrap());
+
+        // Overwrite the destination copy and verify child reads/exists route to cold2 (not stale cold1).
+        files
+            .create("7/part/meta")
+            .unwrap()
+            .write_all_at(b"v2-updated", 0)
+            .unwrap();
+        assert!(files.exists("7/part/meta").unwrap());
+        assert_eq!(files.open("7/part/meta").unwrap().len().unwrap(), 10);
+        assert_eq!(files.open_read("7/part/meta").unwrap().len().unwrap(), 10);
+
+        // Finishing the move deletes cold1; child reads must keep working because locations was not
+        // poisoned with `7/part/meta -> cold1`.
+        files.finish_move("7/part").unwrap();
+        assert!(!cold1_store.exists("7/part").unwrap());
+        assert!(files.exists("7/part/meta").unwrap());
+        assert_eq!(files.open("7/part/meta").unwrap().len().unwrap(), 10);
+        assert_eq!(files.open_read("7/part/meta").unwrap().len().unwrap(), 10);
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&cold1);
+        let _ = std::fs::remove_dir_all(&cold2);
+    }
+
+    #[test]
+    fn remove_dir_cancels_pending_move_intent_so_restart_recovers_cleanly() {
+        let root = std::env::temp_dir().join(format!(
+            "disk_remove_pending_move_root_{}",
+            std::process::id()
+        ));
+        let cold = std::env::temp_dir().join(format!(
+            "disk_remove_pending_move_cold_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&cold);
+
+        let default: Arc<dyn FileStore> = Arc::new(DiskFiles::new(&root));
+        let cold_store: Arc<dyn FileStore> = Arc::new(DiskFiles::new(&cold));
+        let files = DiskRegistry::new(
+            Arc::clone(&default),
+            BTreeMap::from([("cold".to_string(), Arc::clone(&cold_store))]),
+        )
+        .unwrap();
+
+        files.create_dir("7/part").unwrap();
+        files
+            .create("7/part/meta")
+            .unwrap()
+            .write_all_at(b"rows", 0)
+            .unwrap();
+        files.move_dir_to_disk("cold", "7/part").unwrap();
+
+        // Simulate DROP TABLE / DROP PARTITION removing the parent directory before finish_move.
+        files.remove_dir("7").unwrap();
+        assert!(!default.exists("7/part").unwrap());
+        assert!(!cold_store.exists("7/part").unwrap());
+        drop(files);
+
+        // Restarting must succeed instead of failing in recover_moves with "destination is missing".
+        let recovered = DiskRegistry::new(
+            Arc::clone(&default),
+            BTreeMap::from([("cold".to_string(), Arc::clone(&cold_store))]),
+        )
+        .unwrap();
+        assert!(!recovered.exists("7/part/meta").unwrap());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&cold);
     }
 }

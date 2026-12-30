@@ -2255,4 +2255,90 @@ mod tests {
         assert!(state.settings_profiles.is_empty());
         assert!(state.quotas.is_empty());
     }
+
+    #[test]
+    fn dropping_sole_subject_clears_dangling_except_entries() {
+        let store = setup_store_with_users();
+        let targeted = SubjectFilter {
+            apply_to_all: false,
+            roles_and_users: BTreeSet::from(["analyst".to_owned()]),
+            except: BTreeSet::from(["bob".to_owned()]),
+        };
+
+        store
+            .apply_mutation(&AccessMutation::CreateRowPolicy {
+                record: RowPolicyRecord {
+                    name: "p_ex".into(),
+                    database: "default".into(),
+                    table: "t".into(),
+                    mode: RowPolicyMode::Permissive,
+                    command: RowPolicyCommand::Select,
+                    using_expr: Some("id > 0".into()),
+                    with_check_expr: None,
+                    subjects: targeted.clone(),
+                },
+                if_not_exists: false,
+            })
+            .unwrap();
+        store
+            .apply_mutation(&AccessMutation::CreateSettingsProfile {
+                record: SettingsProfileRecord {
+                    name: "sp_ex".into(),
+                    settings: vec![ProfileSettingEntry {
+                        name: "max_workers".into(),
+                        value: Some(ProfileSettingValue::UInt64(2)),
+                        min: None,
+                        max: None,
+                        writability: None,
+                    }],
+                    inherit: Vec::new(),
+                    subjects: targeted.clone(),
+                },
+                if_not_exists: false,
+            })
+            .unwrap();
+        store
+            .apply_mutation(&AccessMutation::CreateQuota {
+                record: QuotaRecord {
+                    name: "q_ex".into(),
+                    key_type: QuotaKeyType::UserName,
+                    intervals: vec![QuotaInterval {
+                        duration_secs: 60,
+                        randomized: false,
+                        mode: QuotaIntervalMode::TrackingOnly,
+                    }],
+                    subjects: targeted,
+                    generation: 0,
+                },
+                if_not_exists: false,
+            })
+            .unwrap();
+
+        // Dropping the only included role must not leave an empty target set with a stale EXCEPT.
+        store
+            .apply_mutation(&AccessMutation::DropRole {
+                name: "analyst".into(),
+                if_exists: false,
+            })
+            .unwrap();
+
+        let snap = store.snapshot();
+        let p_key = RowPolicyKey {
+            database: "default".into(),
+            table: "t".into(),
+            name: "p_ex".into(),
+        };
+        assert_eq!(
+            snap.row_policies.get(&p_key).unwrap().subjects,
+            SubjectFilter::default()
+        );
+        assert_eq!(
+            snap.settings_profiles.get("sp_ex").unwrap().subjects,
+            SubjectFilter::default()
+        );
+        assert_eq!(
+            snap.quotas.get("q_ex").unwrap().subjects,
+            SubjectFilter::default()
+        );
+    }
 }

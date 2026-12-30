@@ -93,20 +93,29 @@ fn state_value(ty: &DataType, value: &Value, version: Option<u32>) -> Value {
     }
 }
 
+/**
+ * Convert an accumulated state value back to `ty`'s physical representation with
+ * native-width wrapping semantics.
+ *
+ * Promoted `Decimal(38, S)` state sums for `Decimal32` and `Decimal64` columns can
+ * exceed the narrow target width; wrap them in two's-complement before constructing
+ * the result `Value` so `Value::from_decimal`'s width invariant is not violated.
+ */
 fn result_value(ty: &DataType, value: &Value) -> Result<Value> {
     if value.is_null() {
         return Ok(Value::Null);
     }
     let ty = ty.remove_nullable();
-    let value = if ty.is_decimal() {
-        Value::from_decimal(
-            value.as_i256().unwrap_or_default(),
-            ty.decimal_width().unwrap(),
-        )
-    } else {
-        value.clone()
-    };
-    overflow_sum_value(ty, &ty.default_value(), &value)
+    if let Some(width) = ty.decimal_width() {
+        let unscaled = value.as_i256().unwrap_or_default();
+        return Ok(match width {
+            DecimalWidth::W32 => Value::Int64(i64::from(unscaled.low_i64() as i32)),
+            DecimalWidth::W64 => Value::Int64(unscaled.low_i64()),
+            DecimalWidth::W128 => Value::from_i128(unscaled.low_i128()),
+            DecimalWidth::W256 => Value::Int256(Box::new(unscaled)),
+        });
+    }
+    overflow_sum_value(ty, &ty.default_value(), value)
 }
 
 impl SumMap {
@@ -531,5 +540,89 @@ mod tests {
         acc.write_state(&mut bytes).unwrap();
         let actual: String = bytes.iter().map(|byte| format!("{byte:02X}")).collect();
         assert_eq!(actual, "020161040100000000000001620A00000000000000");
+    }
+
+    #[test]
+    fn sum_map_wraps_overflowing_decimal32_and_decimal64() {
+        let registry = FunctionRegistry::builtins();
+        let function = registry.resolve_aggregate("sumMapWithOverflow", 2).unwrap();
+        let mut ctx = Ctx::default();
+
+        // Decimal32 (W32): promoted W128 sum overflows i32::MAX and wraps in two's-complement.
+        let bound32 = function
+            .bind(
+                "sumMapWithOverflow",
+                &[
+                    DataType::Array(DataType::String.into()),
+                    DataType::Array(
+                        DataType::Decimal {
+                            precision: 9,
+                            scale: 2,
+                        }
+                        .into(),
+                    ),
+                ],
+                Collation::Binary,
+            )
+            .unwrap();
+        let mut acc32 = bound32.kernel.new_accumulator();
+        for (keys, values) in [
+            (vec!["a", "zero"], vec![2_000_000_000_i64, 2_000_000_000]),
+            (vec!["a", "zero"], vec![2_000_000_000, 2_000_000_000]),
+            (vec!["zero"], vec![294_967_296]),
+        ] {
+            let keys = Value::Array(keys.into_iter().map(Value::string).collect());
+            let values = Value::Array(values.into_iter().map(Value::Int64).collect());
+            acc32.step(&[keys, values], &mut ctx).unwrap();
+        }
+        let expected32 = Value::Tuple(Box::new([
+            Value::Array(Box::new([Value::string("a")])),
+            Value::Array(Box::new([Value::Int64(i64::from(
+                4_000_000_000_i64 as i32,
+            ))])),
+        ]));
+        assert_eq!(acc32.finalize(&mut ctx).unwrap(), expected32);
+
+        let mut state32 = Vec::new();
+        acc32.write_state(&mut state32).unwrap();
+        let mut merged32 = bound32.kernel.new_accumulator();
+        merged32.merge_state(&mut &state32[..]).unwrap();
+        assert_eq!(merged32.finalize(&mut ctx).unwrap(), expected32);
+
+        // Decimal64 (W64): promoted W128 sum overflows i64::MAX and wraps in two's-complement.
+        let bound64 = function
+            .bind(
+                "sumMapWithOverflow",
+                &[
+                    DataType::Array(DataType::String.into()),
+                    DataType::Array(
+                        DataType::Decimal {
+                            precision: 18,
+                            scale: 2,
+                        }
+                        .into(),
+                    ),
+                ],
+                Collation::Binary,
+            )
+            .unwrap();
+        let mut acc64 = bound64.kernel.new_accumulator();
+        let half = 5_000_000_000_000_000_000_i64;
+        for _ in 0..2 {
+            let keys = Value::Array(Box::new([Value::string("b")]));
+            let values = Value::Array(Box::new([Value::Int64(half)]));
+            acc64.step(&[keys, values], &mut ctx).unwrap();
+        }
+        let expected64 = Value::Tuple(Box::new([
+            Value::Array(Box::new([Value::string("b")])),
+            Value::Array(Box::new([Value::Int64(half.wrapping_add(half))])),
+        ]));
+        assert_eq!(acc64.finalize(&mut ctx).unwrap(), expected64);
+
+        let mut state64 = Vec::new();
+        acc64.write_state(&mut state64).unwrap();
+        let mut merged64 = bound64.kernel.new_accumulator();
+        merged64.merge_state(&mut &state64[..]).unwrap();
+        assert_eq!(merged64.finalize(&mut ctx).unwrap(), expected64);
     }
 }

@@ -1105,6 +1105,8 @@ impl SqlEngine {
                 previous_quota_budget: None,
                 quota_guard: None,
                 _concurrency_guard: None,
+                max_result_rows: effective_settings.max_result_rows,
+                live_budget: None,
                 active: false,
             });
         }
@@ -1136,7 +1138,7 @@ impl SqlEngine {
         };
 
         let previous_quota_budget = if live_budget.is_some() {
-            Some(self.rt.set_quota_budget(live_budget))
+            Some(self.rt.set_quota_budget(live_budget.clone()))
         } else {
             None
         };
@@ -1150,6 +1152,8 @@ impl SqlEngine {
             previous_quota_budget,
             quota_guard,
             _concurrency_guard: concurrency_guard,
+            max_result_rows: effective_settings.max_result_rows,
+            live_budget,
             active: true,
         })
     }
@@ -1557,7 +1561,37 @@ pub struct CoordinatorGovernance {
     previous_quota_budget: Option<Option<Arc<QuotaLiveBudget>>>,
     quota_guard: Option<QuotaStatementGuard>,
     _concurrency_guard: Option<UserConcurrencyGuard>,
+    max_result_rows: u64,
+    live_budget: Option<Arc<QuotaLiveBudget>>,
     active: bool,
+}
+
+impl CoordinatorGovernance {
+    /**
+     * Check cumulative emitted result rows for a coordinator-routed query against both
+     * the statement's effective `max_result_rows` limit and any active quota `result_rows`
+     * budget.
+     *
+     * # Errors
+     *
+     * - `RESULT_ROWS_LIMIT_EXCEEDED` (`6015`) - `max_result_rows > 0` and `emitted_rows > max_result_rows`.
+     * - `QUOTA_EXCEEDED` (`6012`) - active quota `result_rows` budget was exceeded.
+     */
+    pub fn check_result_rows(&self, emitted_rows: u64) -> Result<()> {
+        if self.max_result_rows > 0 && emitted_rows > self.max_result_rows {
+            return Err(Error::new(
+                ErrorCode::ResultRowsLimitExceeded,
+                format!(
+                    "Result rows limit exceeded: emitted {emitted_rows} rows, max_result_rows = {}",
+                    self.max_result_rows
+                ),
+            ));
+        }
+        if let Some(budget) = &self.live_budget {
+            budget.check_result_rows(emitted_rows)?;
+        }
+        Ok(())
+    }
 }
 
 /** Runtime state owned by one active statement, including a streamed statement. */
@@ -2736,5 +2770,78 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.error_code(), ErrorCode::SettingConstraintViolation);
+    }
+
+    #[test]
+    fn tx_begin_savepoint_rollback_do_not_leak_request_or_profile_settings() {
+        let mut db = SqlEngine::open_in_memory().unwrap();
+        let req_workers = parse_query_setting("max_workers", "3").unwrap();
+
+        // 1. Request settings on BEGIN must not leak into session state after ROLLBACK.
+        assert_eq!(db.rt.query_settings().max_workers, 0);
+        db.run_program_with_settings("BEGIN", std::slice::from_ref(&req_workers))
+            .unwrap();
+        assert_eq!(db.rt.query_settings().max_workers, 0);
+        db.run_program("SET max_workers = 5").unwrap();
+        assert_eq!(db.rt.query_settings().max_workers, 5);
+        db.run_program("ROLLBACK").unwrap();
+        assert_eq!(db.rt.query_settings().max_workers, 0);
+
+        // 2. Request settings on SAVEPOINT must not leak after ROLLBACK TO SAVEPOINT.
+        db.run_program("BEGIN").unwrap();
+        db.run_program("SET max_workers = 4").unwrap();
+        db.run_program_with_settings("SAVEPOINT sp1", std::slice::from_ref(&req_workers))
+            .unwrap();
+        db.run_program("SET max_workers = 6").unwrap();
+        db.run_program_with_settings(
+            "ROLLBACK TO SAVEPOINT sp1",
+            std::slice::from_ref(&req_workers),
+        )
+        .unwrap();
+        assert_eq!(db.rt.query_settings().max_workers, 4);
+        db.run_program("ROLLBACK").unwrap();
+        assert_eq!(db.rt.query_settings().max_workers, 0);
+
+        // 3. Active SETTINGS PROFILE defaults on BEGIN must not leak after ROLLBACK + SET ROLE NONE.
+        db.run_program("CREATE USER admin WITH PASSWORD 'admin-pw' ADMIN;")
+            .unwrap();
+        db.set_user("admin");
+        db.run_program(
+            "CREATE USER alice WITH PASSWORD 'alice-pw';
+             CREATE ROLE limited;
+             GRANT limited TO alice;
+             CREATE SETTINGS PROFILE p_lim SETTINGS max_workers = 2 TO limited;",
+        )
+        .unwrap();
+        db.set_user("alice");
+        db.run_program("BEGIN").unwrap();
+        db.run_program("ROLLBACK").unwrap();
+        db.run_program("SET ROLE NONE").unwrap();
+        assert_eq!(db.rt.query_settings().max_workers, 0);
+    }
+
+    #[test]
+    fn failed_commit_restores_pre_tx_settings_even_with_request_overlay() {
+        use crate::Engine;
+
+        let mut db = SqlEngine::open_in_memory().unwrap();
+        db.run_program("CREATE TABLE t(id Int64 UNIQUE) ENGINE = MemoryStore")
+            .unwrap();
+
+        // Start tx, SET a session setting, insert a row, then provoke a conflict via a second session.
+        let mut other = db.open_sibling().unwrap();
+        db.run_program("BEGIN").unwrap();
+        db.run_program("SET max_workers = 7").unwrap();
+        db.run_program("INSERT INTO t VALUES (1)").unwrap();
+        other.execute("INSERT INTO t VALUES (1)").unwrap();
+
+        // Commit with a per-request setting so `apply_statement_base` is true.
+        let req = parse_query_setting("max_query_time", "30").unwrap();
+        let err = db
+            .run_program_with_settings("COMMIT", std::slice::from_ref(&req))
+            .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::TransactionConflict);
+        assert_eq!(db.rt.query_settings().max_workers, 0);
+        assert!(db.overridden_settings.is_empty());
     }
 }

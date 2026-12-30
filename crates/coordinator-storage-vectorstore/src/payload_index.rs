@@ -24,7 +24,8 @@ use std::sync::Arc;
 use coordinator_expr::{EvalExpr, FnContext, LikeKind, ScalarKernel, like_prefix};
 use coordinator_files::FileStore;
 use coordinator_types::{
-    ArithmeticOp, ComparisonOp, DataType, Error, ErrorCode, LogicalOp, Result, Row, Value,
+    ArithmeticOp, CompareSource, ComparisonOp, DataType, Dispatch, Error, ErrorCode, LogicalOp,
+    Result, Row, Value,
 };
 use roaring::{MultiOps, RoaringBitmap};
 
@@ -1231,137 +1232,152 @@ pub fn can_evaluate_filter_inline(
                 })
         })
     };
-    let can_compare = |op: ComparisonOp, left: &EvalExpr, right: &EvalExpr| -> bool {
-        let Some(rhs) = extract_literal(right) else {
-            return false;
-        };
-        if matches!(rhs, Value::Null) {
-            return true;
-        }
-        if let Some(col) = extract_column(left) {
-            let ordered_ok = matches!(op, ComparisonOp::Equals | ComparisonOp::NotEquals)
-                || col_supports_ordered_str(col);
-            return col_indexed_in_all(col, false)
-                && col_supports_numeric_scan(col)
-                && ordered_ok
-                && table.columns.get(col).is_some_and(|c| {
-                    let inner = c.data_type.remove_nullable().remove_low_cardinality();
-                    if is_float_like(inner) {
-                        value_to_f64(rhs).is_some()
-                    } else {
-                        value_to_index_key(rhs, &c.data_type).is_some()
-                    }
-                });
-        }
-        if let Some((col, _)) = extract_case_folded_column(left) {
-            return matches!(op, ComparisonOp::Equals | ComparisonOp::NotEquals)
-                && col_indexed_in_all(col, false)
-                && col_supports_ordered_str(col)
-                && matches!(rhs, Value::String(_))
-                && table.columns.get(col).is_some_and(|c| {
-                    matches!(
-                        c.data_type.remove_nullable().remove_low_cardinality(),
-                        DataType::String
-                    )
-                });
-        }
-        if let Some((col, _, _)) = extract_position_call(left) {
-            return matches!(
-                op,
-                ComparisonOp::Equals
-                    | ComparisonOp::NotEquals
-                    | ComparisonOp::Greater
-                    | ComparisonOp::GreaterOrEquals
-                    | ComparisonOp::Less
-                    | ComparisonOp::LessOrEquals
-            ) && position_cmp_is_presence(op, rhs).is_some()
-                && col_indexed_in_all(col, false)
-                && col_supports_ordered_str(col)
-                && table.columns.get(col).is_some_and(|c| {
-                    matches!(
-                        c.data_type.remove_nullable().remove_low_cardinality(),
-                        DataType::String
-                    )
-                });
-        }
-        if let Some((col, _)) = extract_map_subscript(left) {
-            return matches!(op, ComparisonOp::Equals | ComparisonOp::NotEquals)
-                && col_indexed_in_all(col, false)
-                && matches!(rhs, Value::String(_))
-                && table
-                    .columns
-                    .get(col)
-                    .is_some_and(|c| is_indexable_string_map(&c.data_type));
-        }
-        if let Some((col, _, kind)) = extract_json_subcolumn_for_table(table, left) {
-            let rhs_ok = match kind {
-                JsonLeafKind::String => matches!(rhs, Value::String(_)),
-                JsonLeafKind::Int64 => value_to_i128(rhs)
-                    .and_then(|n| i64::try_from(n).ok())
-                    .is_some(),
-                JsonLeafKind::Bool => {
-                    matches!(op, ComparisonOp::Equals | ComparisonOp::NotEquals)
-                        && value_to_i128(rhs).is_some()
-                }
-            };
-            return col_indexed_in_all(col, false) && rhs_ok;
-        }
-        if let Some((_, lon_col, lat_col, _, _, _, _, _)) = extract_geo_distance_call(left) {
-            let bounds_valid = |col: usize, lo: f64, hi: f64| -> bool {
-                let Some(col_def) = table.columns.get(col) else {
-                    return false;
-                };
-                segments.iter().all(|seg| {
-                    seg.meta
-                        .columns
-                        .iter()
-                        .position(|c| c.name == col_def.name && c.data_type == col_def.data_type)
-                        .and_then(|seg_col| seg.load_payload_index(seg_col).ok().flatten())
-                        .and_then(pidx_float_bounds)
-                        .is_some_and(|(min_v, max_v)| min_v >= lo && max_v <= hi)
-                })
-            };
-            return matches!(op, ComparisonOp::Less | ComparisonOp::LessOrEquals)
-                && value_to_f64(rhs).is_some_and(f64::is_finite)
-                && col_indexed_in_all(lon_col, true)
-                && col_indexed_in_all(lat_col, true)
-                && table.columns.get(lon_col).is_some_and(|c| {
-                    is_float_like(c.data_type.remove_nullable().remove_low_cardinality())
-                })
-                && table.columns.get(lat_col).is_some_and(|c| {
-                    is_float_like(c.data_type.remove_nullable().remove_low_cardinality())
-                })
-                && bounds_valid(lon_col, -180.0, 180.0)
-                && bounds_valid(lat_col, -90.0, 90.0);
-        }
-        if let Some(col) = extract_array_length_call(left) {
-            return col_indexed_in_all(col, true)
-                && value_to_i128(rhs).is_some()
-                && table
-                    .columns
-                    .get(col)
-                    .is_some_and(|c| is_indexable_array(&c.data_type));
-        }
-        if value_to_i128(rhs).is_some()
-            && let Some(terms) = extract_bool_sum_terms(left)
-            && terms.iter().all(|t| {
-                !table_expr_nullable(table, t) && can_evaluate_filter_inline(table, segments, t)
-            })
-        {
-            return true;
-        }
-        if let Some((col, op, rhs_arith)) = extract_col_modulo_or_bitand(left) {
-            if op == ArithmeticOp::Modulo && rhs_arith == 0 {
+    let can_compare =
+        |op: ComparisonOp, left: &EvalExpr, right: &EvalExpr, rhs_ty: &DataType| -> bool {
+            let Some(rhs) = extract_literal(right) else {
                 return false;
+            };
+            if matches!(rhs, Value::Null) {
+                return true;
             }
-            return col_indexed_in_all(col, true)
+            if let Some(col) = extract_column(left) {
+                let ordered_ok = matches!(op, ComparisonOp::Equals | ComparisonOp::NotEquals)
+                    || col_supports_ordered_str(col);
+                return col_indexed_in_all(col, false)
+                    && col_supports_numeric_scan(col)
+                    && ordered_ok
+                    && table.columns.get(col).is_some_and(|c| {
+                        if !types_share_raw_order(&c.data_type, rhs_ty) {
+                            return false;
+                        }
+                        let inner = c.data_type.remove_nullable().remove_low_cardinality();
+                        if is_float_like(inner) {
+                            value_to_f64(rhs).is_some()
+                        } else {
+                            value_to_index_key(rhs, &c.data_type).is_some()
+                        }
+                    });
+            }
+            if let Some((col, _)) = extract_case_folded_column(left) {
+                return matches!(op, ComparisonOp::Equals | ComparisonOp::NotEquals)
+                    && is_plain_string(rhs_ty)
+                    && col_indexed_in_all(col, false)
+                    && col_supports_ordered_str(col)
+                    && matches!(rhs, Value::String(_))
+                    && table.columns.get(col).is_some_and(|c| {
+                        matches!(
+                            c.data_type.remove_nullable().remove_low_cardinality(),
+                            DataType::String
+                        )
+                    });
+            }
+            if let Some((col, _, _)) = extract_position_call(left) {
+                return matches!(
+                    op,
+                    ComparisonOp::Equals
+                        | ComparisonOp::NotEquals
+                        | ComparisonOp::Greater
+                        | ComparisonOp::GreaterOrEquals
+                        | ComparisonOp::Less
+                        | ComparisonOp::LessOrEquals
+                ) && is_plain_integer_type(rhs_ty)
+                    && position_cmp_is_presence(op, rhs).is_some()
+                    && col_indexed_in_all(col, false)
+                    && col_supports_ordered_str(col)
+                    && table.columns.get(col).is_some_and(|c| {
+                        matches!(
+                            c.data_type.remove_nullable().remove_low_cardinality(),
+                            DataType::String
+                        )
+                    });
+            }
+            if let Some((col, _)) = extract_map_subscript(left) {
+                return matches!(op, ComparisonOp::Equals | ComparisonOp::NotEquals)
+                    && is_plain_string(rhs_ty)
+                    && col_indexed_in_all(col, false)
+                    && matches!(rhs, Value::String(_))
+                    && table
+                        .columns
+                        .get(col)
+                        .is_some_and(|c| is_indexable_string_map(&c.data_type));
+            }
+            if let Some((col, _, kind)) = extract_json_subcolumn_for_table(table, left) {
+                let rhs_ok = json_rhs_type_ok(kind, rhs_ty)
+                    && match kind {
+                        JsonLeafKind::String => matches!(rhs, Value::String(_)),
+                        JsonLeafKind::Int64 => value_to_i128(rhs)
+                            .and_then(|n| i64::try_from(n).ok())
+                            .is_some(),
+                        JsonLeafKind::Bool => {
+                            matches!(op, ComparisonOp::Equals | ComparisonOp::NotEquals)
+                                && value_to_i128(rhs).is_some()
+                        }
+                    };
+                return col_indexed_in_all(col, false) && rhs_ok;
+            }
+            if let Some((_, lon_col, lat_col, _, _, _, _, _)) = extract_geo_distance_call(left) {
+                let bounds_valid = |col: usize, lo: f64, hi: f64| -> bool {
+                    let Some(col_def) = table.columns.get(col) else {
+                        return false;
+                    };
+                    segments.iter().all(|seg| {
+                        seg.meta
+                            .columns
+                            .iter()
+                            .position(|c| {
+                                c.name == col_def.name && c.data_type == col_def.data_type
+                            })
+                            .and_then(|seg_col| seg.load_payload_index(seg_col).ok().flatten())
+                            .and_then(pidx_float_bounds)
+                            .is_some_and(|(min_v, max_v)| min_v >= lo && max_v <= hi)
+                    })
+                };
+                return matches!(op, ComparisonOp::Less | ComparisonOp::LessOrEquals)
+                    && is_plain_float_or_int(rhs_ty)
+                    && value_to_f64(rhs).is_some_and(f64::is_finite)
+                    && col_indexed_in_all(lon_col, true)
+                    && col_indexed_in_all(lat_col, true)
+                    && table.columns.get(lon_col).is_some_and(|c| {
+                        is_float_like(c.data_type.remove_nullable().remove_low_cardinality())
+                    })
+                    && table.columns.get(lat_col).is_some_and(|c| {
+                        is_float_like(c.data_type.remove_nullable().remove_low_cardinality())
+                    })
+                    && bounds_valid(lon_col, -180.0, 180.0)
+                    && bounds_valid(lat_col, -90.0, 90.0);
+            }
+            if let Some(col) = extract_array_length_call(left) {
+                return col_indexed_in_all(col, true)
+                    && is_plain_integer_type(rhs_ty)
+                    && value_to_i128(rhs).is_some()
+                    && table
+                        .columns
+                        .get(col)
+                        .is_some_and(|c| is_indexable_array(&c.data_type));
+            }
+            if is_plain_integer_type(rhs_ty)
                 && value_to_i128(rhs).is_some()
-                && table.columns.get(col).is_some_and(|c| {
-                    is_integer_like(c.data_type.remove_nullable().remove_low_cardinality())
-                });
-        }
-        false
-    };
+                && let Some(terms) = extract_bool_sum_terms(left)
+                && terms.iter().all(|t| {
+                    !table_expr_nullable(table, t) && can_evaluate_filter_inline(table, segments, t)
+                })
+            {
+                return true;
+            }
+            if let Some((col, op, rhs_arith)) = extract_col_modulo_or_bitand(left) {
+                if op == ArithmeticOp::Modulo && rhs_arith == 0 {
+                    return false;
+                }
+                return col_indexed_in_all(col, true)
+                    && is_plain_integer_type(rhs_ty)
+                    && value_to_i128(rhs).is_some()
+                    && table
+                        .columns
+                        .get(col)
+                        .is_some_and(|c| is_plain_integer_type(&c.data_type));
+            }
+            false
+        };
     match expr {
         EvalExpr::Literal(_) => true,
         EvalExpr::Column(c) => {
@@ -1398,19 +1414,35 @@ pub fn can_evaluate_filter_inline(
         EvalExpr::Compare {
             op,
             null_safe,
+            call,
             left,
             right,
-            ..
         } => {
-            !*null_safe && (can_compare(*op, left, right) || can_compare(flip_op(*op), right, left))
+            if *null_safe || !is_binary_compare(call) {
+                return false;
+            }
+            let arg_types = call.arg_types();
+            if arg_types.len() != 2 {
+                return false;
+            }
+            can_compare(*op, left, right, &arg_types[1])
+                || can_compare(flip_op(*op), right, left, &arg_types[0])
         }
         EvalExpr::Between {
             negated,
             subject,
             low,
             high,
-            ..
+            ge,
+            le,
         } => {
+            if !is_binary_compare(ge) || !is_binary_compare(le) {
+                return false;
+            }
+            let (Some(low_ty), Some(high_ty)) = (ge.arg_types().get(1), le.arg_types().get(1))
+            else {
+                return false;
+            };
             let (Some(lo_val), Some(hi_val)) = (extract_literal(low), extract_literal(high)) else {
                 return false;
             };
@@ -1432,6 +1464,11 @@ pub fn can_evaluate_filter_inline(
                         ) {
                             return false;
                         }
+                        if !types_share_raw_order(&cd.data_type, low_ty)
+                            || !types_share_raw_order(&cd.data_type, high_ty)
+                        {
+                            return false;
+                        }
                         if is_float_like(inner) {
                             value_to_f64(lo_val).is_some() && value_to_f64(hi_val).is_some()
                         } else {
@@ -1441,6 +1478,8 @@ pub fn can_evaluate_filter_inline(
                     })
             }) || extract_array_length_call(subject).is_some_and(|c| {
                 col_indexed_in_all(c, true)
+                    && is_plain_integer_type(low_ty)
+                    && is_plain_integer_type(high_ty)
                     && table
                         .columns
                         .get(c)
@@ -1450,6 +1489,8 @@ pub fn can_evaluate_filter_inline(
             }) || (!*negated
                 && extract_json_subcolumn_for_table(table, subject).is_some_and(|(c, _, kind)| {
                     col_indexed_in_all(c, false)
+                        && json_rhs_type_ok(kind, low_ty)
+                        && json_rhs_type_ok(kind, high_ty)
                         && match kind {
                             JsonLeafKind::String => {
                                 matches!(lo_val, Value::String(_))
@@ -1470,42 +1511,50 @@ pub fn can_evaluate_filter_inline(
         EvalExpr::InList {
             negated,
             subject,
+            set,
             items,
             ..
         } => {
             items.is_empty()
+                && set.collation.is_binary()
                 && (extract_column(subject).is_some_and(|c| {
                     col_indexed_in_all(c, *negated)
                         && table.columns.get(c).is_some_and(|cd| {
+                            let inner = cd.data_type.remove_nullable().remove_low_cardinality();
                             !matches!(
-                                cd.data_type.remove_nullable().remove_low_cardinality(),
+                                inner,
                                 DataType::Array(_) | DataType::Map(_) | DataType::Json(_)
-                            )
+                            ) && types_share_raw_order(&cd.data_type, &set.ty)
+                                && (!is_float_like(inner)
+                                    || set.values.iter().all(|v| value_to_f64(v).is_some()))
                         })
                 }) || extract_map_subscript(subject).is_some_and(|(c, _)| {
                     col_indexed_in_all(c, false)
+                        && is_plain_string(&set.ty)
                         && table
                             .columns
                             .get(c)
                             .is_some_and(|cd| is_indexable_string_map(&cd.data_type))
                 }) || extract_array_length_call(subject).is_some_and(|c| {
                     col_indexed_in_all(c, true)
+                        && is_plain_integer_type(&set.ty)
                         && table
                             .columns
                             .get(c)
                             .is_some_and(|cd| is_indexable_array(&cd.data_type))
-                }) || extract_json_subcolumn_for_table(table, subject)
-                    .is_some_and(|(c, _, _)| col_indexed_in_all(c, false))
-                    || extract_case_folded_column(subject).is_some_and(|(c, _)| {
-                        col_indexed_in_all(c, *negated)
-                            && col_supports_ordered_str(c)
-                            && table.columns.get(c).is_some_and(|cd| {
-                                matches!(
-                                    cd.data_type.remove_nullable().remove_low_cardinality(),
-                                    DataType::String
-                                )
-                            })
-                    }))
+                }) || extract_json_subcolumn_for_table(table, subject).is_some_and(
+                    |(c, _, kind)| col_indexed_in_all(c, false) && json_rhs_type_ok(kind, &set.ty),
+                ) || extract_case_folded_column(subject).is_some_and(|(c, _)| {
+                    col_indexed_in_all(c, *negated)
+                        && col_supports_ordered_str(c)
+                        && is_plain_string(&set.ty)
+                        && table.columns.get(c).is_some_and(|cd| {
+                            matches!(
+                                cd.data_type.remove_nullable().remove_low_cardinality(),
+                                DataType::String
+                            )
+                        })
+                }))
         }
         EvalExpr::Like {
             prepared: Some(_),
@@ -2002,17 +2051,23 @@ fn eval_filter_with_restrict(
         EvalExpr::Compare {
             op,
             null_safe,
+            call,
             left,
             right,
-            ..
         } => {
-            if *null_safe {
+            if *null_safe || !is_binary_compare(call) {
                 return Ok(None);
             }
-            if let Some(bm) = eval_compare(source, *op, left, right, restrict)? {
+            let arg_types = call.arg_types();
+            if arg_types.len() != 2 {
+                return Ok(None);
+            }
+            if let Some(bm) = eval_compare(source, *op, left, right, &arg_types[1], restrict)? {
                 return Ok(Some(bm));
             }
-            if let Some(bm) = eval_compare(source, flip_op(*op), right, left, restrict)? {
+            if let Some(bm) =
+                eval_compare(source, flip_op(*op), right, left, &arg_types[0], restrict)?
+            {
                 return Ok(Some(bm));
             }
             Ok(None)
@@ -2022,8 +2077,16 @@ fn eval_filter_with_restrict(
             subject,
             low,
             high,
-            ..
+            ge,
+            le,
         } => {
+            if !is_binary_compare(ge) || !is_binary_compare(le) {
+                return Ok(None);
+            }
+            let (Some(low_ty), Some(high_ty)) = (ge.arg_types().get(1), le.arg_types().get(1))
+            else {
+                return Ok(None);
+            };
             let (Some(lo_val), Some(hi_val)) = (extract_literal(low), extract_literal(high)) else {
                 return Ok(None);
             };
@@ -2039,11 +2102,17 @@ fn eval_filter_with_restrict(
             if !*negated
                 && let Some((col, path, kind)) = extract_json_subcolumn_for_source(source, subject)
             {
+                if !json_rhs_type_ok(kind, low_ty) || !json_rhs_type_ok(kind, high_ty) {
+                    return Ok(None);
+                }
                 return eval_json_subcolumn_range(
                     source, col, path, kind, lo_val, true, hi_val, true,
                 );
             }
             if let Some(col) = extract_array_length_call(subject) {
+                if !is_plain_integer_type(low_ty) || !is_plain_integer_type(high_ty) {
+                    return Ok(None);
+                }
                 return eval_array_len_range(
                     source, col, lo_val, true, hi_val, true, *negated, restrict,
                 );
@@ -2051,6 +2120,14 @@ fn eval_filter_with_restrict(
             let Some(col) = extract_column(subject) else {
                 return Ok(None);
             };
+            let Some((_, meta)) = source.column_meta(col) else {
+                return Ok(None);
+            };
+            if !types_share_raw_order(&meta.data_type, low_ty)
+                || !types_share_raw_order(&meta.data_type, high_ty)
+            {
+                return Ok(None);
+            }
             let Some(mut bm) = eval_range(source, col, lo_val, true, hi_val, true, restrict)?
             else {
                 return Ok(None);
@@ -2075,10 +2152,13 @@ fn eval_filter_with_restrict(
             items,
             ..
         } => {
-            if !items.is_empty() {
+            if !items.is_empty() || !set.collation.is_binary() {
                 return Ok(None);
             }
             if let Some((col, is_upper)) = extract_case_folded_column(subject) {
+                if !is_plain_string(&set.ty) {
+                    return Ok(None);
+                }
                 let Some((seg_col, meta)) = source.column_meta(col) else {
                     return Ok(None);
                 };
@@ -2127,6 +2207,9 @@ fn eval_filter_with_restrict(
                 return Ok(Some(matched));
             }
             if let Some((col, map_key)) = extract_map_subscript(subject) {
+                if !is_plain_string(&set.ty) {
+                    return Ok(None);
+                }
                 let Some((seg_col, meta)) = source.column_meta(col) else {
                     return Ok(None);
                 };
@@ -2170,9 +2253,15 @@ fn eval_filter_with_restrict(
                 return Ok(Some(matched));
             }
             if let Some((col, path, kind)) = extract_json_subcolumn_for_source(source, subject) {
+                if !json_rhs_type_ok(kind, &set.ty) {
+                    return Ok(None);
+                }
                 return eval_json_subcolumn_in_list(source, col, path, kind, &set.values, *negated);
             }
             if let Some(col) = extract_array_length_call(subject) {
+                if !is_plain_integer_type(&set.ty) {
+                    return Ok(None);
+                }
                 return eval_array_len_in_list(source, col, &set.values, *negated, restrict);
             }
             let Some(col) = extract_column(subject) else {
@@ -2184,7 +2273,8 @@ fn eval_filter_with_restrict(
             if matches!(
                 meta.data_type.remove_nullable().remove_low_cardinality(),
                 DataType::Array(_) | DataType::Map(_) | DataType::Json(_)
-            ) {
+            ) || !types_share_raw_order(&meta.data_type, &set.ty)
+            {
                 return Ok(None);
             }
             let Some(pidx) = source.payload_index(seg_col)? else {
@@ -2620,6 +2710,7 @@ fn eval_compare(
     op: ComparisonOp,
     left: &EvalExpr,
     right: &EvalExpr,
+    rhs_ty: &DataType,
     restrict: Option<&RoaringBitmap>,
 ) -> Result<Option<RoaringBitmap>> {
     let Some(rhs) = extract_literal(right) else {
@@ -2629,10 +2720,17 @@ fn eval_compare(
         return Ok(Some(RoaringBitmap::new()));
     }
     if let Some(col) = extract_column(left) {
+        let Some((_, meta)) = source.column_meta(col) else {
+            return Ok(None);
+        };
+        if !types_share_raw_order(&meta.data_type, rhs_ty) {
+            return Ok(None);
+        }
         return eval_col_compare(source, col, op, rhs, restrict);
     }
     if let Some((col, is_upper)) = extract_case_folded_column(left)
         && matches!(op, ComparisonOp::Equals | ComparisonOp::NotEquals)
+        && is_plain_string(rhs_ty)
         && let Value::String(target) = rhs
     {
         let Some((seg_col, meta)) = source.column_meta(col) else {
@@ -2672,6 +2770,7 @@ fn eval_compare(
         return Ok(Some(out));
     }
     if let Some((col, needle, ci)) = extract_position_call(left)
+        && is_plain_integer_type(rhs_ty)
         && let Some(want_present) = position_cmp_is_presence(op, rhs)
     {
         let Some((seg_col, meta)) = source.column_meta(col) else {
@@ -2718,6 +2817,7 @@ fn eval_compare(
     }
     if let Some((col, map_key)) = extract_map_subscript(left)
         && matches!(op, ComparisonOp::Equals | ComparisonOp::NotEquals)
+        && is_plain_string(rhs_ty)
         && let Value::String(target) = rhs
     {
         let Some((seg_col, meta)) = source.column_meta(col) else {
@@ -2754,11 +2854,15 @@ fn eval_compare(
         return Ok(Some(out));
     }
     if let Some((col, path, kind)) = extract_json_subcolumn_for_source(source, left) {
+        if !json_rhs_type_ok(kind, rhs_ty) {
+            return Ok(None);
+        }
         return eval_json_subcolumn_compare(source, col, path, kind, op, rhs);
     }
     if let Some((kernel, lon_col, lat_col, q_lon, q_lat, q_lon_val, q_lat_val, swapped)) =
         extract_geo_distance_call(left)
         && matches!(op, ComparisonOp::Less | ComparisonOp::LessOrEquals)
+        && is_plain_float_or_int(rhs_ty)
         && let Some(radius) = value_to_f64(rhs)
         && radius.is_finite()
     {
@@ -2768,14 +2872,19 @@ fn eval_compare(
         );
     }
     if let Some((col, arith_op, divisor)) = extract_col_modulo_or_bitand(left)
+        && is_plain_integer_type(rhs_ty)
         && let Some(target) = value_to_i128(rhs)
     {
         return eval_col_arith_compare(source, col, arith_op, divisor, op, target);
     }
     if let Some(col) = extract_array_length_call(left) {
+        if !is_plain_integer_type(rhs_ty) {
+            return Ok(None);
+        }
         return eval_array_len_compare(source, col, op, rhs, restrict);
     }
-    if let Some(target) = value_to_i128(rhs)
+    if is_plain_integer_type(rhs_ty)
+        && let Some(target) = value_to_i128(rhs)
         && let Some(terms) = extract_bool_sum_terms(left)
     {
         return eval_bool_sum_compare(source, &terms, op, target, restrict);
@@ -3064,7 +3173,17 @@ fn eval_col_compare(
                 return Ok(None);
             };
             if target.is_nan() {
-                return Ok(Some(RoaringBitmap::new()));
+                // IEEE-754 and SQL `CompareKernel` evaluate `x != NaN` as true for every non-NULL row.
+                return Ok(Some(if op == ComparisonOp::NotEquals {
+                    let mut out = match restrict {
+                        Some(r) => r.clone(),
+                        None => all_docs(source.row_count()),
+                    };
+                    out -= nulls;
+                    out
+                } else {
+                    RoaringBitmap::new()
+                }));
             }
             match op {
                 ComparisonOp::Equals => eval_binned_float_range(
@@ -3155,7 +3274,17 @@ fn eval_col_compare(
                 return Ok(None);
             };
             if target.is_nan() {
-                return Ok(Some(RoaringBitmap::new()));
+                // IEEE-754 and SQL `CompareKernel` evaluate `x != NaN` as true for every non-NULL row.
+                return Ok(Some(if op == ComparisonOp::NotEquals {
+                    let mut out = match restrict {
+                        Some(r) => r.clone(),
+                        None => all_docs(source.row_count()),
+                    };
+                    out -= nulls;
+                    out
+                } else {
+                    RoaringBitmap::new()
+                }));
             }
             match op {
                 ComparisonOp::Equals if target < *min || target > *max => {
@@ -3827,8 +3956,7 @@ fn eval_col_arith_compare(
     let Some((seg_col, meta)) = source.column_meta(col) else {
         return Ok(None);
     };
-    let inner = meta.data_type.remove_nullable().remove_low_cardinality();
-    if !is_integer_like(inner) {
+    if !is_plain_integer_type(&meta.data_type) {
         return Ok(None);
     }
     let Some(pidx) = source.payload_index(seg_col)? else {
@@ -3983,7 +4111,7 @@ fn filter_restricted_float_compare(
         for doc in restrict.iter() {
             let off = ((doc - min_doc) as usize) * width;
             let v = decode_float_le(&buf[off..off + width]);
-            if !v.is_nan() && cmp_f64(v, op, target) {
+            if cmp_f64(v, op, target) {
                 out.insert(doc);
             }
         }
@@ -3993,7 +4121,7 @@ fn filter_restricted_float_compare(
     for doc in restrict.iter() {
         file.read_exact_at(&mut buf[..width], u64::from(doc) * (width as u64))?;
         let v = decode_float_le(&buf[..width]);
-        if !v.is_nan() && cmp_f64(v, op, target) {
+        if cmp_f64(v, op, target) {
             out.insert(doc);
         }
     }
@@ -4409,7 +4537,7 @@ fn scan_fixed_float_compare(
         file.read_exact_at(&mut buf[..byte_len], u64::from(start) * (width as u64))?;
         for i in 0..count {
             let v = decode_float_le(&buf[i * width..(i + 1) * width]);
-            if !v.is_nan() && cmp_f64(v, op, target) {
+            if cmp_f64(v, op, target) {
                 bm.insert(start + i as u32);
             }
         }
@@ -5282,7 +5410,11 @@ fn eval_array_membership(
 
 fn extract_col_modulo_or_bitand(expr: &EvalExpr) -> Option<(usize, ArithmeticOp, i128)> {
     let EvalExpr::Arith {
-        op, left, right, ..
+        op,
+        call,
+        left,
+        right,
+        ..
     } = expr
     else {
         return None;
@@ -5290,10 +5422,94 @@ fn extract_col_modulo_or_bitand(expr: &EvalExpr) -> Option<(usize, ArithmeticOp,
     if !matches!(op, ArithmeticOp::Modulo | ArithmeticOp::BitAnd) {
         return None;
     }
+    let arg_types = call.arg_types();
+    if arg_types.len() != 2
+        || !is_plain_integer_type(&arg_types[0])
+        || !is_plain_integer_type(&arg_types[1])
+    {
+        return None;
+    }
     let col = extract_column(left)?;
     let lit = extract_literal(right)?;
     let rhs = value_to_i128(lit)?;
     Some((col, *op, rhs))
+}
+
+/** True when a planned comparison uses default raw bytewise ordering with no locale collation. */
+#[inline]
+fn is_binary_compare(call: &Dispatch<CompareSource>) -> bool {
+    let col = &call.source().collation;
+    col.whole.is_binary() && col.elements.is_none()
+}
+
+#[inline]
+fn is_plain_integer(ty: &DataType) -> bool {
+    matches!(
+        ty,
+        DataType::Bool
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::Int128
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::UInt128
+    )
+}
+
+#[inline]
+fn is_plain_integer_type(ty: &DataType) -> bool {
+    is_plain_integer(ty.remove_nullable().remove_low_cardinality())
+}
+
+#[inline]
+fn is_plain_float_or_int(ty: &DataType) -> bool {
+    let inner = ty.remove_nullable().remove_low_cardinality();
+    is_float_like(inner) || is_plain_integer(inner)
+}
+
+#[inline]
+fn is_plain_string(ty: &DataType) -> bool {
+    matches!(
+        ty.remove_nullable().remove_low_cardinality(),
+        DataType::String
+    )
+}
+
+#[inline]
+fn json_rhs_type_ok(kind: JsonLeafKind, rhs_ty: &DataType) -> bool {
+    match kind {
+        JsonLeafKind::String => is_plain_string(rhs_ty),
+        JsonLeafKind::Int64 | JsonLeafKind::Bool => is_plain_integer_type(rhs_ty),
+    }
+}
+
+/**
+ * True when comparing a stored value of `col_ty` against a literal of `rhs_ty` using raw
+ * unscaled payload-index keys produces the exact same result as
+ * [`CompareKernel`](coordinator_types::CompareKernel).
+ *
+ * Rejects unit-mismatched temporal comparisons (e.g. `DateTime` vs `Date`, `DateTime64(3)` vs
+ * `DateTime64(6)` or `Int64`), scaled `Decimal` literals, and zero-padded `FixedString` literals.
+ */
+fn types_share_raw_order(col_ty: &DataType, rhs_ty: &DataType) -> bool {
+    let col = col_ty.remove_nullable().remove_low_cardinality();
+    let rhs = rhs_ty.remove_nullable().remove_low_cardinality();
+    match col {
+        _ if is_plain_integer(col) => is_plain_integer(rhs),
+        DataType::Float32 | DataType::Float64 => is_float_like(rhs) || is_plain_integer(rhs),
+        DataType::Date | DataType::Date32 => {
+            matches!(rhs, DataType::Date | DataType::Date32) || is_plain_integer(rhs)
+        }
+        DataType::DateTime(_) => matches!(rhs, DataType::DateTime(_)) || is_plain_integer(rhs),
+        DataType::DateTime64(p1, _) => matches!(rhs, DataType::DateTime64(p2, _) if p1 == p2),
+        DataType::String => matches!(rhs, DataType::String),
+        DataType::Uuid => matches!(rhs, DataType::Uuid),
+        _ => false,
+    }
 }
 
 fn flip_op(op: ComparisonOp) -> ComparisonOp {
@@ -5376,11 +5592,24 @@ fn value_to_i128(v: &Value) -> Option<i128> {
     }
 }
 
+/**
+ * Convert `v` to `f64` only when the conversion is mathematically exact.
+ *
+ * Integers whose magnitude exceeds `2^53` and cannot be represented exactly in IEEE-754
+ * binary64 return `None`, forcing float-vs-integer predicates to fall back to
+ * [`CompareKernel`](coordinator_types::CompareKernel)'s exact `compare_int_float`.
+ */
 fn value_to_f64(v: &Value) -> Option<f64> {
     match v {
         Value::Float64(f) => Some(*f),
-        Value::Int64(n) => Some(*n as f64),
-        Value::UInt64(n) => Some(*n as f64),
+        Value::Int64(n) => {
+            let f = *n as f64;
+            ((f as i128) == i128::from(*n)).then_some(f)
+        }
+        Value::UInt64(n) => {
+            let f = *n as f64;
+            ((f as i128) == i128::from(*n)).then_some(f)
+        }
         _ => None,
     }
 }
@@ -6950,5 +7179,236 @@ mod tests {
         // Verify order-preserving signed i64 encoding: -5 < 4 < 10.
         assert!(encode_json_int_key(b"user.tier", -5) < encode_json_int_key(b"user.tier", 4));
         assert!(encode_json_int_key(b"user.tier", 4) < encode_json_int_key(b"user.tier", 10));
+    }
+
+    #[test]
+    fn payload_filter_guards_collation_nan_precision_and_cross_types() {
+        use coordinator_expr::InSet;
+        use coordinator_types::{ArgType, Collation};
+        use std::num::NonZeroU32;
+
+        struct StubSource {
+            rows: u32,
+            meta: SegmentColumnMeta,
+            pidx: ColumnPayloadIndex,
+        }
+
+        impl SegmentFilterSource for StubSource {
+            fn row_count(&self) -> u32 {
+                self.rows
+            }
+            fn column_meta(&self, table_col: usize) -> Option<(usize, &SegmentColumnMeta)> {
+                (table_col == 0).then_some((0, &self.meta))
+            }
+            fn payload_index(&self, seg_col: usize) -> Result<Option<&ColumnPayloadIndex>> {
+                Ok((seg_col == 0).then_some(&self.pidx))
+            }
+            fn open_column(&self, _seg_col: usize) -> Result<&OpenColumnFile> {
+                Err(Error::format("stub source has no column files"))
+            }
+        }
+
+        // 1. Exactness guard on `value_to_f64` for large integers (> 2^53)
+        assert_eq!(
+            value_to_f64(&Value::Int64(1i64 << 53)),
+            Some((1i64 << 53) as f64)
+        );
+        assert_eq!(value_to_f64(&Value::Int64((1i64 << 53) + 1)), None);
+        assert_eq!(value_to_f64(&Value::Int64(i64::MAX)), None);
+        assert_eq!(value_to_f64(&Value::Int64(i64::MIN)), Some(i64::MIN as f64));
+        assert_eq!(value_to_f64(&Value::UInt64(u64::MAX)), None);
+        assert_eq!(value_to_f64(&Value::UInt64((1u64 << 53) + 1)), None);
+
+        // 2. Cross-type raw-order guard rejects unit/scale/padding mismatches
+        assert!(!types_share_raw_order(
+            &DataType::DateTime(None),
+            &DataType::Date
+        ));
+        assert!(!types_share_raw_order(
+            &DataType::DateTime(None),
+            &DataType::Date32
+        ));
+        assert!(!types_share_raw_order(
+            &DataType::DateTime(None),
+            &DataType::DateTime64(3, None)
+        ));
+        assert!(!types_share_raw_order(
+            &DataType::Date,
+            &DataType::DateTime(None)
+        ));
+        assert!(!types_share_raw_order(
+            &DataType::DateTime64(3, None),
+            &DataType::DateTime64(6, None)
+        ));
+        assert!(!types_share_raw_order(
+            &DataType::DateTime64(3, None),
+            &DataType::Int64
+        ));
+        assert!(!types_share_raw_order(
+            &DataType::Int64,
+            &DataType::Decimal {
+                precision: 10,
+                scale: 2,
+            }
+        ));
+        assert!(!types_share_raw_order(
+            &DataType::Float64,
+            &DataType::Decimal {
+                precision: 10,
+                scale: 2,
+            }
+        ));
+        assert!(!types_share_raw_order(
+            &DataType::String,
+            &DataType::FixedString(8)
+        ));
+        assert!(types_share_raw_order(&DataType::Date, &DataType::Date32));
+        assert!(types_share_raw_order(
+            &DataType::DateTime(None),
+            &DataType::from_name("DateTime('UTC')").unwrap()
+        ));
+        assert!(types_share_raw_order(
+            &DataType::DateTime64(3, None),
+            &DataType::from_name("DateTime64(3, 'UTC')").unwrap()
+        ));
+        assert!(types_share_raw_order(&DataType::Int64, &DataType::UInt32));
+        assert!(types_share_raw_order(&DataType::Float64, &DataType::Int64));
+
+        // 3. `Float64 != NaN` matches all non-NULL rows in both NumericMetaFloat and BinnedFloat
+        let meta_f64 = SegmentColumnMeta {
+            name: "score".into(),
+            data_type: DataType::Nullable(Arc::new(DataType::Float64)),
+            kind: crate::codec::ColumnStorageKind::Fixed { width: 8 },
+            bytes_on_disk: 0,
+        };
+        let mut nulls = RoaringBitmap::new();
+        nulls.insert(1);
+        let num_src = StubSource {
+            rows: 3,
+            meta: meta_f64.clone(),
+            pidx: ColumnPayloadIndex::NumericMetaFloat {
+                min: 1.0,
+                max: 5.0,
+                sorted_asc: false,
+                nulls: nulls.clone(),
+            },
+        };
+        let neq_nan = EvalExpr::Compare {
+            op: ComparisonOp::NotEquals,
+            null_safe: false,
+            call: Arc::new(
+                CompareSource::dispatch(
+                    ComparisonOp::NotEquals,
+                    Collation::Binary,
+                    ArgType::column(&meta_f64.data_type),
+                    ArgType::constant(&DataType::Float64),
+                )
+                .unwrap(),
+            ),
+            left: Box::new(EvalExpr::Column(0)),
+            right: Box::new(EvalExpr::Literal(Value::Float64(f64::NAN))),
+        };
+        let eq_nan = EvalExpr::Compare {
+            op: ComparisonOp::Equals,
+            null_safe: false,
+            call: Arc::new(
+                CompareSource::dispatch(
+                    ComparisonOp::Equals,
+                    Collation::Binary,
+                    ArgType::column(&meta_f64.data_type),
+                    ArgType::constant(&DataType::Float64),
+                )
+                .unwrap(),
+            ),
+            left: Box::new(EvalExpr::Column(0)),
+            right: Box::new(EvalExpr::Literal(Value::Float64(f64::NAN))),
+        };
+        assert_eq!(
+            eval_filter_bitmap(&num_src, &neq_nan)
+                .unwrap()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![0, 2]
+        );
+        assert!(
+            eval_filter_bitmap(&num_src, &eq_nan)
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+
+        let frows: Vec<Row> = (0..512u32)
+            .map(|i| {
+                if i == 1 {
+                    vec![Value::Null]
+                } else {
+                    vec![Value::Float64(((i * 97) % 512) as f64 * 0.25)]
+                }
+            })
+            .collect();
+        let bidx = ColumnPayloadIndex::build(&meta_f64.data_type, &frows, 0).unwrap();
+        assert!(matches!(bidx, ColumnPayloadIndex::BinnedFloat { .. }));
+        let bin_src = StubSource {
+            rows: 512,
+            meta: meta_f64,
+            pidx: bidx,
+        };
+        let bin_neq = eval_filter_bitmap(&bin_src, &neq_nan).unwrap().unwrap();
+        assert_eq!(bin_neq.len(), 511);
+        assert!(!bin_neq.contains(1));
+        assert!(
+            eval_filter_bitmap(&bin_src, &eq_nan)
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+
+        // 4. Non-binary collation falls back cleanly for Compare, Between, and InList
+        let srows = vec![
+            vec![Value::String(b"Alice".to_vec().into())],
+            vec![Value::String(b"bob".to_vec().into())],
+        ];
+        let sidx = ColumnPayloadIndex::build(&DataType::String, &srows, 0).unwrap();
+        let str_src = StubSource {
+            rows: 2,
+            meta: SegmentColumnMeta {
+                name: "name".into(),
+                data_type: DataType::String,
+                kind: crate::codec::ColumnStorageKind::PlainString,
+                bytes_on_disk: 0,
+            },
+            pidx: sidx,
+        };
+        let locale = Collation::Locale(NonZeroU32::new(1).unwrap());
+        let locale_eq = EvalExpr::Compare {
+            op: ComparisonOp::Equals,
+            null_safe: false,
+            call: Arc::new(
+                CompareSource::dispatch(
+                    ComparisonOp::Equals,
+                    locale,
+                    ArgType::column(&DataType::String),
+                    ArgType::constant(&DataType::String),
+                )
+                .unwrap(),
+            ),
+            left: Box::new(EvalExpr::Column(0)),
+            right: Box::new(EvalExpr::Literal(Value::String(b"alice".to_vec().into()))),
+        };
+        assert!(eval_filter_bitmap(&str_src, &locale_eq).unwrap().is_none());
+
+        let locale_in = EvalExpr::InList {
+            return_type: DataType::UInt8,
+            negated: false,
+            subject: Box::new(EvalExpr::Column(0)),
+            set: InSet {
+                ty: DataType::String,
+                collation: locale,
+                values: Arc::from([Value::String(b"alice".to_vec().into())]),
+            },
+            items: Vec::new(),
+        };
+        assert!(eval_filter_bitmap(&str_src, &locale_in).unwrap().is_none());
     }
 }

@@ -65,15 +65,14 @@ pub fn expand_braces_bounded(
             format!("File glob brace nesting exceeds the limit of {MAX_BRACE_DEPTH}"),
         ));
     }
-    let Some(close_relative) = pattern[open + 1..].find('}') else {
-        return Err(Error::new(
-            ErrorCode::InvalidArgument,
-            "Unclosed file glob brace",
-        ));
-    };
-    let close = open + 1 + close_relative;
+    let close = find_matching_close_brace(pattern, open)
+        .ok_or_else(|| Error::new(ErrorCode::InvalidArgument, "Unclosed file glob brace"))?;
     let body = &pattern[open + 1..close];
-    let alternatives: Vec<String> = if let Some((start, end)) = body.split_once("..") {
+    let top_level_parts = split_top_level_commas(body);
+    let alternatives: Vec<String> = if top_level_parts.len() == 1
+        && !body.contains('{')
+        && let Some((start, end)) = body.split_once("..")
+    {
         let start_val: u64 = start
             .parse()
             .map_err(|_| Error::new(ErrorCode::InvalidArgument, "Invalid file glob range"))?;
@@ -102,7 +101,7 @@ pub fn expand_braces_bounded(
             })
             .collect()
     } else {
-        body.split(',').map(str::to_owned).collect()
+        top_level_parts.into_iter().map(str::to_owned).collect()
     };
     if alternatives.len() > *remaining {
         return Err(Error::new(
@@ -225,4 +224,76 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
         std::mem::swap(&mut prev, &mut next);
     }
     prev[text_bytes.len()]
+}
+
+fn find_matching_close_brace(pattern: &str, open: usize) -> Option<usize> {
+    let bytes = pattern.as_bytes();
+    let mut depth = 0usize;
+    for (idx, &byte) in bytes.iter().enumerate().skip(open) {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_top_level_commas(body: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, byte) in body.bytes().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                parts.push(&body[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&body[start..]);
+    parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn expand(pattern: &str) -> Result<Vec<String>> {
+        let mut remaining = MAX_EXPANDED_PATHS;
+        let mut out = Vec::new();
+        expand_braces_bounded(pattern, 0, &mut remaining, &mut out)?;
+        Ok(out)
+    }
+
+    #[test]
+    fn nested_braces_and_nested_ranges_expand_cleanly() {
+        assert_eq!(
+            expand("data/{a,{b,c}}.csv").unwrap(),
+            vec!["data/a.csv", "data/b.csv", "data/c.csv"]
+        );
+        assert_eq!(
+            expand("data/{x/{01..02},y/{3..4}}.parquet").unwrap(),
+            vec![
+                "data/x/01.parquet",
+                "data/x/02.parquet",
+                "data/y/3.parquet",
+                "data/y/4.parquet",
+            ]
+        );
+        assert_eq!(
+            expand("data/{a..b,c}.csv").unwrap(),
+            vec!["data/a..b.csv", "data/c.csv"]
+        );
+        let err = expand("data/{a,{b,c}.csv").unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::InvalidArgument);
+    }
 }

@@ -789,21 +789,30 @@ impl ServerContext {
         export.databases.sort();
 
         let ordered_funcs = topo_sort_user_functions(snap.user_functions()?);
-        let mut table_udfs: Vec<(String, String)> = Vec::new();
+        let mut raw_views: Vec<RawViewEntry> = Vec::new();
         for func in ordered_funcs {
-            if func.is_table() {
-                // Table functions (UDTFs) can reference user tables and views, so replay them
-                // after tables/views during online snapshot bootstrap.
-                table_udfs.push(("default".to_string(), func.sql.clone()));
+            let sql = format_bootstrap_function_sql(&func.sql);
+            if let coordinator_catalog::UserFunctionKind::Table { body, .. } = &func.kind {
+                // Table functions (UDTFs) can reference user views and be referenced by other
+                // views/MVs, so include them in the joint topological sort with views and MVs.
+                let mut deps = coordinator_sql::collect_select_table_refs(body, "default");
+                for dep_fn in coordinator_plan::called_user_function_names(func) {
+                    deps.push((String::new(), dep_fn));
+                }
+                raw_views.push(RawViewEntry {
+                    key: (String::new(), func.name.to_ascii_lowercase()),
+                    db: "default".to_string(),
+                    deps,
+                    sql,
+                });
             } else {
-                export.functions.push(func.sql.clone());
+                export.functions.push(sql);
             }
         }
 
         // Gather all user tables, views, MVs, and sequences across all user databases.
         let seq_store = SequenceStateStore::of(self.shared.files.as_ref());
         let mut raw_tables: Vec<(String, &TableDef)> = Vec::new();
-        let mut raw_views: Vec<RawViewEntry> = Vec::new();
         let mut raw_mvs: Vec<(String, &coordinator_catalog::MaterializedViewDef)> = Vec::new();
         for db in snap.databases() {
             if db.temporary
@@ -849,13 +858,16 @@ impl ServerContext {
                 {
                     let mut cv = (**cv).clone();
                     deps = coordinator_sql::collect_select_table_refs(&cv.select, &db.name);
+                    for fn_name in coordinator_plan::select_called_function_names(&cv.select) {
+                        deps.push((String::new(), fn_name));
+                    }
                     cv.if_not_exists = true;
                     cv.uuid = Some(view.uuid);
                     sql = coordinator_sql::format_create_view(&cv, None, Layout::OneLine);
                 }
                 raw_views.push(RawViewEntry {
+                    key: (db.name.to_ascii_lowercase(), view.name.to_ascii_lowercase()),
                     db: db.name.clone(),
-                    name: view.name.clone(),
                     deps,
                     sql,
                 });
@@ -920,16 +932,22 @@ impl ServerContext {
             ast.uuid = Some(mv.uuid);
             ast.inner_uuid = mv.owns_inner_table.then_some(mv.target_table_uuid);
             ast.populate = false;
+            if ast.refresh.is_some() {
+                ast.with_data = Some(false);
+            }
+            let mut deps = mv.dependencies.clone();
+            for fn_name in coordinator_plan::select_called_function_names(&ast.select) {
+                deps.push((String::new(), fn_name));
+            }
             let sql = coordinator_sql::format_create_materialized_view(&ast, None, Layout::OneLine);
             raw_views.push(RawViewEntry {
+                key: (db_name.to_ascii_lowercase(), mv.name.to_ascii_lowercase()),
                 db: db_name,
-                name: mv.name.clone(),
-                deps: mv.dependencies.clone(),
+                deps,
                 sql,
             });
         }
         export.views.extend(topo_sort_views(raw_views));
-        export.views.extend(table_udfs);
 
         let ordered = topo_sort_tables(raw_tables);
         for (db_name, def) in ordered {
@@ -1422,9 +1440,22 @@ pub(crate) fn topo_sort_mvs<'a>(
     ordered
 }
 
+fn format_bootstrap_function_sql(sql: &str) -> String {
+    if let Ok(parsed) = coordinator_sql::parse(sql)
+        && let Some(coordinator_sql::Statement::CreateFunction(cf)) = parsed.statements.first()
+    {
+        let mut cf = (**cf).clone();
+        cf.if_not_exists = true;
+        cf.or_replace = false;
+        return coordinator_sql::format_create_function(&cf, Layout::OneLine);
+    }
+    sql.to_owned()
+}
+
 struct RawViewEntry {
+    /** Canonical dependency key: `(db_lower, name_lower)` for views/MVs, `("", name_lower)` for global UDTFs. */
+    key: (String, String),
     db: String,
-    name: String,
     deps: Vec<(String, String)>,
     sql: String,
 }
@@ -1432,13 +1463,7 @@ struct RawViewEntry {
 fn topo_sort_views(views: Vec<RawViewEntry>) -> Vec<(String, String)> {
     let by_name: BTreeMap<(String, String), RawViewEntry> = views
         .into_iter()
-        .map(|entry| {
-            let key = (
-                entry.db.to_ascii_lowercase(),
-                entry.name.to_ascii_lowercase(),
-            );
-            (key, entry)
-        })
+        .map(|entry| (entry.key.clone(), entry))
         .collect();
     let mut visited = HashSet::new();
     let mut visiting = HashSet::new();
@@ -1508,4 +1533,56 @@ pub(crate) fn topo_sort_user_functions<'a>(
         visit(name, &by_name, &mut visited, &mut visiting, &mut ordered);
     }
     ordered
+}
+
+#[cfg(test)]
+mod bootstrap_catalog_tests {
+    use super::*;
+
+    #[test]
+    fn bootstrap_view_sort_orders_udtf_and_dependent_views_and_formats_functions_idempotently() {
+        let fn_sql = format_bootstrap_function_sql("CREATE FUNCTION double_it AS (x) -> x * 2");
+        assert!(
+            fn_sql.contains("CREATE FUNCTION IF NOT EXISTS"),
+            "expected IF NOT EXISTS in bootstrap function SQL: {fn_sql}"
+        );
+
+        let entries = vec![
+            RawViewEntry {
+                key: ("default".to_owned(), "v_after_udtf".to_owned()),
+                db: "default".to_owned(),
+                deps: vec![(String::new(), "my_udtf".to_owned())],
+                sql: "CREATE VIEW IF NOT EXISTS default.v_after_udtf AS SELECT * FROM my_udtf(1)"
+                    .to_owned(),
+            },
+            RawViewEntry {
+                key: (String::new(), "my_udtf".to_owned()),
+                db: "default".to_owned(),
+                deps: vec![("default".to_owned(), "v_before_udtf".to_owned())],
+                sql: "CREATE FUNCTION IF NOT EXISTS my_udtf(n Int64) RETURNS TABLE (a Int64) AS $$ SELECT a FROM default.v_before_udtf $$".to_owned(),
+            },
+            RawViewEntry {
+                key: ("default".to_owned(), "v_before_udtf".to_owned()),
+                db: "default".to_owned(),
+                deps: vec![],
+                sql: "CREATE VIEW IF NOT EXISTS default.v_before_udtf AS SELECT 1 AS a".to_owned(),
+            },
+        ];
+        let ordered = topo_sort_views(entries);
+        let sqls: Vec<&str> = ordered.iter().map(|(_, s)| s.as_str()).collect();
+        let before_pos = sqls
+            .iter()
+            .position(|s| s.contains("v_before_udtf"))
+            .unwrap();
+        let udtf_pos = sqls
+            .iter()
+            .position(|s| s.contains("CREATE FUNCTION"))
+            .unwrap();
+        let after_pos = sqls
+            .iter()
+            .position(|s| s.contains("v_after_udtf"))
+            .unwrap();
+        assert!(before_pos < udtf_pos);
+        assert!(udtf_pos < after_pos);
+    }
 }

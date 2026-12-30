@@ -148,14 +148,18 @@ impl Settings {
 
     /**
      * Whether `ALTER TABLE ... MODIFY SETTING` from these settings to `new` trims the
-     * table at once, true when a
-     * byte or row cap was off or is lowered.
+     * table at once, true when a newly active byte or row cap was previously off or is
+     * lowered, or when a lower bound under an active cap is reduced.
      */
     pub fn trims_to(&self, new: &Settings) -> bool {
-        self.max_bytes == 0
-            || self.max_bytes > new.max_bytes
-            || self.max_rows == 0
-            || self.max_rows > new.max_rows
+        (new.max_bytes != 0
+            && (self.max_bytes == 0
+                || new.max_bytes < self.max_bytes
+                || new.min_bytes < self.min_bytes))
+            || (new.max_rows != 0
+                && (self.max_rows == 0
+                    || new.max_rows < self.max_rows
+                    || new.min_rows < self.min_rows))
     }
 
     /** The settings `clause` gives, or the first refusal. */
@@ -281,6 +285,22 @@ mod tests {
         assert!(!capped.trims_to(&Settings {
             max_rows: 11,
             max_bytes: 100,
+            ..capped
+        }));
+        // Raising a single configured cap while the other cap stays off must not trim.
+        let rows_only = Settings {
+            max_rows: 10,
+            ..Settings::default()
+        };
+        assert!(!rows_only.trims_to(&Settings {
+            max_rows: 20,
+            ..Settings::default()
+        }));
+        // Disabling caps (setting them back to 0) must not trim.
+        assert!(!capped.trims_to(&Settings::default()));
+        assert!(!capped.trims_to(&Settings {
+            max_rows: 10,
+            max_bytes: 0,
             ..capped
         }));
         assert!(capped.over(11, 0) && capped.over(0, 101) && !capped.over(10, 100));

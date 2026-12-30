@@ -729,7 +729,7 @@ impl TextIntPairs {
                 let mut out = ColumnBuffer::new(num_ty);
                 out.reserve(rows.len());
                 for &(_, n) in rows {
-                    out.push_u64(n)?;
+                    pair_number_field(num_ty, n).append(&mut out)?;
                 }
                 out
             }
@@ -1339,13 +1339,28 @@ impl PairLayout {
 
 pub(crate) enum PairField<'a> {
     Number(u64),
+    Signed(i64),
+    Float(f64),
     Text(&'a [u8]),
+}
+
+/** Decode a raw 64-bit numeric key stored in `TextIntPairs` according to its logical type. */
+fn pair_number_field(ty: &DataType, raw: u64) -> PairField<'static> {
+    match ty.base() {
+        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
+            PairField::Signed(raw as i64)
+        }
+        DataType::Float32 | DataType::Float64 => PairField::Float(f64::from_bits(raw)),
+        _ => PairField::Number(raw),
+    }
 }
 
 impl PairField<'_> {
     fn value(self) -> Value {
         match self {
             Self::Number(value) => Value::UInt64(value),
+            Self::Signed(value) => Value::Int64(value),
+            Self::Float(value) => Value::Float64(value),
             Self::Text(bytes) => Value::string(bytes),
         }
     }
@@ -1353,6 +1368,8 @@ impl PairField<'_> {
     pub(crate) fn append(self, column: &mut coordinator_columns::ColumnBuffer) -> Result<()> {
         match self {
             Self::Number(value) => column.push_u64(value),
+            Self::Signed(value) => column.push_i64(value),
+            Self::Float(value) => column.push_f64(value),
             Self::Text(bytes) => column.push_bytes(bytes),
         }
     }
@@ -2397,16 +2414,24 @@ impl GroupTable {
         }
     }
 
-    pub(crate) fn packed_pair_values(&self, group: usize) -> Option<Vec<Value>> {
+    pub(crate) fn packed_pair_values(
+        &self,
+        types: &[DataType],
+        group: usize,
+    ) -> Option<Vec<Value>> {
         Some(
-            self.packed_pair_fields(group)?
+            self.packed_pair_fields(types, group)?
                 .into_iter()
                 .map(PairField::value)
                 .collect(),
         )
     }
 
-    pub(crate) fn packed_pair_fields(&self, group: usize) -> Option<[PairField<'_>; 2]> {
+    pub(crate) fn packed_pair_fields(
+        &self,
+        types: &[DataType],
+        group: usize,
+    ) -> Option<[PairField<'_>; 2]> {
         if let Self::NumericPair(table) = self {
             let (a, b) = table.key_at(group);
             let (a, b) = if table.reversed { (b, a) } else { (a, b) };
@@ -2415,7 +2440,8 @@ impl GroupTable {
         if let Self::TextIntPair(table) = self {
             let (lid, num) = table.keys[group];
             let text = PairField::Text(&table.labels[lid as usize]);
-            let number = PairField::Number(num);
+            let num_ty = &types[usize::from(!table.reversed)];
+            let number = pair_number_field(num_ty, num);
             return Some(if table.reversed {
                 [number, text]
             } else {
@@ -3627,4 +3653,121 @@ pub(crate) fn hash_value(value: impl Hash) -> u64 {
 
 fn hash_bytes(value: &[u8]) -> u64 {
     hash_value(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use coordinator_columns::{Column, ColumnBuffer};
+    use coordinator_memory::MemoryTracker;
+
+    fn make_col(ty: &DataType, vals: Vec<Value>) -> Column {
+        let mut buf = ColumnBuffer::new(ty);
+        for v in vals {
+            buf.push(v).expect("push test value");
+        }
+        Column::new(Arc::new(buf))
+    }
+
+    #[test]
+    fn text_int_pair_decodes_signed_float_and_low_cardinality_keys() {
+        let mem = MemoryTracker::new(0);
+        let mut held = Reservation::new(&mem);
+
+        // (String, Float64) — previously failed on PairField::append and corrupted packed_pair_values.
+        let types = vec![DataType::String, DataType::Float64];
+        let mut table =
+            GroupTable::new(&types, &[Collation::Binary, Collation::Binary]).expect("TextIntPair");
+        assert!(matches!(table, GroupTable::TextIntPair(_)));
+        let cols = vec![
+            make_col(&types[0], vec![Value::string("a"), Value::string("b")]),
+            make_col(&types[1], vec![Value::Float64(-1.5), Value::Float64(2.25)]),
+        ];
+        let batch = table.intern_block(&cols, 0, &mut held).unwrap();
+        assert_eq!(batch.ids, vec![0, 1]);
+        assert_eq!(
+            table.packed_pair_values(&types, 0),
+            Some(vec![Value::string("a"), Value::Float64(-1.5)])
+        );
+        let mut bufs = vec![ColumnBuffer::new(&types[0]), ColumnBuffer::new(&types[1])];
+        for g in 0..2 {
+            for (field, buf) in table
+                .packed_pair_fields(&types, g)
+                .unwrap()
+                .into_iter()
+                .zip(&mut bufs)
+            {
+                field.append(buf).unwrap();
+            }
+        }
+        assert_eq!(bufs[1].value(0).unwrap(), Value::Float64(-1.5));
+        assert_eq!(bufs[1].value(1).unwrap(), Value::Float64(2.25));
+
+        // (Int32, String) reversed — previously returned Value::UInt64(u64::MAX - 4) for -5.
+        let rev_types = vec![DataType::Int32, DataType::String];
+        let mut rev_table = GroupTable::new(&rev_types, &[Collation::Binary, Collation::Binary])
+            .expect("TextIntPair");
+        assert!(matches!(rev_table, GroupTable::TextIntPair(_)));
+        let rev_cols = vec![
+            make_col(&rev_types[0], vec![Value::Int64(-5), Value::Int64(42)]),
+            make_col(&rev_types[1], vec![Value::string("x"), Value::string("y")]),
+        ];
+        rev_table.intern_block(&rev_cols, 0, &mut held).unwrap();
+        assert_eq!(
+            rev_table.packed_pair_values(&rev_types, 0),
+            Some(vec![Value::Int64(-5), Value::string("x")])
+        );
+
+        // (LowCardinality(String), LowCardinality(Int64)) — previously failed in result_columns.
+        let lc_int_types = vec![
+            DataType::LowCardinality(Arc::new(DataType::String)),
+            DataType::LowCardinality(Arc::new(DataType::Int64)),
+        ];
+        let mut lc_int_table =
+            GroupTable::new(&lc_int_types, &[Collation::Binary, Collation::Binary])
+                .expect("TextIntPair");
+        assert!(matches!(lc_int_table, GroupTable::TextIntPair(_)));
+        let lc_int_cols = vec![
+            make_col(&lc_int_types[0], vec![Value::string("k")]),
+            make_col(&lc_int_types[1], vec![Value::Int64(-99)]),
+        ];
+        lc_int_table
+            .intern_block(&lc_int_cols, 0, &mut held)
+            .unwrap();
+        let GroupTable::TextIntPair(ref inner) = lc_int_table else {
+            unreachable!()
+        };
+        let out_cols = inner.result_columns(&lc_int_types, 0..1).unwrap();
+        assert_eq!(out_cols[0].value(0).unwrap(), Value::string("k"));
+        assert_eq!(out_cols[1].value(0).unwrap(), Value::Int64(-99));
+
+        // (LowCardinality(Float32), String) — previously failed in result_columns and append.
+        let lc_f32_types = vec![
+            DataType::LowCardinality(Arc::new(DataType::Float32)),
+            DataType::String,
+        ];
+        let mut lc_f32_table =
+            GroupTable::new(&lc_f32_types, &[Collation::Binary, Collation::Binary])
+                .expect("TextIntPair");
+        assert!(matches!(lc_f32_table, GroupTable::TextIntPair(_)));
+        let lc_f32_cols = vec![
+            make_col(&lc_f32_types[0], vec![Value::Float64(-3.25)]),
+            make_col(&lc_f32_types[1], vec![Value::string("z")]),
+        ];
+        lc_f32_table
+            .intern_block(&lc_f32_cols, 0, &mut held)
+            .unwrap();
+        assert_eq!(
+            lc_f32_table.packed_pair_values(&lc_f32_types, 0),
+            Some(vec![Value::Float64(-3.25), Value::string("z")])
+        );
+        let GroupTable::TextIntPair(ref inner) = lc_f32_table else {
+            unreachable!()
+        };
+        let out_cols = inner.result_columns(&lc_f32_types, 0..1).unwrap();
+        assert_eq!(out_cols[0].value(0).unwrap(), Value::Float64(-3.25));
+        assert_eq!(out_cols[1].value(0).unwrap(), Value::string("z"));
+    }
 }

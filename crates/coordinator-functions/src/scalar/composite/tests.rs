@@ -365,6 +365,119 @@ fn array_contains_all_on_empty_left_with_incompatible_non_empty_right_is_false()
 }
 
 #[test]
+fn array_membership_and_intersect_do_not_wrap_or_truncate_out_of_range_values() {
+    let u8_arr = || {
+        column(
+            "Array(UInt8)",
+            Value::Array(Box::new([
+                Value::UInt64(0),
+                Value::UInt64(1),
+                Value::UInt64(255),
+            ])),
+        )
+    };
+
+    // Out-of-range UInt16 (256 -> wraps to 0 under CastMode::Cast), negative Int8 (-1 -> 255),
+    // and fractional Float64 (1.5 -> 1) must NOT match elements of Array(UInt8).
+    for (needle_ty, needle_val) in [
+        ("UInt16", Value::UInt64(256)),
+        ("Int8", Value::Int64(-1)),
+        ("Float64", Value::Float64(1.5)),
+        ("Float64", Value::Float64(f64::NAN)),
+    ] {
+        assert_eq!(
+            call(
+                "array_contains",
+                &[u8_arr(), column(needle_ty, needle_val.clone())]
+            )
+            .unwrap()
+            .0,
+            Value::UInt64(0)
+        );
+        assert_eq!(
+            call(
+                "array_index_of",
+                &[u8_arr(), column(needle_ty, needle_val.clone())]
+            )
+            .unwrap()
+            .0,
+            Value::UInt64(0)
+        );
+        assert_eq!(
+            call(
+                "array_count_equal",
+                &[u8_arr(), column(needle_ty, needle_val.clone())]
+            )
+            .unwrap()
+            .0,
+            Value::UInt64(0)
+        );
+        assert_eq!(
+            call("array_remove", &[u8_arr(), column(needle_ty, needle_val)])
+                .unwrap()
+                .0,
+            Value::Array(Box::new([
+                Value::UInt64(0),
+                Value::UInt64(1),
+                Value::UInt64(255),
+            ]))
+        );
+    }
+
+    // Exact cross-type values (e.g. 1.0::Float64 in Array(UInt8)) still match.
+    assert_eq!(
+        call(
+            "array_contains",
+            &[u8_arr(), column("Float64", Value::Float64(1.0))]
+        )
+        .unwrap()
+        .0,
+        Value::UInt64(1)
+    );
+
+    // Overlong String needle must not truncate to match FixedString(1).
+    let fs_arr = column(
+        "Array(FixedString(1))",
+        Value::Array(Box::new([Value::string("a")])),
+    );
+    assert_eq!(
+        call(
+            "array_contains",
+            &[fs_arr, column("String", Value::string("ab"))]
+        )
+        .unwrap()
+        .0,
+        Value::UInt64(0)
+    );
+
+    // array_intersect must not wrap 256 -> 0, -1 -> 255, or truncate 1.5 -> 1 into fake matches.
+    let u16_arr = column(
+        "Array(UInt16)",
+        Value::Array(Box::new([Value::UInt64(1), Value::UInt64(256)])),
+    );
+    assert_eq!(
+        call("array_intersect", &[u16_arr, u8_arr()]).unwrap().0,
+        Value::Array(Box::new([Value::UInt64(1)]))
+    );
+    let i16_arr = column(
+        "Array(Int16)",
+        Value::Array(Box::new([Value::Int64(-1), Value::Int64(1)])),
+    );
+    assert_eq!(
+        call("array_intersect", &[i16_arr, u8_arr()]).unwrap().0,
+        Value::Array(Box::new([Value::UInt64(1)]))
+    );
+    let f64_arr = column(
+        "Array(Float64)",
+        Value::Array(Box::new([Value::Float64(1.5), Value::Float64(1.0)])),
+    );
+    assert_eq!(
+        call("array_intersect", &[f64_arr, u8_arr()]).unwrap().0,
+        Value::Array(Box::new([Value::UInt64(1)]))
+    );
+}
+
+#[test]
 fn array_product_scales_each_decimal_element_without_inf_over_inf_nan() {
     let ones = column(
         "Array(Decimal(18, 18))",
@@ -373,5 +486,47 @@ fn array_product_scales_each_decimal_element_without_inf_over_inf_nan() {
     assert_eq!(
         call("array_product", &[ones]).unwrap().0,
         Value::Float64(1.0)
+    );
+}
+
+#[test]
+fn map_subtract_preserves_wide_unsigned_value_variants() {
+    let left_128 = column(
+        "Map(String, UInt128)",
+        Value::Map(Box::new([(Value::string("a"), Value::from_u128(10))])),
+    );
+    let right_128 = column(
+        "Map(String, UInt128)",
+        Value::Map(Box::new([(Value::string("a"), Value::from_u128(3))])),
+    );
+    let (res_128, ty_128) = call("map_subtract", &[left_128, right_128]).unwrap();
+    assert_eq!(ty_128.to_string(), "Map(String, UInt128)");
+    assert_eq!(
+        res_128,
+        Value::Map(Box::new([(Value::string("a"), Value::from_u128(7))]))
+    );
+
+    let left_256 = column(
+        "Map(String, UInt256)",
+        Value::Map(Box::new([(
+            Value::string("a"),
+            Value::UInt256(Box::new(coordinator_types::U256::from_u64(10))),
+        )])),
+    );
+    let right_256 = column(
+        "Map(String, UInt256)",
+        Value::Map(Box::new([(
+            Value::string("a"),
+            Value::UInt256(Box::new(coordinator_types::U256::from_u64(3))),
+        )])),
+    );
+    let (res_256, ty_256) = call("map_subtract", &[left_256, right_256]).unwrap();
+    assert_eq!(ty_256.to_string(), "Map(String, UInt256)");
+    assert_eq!(
+        res_256,
+        Value::Map(Box::new([(
+            Value::string("a"),
+            Value::UInt256(Box::new(coordinator_types::U256::from_u64(7))),
+        )]))
     );
 }

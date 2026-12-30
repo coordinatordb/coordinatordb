@@ -413,8 +413,19 @@ impl ExtentAllocator {
      * return their ids so the caller may unlink the empty `<db>-data-N.cdb` files.
      */
     pub fn prune_trailing_empty_segments(&mut self) -> Vec<u32> {
+        self.prune_trailing_empty_segments_from(1)
+    }
+
+    /**
+     * Drop trailing completely empty data segments with `segment_id >= min_segment_id`
+     * from the allocator and return their ids.
+     */
+    pub fn prune_trailing_empty_segments_from(&mut self, min_segment_id: u32) -> Vec<u32> {
+        let floor = min_segment_id.max(1);
         let mut removed = Vec::new();
-        while self.data_segment_count >= 1 && self.is_data_segment_empty(self.data_segment_count) {
+        while self.data_segment_count >= floor
+            && self.is_data_segment_empty(self.data_segment_count)
+        {
             let seg = self.data_segment_count;
             self.data_cursors.remove(&seg);
             self.data_live_bytes.remove(&seg);

@@ -460,10 +460,14 @@ impl QuotaTracker {
                     }
                     if let Some(lim) = limits.max_execution_time_ms {
                         let rem_ms = lim.saturating_sub(counters.execution_time_ms);
-                        let deadline = started_at + Duration::from_millis(rem_ms);
-                        if live_budget
-                            .execution_deadline
-                            .is_none_or(|existing| deadline < existing)
+                        // Huge limits can exceed `Instant`'s representable range; treat an
+                        // unrepresentable horizon as no finite mid-query deadline rather than
+                        // panicking.
+                        if let Some(deadline) =
+                            started_at.checked_add(Duration::from_millis(rem_ms))
+                            && live_budget
+                                .execution_deadline
+                                .is_none_or(|existing| deadline < existing)
                         {
                             live_budget.execution_deadline = Some(deadline);
                             live_budget.execution_time_quota = Some(quota.name.clone());
@@ -979,5 +983,40 @@ impl Drop for QuotaStatementGuard {
             self.tracker
                 .record_usage(&self.buckets, 0, 0, elapsed_ms, None, now_utc_ms());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coordinator_catalog::access::SubjectFilter;
+
+    #[test]
+    fn begin_query_does_not_panic_on_huge_execution_time_limit() {
+        let tracker = Arc::new(QuotaTracker::default());
+        let quota = QuotaRecord {
+            name: "huge_exec_time".to_owned(),
+            key_type: QuotaKeyType::UserName,
+            intervals: vec![QuotaInterval {
+                duration_secs: 3600,
+                randomized: false,
+                mode: QuotaIntervalMode::Limited(QuotaLimits {
+                    max_execution_time_ms: Some(u64::MAX),
+                    ..QuotaLimits::default()
+                }),
+            }],
+            subjects: SubjectFilter::default(),
+            generation: 1,
+        };
+        let (mut guard, budget) = tracker
+            .begin_query(&[quota], "alice", "", 1_700_000_000_000)
+            .expect("huge execution_time limit must not panic or error")
+            .expect("matching quota returns guard");
+        // Depending on the platform `Instant` epoch, `checked_add(Duration::from_millis(u64::MAX))`
+        // either overflows to `None` (no deadline) or succeeds cleanly without panicking.
+        if let Some(budget) = budget {
+            assert!(budget.execution_deadline.is_some());
+        }
+        guard.finish(0, 0, None);
     }
 }

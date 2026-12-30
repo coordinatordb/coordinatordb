@@ -231,10 +231,14 @@ pub(super) fn try_partition_dict_lag_filter_aggregate<'e>(
 struct DictLagWorker {
     labels: Vec<Box<[u8]>>,
     label_map: hashbrown::HashMap<Box<[u8]>, u32>,
+    label_map_cap: usize,
+    labels_cap: usize,
     dense: Vec<Vec<(u32, u32, u32)>>,
     dense_wide: Vec<Vec<(u32, u64, u32)>>,
     sparse: hashbrown::HashMap<u64, Vec<(u32, u32, u32)>>,
+    sparse_cap: usize,
     sparse_wide: hashbrown::HashMap<u64, Vec<(u32, u64, u32)>>,
+    sparse_wide_cap: usize,
     row_parts: Vec<u64>,
     row_codes: Vec<u32>,
     scratch_k0: Vec<u32>,
@@ -250,10 +254,14 @@ impl DictLagWorker {
         Self {
             labels: Vec::new(),
             label_map: hashbrown::HashMap::new(),
+            label_map_cap: 0,
+            labels_cap: 0,
             dense: Vec::new(),
             dense_wide: Vec::new(),
             sparse: hashbrown::HashMap::new(),
+            sparse_cap: 0,
             sparse_wide: hashbrown::HashMap::new(),
+            sparse_wide_cap: 0,
             row_parts: Vec::new(),
             row_codes: Vec::new(),
             scratch_k0: Vec::new(),
@@ -261,6 +269,32 @@ impl DictLagWorker {
             tracked: 0,
             held: Reservation::batched(memory),
         }
+    }
+
+    #[inline]
+    fn intern_label(&mut self, bytes: &[u8]) -> Result<u32> {
+        if let Some(&id) = self.label_map.get(bytes) {
+            return Ok(id);
+        }
+        let id = self.labels.len() as u32;
+        // Both `label_map` and `labels` own a `Box<[u8]>` copy of the string bytes.
+        let mut added = (bytes.len() * 2) as u64;
+        let owned: Box<[u8]> = Box::from(bytes);
+        self.label_map.insert(owned.clone(), id);
+        self.labels.push(owned);
+        if self.label_map.capacity() > self.label_map_cap {
+            let delta = self.label_map.capacity() - self.label_map_cap;
+            self.label_map_cap = self.label_map.capacity();
+            added += (delta * (size_of::<(Box<[u8]>, u32)>() + 1)) as u64;
+        }
+        if self.labels.capacity() > self.labels_cap {
+            let delta = self.labels.capacity() - self.labels_cap;
+            self.labels_cap = self.labels.capacity();
+            added += (delta * size_of::<Box<[u8]>>()) as u64;
+        }
+        self.tracked += added;
+        set_reservation(&mut self.held, self.tracked)?;
+        Ok(id)
     }
 
     #[inline]
@@ -290,7 +324,11 @@ impl DictLagWorker {
                 }
             } else {
                 if idx >= self.dense_wide.len() {
+                    let old_len = self.dense_wide.len();
                     self.dense_wide.resize_with(idx + 1, Vec::new);
+                    self.tracked += ((self.dense_wide.len() - old_len)
+                        * size_of::<Vec<(u32, u64, u32)>>())
+                        as u64;
                 }
                 let vw = &mut self.dense_wide[idx];
                 if !self.dense[idx].is_empty() {
@@ -321,19 +359,32 @@ impl DictLagWorker {
             if will_grow {
                 self.tracked += ((v.capacity() - before) * size_of::<(u32, u32, u32)>()) as u64;
             }
+            if self.sparse.capacity() > self.sparse_cap {
+                let delta = self.sparse.capacity() - self.sparse_cap;
+                self.sparse_cap = self.sparse.capacity();
+                self.tracked += (delta * (size_of::<(u64, Vec<(u32, u32, u32)>)>() + 1)) as u64;
+            }
         } else {
             let vw = self.sparse_wide.entry(part_key).or_default();
             if let Some(old) = self.sparse.remove(&part_key) {
+                let old_bytes = old.capacity() * size_of::<(u32, u32, u32)>();
                 vw.reserve(old.len() + 1);
                 for (a, b, c) in old {
                     vw.push((a, u64::from(b), c));
                 }
+                self.tracked = self.tracked.saturating_sub(old_bytes as u64)
+                    + (vw.capacity() * size_of::<(u32, u64, u32)>()) as u64;
             }
             let will_grow = vw.len() == vw.capacity();
             let before = if will_grow { vw.capacity() } else { 0 };
             vw.push((k0, k1, code));
             if will_grow {
                 self.tracked += ((vw.capacity() - before) * size_of::<(u32, u64, u32)>()) as u64;
+            }
+            if self.sparse_wide.capacity() > self.sparse_wide_cap {
+                let delta = self.sparse_wide.capacity() - self.sparse_wide_cap;
+                self.sparse_wide_cap = self.sparse_wide.capacity();
+                self.tracked += (delta * (size_of::<(u64, Vec<(u32, u64, u32)>)>() + 1)) as u64;
             }
         }
     }
@@ -353,31 +404,14 @@ impl DictLagWorker {
         }
         let vcol = block.column(val_col)?;
         self.row_codes.clear();
-        if let Some(mapped) = vcol.map_string_cycles(|_, bytes| {
-            if let Some(&id) = self.label_map.get(bytes) {
-                return Ok(id);
-            }
-            let id = self.labels.len() as u32;
-            let owned: Box<[u8]> = Box::from(bytes);
-            self.label_map.insert(owned.clone(), id);
-            self.labels.push(owned);
-            Ok(id)
-        })? {
+        if let Some(mapped) = vcol.map_string_cycles(|_, bytes| self.intern_label(bytes))? {
             self.row_codes.extend(mapped);
         } else {
             self.row_codes.reserve(n);
             let reader = vcol.string_reader();
             for row in 0..n {
                 let bytes = reader(row).expect("non-null string value");
-                let id = if let Some(&id) = self.label_map.get(bytes) {
-                    id
-                } else {
-                    let id = self.labels.len() as u32;
-                    let owned: Box<[u8]> = Box::from(bytes);
-                    self.label_map.insert(owned.clone(), id);
-                    self.labels.push(owned);
-                    id
-                };
+                let id = self.intern_label(bytes)?;
                 self.row_codes.push(id);
             }
         }
@@ -543,18 +577,30 @@ impl BlockCursor for ParallelDictLagFilterAggCursor<'_> {
         };
 
         // Unify worker string dictionaries into one global dictionary + per-worker remap tables.
+        let mut dict_held = Reservation::batched(&memory);
         let mut global_labels: Vec<Box<[u8]>> = Vec::new();
         let mut global_map = hashbrown::HashMap::<Box<[u8]>, u32>::new();
+        let mut global_map_cap = 0usize;
         let mut remaps: Vec<Vec<u32>> = Vec::with_capacity(workers.len());
         for w in &workers {
+            dict_held.grow((w.labels.len() * size_of::<u32>()) as u64)?;
             let mut remap = Vec::with_capacity(w.labels.len());
-            for label in &w.labels {
+            for (i, label) in w.labels.iter().enumerate() {
+                if i & 4095 == 0 {
+                    rt.check_deadline()?;
+                }
                 let gid = if let Some(&id) = global_map.get(label) {
                     id
                 } else {
                     let id = global_labels.len() as u32;
+                    dict_held.grow((label.len() * 2 + size_of::<Box<[u8]>>()) as u64)?;
                     global_map.insert(label.clone(), id);
                     global_labels.push(label.clone());
+                    if global_map.capacity() > global_map_cap {
+                        let delta = global_map.capacity() - global_map_cap;
+                        global_map_cap = global_map.capacity();
+                        dict_held.grow((delta * (size_of::<(Box<[u8]>, u32)>() + 1)) as u64)?;
+                    }
                     id
                 };
                 remap.push(gid);
@@ -565,6 +611,7 @@ impl BlockCursor for ParallelDictLagFilterAggCursor<'_> {
             id
         } else {
             let id = global_labels.len() as u32;
+            dict_held.grow((self.default_bytes.len() * 2 + size_of::<Box<[u8]>>()) as u64)?;
             global_map.insert(self.default_bytes.clone(), id);
             global_labels.push(self.default_bytes.clone());
             id
@@ -640,34 +687,29 @@ impl BlockCursor for ParallelDictLagFilterAggCursor<'_> {
         let lead = self.lead;
         let g0_is_win = self.g0_is_win;
 
-        type TransitionCounts = (Vec<u64>, hashbrown::HashMap<(u32, u32), u64>);
+        type TransitionCounts = (Vec<u64>, hashbrown::HashMap<(u32, u32), u64>, Reservation);
         let check = rt.statement_check();
+        let slice_memory = memory.clone();
         let run_slice = move |jobs: Vec<PartPayload>,
                               remaps: &[Vec<u32>],
                               check: &coordinator_functions::StatementCheck|
               -> Result<TransitionCounts> {
+            let mut slice_held = Reservation::batched(&slice_memory);
             let mut matrix = if use_matrix {
+                slice_held.grow((stride * stride * size_of::<u64>()) as u64)?;
                 vec![0u64; stride * stride]
             } else {
                 Vec::new()
             };
             let mut map = hashbrown::HashMap::<(u32, u32), u64>::new();
-            let mut emit = |cur: u32, win: u32| {
-                if Some(win) == exclude_code {
-                    return;
-                }
-                let (a, b) = if g0_is_win { (win, cur) } else { (cur, win) };
-                if use_matrix {
-                    matrix[(a as usize) * stride + (b as usize)] += 1;
-                } else {
-                    *map.entry((a, b)).or_insert(0) += 1;
-                }
-            };
+            let mut map_cap = 0usize;
             for job in jobs {
                 check.check()?;
                 match job {
                     PartPayload::Narrow(chunks) => {
                         let total: usize = chunks.iter().map(|(_, v)| v.len()).sum();
+                        let mut job_held = Reservation::new(&slice_memory);
+                        job_held.grow((total * size_of::<(u32, u32, u32)>()) as u64)?;
                         let mut rows = Vec::with_capacity(total);
                         for (wi, chunk) in chunks {
                             let rm = &remaps[wi];
@@ -678,24 +720,45 @@ impl BlockCursor for ParallelDictLagFilterAggCursor<'_> {
                         rows.sort_unstable_by_key(|&(a, b, _)| (u64::from(a) << 32) | u64::from(b));
                         let n = rows.len();
                         let dist = offset.min(n);
+                        let mut emit = |cur: u32, win: u32| -> Result<()> {
+                            if Some(win) == exclude_code {
+                                return Ok(());
+                            }
+                            let (a, b) = if g0_is_win { (win, cur) } else { (cur, win) };
+                            if use_matrix {
+                                matrix[(a as usize) * stride + (b as usize)] += 1;
+                            } else {
+                                *map.entry((a, b)).or_insert(0) += 1;
+                                if map.capacity() > map_cap {
+                                    let delta = map.capacity() - map_cap;
+                                    map_cap = map.capacity();
+                                    slice_held.grow(
+                                        (delta * (size_of::<((u32, u32), u64)>() + 1)) as u64,
+                                    )?;
+                                }
+                            }
+                            Ok(())
+                        };
                         if lead {
                             for i in 0..(n - dist) {
-                                emit(rows[i].2, rows[i + dist].2);
+                                emit(rows[i].2, rows[i + dist].2)?;
                             }
                             for row in &rows[(n - dist)..n] {
-                                emit(row.2, default_code);
+                                emit(row.2, default_code)?;
                             }
                         } else {
                             for row in &rows[..dist] {
-                                emit(row.2, default_code);
+                                emit(row.2, default_code)?;
                             }
                             for i in dist..n {
-                                emit(rows[i].2, rows[i - dist].2);
+                                emit(rows[i].2, rows[i - dist].2)?;
                             }
                         }
                     }
                     PartPayload::Wide(chunks) => {
                         let total: usize = chunks.iter().map(|(_, a, b)| a.len() + b.len()).sum();
+                        let mut job_held = Reservation::new(&slice_memory);
+                        job_held.grow((total * size_of::<(u32, u64, u32)>()) as u64)?;
                         let mut rows = Vec::with_capacity(total);
                         for (wi, narrow, wide) in chunks {
                             let rm = &remaps[wi];
@@ -709,25 +772,45 @@ impl BlockCursor for ParallelDictLagFilterAggCursor<'_> {
                         rows.sort_unstable_by_key(|&(a, b, _)| (a, b));
                         let n = rows.len();
                         let dist = offset.min(n);
+                        let mut emit = |cur: u32, win: u32| -> Result<()> {
+                            if Some(win) == exclude_code {
+                                return Ok(());
+                            }
+                            let (a, b) = if g0_is_win { (win, cur) } else { (cur, win) };
+                            if use_matrix {
+                                matrix[(a as usize) * stride + (b as usize)] += 1;
+                            } else {
+                                *map.entry((a, b)).or_insert(0) += 1;
+                                if map.capacity() > map_cap {
+                                    let delta = map.capacity() - map_cap;
+                                    map_cap = map.capacity();
+                                    slice_held.grow(
+                                        (delta * (size_of::<((u32, u32), u64)>() + 1)) as u64,
+                                    )?;
+                                }
+                            }
+                            Ok(())
+                        };
                         if lead {
                             for i in 0..(n - dist) {
-                                emit(rows[i].2, rows[i + dist].2);
+                                emit(rows[i].2, rows[i + dist].2)?;
                             }
                             for row in &rows[(n - dist)..n] {
-                                emit(row.2, default_code);
+                                emit(row.2, default_code)?;
                             }
                         } else {
                             for row in &rows[..dist] {
-                                emit(row.2, default_code);
+                                emit(row.2, default_code)?;
                             }
                             for i in dist..n {
-                                emit(rows[i].2, rows[i - dist].2);
+                                emit(rows[i].2, rows[i - dist].2)?;
                             }
                         }
                     }
                 }
             }
-            Ok((matrix, map))
+            slice_held.settle();
+            Ok((matrix, map, slice_held))
         };
 
         let worker_count = rt
@@ -749,6 +832,7 @@ impl BlockCursor for ParallelDictLagFilterAggCursor<'_> {
                     let remaps = Arc::clone(&remaps);
                     let process = process.clone();
                     let check = check.clone();
+                    let run_slice = run_slice.clone();
                     processors.push(Processor::new(Vec::new(), move || {
                         let _thread = process.as_ref().map(QueryStatus::enter_thread);
                         run_slice(slice, &remaps, &check)
@@ -760,10 +844,13 @@ impl BlockCursor for ParallelDictLagFilterAggCursor<'_> {
             };
         drop(workers);
 
+        let mut merge_held = Reservation::batched(&memory);
         let mut pairs: Vec<(u32, u32, u64)> = Vec::new();
         if use_matrix {
+            merge_held.grow((stride * stride * size_of::<u64>()) as u64)?;
             let mut total = vec![0u64; stride * stride];
-            for (m, _) in results {
+            for (m, _, _held) in results {
+                rt.check_deadline()?;
                 for (dst, src) in total.iter_mut().zip(m) {
                     *dst += src;
                 }
@@ -778,17 +865,29 @@ impl BlockCursor for ParallelDictLagFilterAggCursor<'_> {
             }
         } else {
             let mut total = hashbrown::HashMap::<(u32, u32), u64>::new();
-            for (_, m) in results {
-                for (k, v) in m {
+            let mut total_cap = 0usize;
+            for (_, m, _held) in results {
+                for (i, (k, v)) in m.into_iter().enumerate() {
+                    if i & 4095 == 0 {
+                        rt.check_deadline()?;
+                    }
                     *total.entry(k).or_insert(0) += v;
+                    if total.capacity() > total_cap {
+                        let delta = total.capacity() - total_cap;
+                        total_cap = total.capacity();
+                        merge_held.grow((delta * (size_of::<((u32, u32), u64)>() + 1)) as u64)?;
+                    }
                 }
             }
+            merge_held.grow((total.len() * size_of::<(u32, u32, u64)>()) as u64)?;
+            pairs.reserve(total.len());
             for ((a, b), c) in total {
                 if c != 0 {
                     pairs.push((a, b, c));
                 }
             }
         }
+        drop(dict_held);
         if pairs.is_empty() {
             return Ok(None);
         }
@@ -1133,6 +1232,7 @@ fn shift_window_column(
 struct KeyLagWorker {
     dense: Vec<Vec<u32>>,
     sparse: hashbrown::HashMap<u64, Vec<u32>>,
+    sparse_cap: usize,
     row_parts: Vec<u64>,
     scratch_k0: Vec<u32>,
     tracked: u64,
@@ -1146,6 +1246,7 @@ impl KeyLagWorker {
         Self {
             dense: Vec::new(),
             sparse: hashbrown::HashMap::new(),
+            sparse_cap: 0,
             row_parts: Vec::new(),
             scratch_k0: Vec::new(),
             tracked: 0,
@@ -1184,6 +1285,11 @@ impl KeyLagWorker {
         v.push(k0);
         if will_grow {
             self.tracked += ((v.capacity() - before) * size_of::<u32>()) as u64;
+        }
+        if self.sparse.capacity() > self.sparse_cap {
+            let delta = self.sparse.capacity() - self.sparse_cap;
+            self.sparse_cap = self.sparse.capacity();
+            self.tracked += (delta * (size_of::<(u64, Vec<u32>)>() + 1)) as u64;
         }
     }
 
@@ -1361,6 +1467,7 @@ impl<'e> ParallelKeyLagFilterAggCursor<'e> {
         let post_exprs = self.post_proj.map(|(e, _)| Arc::new(e.to_vec()));
         let post_schema = self.post_schema.clone();
 
+        let check = rt.statement_check();
         let process_partitions = move |items: Vec<(u64, Vec<Vec<u32>>)>,
                                        groups: &mut crate::ops::aggregate::DenseGroups,
                                        ctx: &mut WorkerCtx<'_>|
@@ -1368,6 +1475,7 @@ impl<'e> ParallelKeyLagFilterAggCursor<'e> {
             let mut scratch = Vec::new();
             let mut ids_buf = Vec::new();
             for (part_key, chunks) in items {
+                check.check()?;
                 coordinator_functions::TableFunctionContext::check_deadline(ctx)?;
                 let total_len: usize = chunks.iter().map(Vec::len).sum();
                 let mut k0s = if chunks.len() == 1 {
@@ -1532,6 +1640,7 @@ impl BlockCursor for ParallelKeyLagFilterAggCursor<'_> {
     }
 
     fn next_block(&mut self, rt: &mut Runtime) -> Result<Option<Block>> {
+        rt.check_deadline()?;
         if self.done {
             return Ok(None);
         }
@@ -1548,5 +1657,129 @@ impl BlockCursor for ParallelKeyLagFilterAggCursor<'_> {
             self.done = true;
         }
         Ok(block)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use coordinator_catalog::CatalogSnapshot;
+    use coordinator_plan::{Aggregate, AggregatePhase, Plan};
+    use coordinator_system::{ClientInfo, QueryCancellation, QueryId};
+    use coordinator_types::DatabaseId;
+
+    use super::*;
+    use crate::settings::QuerySettings;
+
+    #[test]
+    fn dict_lag_worker_accounts_for_string_dictionary_memory() {
+        let n = 1024usize;
+        let schema = Arc::new(BlockSchema::new(vec![
+            DataType::UInt64,
+            DataType::UInt32,
+            DataType::String,
+        ]));
+        let part_col = Column::new(Arc::new(ColumnBuffer::from_u64(vec![1; n])));
+        let k0_col = Column::new(Arc::new(
+            ColumnBuffer::from_u32(&DataType::UInt32, (0..n as u32).collect()).unwrap(),
+        ));
+        let val_col = Column::new(Arc::new(ColumnBuffer::from_string_rows(n, |i, out| {
+            out.extend_from_slice(
+                format!("unique-transition-label-{i:08}-padding-0123456789abcdef").as_bytes(),
+            );
+        })));
+        let block =
+            Block::new(schema, vec![Some(part_col), Some(k0_col), Some(val_col)], n).unwrap();
+
+        let memory = MemoryTracker::new(32 * 1024);
+        let mut worker = DictLagWorker::new(&memory);
+        let err = worker
+            .ingest_block(
+                &block,
+                0,
+                2,
+                LagOrderSpec::OneU32 {
+                    col0: 1,
+                    desc0: false,
+                },
+                0,
+            )
+            .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::QueryMemoryLimitExceeded);
+    }
+
+    #[test]
+    fn parallel_key_lag_filter_agg_checks_cancellation_on_entry() {
+        let cat = CatalogSnapshot::single(DatabaseId::DEFAULT, vec![]);
+        let plan = Plan {
+            root: PlanNode::SingleRow,
+            result_columns: Vec::new(),
+            result_types: Vec::new(),
+            ctes: Vec::new(),
+            subqueries: Vec::new(),
+            mutates: false,
+            generated: Vec::new(),
+            triggers: Vec::new(),
+        };
+        let session = coordinator_storage::StorageSession::new(
+            Arc::new(coordinator_storage::EngineRegistry::new()),
+            Arc::new(coordinator_files::MemFiles::new()),
+        );
+        let env = Env::new(
+            &cat,
+            coordinator_storage::StorageSet { session: &session }.view(),
+            &plan,
+        );
+        let agg = Aggregate {
+            input: Box::new(PlanNode::SingleRow),
+            phase: AggregatePhase::Single,
+            group_by: Vec::new(),
+            key_limit: None,
+            group_types: Vec::new(),
+            group_collations: Vec::new(),
+            grouping_sets: Vec::new(),
+            totals_set_id: None,
+            aggregates: Vec::new(),
+            having: None,
+        };
+        let window_input = PlanNode::SingleRow;
+        let lag_expr = EvalExpr::Column(1);
+        let offset_expr = EvalExpr::Literal(Value::UInt64(1));
+        let default_expr = EvalExpr::Literal(Value::Int64(0));
+        let predicate = EvalExpr::Literal(Value::UInt64(1));
+        let mut cursor = ParallelKeyLagFilterAggCursor {
+            a: &agg,
+            window_input: &window_input,
+            env,
+            part_col: 0,
+            part_ty: DataType::UInt64,
+            k0_col: 1,
+            k0_ty: DataType::UInt32,
+            desc0: false,
+            lag_expr: &lag_expr,
+            offset_expr: &offset_expr,
+            default_expr: &default_expr,
+            lead: false,
+            win_reg: 2,
+            win_ty: DataType::Int64,
+            win_schema: Arc::new(BlockSchema::new(vec![
+                DataType::UInt64,
+                DataType::UInt32,
+                DataType::Int64,
+            ])),
+            pre_proj: None,
+            pre_schema: None,
+            predicate: &predicate,
+            post_proj: None,
+            post_schema: None,
+            output: None,
+            done: false,
+        };
+        let cancellation = QueryCancellation::default();
+        cancellation.cancel();
+        let mut rt = Runtime::new();
+        rt.set_query_settings(QuerySettings::default());
+        rt.set_query_context(QueryId::random(), ClientInfo::default(), cancellation);
+        let err = cursor.next_block(&mut rt).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::QueryWasCancelled);
     }
 }

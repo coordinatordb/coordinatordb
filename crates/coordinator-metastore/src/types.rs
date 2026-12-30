@@ -214,6 +214,9 @@ pub struct CatalogObjectKey {
 pub struct CanonicalObjectEntry {
     pub kind: DdlObjectKind,
     pub db: String,
+    /** Proposer's active session database when `create_sql` was issued (empty falls back to `db`). */
+    #[serde(default)]
+    pub session_db: String,
     pub name: String,
     /** Canonical `CREATE ...` SQL (including explicit `UUID '...'` when applicable). */
     pub create_sql: String,
@@ -230,11 +233,25 @@ pub struct CanonicalObjectEntry {
     pub renamed_at_version: u64,
 }
 
+impl CanonicalObjectEntry {
+    /** Database context under which `create_sql` should be replayed. */
+    pub fn effective_session_db(&self) -> &str {
+        if self.session_db.is_empty() {
+            &self.db
+        } else {
+            &self.session_db
+        }
+    }
+}
+
 /** One committed DDL entry in [`MetastoreState::ddl_history`]. */
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DdlLogEntry {
     pub catalog_version: u64,
     pub db: String,
+    /** Proposer's active session database when `canonical_sql` was issued (empty falls back to `db`). */
+    #[serde(default)]
+    pub session_db: String,
     /** Canonical SQL executed on every node with `suppress_replication = true`. */
     pub canonical_sql: String,
     pub object_kind: DdlObjectKind,
@@ -244,6 +261,17 @@ pub struct DdlLogEntry {
     pub snapshot_create_sql: Option<String>,
     /** Optional rename target `(new_db, new_name)` when `op == DdlOp::Rename`. */
     pub rename_to: Option<(String, String)>,
+}
+
+impl DdlLogEntry {
+    /** Database context under which `canonical_sql` should be replayed. */
+    pub fn effective_session_db(&self) -> &str {
+        if self.session_db.is_empty() {
+            &self.db
+        } else {
+            &self.session_db
+        }
+    }
 }
 
 /** Why a shard primary promotion was proposed to the Raft metastore. */
@@ -294,6 +322,8 @@ pub enum MetaCommand {
     /** Apply one linearizable cluster-wide DDL statement. */
     ApplyDdl {
         db: String,
+        #[serde(default)]
+        session_db: String,
         canonical_sql: String,
         object_kind: DdlObjectKind,
         object_name: String,

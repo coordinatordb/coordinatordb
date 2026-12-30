@@ -28,6 +28,7 @@ pub use input::NativeInputDecoder;
 pub use object_storage::list_objects_for_cluster;
 
 use coordinator_expr::FnContext;
+use coordinator_fileformat::format::InputFormat;
 use coordinator_fileformat::input::{InputConfig, InputSchema};
 use coordinator_fileformat::options::FormatOptions;
 use coordinator_memory::{MemoryTracker, Reservation};
@@ -79,6 +80,7 @@ struct InferenceKey {
 #[derive(Debug)]
 struct InferenceEntry {
     schema: InputSchema,
+    inferred_format: Option<InputFormat>,
     _held: Reservation,
 }
 
@@ -96,6 +98,17 @@ impl InferenceCache {
         config: InputConfig,
         options: &FormatOptions,
     ) -> Option<InputSchema> {
+        self.get_with_format(url, format, config, options)
+            .map(|(schema, _)| schema)
+    }
+
+    pub(crate) fn get_with_format(
+        &self,
+        url: &str,
+        format: &'static str,
+        config: InputConfig,
+        options: &FormatOptions,
+    ) -> Option<(InputSchema, Option<InputFormat>)> {
         self.entries
             .lock()
             .expect("inference cache lock")
@@ -105,7 +118,7 @@ impl InferenceCache {
                 config,
                 options: options.clone(),
             })
-            .map(|entry| entry.schema.clone())
+            .map(|entry| (entry.schema.clone(), entry.inferred_format))
     }
 
     pub(crate) fn insert(
@@ -115,6 +128,20 @@ impl InferenceCache {
         config: InputConfig,
         options: &FormatOptions,
         schema: InputSchema,
+        memory: &MemoryTracker,
+    ) -> Result<()> {
+        self.insert_with_format(url, format, config, options, schema, None, memory)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_with_format(
+        &self,
+        url: &str,
+        format: &'static str,
+        config: InputConfig,
+        options: &FormatOptions,
+        schema: InputSchema,
+        inferred_format: Option<InputFormat>,
         memory: &MemoryTracker,
     ) -> Result<()> {
         let bytes = (schema
@@ -133,6 +160,7 @@ impl InferenceCache {
             },
             InferenceEntry {
                 schema,
+                inferred_format,
                 _held: held,
             },
         );

@@ -1080,9 +1080,15 @@ pub(super) struct SharedUnionArm {
  * When every `UNION ALL` arm is a plain `Project([Filter(]SortingKeyScan[)])` over the
  * same table, merge them into one shared `SortingKeyScan` plus per-arm filters/projections
  * so one parallel scan pass feeds every arm into thread-local `DenseGroups`.
+ *
+ * When `allow_collapse` is `true` (order-insensitive callers), pairwise-disjoint single-column
+ * `PREWHERE` arms with identical projections are collapsed into a single arm backed by their
+ * `OR` disjunction. Order-sensitive callers (`ordered_merge`) pass `allow_collapse = false` so
+ * arm boundaries stay distinct and `UNION ALL` arm order is preserved.
  */
 pub(super) fn try_build_shared_union_scan(
     arms: &[&coordinator_plan::PlanNode],
+    allow_collapse: bool,
 ) -> Option<(coordinator_plan::PlanNode, Vec<SharedUnionArm>)> {
     use coordinator_expr::EvalExpr;
     use coordinator_plan::PlanNode;
@@ -1211,7 +1217,8 @@ pub(super) fn try_build_shared_union_scan(
                             .zip(&specs[0].exprs)
                             .all(|(a, b)| coordinator_expr::same_expression(a, b))
                 });
-            if all_only_prewhere
+            if allow_collapse
+                && all_only_prewhere
                 && same_projection
                 && prewhere_arms_are_pairwise_disjoint(col, &pre_arms)
             {
@@ -1349,14 +1356,21 @@ fn prewhere_arms_are_pairwise_disjoint(col: usize, arms: &[coordinator_expr::Eva
                 subject,
                 low,
                 high,
-                ..
+                ge,
+                le,
             } => {
                 let (EvalExpr::Column(r), EvalExpr::Literal(lo), EvalExpr::Literal(hi)) =
                     (subject.as_ref(), low.as_ref(), high.as_ref())
                 else {
                     return None;
                 };
-                if *r != col {
+                if *r != col
+                    || !ge
+                        .arg_types()
+                        .iter()
+                        .chain(le.arg_types())
+                        .all(|t| t.remove_nullable().number_size().is_some())
+                {
                     return None;
                 }
                 Some(NumInterval {
@@ -1373,8 +1387,8 @@ fn prewhere_arms_are_pairwise_disjoint(col: usize, arms: &[coordinator_expr::Eva
                 right,
                 call,
             } => {
-                let (r, lit, eff_op, side) = match (left.as_ref(), right.as_ref()) {
-                    (EvalExpr::Column(r), EvalExpr::Literal(l)) => (*r, l, *op, 0),
+                let (r, lit, eff_op) = match (left.as_ref(), right.as_ref()) {
+                    (EvalExpr::Column(r), EvalExpr::Literal(l)) => (*r, l, *op),
                     (EvalExpr::Literal(l), EvalExpr::Column(r)) => {
                         let flipped = match *op {
                             ComparisonOp::Less => ComparisonOp::Greater,
@@ -1383,15 +1397,15 @@ fn prewhere_arms_are_pairwise_disjoint(col: usize, arms: &[coordinator_expr::Eva
                             ComparisonOp::GreaterOrEquals => ComparisonOp::LessOrEquals,
                             other => other,
                         };
-                        (*r, l, flipped, 1)
+                        (*r, l, flipped)
                     }
                     _ => return None,
                 };
                 if r != col
-                    || call.arg_types()[side]
-                        .remove_nullable()
-                        .number_size()
-                        .is_none()
+                    || !call
+                        .arg_types()
+                        .iter()
+                        .all(|t| t.remove_nullable().number_size().is_some())
                 {
                     return None;
                 }
@@ -1826,7 +1840,7 @@ pub(super) fn try_block_union_all_aggregate<'e>(
     if arms.len() < 2 {
         return Ok(None);
     }
-    let shared = try_build_shared_union_scan(&arms);
+    let shared = try_build_shared_union_scan(&arms, !ordered_merge);
     let mut arm_cursors: Vec<Option<Box<dyn BlockCursor + 'e>>> = Vec::new();
     if shared.is_none() {
         arm_cursors.reserve(arms.len());
@@ -1999,6 +2013,7 @@ impl<'e> UnionAllAggregateCursor<'e> {
                 } else if let Some(mut cursor) = super::block::build(&scan_node, self.env, &[])? {
                     let (mut arm_groups, mut scratch) = make_arm_states()?;
                     let mut ids_buf = Vec::new();
+                    let mut seq = 0u128;
                     while let Some(block) = cursor.next_block(rt)? {
                         rt.check_deadline()?;
                         if block.rows() == 0 {
@@ -2031,7 +2046,7 @@ impl<'e> UnionAllAggregateCursor<'e> {
                             }
                             let arm_block =
                                 Block::new(Arc::clone(&arm.schema), cols, filtered_block.rows())?;
-                            let arm_first = (arm_idx as u128) << 96;
+                            let arm_first = ((arm_idx as u128) << 96) | (seq << 32);
                             let groups = &mut arm_groups[arm_idx];
                             if is_ungrouped {
                                 groups.note_group_first(0, arm_first);
@@ -2056,6 +2071,7 @@ impl<'e> UnionAllAggregateCursor<'e> {
                                 );
                             }
                         }
+                        seq += 1;
                     }
                     partials.extend(arm_groups);
                 }
@@ -2122,6 +2138,7 @@ impl<'e> UnionAllAggregateCursor<'e> {
                 } else if let Some(mut cursor) = super::block::build(&scan_node, self.env, &[])? {
                     let (mut groups, mut scratch) = make_state()?;
                     let mut ids_buf = Vec::new();
+                    let mut seq = 0u128;
                     while let Some(block) = cursor.next_block(rt)? {
                         rt.check_deadline()?;
                         if block.rows() == 0 {
@@ -2154,7 +2171,7 @@ impl<'e> UnionAllAggregateCursor<'e> {
                             }
                             let arm_block =
                                 Block::new(Arc::clone(&arm.schema), cols, filtered_block.rows())?;
-                            let arm_first = (arm_idx as u128) << 96;
+                            let arm_first = ((arm_idx as u128) << 96) | (seq << 32);
                             if is_ungrouped {
                                 groups.note_group_first(0, arm_first);
                                 ids_buf.clear();
@@ -2178,6 +2195,7 @@ impl<'e> UnionAllAggregateCursor<'e> {
                                 );
                             }
                         }
+                        seq += 1;
                     }
                     partials.push(groups);
                 }
@@ -2309,5 +2327,107 @@ impl BlockCursor for UnionAllAggregateCursor<'_> {
             .next_block(rt, Arc::clone(&self.schema))?;
         self.done = next.is_none();
         Ok(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coordinator_expr::EvalExpr;
+    use coordinator_plan::{PlanNode, SortingKeyScan};
+    use coordinator_types::{ArgType, CompareSource, ComparisonOp, DatabaseId};
+
+    fn str_eq(col: usize, lit: &str) -> EvalExpr {
+        let call = CompareSource::dispatch(
+            ComparisonOp::Equals,
+            Collation::Binary,
+            ArgType::column(&DataType::String),
+            ArgType::column(&DataType::String),
+        )
+        .unwrap();
+        EvalExpr::Compare {
+            op: ComparisonOp::Equals,
+            null_safe: false,
+            call: Arc::new(call),
+            left: Box::new(EvalExpr::Column(col)),
+            right: Box::new(EvalExpr::Literal(Value::string(lit))),
+        }
+    }
+
+    fn arm_node(prewhere: EvalExpr) -> PlanNode {
+        PlanNode::Project {
+            input: Box::new(PlanNode::SortingKeyScan(SortingKeyScan {
+                table: "t".into(),
+                db: DatabaseId::DEFAULT,
+                column_count: 2,
+                columns: Some(vec![0, 1]),
+                null_maps: Vec::new(),
+                lengths: Vec::new(),
+                prewhere: Some(prewhere),
+                key: Vec::new(),
+                projection_keys: Vec::new(),
+                aggregate_projection: None,
+                indexes: Vec::new(),
+                partition_filter: Vec::new(),
+                text: None,
+                vector: None,
+                qbit: None,
+                source: None,
+                include_row_locator: false,
+                runtime_filters: Vec::new(),
+                final_merge: false,
+            })),
+            exprs: vec![EvalExpr::Column(1)],
+            types: vec![DataType::Int64],
+        }
+    }
+
+    #[test]
+    fn shared_union_scan_keeps_arm_boundaries_when_collapse_disallowed() {
+        let arm_b = arm_node(str_eq(0, "b"));
+        let arm_a = arm_node(str_eq(0, "a"));
+        let arms = [&arm_b, &arm_a];
+
+        let (_, ordered_specs) = try_build_shared_union_scan(&arms, false).unwrap();
+        assert_eq!(ordered_specs.len(), 2);
+        assert!(ordered_specs[0].predicate.is_some());
+        assert!(ordered_specs[1].predicate.is_some());
+
+        let (_, unordered_specs) = try_build_shared_union_scan(&arms, true).unwrap();
+        assert_eq!(unordered_specs.len(), 1);
+        assert!(unordered_specs[0].predicate.is_none());
+    }
+
+    #[test]
+    fn disjoint_between_rejects_non_native_decimal_types() {
+        let dec = DataType::decimal(9, 2).unwrap();
+        let make_between = |bound_ty: &DataType, lo: Value, hi: Value| {
+            let ge = CompareSource::dispatch(
+                ComparisonOp::GreaterOrEquals,
+                Collation::Binary,
+                ArgType::column(&dec),
+                ArgType::column(bound_ty),
+            )
+            .unwrap();
+            let le = CompareSource::dispatch(
+                ComparisonOp::LessOrEquals,
+                Collation::Binary,
+                ArgType::column(&dec),
+                ArgType::column(bound_ty),
+            )
+            .unwrap();
+            EvalExpr::Between {
+                negated: false,
+                subject: Box::new(EvalExpr::Column(0)),
+                low: Box::new(EvalExpr::Literal(lo)),
+                high: Box::new(EvalExpr::Literal(hi)),
+                ge: Arc::new(ge),
+                le: Arc::new(le),
+            }
+        };
+        // Both represent [1.00, 2.00] in Decimal(9, 2), stored as Int64(100..200) vs UInt64(1..2).
+        let arm0 = make_between(&dec, Value::Int64(100), Value::Int64(200));
+        let arm1 = make_between(&DataType::UInt8, Value::UInt64(1), Value::UInt64(2));
+        assert!(!prewhere_arms_are_pairwise_disjoint(0, &[arm0, arm1]));
     }
 }

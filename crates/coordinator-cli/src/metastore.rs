@@ -30,15 +30,17 @@ use coordinator_cluster::{
     RemoteShardConfig,
 };
 use coordinator_metastore::{
-    CatalogApplierState, CatalogObjectKey, DdlObjectKind, DdlOp, MetaNode, MetaNodeRecord,
-    MetaShard, MetastoreBootstrapSeed, MetastoreConfig, MetastoreRpcRequest, MetastoreRpcResponse,
-    MetastoreRpcTransport, MetastoreService, MetastoreState, NodeHeartbeat, RaftNodeId, RpcFuture,
-    derive_raft_node_id,
+    CanonicalObjectEntry, CatalogApplierState, CatalogObjectKey, DdlObjectKind, DdlOp, MetaNode,
+    MetaNodeRecord, MetaShard, MetastoreBootstrapSeed, MetastoreConfig, MetastoreRpcRequest,
+    MetastoreRpcResponse, MetastoreRpcTransport, MetastoreService, MetastoreState, NodeHeartbeat,
+    RaftNodeId, RpcFuture, derive_raft_node_id,
 };
 use coordinator_sql::{
-    DropKind, Layout, QualifiedName, Statement, format_create_table, format_statement, parse,
+    CreateFunctionBody, DropKind, JoinTree, Layout, QualifiedName, Select, SelectBody, SelectCore,
+    Statement, TableFunctionArg, TableOrSubquery, collect_select_table_refs, format_create_table,
+    format_statement, parse,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::SocketAddr;
@@ -705,7 +707,7 @@ impl CatalogApplier {
         for (&ver, entry) in state.ddl_history.range((current + 1)..=target) {
             if let Err(err) = self
                 .context
-                .apply_replicated_ddl(&entry.db, &entry.canonical_sql)
+                .apply_replicated_ddl(entry.effective_session_db(), &entry.canonical_sql)
             {
                 if is_transient_ddl_error(&err) {
                     *self.state.lock().unwrap_or_else(PoisonError::into_inner) =
@@ -768,10 +770,12 @@ impl CatalogApplier {
     }
 
     fn reconcile_from_canonical_objects(&self, state: &MetastoreState) -> Result<(), Error> {
-        let mut ordered: Vec<_> = state.canonical_objects.values().collect();
-        ordered.sort_by_key(|obj| (object_apply_priority(obj.kind), obj.catalog_version));
+        let ordered = order_canonical_objects_for_reconcile(state);
         for obj in ordered {
-            if let Err(err) = self.context.apply_replicated_ddl(&obj.db, &obj.create_sql) {
+            if let Err(err) = self
+                .context
+                .apply_replicated_ddl(obj.effective_session_db(), &obj.create_sql)
+            {
                 if is_transient_ddl_error(&err) {
                     *self.state.lock().unwrap_or_else(PoisonError::into_inner) =
                         CatalogApplierState::Failed {
@@ -864,18 +868,232 @@ impl CatalogApplier {
     }
 }
 
-fn object_apply_priority(kind: DdlObjectKind) -> u8 {
-    match kind {
+fn is_table_function_ddl(sql: &str) -> bool {
+    matches!(
+        parse(sql)
+            .ok()
+            .and_then(|p| p.statements.into_iter().next()),
+        Some(Statement::CreateFunction(cf)) if matches!(cf.body, CreateFunctionBody::Table { .. })
+    )
+}
+
+fn object_apply_priority(obj: &CanonicalObjectEntry) -> u8 {
+    match obj.kind {
         DdlObjectKind::Database => 0,
-        DdlObjectKind::Function => 1,
+        DdlObjectKind::Function if !is_table_function_ddl(&obj.create_sql) => 1,
         DdlObjectKind::Sequence => 2,
         DdlObjectKind::Table => 3,
-        DdlObjectKind::View => 4,
-        DdlObjectKind::MaterializedView => 5,
-        DdlObjectKind::Dictionary => 6,
-        DdlObjectKind::Trigger => 7,
-        DdlObjectKind::Procedure => 8,
-        DdlObjectKind::Other => 9,
+        DdlObjectKind::View | DdlObjectKind::MaterializedView | DdlObjectKind::Function => 4,
+        DdlObjectKind::Dictionary => 5,
+        DdlObjectKind::Trigger => 6,
+        DdlObjectKind::Procedure => 7,
+        DdlObjectKind::Other => 8,
+    }
+}
+
+/**
+ * Order canonical snapshot objects for replay on a recovering node.
+ *
+ * Databases, scalar/aggregate functions, sequences, and base tables replay first; views,
+ * materialized views, and SQL table functions (`RETURNS TABLE`) replay next in joint
+ * topological dependency order (with `catalog_version` as tie-breaker), followed by
+ * dictionaries, triggers, and procedures.
+ */
+fn order_canonical_objects_for_reconcile(state: &MetastoreState) -> Vec<&CanonicalObjectEntry> {
+    let mut pre: Vec<(u8, &CanonicalObjectEntry)> = Vec::new();
+    let mut rel_layer: Vec<&CanonicalObjectEntry> = Vec::new();
+    let mut post: Vec<(u8, &CanonicalObjectEntry)> = Vec::new();
+
+    for obj in state.canonical_objects.values() {
+        let prio = object_apply_priority(obj);
+        if prio < 4 {
+            pre.push((prio, obj));
+        } else if prio == 4 {
+            rel_layer.push(obj);
+        } else {
+            post.push((prio, obj));
+        }
+    }
+
+    pre.sort_by_key(|(prio, obj)| (*prio, obj.catalog_version));
+    rel_layer.sort_by_key(|obj| obj.catalog_version);
+    post.sort_by_key(|(prio, obj)| (*prio, obj.catalog_version));
+
+    let ordered_rel = topo_sort_reconcile_relations(rel_layer);
+    let mut out = Vec::with_capacity(pre.len() + ordered_rel.len() + post.len());
+    out.extend(pre.into_iter().map(|(_, o)| o));
+    out.extend(ordered_rel);
+    out.extend(post.into_iter().map(|(_, o)| o));
+    out
+}
+
+fn topo_sort_reconcile_relations<'a>(
+    items: Vec<&'a CanonicalObjectEntry>,
+) -> Vec<&'a CanonicalObjectEntry> {
+    let key_of = |obj: &CanonicalObjectEntry| -> (String, String) {
+        if obj.kind == DdlObjectKind::Function {
+            (String::new(), obj.name.to_ascii_lowercase())
+        } else {
+            (obj.db.to_ascii_lowercase(), obj.name.to_ascii_lowercase())
+        }
+    };
+
+    let mut by_key: HashMap<(String, String), &'a CanonicalObjectEntry> =
+        HashMap::with_capacity(items.len());
+    let mut order_keys: Vec<(String, String)> = Vec::with_capacity(items.len());
+    let mut deps_map: HashMap<(String, String), Vec<(String, String)>> =
+        HashMap::with_capacity(items.len());
+
+    for obj in items {
+        let key = key_of(obj);
+        let mut deps = Vec::new();
+        if let Ok(parsed) = parse(&obj.create_sql)
+            && let Some(stmt) = parsed.statements.first()
+        {
+            let select = match stmt {
+                Statement::CreateView(cv) => Some(cv.select.as_ref()),
+                Statement::CreateMaterializedView(cmv) => Some(cmv.select.as_ref()),
+                Statement::CreateFunction(cf) => match &cf.body {
+                    CreateFunctionBody::Table { body, .. } => Some(body.as_ref()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(sel) = select {
+                let default_db = if obj.db.is_empty() {
+                    "default"
+                } else {
+                    obj.db.as_str()
+                };
+                for (dep_db, dep_name) in collect_select_table_refs(sel, default_db) {
+                    deps.push((dep_db.to_ascii_lowercase(), dep_name.to_ascii_lowercase()));
+                }
+                let mut tf_names = Vec::new();
+                collect_select_table_fn_names(sel, &mut tf_names);
+                for fn_name in tf_names {
+                    deps.push((String::new(), fn_name.to_ascii_lowercase()));
+                }
+            }
+        }
+        order_keys.push(key.clone());
+        deps_map.insert(key.clone(), deps);
+        by_key.insert(key, obj);
+    }
+
+    fn dfs<'a>(
+        key: &(String, String),
+        by_key: &HashMap<(String, String), &'a CanonicalObjectEntry>,
+        deps_map: &HashMap<(String, String), Vec<(String, String)>>,
+        visited: &mut HashSet<(String, String)>,
+        visiting: &mut HashSet<(String, String)>,
+        out: &mut Vec<&'a CanonicalObjectEntry>,
+    ) {
+        if visited.contains(key) || !visiting.insert(key.clone()) {
+            return;
+        }
+        if let Some(deps) = deps_map.get(key) {
+            for dep in deps {
+                if dep != key && by_key.contains_key(dep) {
+                    dfs(dep, by_key, deps_map, visited, visiting, out);
+                }
+            }
+        }
+        visiting.remove(key);
+        if visited.insert(key.clone())
+            && let Some(&obj) = by_key.get(key)
+        {
+            out.push(obj);
+        }
+    }
+
+    let mut visited = HashSet::new();
+    let mut visiting = HashSet::new();
+    let mut out = Vec::with_capacity(order_keys.len());
+    for key in &order_keys {
+        dfs(
+            key,
+            &by_key,
+            &deps_map,
+            &mut visited,
+            &mut visiting,
+            &mut out,
+        );
+    }
+    out
+}
+
+fn collect_select_table_fn_names(select: &Select, out: &mut Vec<String>) {
+    if let Some(with) = &select.with {
+        for cte in &with.ctes {
+            collect_select_table_fn_names(&cte.select, out);
+        }
+    }
+    collect_body_table_fn_names(&select.body, out);
+}
+
+fn collect_body_table_fn_names(body: &SelectBody, out: &mut Vec<String>) {
+    match body {
+        SelectBody::Select(SelectCore::Query { from, .. }) => {
+            if let Some(tree) = from {
+                collect_join_tree_table_fn_names(tree, out);
+            }
+        }
+        SelectBody::Select(SelectCore::Values { .. }) => {}
+        SelectBody::Paren(inner) => collect_select_table_fn_names(inner, out),
+        SelectBody::Compound { left, right, .. } => {
+            collect_body_table_fn_names(left, out);
+            collect_body_table_fn_names(right, out);
+        }
+    }
+}
+
+fn collect_join_tree_table_fn_names(tree: &JoinTree, out: &mut Vec<String>) {
+    match tree {
+        JoinTree::Table(src) => collect_source_table_fn_names(src, out),
+        JoinTree::Join { left, right, .. } => {
+            collect_join_tree_table_fn_names(left, out);
+            collect_source_table_fn_names(right, out);
+        }
+    }
+}
+
+fn collect_source_table_fn_names(src: &TableOrSubquery, out: &mut Vec<String>) {
+    match src {
+        TableOrSubquery::Table { .. } => {}
+        TableOrSubquery::Subquery { select, .. } => collect_select_table_fn_names(select, out),
+        TableOrSubquery::Join(tree) => collect_join_tree_table_fn_names(tree, out),
+        TableOrSubquery::Pivot { source, .. } | TableOrSubquery::Unpivot { source, .. } => {
+            collect_source_table_fn_names(source, out);
+        }
+        TableOrSubquery::TableFunction { name, args, .. } => {
+            if name.schema.is_none() {
+                out.push(name.name.clone());
+            }
+            for arg in args {
+                collect_tf_arg_table_fn_names(arg, out);
+            }
+        }
+    }
+}
+
+fn collect_tf_arg_table_fn_names(arg: &TableFunctionArg, out: &mut Vec<String>) {
+    match arg {
+        TableFunctionArg::Select(sel) | TableFunctionArg::Explain { select: sel, .. } => {
+            collect_select_table_fn_names(sel, out);
+        }
+        TableFunctionArg::TableFunction { name, args } => {
+            if name.schema.is_none() {
+                out.push(name.name.clone());
+            }
+            for a in args {
+                collect_tf_arg_table_fn_names(a, out);
+            }
+        }
+        TableFunctionArg::Else { query, fallback } => {
+            collect_tf_arg_table_fn_names(query, out);
+            collect_tf_arg_table_fn_names(fallback, out);
+        }
+        TableFunctionArg::Expr(_) | TableFunctionArg::Settings(_) => {}
     }
 }
 
@@ -965,6 +1183,7 @@ fn write_applied_version(path: &Path, version: u64) -> Result<(), Error> {
 
 struct PreparedDdl {
     db: String,
+    session_db: String,
     canonical_sql: String,
     object_kind: DdlObjectKind,
     object_name: String,
@@ -998,10 +1217,12 @@ fn prepare_ddl_for_metastore(
     sql: &str,
     state: &MetastoreState,
 ) -> Result<PreparedDdl, Error> {
+    let session_db = current_db.to_owned();
     let ast = parse(sql)?;
     let Some(stmt) = ast.statements.first() else {
         return Ok(PreparedDdl {
             db: current_db.to_owned(),
+            session_db,
             canonical_sql: sql.to_owned(),
             object_kind: DdlObjectKind::Other,
             object_name: String::new(),
@@ -1021,6 +1242,7 @@ fn prepare_ddl_for_metastore(
             let canonical_sql = format_create_table(&canonical, Layout::OneLine);
             Ok(PreparedDdl {
                 db,
+                session_db,
                 canonical_sql: canonical_sql.clone(),
                 object_kind: DdlObjectKind::Table,
                 object_name: name,
@@ -1041,6 +1263,7 @@ fn prepare_ddl_for_metastore(
             .unwrap_or_else(|| sql.to_owned());
             Ok(PreparedDdl {
                 db: "default".to_owned(),
+                session_db: "default".to_owned(),
                 canonical_sql: canonical_sql.clone(),
                 object_kind: DdlObjectKind::Database,
                 object_name: canonical.name,
@@ -1051,6 +1274,7 @@ fn prepare_ddl_for_metastore(
         }
         Statement::DropDatabase(dd) => Ok(PreparedDdl {
             db: "default".to_owned(),
+            session_db: "default".to_owned(),
             canonical_sql: sql.to_owned(),
             object_kind: DdlObjectKind::Database,
             object_name: dd.name.clone(),
@@ -1074,6 +1298,7 @@ fn prepare_ddl_for_metastore(
                     .unwrap_or_else(|| sql.to_owned());
             Ok(PreparedDdl {
                 db,
+                session_db,
                 canonical_sql: canonical_sql.clone(),
                 object_kind: DdlObjectKind::View,
                 object_name: name,
@@ -1103,6 +1328,7 @@ fn prepare_ddl_for_metastore(
             .unwrap_or_else(|| sql.to_owned());
             Ok(PreparedDdl {
                 db,
+                session_db,
                 canonical_sql: canonical_sql.clone(),
                 object_kind: DdlObjectKind::MaterializedView,
                 object_name: name,
@@ -1122,6 +1348,7 @@ fn prepare_ddl_for_metastore(
                     .unwrap_or_else(|| sql.to_owned());
             Ok(PreparedDdl {
                 db,
+                session_db,
                 canonical_sql: canonical_sql.clone(),
                 object_kind: DdlObjectKind::Dictionary,
                 object_name: name,
@@ -1141,6 +1368,7 @@ fn prepare_ddl_for_metastore(
                     .unwrap_or_else(|| sql.to_owned());
             Ok(PreparedDdl {
                 db,
+                session_db,
                 canonical_sql: canonical_sql.clone(),
                 object_kind: DdlObjectKind::Sequence,
                 object_name: name,
@@ -1149,8 +1377,11 @@ fn prepare_ddl_for_metastore(
                 rename_to: None,
             })
         }
+        // Persistent SQL functions live in a global namespace independent of `current_db`,
+        // so canonicalize `db` to `"default"` just like `CreateDatabase`/`DropDatabase`.
         Statement::CreateFunction(cf) => Ok(PreparedDdl {
-            db: current_db.to_owned(),
+            db: "default".to_owned(),
+            session_db,
             canonical_sql: sql.to_owned(),
             object_kind: DdlObjectKind::Function,
             object_name: cf.name.clone(),
@@ -1173,12 +1404,13 @@ fn prepare_ddl_for_metastore(
             } else {
                 DdlOp::Create
             };
-            let name = canonical.name.clone();
+            let name = format!("{}.{}", canonical.table.name, canonical.name);
             let canonical_sql =
                 format_statement(&Statement::CreateTrigger(canonical), Layout::OneLine)
                     .unwrap_or_else(|| sql.to_owned());
             Ok(PreparedDdl {
                 db,
+                session_db,
                 canonical_sql: canonical_sql.clone(),
                 object_kind: DdlObjectKind::Trigger,
                 object_name: name,
@@ -1203,6 +1435,7 @@ fn prepare_ddl_for_metastore(
                     .unwrap_or_else(|| sql.to_owned());
             Ok(PreparedDdl {
                 db,
+                session_db,
                 canonical_sql: canonical_sql.clone(),
                 object_kind: DdlObjectKind::Procedure,
                 object_name: name,
@@ -1212,7 +1445,9 @@ fn prepare_ddl_for_metastore(
             })
         }
         Statement::Drop(d) => {
-            let (db, name) = if d.kind == DropKind::Trigger {
+            let (db, name) = if d.kind == DropKind::Function {
+                ("default".to_owned(), d.name.name.clone())
+            } else if d.kind == DropKind::Trigger {
                 let db = d
                     .table
                     .as_ref()
@@ -1220,7 +1455,11 @@ fn prepare_ddl_for_metastore(
                     .or(d.name.schema.as_deref())
                     .unwrap_or(current_db)
                     .to_owned();
-                (db, d.name.name.clone())
+                let name = match &d.table {
+                    Some(tbl) => format!("{}.{}", tbl.name, d.name.name),
+                    None => d.name.name.clone(),
+                };
+                (db, name)
             } else {
                 resolve_qualified(&d.name, current_db)
             };
@@ -1237,6 +1476,7 @@ fn prepare_ddl_for_metastore(
             };
             Ok(PreparedDdl {
                 db,
+                session_db,
                 canonical_sql: sql.to_owned(),
                 object_kind: kind,
                 object_name: name,
@@ -1248,6 +1488,30 @@ fn prepare_ddl_for_metastore(
         Statement::RenameTable { from, to } => {
             let (db, name) = resolve_qualified(from, current_db);
             let (new_db, new_name) = resolve_qualified(to, current_db);
+            let q_from = QualifiedName {
+                schema: Some(db.clone()),
+                name: name.clone(),
+            };
+            let q_to = QualifiedName {
+                schema: Some(new_db.clone()),
+                name: new_name.clone(),
+            };
+            let canonical_sql = format_statement(
+                &Statement::RenameTable {
+                    from: q_from,
+                    to: q_to.clone(),
+                },
+                Layout::OneLine,
+            )
+            .unwrap_or_else(|| {
+                format!(
+                    "RENAME TABLE {}.{} TO {}.{}",
+                    coordinator_sql::quote_identifier(&db),
+                    coordinator_sql::quote_identifier(&name),
+                    coordinator_sql::quote_identifier(&new_db),
+                    coordinator_sql::quote_identifier(&new_name),
+                )
+            });
             let old_key = CatalogObjectKey {
                 kind: DdlObjectKind::Table,
                 db: db.to_ascii_lowercase(),
@@ -1260,14 +1524,15 @@ fn prepare_ddl_for_metastore(
                 .and_then(|parsed| parsed.statements.into_iter().next())
                 .and_then(|s| match s {
                     Statement::CreateTable(mut ct) => {
-                        ct.name = to.clone();
+                        ct.name = q_to;
                         Some(format_create_table(&ct, Layout::OneLine))
                     }
                     _ => None,
                 });
             Ok(PreparedDdl {
                 db,
-                canonical_sql: sql.to_owned(),
+                session_db,
+                canonical_sql,
                 object_kind: DdlObjectKind::Table,
                 object_name: name,
                 op: DdlOp::Rename,
@@ -1279,6 +1544,7 @@ fn prepare_ddl_for_metastore(
             let (db, name) = resolve_qualified(&ct.name, current_db);
             Ok(PreparedDdl {
                 db,
+                session_db,
                 canonical_sql: sql.to_owned(),
                 object_kind: DdlObjectKind::Table,
                 object_name: name,
@@ -1289,6 +1555,7 @@ fn prepare_ddl_for_metastore(
         }
         _ => Ok(PreparedDdl {
             db: current_db.to_owned(),
+            session_db,
             canonical_sql: sql.to_owned(),
             object_kind: DdlObjectKind::Other,
             object_name: String::new(),
@@ -1940,15 +2207,18 @@ impl MetastoreBridge for MetastoreHost {
         let current_state = self.service.state();
         let prepared = prepare_ddl_for_metastore(current_db, sql, &current_state)?;
         let timeout = Duration::from_millis(self.service.config().rpc_timeout_ms.max(5_000));
-        let catalog_version = self.runtime_handle.block_on(self.service.propose_ddl(
-            prepared.db,
-            prepared.canonical_sql,
-            prepared.object_kind,
-            prepared.object_name,
-            prepared.op,
-            prepared.snapshot_create_sql,
-            prepared.rename_to,
-        ))?;
+        let catalog_version = self
+            .runtime_handle
+            .block_on(self.service.propose_ddl_in_session(
+                prepared.db,
+                prepared.session_db,
+                prepared.canonical_sql,
+                prepared.object_kind,
+                prepared.object_name,
+                prepared.op,
+                prepared.snapshot_create_sql,
+                prepared.rename_to,
+            ))?;
         self.runtime_handle
             .block_on(self.service.wait_catalog_version(catalog_version, timeout))?;
         let state = self.service.state();
@@ -2170,5 +2440,210 @@ impl MetastoreAdmin for MetastoreHost {
 
     fn step_down_metastore(&self) -> Result<(), Error> {
         self.runtime_handle.block_on(self.service.step_down())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coordinator_metastore::CanonicalObjectEntry;
+
+    #[test]
+    fn prepare_ddl_qualifies_cross_db_rename_preserves_session_db_and_normalizes_functions() {
+        let mut state = MetastoreState::default();
+        let create_t1 = prepare_ddl_for_metastore(
+            "analytics",
+            "CREATE TABLE analytics.t1 (id Int64) ENGINE = MemoryStore",
+            &state,
+        )
+        .unwrap();
+        state.canonical_objects.insert(
+            CatalogObjectKey {
+                kind: DdlObjectKind::Table,
+                db: "analytics".to_owned(),
+                name: "t1".to_owned(),
+            },
+            CanonicalObjectEntry {
+                kind: DdlObjectKind::Table,
+                db: "analytics".to_owned(),
+                session_db: "analytics".to_owned(),
+                name: "t1".to_owned(),
+                create_sql: create_t1.canonical_sql,
+                catalog_version: 1,
+                alter_sqls: Vec::new(),
+                renamed_at_version: 0,
+            },
+        );
+
+        // 1. Cross-DB RENAME with unqualified target must qualify BOTH ends so replaying
+        //    never renames `analytics.t1` into `analytics.t2` instead of `default.t2`.
+        let renamed =
+            prepare_ddl_for_metastore("default", "RENAME TABLE analytics.t1 TO t2", &state)
+                .unwrap();
+        assert_eq!(renamed.db, "analytics");
+        assert_eq!(renamed.session_db, "default");
+        assert_eq!(
+            renamed.rename_to,
+            Some(("default".to_owned(), "t2".to_owned()))
+        );
+        let parsed_rename = parse(&renamed.canonical_sql).unwrap();
+        match &parsed_rename.statements[0] {
+            Statement::RenameTable { from, to } => {
+                assert_eq!(from.schema.as_deref(), Some("analytics"));
+                assert_eq!(from.name, "t1");
+                assert_eq!(to.schema.as_deref(), Some("default"));
+                assert_eq!(to.name, "t2");
+            }
+            other => panic!("expected RenameTable, got {other:?}"),
+        }
+        let snap_sql = renamed
+            .snapshot_create_sql
+            .as_deref()
+            .expect("rewritten snapshot CREATE TABLE must exist");
+        let parsed_snap = parse(snap_sql).unwrap();
+        match &parsed_snap.statements[0] {
+            Statement::CreateTable(ct) => {
+                assert_eq!(ct.name.schema.as_deref(), Some("default"));
+                assert_eq!(ct.name.name, "t2");
+            }
+            other => panic!("expected CreateTable, got {other:?}"),
+        }
+
+        // 2. Cross-DB CREATE VIEW preserves `session_db = "default"` separately from owning
+        //    `db = "analytics"` so unqualified `FROM src` resolves in `default`.
+        let view = prepare_ddl_for_metastore(
+            "default",
+            "CREATE VIEW analytics.v AS SELECT * FROM src",
+            &state,
+        )
+        .unwrap();
+        assert_eq!(view.db, "analytics");
+        assert_eq!(view.session_db, "default");
+
+        // 3. Global functions always normalize `db` to `"default"` regardless of `current_db`,
+        //    so CREATE in `analytics` and DROP in `default` target the exact same canonical key.
+        let create_fn = prepare_ddl_for_metastore(
+            "analytics",
+            "CREATE FUNCTION double_x AS (x) -> x * 2",
+            &state,
+        )
+        .unwrap();
+        let drop_fn =
+            prepare_ddl_for_metastore("default", "DROP FUNCTION double_x", &state).unwrap();
+        assert_eq!(create_fn.db, "default");
+        assert_eq!(drop_fn.db, "default");
+        assert_eq!(create_fn.object_kind, DdlObjectKind::Function);
+        assert_eq!(drop_fn.object_kind, DdlObjectKind::Function);
+        assert_eq!(create_fn.object_name, "double_x");
+        assert_eq!(drop_fn.object_name, "double_x");
+    }
+
+    #[test]
+    fn trigger_ddl_keys_include_table_name_for_create_and_drop() {
+        let state = MetastoreState::default();
+        let c1 = prepare_ddl_for_metastore(
+            "default",
+            "CREATE TRIGGER audit AFTER INSERT ON orders FOR EACH ROW EXECUTE BEGIN RETURN; END",
+            &state,
+        )
+        .unwrap();
+        let c2 = prepare_ddl_for_metastore(
+            "default",
+            "CREATE TRIGGER audit AFTER INSERT ON payments FOR EACH ROW EXECUTE BEGIN RETURN; END",
+            &state,
+        )
+        .unwrap();
+        assert_eq!(c1.object_kind, DdlObjectKind::Trigger);
+        assert_eq!(c1.object_name, "orders.audit");
+        assert_eq!(c2.object_name, "payments.audit");
+
+        let d1 =
+            prepare_ddl_for_metastore("default", "DROP TRIGGER audit ON orders", &state).unwrap();
+        assert_eq!(d1.object_kind, DdlObjectKind::Trigger);
+        assert_eq!(d1.object_name, "orders.audit");
+    }
+
+    #[test]
+    fn snapshot_reconcile_orders_tables_before_udtfs_and_respects_view_mv_udtf_dependencies() {
+        let mut state = MetastoreState::default();
+        let insert = |state: &mut MetastoreState,
+                      kind: DdlObjectKind,
+                      db: &str,
+                      name: &str,
+                      ver: u64,
+                      sql: &str| {
+            let key_db = if kind == DdlObjectKind::Function {
+                String::new()
+            } else {
+                db.to_ascii_lowercase()
+            };
+            state.canonical_objects.insert(
+                CatalogObjectKey {
+                    kind,
+                    db: key_db,
+                    name: name.to_ascii_lowercase(),
+                },
+                CanonicalObjectEntry {
+                    kind,
+                    db: db.to_owned(),
+                    session_db: db.to_owned(),
+                    name: name.to_owned(),
+                    create_sql: sql.to_owned(),
+                    catalog_version: ver,
+                    alter_sqls: Vec::new(),
+                    renamed_at_version: 0,
+                },
+            );
+        };
+
+        insert(
+            &mut state,
+            DdlObjectKind::Function,
+            "default",
+            "scalar_fn",
+            10,
+            "CREATE FUNCTION scalar_fn AS (x) -> x + 1",
+        );
+        insert(
+            &mut state,
+            DdlObjectKind::Table,
+            "default",
+            "orders",
+            2,
+            "CREATE TABLE default.orders(id Int64) ENGINE = ColumnStore ORDER BY id",
+        );
+        insert(
+            &mut state,
+            DdlObjectKind::View,
+            "default",
+            "v_after_udtf",
+            3,
+            "CREATE VIEW default.v_after_udtf AS SELECT * FROM get_orders(5)",
+        );
+        insert(
+            &mut state,
+            DdlObjectKind::Function,
+            "default",
+            "get_orders",
+            4,
+            "CREATE FUNCTION get_orders(n Int64) RETURNS TABLE (id Int64) AS $$ SELECT id FROM default.v_base LIMIT n $$",
+        );
+        insert(
+            &mut state,
+            DdlObjectKind::View,
+            "default",
+            "v_base",
+            5,
+            "CREATE VIEW default.v_base AS SELECT id FROM default.orders",
+        );
+
+        let ordered = order_canonical_objects_for_reconcile(&state);
+        let names: Vec<&str> = ordered.iter().map(|o| o.name.as_str()).collect();
+        let pos = |n: &str| names.iter().position(|&x| x == n).unwrap();
+
+        assert!(pos("scalar_fn") < pos("orders"));
+        assert!(pos("orders") < pos("v_base"));
+        assert!(pos("v_base") < pos("get_orders"));
+        assert!(pos("get_orders") < pos("v_after_udtf"));
     }
 }

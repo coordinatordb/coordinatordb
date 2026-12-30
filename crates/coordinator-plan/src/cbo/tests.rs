@@ -1769,6 +1769,87 @@ fn runtime_filters_refuse_preserved_outer_sides_and_barriers() {
         p.is_empty() && c.is_empty(),
         "correlated subquery with base_offset > 0 must NOT receive 0-based scan runtime filters"
     );
+
+    // 6. Pushing through `JoinType::RightSemi` must address `inner.right` directly at `reg`
+    //    (NOT `reg - inner.left_width`), since `RightSemi` emits only `inner.right`'s columns.
+    let mut rsemi_join = PlanNode::Join(Join {
+        left: Box::new(PlanNode::Join(Join {
+            left: Box::new(PlanNode::SeqScan(crate::access::SeqScan {
+                db: DatabaseId::DEFAULT,
+                table: "dim1".to_owned(),
+                column_count: 3,
+                columns: Some(vec![0]),
+                include_row_locator: false,
+                source: None,
+                runtime_filters: Vec::new(),
+            })),
+            left_width: 3,
+            right: Box::new(PlanNode::SeqScan(crate::access::SeqScan {
+                db: DatabaseId::DEFAULT,
+                table: "fact".to_owned(),
+                column_count: 6,
+                columns: Some(vec![0, 1, 2, 3]),
+                include_row_locator: false,
+                source: None,
+                runtime_filters: Vec::new(),
+            })),
+            right_width: 6,
+            join_type: JoinType::RightSemi,
+            on: None,
+            strategy: JoinStrategy::Hash {
+                left_keys: vec![EvalExpr::Column(0)],
+                right_keys: vec![EvalExpr::Column(1)],
+                key_types: vec![DataType::UInt64],
+                key_collations: vec![Collation::Binary],
+            },
+            left_fill: Vec::new(),
+            right_fill: Vec::new(),
+            runtime_filters: Vec::new(),
+        })),
+        left_width: 6,
+        right: Box::new(PlanNode::SeqScan(crate::access::SeqScan {
+            db: DatabaseId::DEFAULT,
+            table: "dim2".to_owned(),
+            column_count: 3,
+            columns: Some(vec![0]),
+            include_row_locator: false,
+            source: None,
+            runtime_filters: Vec::new(),
+        })),
+        right_width: 3,
+        join_type: JoinType::Inner,
+        on: None,
+        strategy: JoinStrategy::Hash {
+            // `reg = 3` (`fact.d3_id`, >= inner.left_width=3) and `reg = 2` (`fact.d2_id`, < inner.left_width=3).
+            left_keys: vec![EvalExpr::Column(3), EvalExpr::Column(2)],
+            right_keys: vec![EvalExpr::Column(0), EvalExpr::Column(0)],
+            key_types: vec![DataType::UInt64, DataType::UInt64],
+            key_collations: vec![Collation::Binary, Collation::Binary],
+        },
+        left_fill: Vec::new(),
+        right_fill: Vec::new(),
+        runtime_filters: Vec::new(),
+    });
+    let mut next_id = 0;
+    plan_runtime_filters_in_node(
+        &mut rsemi_join,
+        &catalog,
+        &stats,
+        PlannerSettings::default(),
+        &mut next_id,
+    );
+    let (mut p, mut c) = (Vec::new(), Vec::new());
+    collect_runtime_filters(&rsemi_join, &mut p, &mut c);
+    let fact_cols: Vec<usize> = c
+        .iter()
+        .filter(|(t, _)| t == "fact")
+        .map(|(_, rf)| rf.column)
+        .collect();
+    assert_eq!(
+        fact_cols,
+        vec![3, 2],
+        "RightSemi must push outer filters directly onto fact columns 3 and 2 without subtracting left_width"
+    );
 }
 
 #[test]
@@ -2001,5 +2082,126 @@ fn explain_reports_cbo_estimated_rows_and_runtime_filters() {
     assert!(
         text.contains("RuntimeFilter: apply #0 on col d1_id"),
         "expected runtime filter consumer in EXPLAIN output:\n{text}"
+    );
+}
+
+#[test]
+fn semi_and_anti_join_stats_emit_only_surviving_side_columns_and_allow_outer_reordering() {
+    let catalog = star_catalog();
+    let mut stats = StaticStatsProvider::new();
+    stats.insert(
+        DatabaseId::DEFAULT,
+        "fact",
+        make_stats(
+            100_000,
+            6_400_000,
+            vec![
+                col_stat_storage(0, Some(100_000), Some(0), None, None, Some(8)),
+                col_stat_storage(1, Some(1_000), Some(0), None, None, Some(8)),
+                col_stat_storage(2, Some(100), Some(0), None, None, Some(8)),
+            ],
+        ),
+    );
+    stats.insert(
+        DatabaseId::DEFAULT,
+        "dim1",
+        make_stats(
+            500,
+            16_000,
+            vec![col_stat_storage(0, Some(500), Some(0), None, None, Some(8))],
+        ),
+    );
+    stats.insert(
+        DatabaseId::DEFAULT,
+        "dim2",
+        make_stats(
+            20,
+            640,
+            vec![col_stat_storage(0, Some(20), Some(0), None, None, Some(8))],
+        ),
+    );
+
+    let seq_scan = |table: &str, column_count: usize| {
+        PlanNode::SeqScan(crate::access::SeqScan {
+            db: DatabaseId::DEFAULT,
+            table: table.into(),
+            column_count,
+            columns: None,
+            source: None,
+            include_row_locator: false,
+            runtime_filters: Vec::new(),
+        })
+    };
+
+    let fact = estimate_node_stats(&seq_scan("fact", 6), &catalog, &stats);
+    let dim1 = estimate_node_stats(&seq_scan("dim1", 3), &catalog, &stats);
+    let lk = vec![EvalExpr::Column(1)];
+    let rk = vec![EvalExpr::Column(0)];
+
+    for (jt, expected_len, expected_first_ndv) in [
+        (JoinType::Semi, fact.columns.len(), fact.columns[0].ndv),
+        (JoinType::Anti, fact.columns.len(), fact.columns[0].ndv),
+        (JoinType::RightSemi, dim1.columns.len(), dim1.columns[0].ndv),
+        (JoinType::RightAnti, dim1.columns.len(), dim1.columns[0].ndv),
+    ] {
+        let est = estimate_join_stats(&fact, &dim1, &jt, &lk, &rk, None);
+        assert_eq!(est.columns.len(), expected_len, "{jt:?} column count");
+        assert_eq!(est.columns[0].ndv, expected_first_ndv, "{jt:?} col 0 ndv");
+    }
+
+    // An INNER join whose left child is a smaller table and right child is `(fact SEMI JOIN dim1)`
+    // must be able to reorder the outer INNER join so the smaller `dim2` moves onto the build side.
+    let semi_leaf = PlanNode::Join(Join {
+        left: Box::new(seq_scan("fact", 6)),
+        left_width: fact.columns.len(),
+        right: Box::new(seq_scan("dim1", 3)),
+        right_width: dim1.columns.len(),
+        join_type: JoinType::Semi,
+        on: None,
+        strategy: JoinStrategy::Hash {
+            left_keys: vec![EvalExpr::Column(1)],
+            right_keys: vec![EvalExpr::Column(0)],
+            key_types: vec![DataType::UInt64],
+            key_collations: vec![Collation::Binary],
+        },
+        left_fill: Vec::new(),
+        right_fill: Vec::new(),
+        runtime_filters: Vec::new(),
+    });
+    let dim2_leaf = seq_scan("dim2", 3);
+    let mut root = PlanNode::Join(Join {
+        left: Box::new(dim2_leaf),
+        left_width: 3,
+        right: Box::new(semi_leaf),
+        right_width: fact.columns.len(),
+        join_type: JoinType::Inner,
+        on: None,
+        strategy: JoinStrategy::Hash {
+            left_keys: vec![EvalExpr::Column(0)],
+            right_keys: vec![EvalExpr::Column(2)],
+            key_types: vec![DataType::UInt64],
+            key_collations: vec![Collation::Binary],
+        },
+        left_fill: Vec::new(),
+        right_fill: Vec::new(),
+        runtime_filters: Vec::new(),
+    });
+    crate::cbo::join_order::reorder_joins_in_node(
+        &mut root,
+        &catalog,
+        &stats,
+        PlannerSettings::default(),
+    );
+    // Outer INNER join should now have the 20-row `dim2` on its build (right) side, wrapped in a
+    // register-restoring Project.
+    let PlanNode::Project { input, .. } = &root else {
+        panic!("expected Project restoring register order after swapping dim2 onto build side");
+    };
+    let PlanNode::Join(outer) = input.as_ref() else {
+        panic!("expected reordered outer Join");
+    };
+    assert!(
+        matches!(outer.right.as_ref(), PlanNode::SeqScan(s) if s.table == "dim2"),
+        "expected dim2 on build side after reordering above SEMI join"
     );
 }

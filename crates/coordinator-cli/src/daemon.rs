@@ -1132,15 +1132,9 @@ pub(crate) fn start(
         let ready_msg = match read_ready_message(read_file, parent_wait, &log_hint) {
             Ok(msg) => msg,
             Err(err) => {
-                // Avoid leaving an orphaned background `serve`/supervisor running when startup
-                // times out or fails to report readiness.
-                if let Ok(raw_pid) = validate_signal_pid(child_pid) {
-                    let _ = send_signal_or_already_exited(raw_pid, libc::SIGTERM);
-                    if reap_briefly(&mut child, Duration::from_secs(2)).is_none() {
-                        let _ = send_signal_or_already_exited(raw_pid, libc::SIGKILL);
-                        let _ = reap_briefly(&mut child, Duration::from_secs(2));
-                    }
-                }
+                // Terminate the entire detached session/process group so a supervised `serve`
+                // grandchild is never orphaned when startup times out or fails to report readiness.
+                terminate_started_child_group(&mut child, &target.data_dir);
                 return Err(err);
             }
         };
@@ -1158,11 +1152,16 @@ pub(crate) fn start(
                 Ok(true)
             }
             Some(ReadyMessage::Failed { code, message }) => {
-                let _ = reap_briefly(&mut child, Duration::from_secs(2));
+                if reap_briefly(&mut child, Duration::from_secs(2)).is_none() {
+                    terminate_started_child_group(&mut child, &target.data_dir);
+                }
                 Err(Error::new(code, message))
             }
             None => {
                 let status = reap_briefly(&mut child, Duration::from_secs(2));
+                if status.is_none() {
+                    terminate_started_child_group(&mut child, &target.data_dir);
+                }
                 let detail = match status {
                     Some(exit) => format!("background server exited early ({exit}){log_hint}"),
                     None => format!(
@@ -1768,6 +1767,69 @@ fn send_signal_or_already_exited(pid: libc::pid_t, signal: libc::c_int) -> CliRe
     Err(Error::from(error).with_context(format!("cannot signal CoordinatorDB (pid {pid})")))
 }
 
+/**
+ * Send `signal` to the Unix process group led by `leader_pid` (`kill(-leader_pid, signal)`).
+ *
+ * Rejects `leader_pid <= 1` so `kill(0, ...)` and `kill(-1, ...)` can never be issued.
+ *
+ * # Returns
+ *
+ * `Ok(true)` if at least one member received the signal, `Ok(false)` when no member exists (`ESRCH`).
+ */
+#[cfg(unix)]
+fn send_process_group_signal_or_already_exited(
+    leader_pid: libc::pid_t,
+    signal: libc::c_int,
+) -> CliResult<bool> {
+    let Some(pgid) = leader_pid.checked_neg().filter(|&neg| neg < -1) else {
+        return Err(Error::new(
+            ErrorCode::FormatError,
+            format!("refusing to signal invalid process group {leader_pid}"),
+        ));
+    };
+    // SAFETY: `pgid < -1` targets only the specific process group led by `leader_pid`.
+    if unsafe { libc::kill(pgid, signal) } == 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        return Ok(false);
+    }
+    Err(Error::from(error).with_context(format!(
+        "cannot signal CoordinatorDB process group {leader_pid}"
+    )))
+}
+
+/**
+ * Terminate a detached background `child` spawned by [`start`] (with `setsid()`) along with
+ * any descendant processes in its process group (such as a supervised `serve` grandchild).
+ *
+ * Sends `SIGTERM` to `child` first so a responsive supervisor or server can drain cleanly.
+ * If `child` does not exit within 2 seconds, escalates to `SIGKILL` across the entire
+ * process group `-child_pid` before reaping `child` (guaranteeing the PID cannot be
+ * recycled), waits briefly for OS file locks to release, and removes any stale PID files.
+ */
+#[cfg(unix)]
+fn terminate_started_child_group(child: &mut std::process::Child, data_dir: &Path) {
+    let Ok(raw_pid) = validate_signal_pid(child.id()) else {
+        return;
+    };
+    let _ = send_signal_or_already_exited(raw_pid, libc::SIGTERM);
+    if reap_briefly(child, Duration::from_secs(2)).is_none() {
+        // `child` is still unreaped, so `raw_pid` is reserved and refers solely to our
+        // `setsid()` session/process group. Signal `-raw_pid` first so both the supervisor
+        // and any supervised `serve` grandchild terminate together.
+        let _ = send_process_group_signal_or_already_exited(raw_pid, libc::SIGKILL);
+        let _ = send_signal_or_already_exited(raw_pid, libc::SIGKILL);
+        let _ = reap_briefly(child, Duration::from_secs(2));
+        let sup_path = data_dir.join(SUPERVISOR_PID_FILE);
+        let pid_path = data_dir.join(PID_FILE);
+        let _ = wait_until_all_stopped_pids(&[&sup_path, &pid_path], &[], Duration::from_secs(2));
+        remove_stale_pid_file(&sup_path);
+        remove_stale_pid_file(&pid_path);
+    }
+}
+
 /** Return `true` when `pid` is still present in the OS process table (`kill(pid, 0)`). */
 #[cfg(unix)]
 fn is_process_alive(pid: libc::pid_t) -> bool {
@@ -2087,5 +2149,105 @@ mod tests {
             ErrorCode::FormatError
         );
         assert_eq!(validate_signal_pid(42424).unwrap(), 42424);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn send_process_group_signal_rejects_unsafe_pgids() {
+        assert_eq!(
+            send_process_group_signal_or_already_exited(0, libc::SIGKILL)
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::FormatError
+        );
+        assert_eq!(
+            send_process_group_signal_or_already_exited(1, libc::SIGKILL)
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::FormatError
+        );
+        assert_eq!(
+            send_process_group_signal_or_already_exited(-5, libc::SIGKILL)
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::FormatError
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminate_started_child_group_kills_session_leader_and_grandchild() {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        let dir = temp_dir();
+        let grandchild_pid_file = dir.join("grandchild.pid");
+        let stale_pid = dir.join(PID_FILE);
+        let stale_sup = dir.join(SUPERVISOR_PID_FILE);
+        fs::write(&stale_pid, "{}\n").unwrap();
+        fs::write(&stale_sup, "{}\n").unwrap();
+
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("trap '' TERM; sleep 60 & echo $! > \"$1\"; wait")
+            .arg("--")
+            .arg(&grandchild_pid_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: `setsid` is async-signal-safe and mirrors `daemon::start`.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().expect("spawn detached sh");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let grandchild_pid = loop {
+            if let Ok(text) = fs::read_to_string(&grandchild_pid_file)
+                && let Ok(pid) = text.trim().parse::<u32>()
+                && pid > 1
+            {
+                break validate_signal_pid(pid).expect("valid grandchild pid");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for grandchild pid file"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            is_process_alive(grandchild_pid),
+            "grandchild should be running before cleanup"
+        );
+
+        terminate_started_child_group(&mut child, &dir);
+
+        assert!(
+            child.try_wait().expect("try_wait").is_some(),
+            "session leader child should be reaped"
+        );
+        let death_deadline = Instant::now() + Duration::from_secs(2);
+        while is_process_alive(grandchild_pid) && Instant::now() < death_deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !is_process_alive(grandchild_pid),
+            "grandchild in detached process group must not be orphaned"
+        );
+        assert!(
+            !stale_pid.exists(),
+            "stale server PID file should be removed"
+        );
+        assert!(
+            !stale_sup.exists(),
+            "stale supervisor PID file should be removed"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -400,21 +400,11 @@ impl BlockCursor for CooccurrenceCursor<'_> {
 
         // Check whether all workers' dense ranges fit cleanly in one merged dense bitmask table.
         let all_sparse_empty = states.iter().all(|s| s.sparse.is_empty());
-        let mut min_base = u64::MAX;
-        let mut max_end = 0u64;
-        for s in &states {
-            if let Some((base, words)) = &s.dense {
-                min_base = min_base.min(*base);
-                max_end = max_end.max(base.saturating_add(words.len() as u64));
-            }
-        }
         if use_dense_counts
             && num_labels <= MAX_BITMASK_LABELS
             && all_sparse_empty
-            && min_base < max_end
-            && max_end - min_base <= DENSE_ID_SPAN_LIMIT
+            && let Some((min_base, span)) = merged_dense_span(&states)
         {
-            let span = (max_end - min_base) as usize;
             held.grow((span * size_of::<u64>()) as u64)?;
             let mut merged_masks = vec![0u64; span];
             for s in &states {
@@ -429,7 +419,7 @@ impl BlockCursor for CooccurrenceCursor<'_> {
                     .map(|b| 1u64 << label_to_global[b.as_ref()])
                     .collect();
                 let is_identity = remap.iter().enumerate().all(|(i, &bit)| bit == (1u64 << i));
-                let offset = (*base - min_base) as usize;
+                let offset = (u128::from(*base) - u128::from(min_base)) as usize;
                 if is_identity {
                     for (dst, &src) in merged_masks[offset..offset + words.len()]
                         .iter_mut()
@@ -485,6 +475,7 @@ impl BlockCursor for CooccurrenceCursor<'_> {
             }
         } else {
             // Exact general path: merge all entity -> global label sets and tally pairs.
+            let base_held = held.bytes();
             let mut entity_labels: hashbrown::HashMap<u64, Vec<usize>> = hashbrown::HashMap::new();
             let mut tracked_entity_bytes = 0u64;
             for s in states {
@@ -528,7 +519,9 @@ impl BlockCursor for CooccurrenceCursor<'_> {
                 }
                 let map_bytes =
                     (entity_labels.capacity() * (size_of::<(u64, Vec<usize>)>() + 1)) as u64;
-                let total = tracked_entity_bytes.saturating_add(map_bytes);
+                let total = base_held
+                    .saturating_add(tracked_entity_bytes)
+                    .saturating_add(map_bytes);
                 if total > held.bytes() {
                     held.grow(total - held.bytes())?;
                 }
@@ -612,5 +605,71 @@ impl BlockCursor for CooccurrenceCursor<'_> {
             rows,
         )
         .map(Some)
+    }
+}
+
+/**
+ * Compute the merged `(min_base, span)` covering every worker's dense bitmask range without
+ * overflowing when entity IDs reach `u64::MAX` (`base + words.len() == 2^64`).
+ *
+ * Returns `None` if no worker has a non-empty dense range or if the combined span exceeds
+ * [`DENSE_ID_SPAN_LIMIT`].
+ */
+fn merged_dense_span(states: &[WorkerState]) -> Option<(u64, usize)> {
+    let mut min_base = u128::MAX;
+    let mut max_end = 0u128;
+    for s in states {
+        if let Some((base, words)) = &s.dense
+            && !words.is_empty()
+        {
+            let start = u128::from(*base);
+            let end = start + words.len() as u128;
+            min_base = min_base.min(start);
+            max_end = max_end.max(end);
+        }
+    }
+    if min_base >= max_end {
+        return None;
+    }
+    let span = max_end - min_base;
+    (span <= u128::from(DENSE_ID_SPAN_LIMIT)).then_some((min_base as u64, span as usize))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merged_dense_span_handles_u64_max_without_truncating_span() {
+        let mem = MemoryTracker::new(0);
+        let mut w1 = WorkerState::new(&mem);
+        let base1 = u64::MAX - 39;
+        w1.dense = Some((base1, vec![0u64; 40])); // covers [u64::MAX - 39 ..= u64::MAX]
+
+        let mut w2 = WorkerState::new(&mem);
+        let base2 = u64::MAX - 49;
+        w2.dense = Some((base2, vec![0u64; 20])); // covers [u64::MAX - 49 ..= u64::MAX - 30]
+
+        let (min_base, span) = merged_dense_span(&[w1, w2]).expect("fits dense limit");
+        assert_eq!(min_base, base2);
+        assert_eq!(span, 50);
+
+        // Verify slicing both worker ranges into `merged_masks` stays strictly in bounds.
+        let merged = vec![0u64; span];
+        let off1 = (u128::from(base1) - u128::from(min_base)) as usize;
+        let off2 = (u128::from(base2) - u128::from(min_base)) as usize;
+        assert_eq!(merged[off1..off1 + 40].len(), 40);
+        assert_eq!(merged[off2..off2 + 20].len(), 20);
+    }
+
+    #[test]
+    fn merged_dense_span_rejects_span_exceeding_limit() {
+        let mem = MemoryTracker::new(0);
+        let mut w1 = WorkerState::new(&mem);
+        w1.dense = Some((0, vec![0u64; 32]));
+        let mut w2 = WorkerState::new(&mem);
+        w2.dense = Some((DENSE_ID_SPAN_LIMIT, vec![0u64; 32]));
+
+        assert!(merged_dense_span(&[w1, w2]).is_none());
     }
 }

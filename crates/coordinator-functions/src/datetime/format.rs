@@ -22,10 +22,14 @@ fn format_date_time(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> 
     if !args[1].is_string_or_fixed_string() {
         return Err(crate::signature::illegal_argument(&call.name, 1, &args[1]));
     }
+    let pattern_fixed = matches!(args[1], DataType::FixedString(_));
     let dynamic_zone = args.len() == 3 && call.constant(2).is_none();
     if dynamic_zone && !args[2].is_string_or_fixed_string() {
         return Err(crate::signature::illegal_argument(&call.name, 2, &args[2]));
     }
+    let zone_fixed = args
+        .get(2)
+        .is_some_and(|ty| matches!(ty, DataType::FixedString(_)));
     let source = args[0].clone();
     let zone = if dynamic_zone {
         TimeZone::utc()
@@ -36,11 +40,10 @@ fn format_date_time(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> 
     };
     Ok((
         body(move |values| {
-            let pattern = values[1].as_bytes().unwrap_or_default();
+            let pattern = trim_fixed_nul(values[1].as_bytes().unwrap_or_default(), pattern_fixed);
             let row_zone = if dynamic_zone {
-                TimeZone::get(&String::from_utf8_lossy(
-                    values[2].as_bytes().unwrap_or_default(),
-                ))?
+                let raw_zone = trim_fixed_nul(values[2].as_bytes().unwrap_or_default(), zone_fixed);
+                TimeZone::get(&String::from_utf8_lossy(raw_zone))?
             } else {
                 zone.clone()
             };
@@ -50,6 +53,18 @@ fn format_date_time(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> 
         }),
         DataType::String,
     ))
+}
+
+fn trim_fixed_nul(bytes: &[u8], is_fixed: bool) -> &[u8] {
+    if is_fixed {
+        let end = bytes
+            .iter()
+            .rposition(|&b| b != 0)
+            .map_or(0, |index| index + 1);
+        &bytes[..end]
+    } else {
+        bytes
+    }
 }
 
 /** Format one temporal value with its source precision and the selected timezone. */
@@ -296,5 +311,7 @@ mod tests {
             String::from_utf8(format(b"%Y %F", neg, 0, 0, 0, &utc).unwrap()).unwrap(),
             "-0001 -0001-12-31"
         );
+        assert_eq!(trim_fixed_nul(b"%Y-%m-%d\0\0", true), b"%Y-%m-%d");
+        assert_eq!(trim_fixed_nul(b"%Y-%m-%d\0\0", false), b"%Y-%m-%d\0\0");
     }
 }

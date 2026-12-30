@@ -1265,18 +1265,19 @@ fn read_ipv6(text: &[u8]) -> Option<u128> {
             if src == len {
                 return None; // a trailing colon
             }
-            group_start = true;
             if text[src] == b':' {
                 if zeros.is_some() {
                     return None; // a second `::`
                 }
                 zeros = Some(iter);
                 src += 1;
+                group_start = true;
                 continue;
             }
-            if groups == 0 {
-                return None; // a leading colon
+            if group_start {
+                return None; // a leading colon (`:1`) or triple colon (`1:::2`)
             }
+            group_start = true;
         }
         if text[src] == b'.' {
             // An IPv4 tail: the group just read was its first octet, in decimal.
@@ -1325,7 +1326,8 @@ fn read_ipv6(text: &[u8]) -> Option<u128> {
         iter += 2;
         groups += 1;
     }
-    if groups < 8 && zeros.is_none() {
+    // `::` must compress at least one zero group, so 8 explicit groups plus `::` is invalid.
+    if (groups < 8 && zeros.is_none()) || (groups >= 8 && zeros.is_some()) {
         return None;
     }
     if let Some(z) = zeros {
@@ -1982,15 +1984,29 @@ mod tests {
         for bad in [
             ":1",
             "::1:",
+            ":::1",
+            "1:::2",
+            "1:2:::3",
             "12345::",
             "1::2::3",
             "1:2:3:4:5:6:7:8:9",
+            "::1:2:3:4:5:6:7:8",
+            "1::2:3:4:5:6:7:8",
+            "1:2:3:4:5:6::1.2.3.4",
+            "::1:2:3:4:5:6:7.2.3.4",
             "g::",
             "[::1]",
             "",
         ] {
             assert_eq!(cast("IPv6", bad), Err(IPV6), "{bad:?}");
         }
+        // Boundary valid compressed forms (exactly 1 zero group compressed by `::`).
+        assert_eq!(cast("IPv6", "1:2:3:4:5:6:7::"), ok("1:2:3:4:5:6:7:0"));
+        assert_eq!(cast("IPv6", "::1:2:3:4:5:6:7"), ok("0:1:2:3:4:5:6:7"));
+        assert_eq!(
+            cast("IPv6", "1:2:3:4:5::1.2.3.4"),
+            ok("1:2:3:4:5:0:102:304")
+        );
         let e = "Enum8('a' = 1, 'b' = 2)";
         assert_eq!(cast(e, "b"), ok("b"));
         assert_eq!(cast(e, "2"), ok("b"));

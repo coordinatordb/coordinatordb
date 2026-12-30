@@ -223,7 +223,8 @@ impl Parser<'_> {
             ObjectKind::MaterializedView
         } else if self.eat_object_word(Keyword::View) {
             ObjectKind::View
-        } else if !temporary && self.at_ident_eq("dictionary") {
+        } else if !temporary && self.at_ident_eq("dictionary") && self.name_follows() {
+            self.mark_keyword(self.pos);
             self.bump();
             ObjectKind::Dictionary
         } else if self.at_ident_eq("sequence") && self.name_follows() {

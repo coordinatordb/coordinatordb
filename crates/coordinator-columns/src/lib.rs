@@ -1044,4 +1044,103 @@ mod tests {
             err.message()
         );
     }
+
+    #[test]
+    fn read_column_with_budget_does_not_multiply_memory_for_deeply_nested_arrays() {
+        let data_type = ty("Array(Array(Array(Array(Array(String)))))");
+        let payload = Value::String(vec![b'x'; 2048].into());
+        let values: Vec<Value> = (0..8)
+            .map(|_| {
+                let mut v = payload.clone();
+                for _ in 0..5 {
+                    v = Value::Array(Box::new([v]));
+                }
+                v
+            })
+            .collect();
+        let mut encoded = Vec::new();
+        encode_column(&data_type, &values, &mut encoded).unwrap();
+
+        let actual: u64 = values.iter().map(value_bytes).sum::<usize>() as u64;
+        // Budget allows realistic overhead (< 2x actual), whereas charging once per array layer
+        // previously required ~6x actual and failed with MEMORY_LIMIT_EXCEEDED.
+        let budget = actual + 4096;
+        let tracker = coordinator_memory::MemoryTracker::new(budget);
+        let mut reservation = coordinator_memory::Reservation::new(&tracker);
+        let mut input = encoded.as_slice();
+        let mut decoded = Vec::new();
+        read_column_with_budget(
+            &data_type,
+            values.len(),
+            &mut input,
+            &mut decoded,
+            ErrorCode::FormatError,
+            &mut reservation,
+        )
+        .expect("deeply nested arrays should fit within realistic memory budget");
+
+        assert_eq!(decoded, values);
+        assert_eq!(reservation.bytes(), actual);
+        assert!(tracker.peak() <= budget);
+    }
+
+    #[test]
+    fn read_column_with_budget_does_not_double_count_nested_low_cardinality_and_composites() {
+        let lc_type = ty("Array(LowCardinality(String))");
+        let big = Value::String(vec![b'a'; 1024].into());
+        let lc_values: Vec<Value> = (0..8)
+            .map(|_| Value::Array(Box::new([big.clone(), big.clone()])))
+            .collect();
+        let mut lc_encoded = Vec::new();
+        encode_column(&lc_type, &lc_values, &mut lc_encoded).unwrap();
+
+        let lc_actual: u64 = lc_values.iter().map(value_bytes).sum::<usize>() as u64;
+        // Include dictionary key (~1 KiB) + small Value-header headroom, strictly below 2x actual.
+        let lc_budget = lc_actual + 4096;
+        let tracker = coordinator_memory::MemoryTracker::new(lc_budget);
+        let mut reservation = coordinator_memory::Reservation::new(&tracker);
+        let mut input = lc_encoded.as_slice();
+        let mut decoded = Vec::new();
+        read_column_with_budget(
+            &lc_type,
+            lc_values.len(),
+            &mut input,
+            &mut decoded,
+            ErrorCode::FormatError,
+            &mut reservation,
+        )
+        .expect("Array(LowCardinality(String)) must not double-count expanded strings");
+        assert_eq!(decoded, lc_values);
+        assert_eq!(reservation.bytes(), lc_actual);
+
+        let tuple_type = ty("Array(Tuple(Array(String), Map(String, String)))");
+        let row_val = Value::Array(Box::new([Value::Tuple(Box::new([
+            Value::Array(Box::new([Value::String(vec![b's'; 2048].into())])),
+            Value::Map(Box::new([(
+                Value::String(vec![b'k'; 512].into()),
+                Value::String(vec![b'v'; 2048].into()),
+            )])),
+        ]))]));
+        let tuple_values = vec![row_val; 4];
+        let mut tuple_encoded = Vec::new();
+        encode_column(&tuple_type, &tuple_values, &mut tuple_encoded).unwrap();
+
+        let tuple_actual: u64 = tuple_values.iter().map(value_bytes).sum::<usize>() as u64;
+        let tuple_budget = tuple_actual + 4096;
+        let tracker = coordinator_memory::MemoryTracker::new(tuple_budget);
+        let mut reservation = coordinator_memory::Reservation::new(&tracker);
+        let mut input = tuple_encoded.as_slice();
+        let mut decoded = Vec::new();
+        read_column_with_budget(
+            &tuple_type,
+            tuple_values.len(),
+            &mut input,
+            &mut decoded,
+            ErrorCode::FormatError,
+            &mut reservation,
+        )
+        .expect("nested Tuple/Array/Map must not charge child payloads at every level");
+        assert_eq!(decoded, tuple_values);
+        assert_eq!(reservation.bytes(), tuple_actual);
+    }
 }

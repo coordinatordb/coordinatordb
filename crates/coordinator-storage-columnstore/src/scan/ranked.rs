@@ -28,6 +28,34 @@ pub(crate) struct RankedParts {
     shared_files: OnceLock<Arc<SharedFiles>>,
 }
 
+/**
+ * Whether `key`'s SQL sort order matches the physical key order stored in parts and
+ * ordered projections (binary collation, uniform direction `desc`, and `NullOrder::Greatest`
+ * whenever the type can carry `NULL` or `NaN` values — including non-nullable floats and
+ * composite types containing nullable or floating-point elements).
+ */
+fn key_matches_physical_order(key: &SortKey, desc: bool) -> bool {
+    let ty = key.ty.remove_low_cardinality();
+    let plain = ty.is_integer()
+        || ty.is_decimal()
+        || ty.is_string_or_fixed_string()
+        || ty.is_enum()
+        || ty.is_date_or_date_time()
+        || matches!(
+            ty,
+            DataType::Bool
+                | DataType::Time
+                | DataType::Time64(_)
+                | DataType::Interval(_)
+                | DataType::Uuid
+                | DataType::IPv4
+                | DataType::IPv6
+        );
+    key.desc == desc
+        && key.collation == Collation::Binary
+        && (plain || key.order().null_order() == coordinator_types::NullOrder::Greatest)
+}
+
 impl RankedParts {
     pub(crate) fn new(
         snapshot: AddressSnapshot,
@@ -49,27 +77,7 @@ impl RankedParts {
             && positions
                 .as_ref()
                 .is_some_and(|cols| physical.columns.starts_with(cols))
-            && keys.iter().all(|k| {
-                let ty = k.ty.remove_low_cardinality();
-                let plain = ty.is_integer()
-                    || ty.is_decimal()
-                    || ty.is_string_or_fixed_string()
-                    || ty.is_enum()
-                    || ty.is_date_or_date_time()
-                    || matches!(
-                        ty,
-                        DataType::Bool
-                            | DataType::Time
-                            | DataType::Time64(_)
-                            | DataType::Interval(_)
-                            | DataType::Uuid
-                            | DataType::IPv4
-                            | DataType::IPv6
-                    );
-                k.desc == desc
-                    && k.collation == Collation::Binary
-                    && (plain || k.order().null_order() == coordinator_types::NullOrder::Greatest)
-            });
+            && keys.iter().all(|k| key_matches_physical_order(k, desc));
         // MinMax and ranked sorting must compare the same physical values.
         let leading = &keys[0];
         let ty = &leading.ty;
@@ -200,9 +208,9 @@ impl RankedParts {
             && req.indexes.is_empty()
             && retain != 0
             && self.keys.len() == keys.len()
-            && keys.iter().all(|k| {
-                k.desc == keys[0].desc && k.collation == Collation::Binary && !k.ty.holds_null()
-            })
+            && keys
+                .iter()
+                .all(|k| !k.ty.holds_null() && key_matches_physical_order(k, keys[0].desc))
             && shape
                 .def
                 .projections()
@@ -759,5 +767,183 @@ impl RankedScan for RankedParts {
     ) -> Result<ColumnBlock> {
         self.snapshot
             .fetch_block(addresses, columns, schema, memory, check)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ColumnStoreEngine;
+    use coordinator_catalog::{ColumnDef, ConstraintDefs, ProjectionDef, StorageBinding};
+    use coordinator_files::MemFiles;
+    use coordinator_storage::{EngineState, ReadCtx, StorageEngine, WriteCtx};
+    use coordinator_types::table_data_path;
+
+    fn sort_key(col: usize, ty: DataType, desc: bool, nulls_first: Option<bool>) -> SortKey {
+        SortKey {
+            expr: EvalExpr::Column(col),
+            ty,
+            desc,
+            nulls_first,
+            collation: Collation::Binary,
+        }
+    }
+
+    #[test]
+    fn physical_order_check_rejects_least_null_order_for_floats_and_composites() {
+        // Plain scalar types cannot hold NULL or NaN, so every NULLS FIRST/LAST mode matches.
+        for nulls_first in [None, Some(true), Some(false)] {
+            for desc in [false, true] {
+                assert!(key_matches_physical_order(
+                    &sort_key(0, DataType::Int64, desc, nulls_first),
+                    desc
+                ));
+            }
+        }
+
+        // Non-nullable floats and composites can contain NaN or nested NULLs, which physical
+        // part/projection order always places at NullOrder::Greatest.
+        let non_plain = [
+            DataType::Float64,
+            DataType::Float32,
+            DataType::Float16,
+            DataType::BFloat16,
+            DataType::LowCardinality(Arc::new(DataType::Float64)),
+            DataType::Array(Arc::new(DataType::Nullable(Arc::new(DataType::Int64)))),
+            DataType::from_name("Tuple(Float64, Int64)").unwrap(),
+            DataType::Nullable(Arc::new(DataType::Int64)),
+        ];
+        for ty in non_plain {
+            // ASC default (NULLS LAST), ASC NULLS LAST, and DESC NULLS FIRST use NullOrder::Greatest.
+            assert!(
+                key_matches_physical_order(&sort_key(0, ty.clone(), false, None), false),
+                "{ty} ASC default"
+            );
+            assert!(
+                key_matches_physical_order(&sort_key(0, ty.clone(), false, Some(false)), false),
+                "{ty} ASC NULLS LAST"
+            );
+            assert!(
+                key_matches_physical_order(&sort_key(0, ty.clone(), true, Some(true)), true),
+                "{ty} DESC NULLS FIRST"
+            );
+
+            // ASC NULLS FIRST, DESC default (NULLS LAST), and DESC NULLS LAST use NullOrder::Least
+            // and disagree with physical projection/part order.
+            assert!(
+                !key_matches_physical_order(&sort_key(0, ty.clone(), false, Some(true)), false),
+                "{ty} ASC NULLS FIRST"
+            );
+            assert!(
+                !key_matches_physical_order(&sort_key(0, ty.clone(), true, None), true),
+                "{ty} DESC default"
+            );
+            assert!(
+                !key_matches_physical_order(&sort_key(0, ty.clone(), true, Some(false)), true),
+                "{ty} DESC NULLS LAST"
+            );
+        }
+
+        // Mismatched direction or non-binary collation never matches physical order.
+        assert!(!key_matches_physical_order(
+            &sort_key(0, DataType::Int64, true, None),
+            false
+        ));
+        let mut locale = sort_key(0, DataType::String, false, None);
+        locale.collation = Collation::Locale(std::num::NonZeroU32::new(1).unwrap());
+        assert!(!key_matches_physical_order(&locale, false));
+    }
+
+    #[test]
+    fn ranked_projection_is_skipped_when_float_null_order_conflicts_with_physical_order() {
+        let files: Arc<dyn FileStore> = Arc::new(MemFiles::new());
+        let table_id = 77_u128;
+        files.create_dir(&table_data_path(table_id)).unwrap();
+        let coordinator_sql::Statement::CreateTable(stmt) = &coordinator_sql::parse(
+            "CREATE TABLE scores (id UInt64, score Float64) ENGINE = ColumnStore ORDER BY id SETTINGS index_step = 1024",
+        )
+        .unwrap()
+        .statements[0] else {
+            unreachable!()
+        };
+        let def = TableDef {
+            name: "scores".into(),
+            columns: vec![
+                ColumnDef::new("id", DataType::UInt64),
+                ColumnDef::new("score", DataType::Float64),
+            ],
+            checks: Vec::new(),
+            constraints: ConstraintDefs::default(),
+            storage: StorageBinding {
+                engine: crate::ENGINE_NAME.to_owned(),
+                table_id,
+                metadata_revision: 1,
+                clause: stmt.storage.clone(),
+                sorting_key: Some(coordinator_catalog::SortingKey {
+                    columns: vec![0],
+                    primary_len: 1,
+                }),
+                projections: Some(Arc::new(vec![ProjectionDef {
+                    id: 1,
+                    name: "by_score".into(),
+                    keys: vec![1],
+                    aggregates: Vec::new(),
+                }])),
+                ..StorageBinding::default()
+            },
+        };
+        let engine = ColumnStoreEngine::new();
+        let state = EngineState::new(Arc::clone(&files));
+        let table = engine.open_table(&state, &def, &[]).unwrap();
+        let rctx = ReadCtx::new(&files);
+        // Write 8 granules of incompressible Float64 scores so the ordered projection is
+        // cost-eligible, placing NaN and extreme finite values in granule 0.
+        let mut rng: u64 = 0x1234_5678_9abc_def0;
+        for i in 0..8192_u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let score = match i {
+                0..4 => f64::NAN,
+                4..8 => -1.0e12 - (i as f64),
+                _ => (rng as f64) * 1.0e-9,
+            };
+            table
+                .append(rctx, vec![Value::UInt64(i), Value::Float64(score)])
+                .unwrap();
+        }
+        let mut wctx = WriteCtx::new(&files);
+        table.prepare_statement(&mut wctx).unwrap();
+        table.finish_statement(&mut wctx).unwrap();
+
+        let req = ScanRequest::default();
+
+        // ASC NULLS FIRST and DESC NULLS LAST must NOT use the ordered projection.
+        for (desc, nulls_first) in [(false, Some(true)), (true, Some(false))] {
+            let keys = [sort_key(1, DataType::Float64, desc, nulls_first)];
+            let scan = table
+                .ranked_scan(rctx, &req, &keys, None, 4, true)
+                .unwrap()
+                .expect("ranked scan available");
+            assert_eq!(
+                scan.projection_layouts(),
+                vec![(None, 1)],
+                "desc={desc} nulls_first={nulls_first:?} must skip ordered projection"
+            );
+        }
+
+        // ASC NULLS LAST and DESC NULLS FIRST agree with NullOrder::Greatest and may use it.
+        for (desc, nulls_first) in [(false, Some(false)), (true, Some(true))] {
+            let keys = [sort_key(1, DataType::Float64, desc, nulls_first)];
+            let scan = table
+                .ranked_scan(rctx, &req, &keys, None, 4, true)
+                .unwrap()
+                .expect("ranked scan available");
+            assert_eq!(
+                scan.projection_layouts(),
+                vec![(Some(1), 1)],
+                "desc={desc} nulls_first={nulls_first:?} should retain ordered projection"
+            );
+        }
     }
 }

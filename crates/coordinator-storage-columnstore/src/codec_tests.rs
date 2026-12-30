@@ -639,3 +639,84 @@ fn zstd_dict_roundtrip_partcache_memory_accounting_and_damage_detection() {
     let err = reader_corrupt.column(1).err().unwrap();
     assert_eq!(err.error_code(), ErrorCode::ChecksumDoesntMatch);
 }
+
+#[test]
+fn fixed_width_codecs_reject_multi_stream_and_low_cardinality_and_unwrap_simple_agg() {
+    let invalid_cases: &[(&str, &str, Vec<CodecSpec>)] = &[
+        (
+            "low_cardinality_u64_delta",
+            "LowCardinality(UInt64)",
+            vec![spec("DELTA"), spec("LZ4")],
+        ),
+        (
+            "low_cardinality_f64_delta",
+            "LowCardinality(Float64)",
+            vec![spec("DELTA"), spec("LZ4")],
+        ),
+        (
+            "low_cardinality_u64_rle",
+            "LowCardinality(UInt64)",
+            vec![spec("RLE")],
+        ),
+        ("point_rle", "Point", vec![spec("RLE")]),
+        ("point_delta", "Point", vec![spec("DELTA"), spec("LZ4")]),
+        (
+            "tuple_u32_u32_rle",
+            "Tuple(UInt32, UInt32)",
+            vec![spec("RLE")],
+        ),
+        (
+            "tuple_u32_u32_delta",
+            "Tuple(UInt32, UInt32)",
+            vec![spec("DELTA"), spec("LZ4")],
+        ),
+        (
+            "tuple_u8_u16_u8_t64",
+            "Tuple(UInt8, UInt16, UInt8)",
+            vec![spec("T64"), spec("LZ4")],
+        ),
+        (
+            "simple_agg_float_delta",
+            "SimpleAggregateFunction(any, Float64)",
+            vec![spec("DELTA"), spec("LZ4")],
+        ),
+        (
+            "simple_agg_low_cardinality_rle",
+            "SimpleAggregateFunction(any, LowCardinality(UInt64))",
+            vec![spec("RLE")],
+        ),
+    ];
+    for (label, type_name, specs) in invalid_cases {
+        let ty = DataType::from_name(type_name).unwrap();
+        let err = validate_and_resolve_column_codec(&ty, specs).unwrap_err();
+        assert_eq!(
+            err.error_code(),
+            ErrorCode::InvalidDefinition,
+            "expected InvalidDefinition for {label}, got {}",
+            err.message()
+        );
+    }
+
+    // Pure outer codecs remain valid on LowCardinality, Tuple, and Point.
+    for type_name in ["LowCardinality(UInt64)", "Tuple(UInt32, UInt32)", "Point"] {
+        let ty = DataType::from_name(type_name).unwrap();
+        assert!(validate_and_resolve_column_codec(&ty, &[spec("LZ4")]).is_ok());
+    }
+
+    // SimpleAggregateFunction unwraps to its stored stream type(s).
+    let simple_nullable =
+        DataType::from_name("SimpleAggregateFunction(sum, Nullable(Int64))").unwrap();
+    let plans = validate_and_resolve_column_codec(&simple_nullable, &[spec("RLE")]).unwrap();
+    assert_eq!(plans.len(), 2);
+    assert_eq!(plans[0].structural, crate::codec::StructuralCodec::None);
+    assert_eq!(
+        plans[1].structural,
+        crate::codec::StructuralCodec::Rle { elem_width: 8 }
+    );
+
+    let simple_f64 = DataType::from_name("SimpleAggregateFunction(max, Float64)").unwrap();
+    assert!(validate_and_resolve_column_codec(&simple_f64, &[spec("ALP")]).is_ok());
+    assert!(
+        validate_and_resolve_column_codec(&simple_f64, &[spec("GORILLA"), spec("LZ4")]).is_ok()
+    );
+}

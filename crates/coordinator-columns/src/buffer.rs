@@ -2214,6 +2214,7 @@ impl ColumnBuffer {
             Data::UInt32(v) => Some(v[row] as u64),
             Data::UInt16(v) => Some(v[row] as u64),
             Data::UInt8(v) => Some(v[row] as u64),
+            _ if self.null_at(row) => None,
             _ => self.view().as_u64(row),
         }
     }
@@ -2223,6 +2224,7 @@ impl ColumnBuffer {
             Data::Int64(v) => Some(v[row]),
             Data::Int32(v) => Some(v[row] as i64),
             Data::UInt64(v) => Some(v[row] as i64),
+            _ if self.null_at(row) => None,
             _ => self.view().as_i64(row),
         }
     }
@@ -2231,13 +2233,20 @@ impl ColumnBuffer {
         match &self.data {
             Data::Float64(v) => Some(v[row]),
             Data::Float32(v) => Some(v[row] as f64),
+            _ if self.null_at(row) => None,
             _ => self.view().as_f64(row),
         }
     }
     #[inline]
     pub(crate) fn bytes_at(&self, row: usize) -> Option<&[u8]> {
         match &self.data {
-            Data::Nullable { .. } | Data::Dictionary { .. } => self.view().as_bytes(row),
+            Data::Nullable { .. } | Data::Dictionary { .. } => {
+                if self.null_at(row) {
+                    None
+                } else {
+                    self.view().as_bytes(row)
+                }
+            }
             Data::Values(values) => values[row].as_bytes(),
             plain => Some(plain.bytes_of(row)),
         }
@@ -2730,16 +2739,31 @@ impl ColumnBuffer {
 
     /** Append string bytes without constructing a [`Value`]. */
     pub fn push_bytes(&mut self, value: &[u8]) -> Result<()> {
-        if let Data::Fixed {
-            ty: DataType::FixedString(_),
-            width,
-            bytes,
-            ..
-        } = &mut self.data
-            && value.len() == *width
-        {
-            bytes.extend_from_slice(value);
-            return Ok(());
+        match &mut self.data {
+            Data::Fixed {
+                ty: DataType::FixedString(_),
+                width,
+                bytes,
+                ..
+            } if value.len() == *width => {
+                bytes.extend_from_slice(value);
+                return Ok(());
+            }
+            Data::Nullable { nulls, inner } => {
+                if let Data::Fixed {
+                    ty: DataType::FixedString(_),
+                    width,
+                    bytes,
+                    ..
+                } = inner.as_mut()
+                    && value.len() == *width
+                {
+                    bytes.extend_from_slice(value);
+                    nulls.push(0);
+                    return Ok(());
+                }
+            }
+            _ => {}
         }
         if self.low_cardinality {
             return self.push(Value::String(value.into()));

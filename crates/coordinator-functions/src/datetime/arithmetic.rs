@@ -692,60 +692,133 @@ fn difference(call: &Call, args: &[DataType], age: bool) -> Result<(Body, DataTy
             };
             let a = parts(&start, &values[1], &zone)?;
             let b = parts(&end, &values[2], &zone)?;
-            let raw = if matches!(
-                unit,
-                IntervalKind::Nanosecond | IntervalKind::Microsecond | IntervalKind::Millisecond
-            ) {
-                let scale = match unit {
-                    IntervalKind::Nanosecond => 1,
-                    IntervalKind::Microsecond => 1_000,
-                    _ => 1_000_000,
-                };
-                ((timestamp_nanos(&end, &values[2], &b) - timestamp_nanos(&start, &values[1], &a))
-                    / scale) as i64
-            } else {
-                unit_difference(&a, &b, unit, age)
-            };
-            let adjusted = if age {
-                adjust_age(&a, &b, unit, raw)
-            } else {
-                raw
-            };
-            Ok(Value::Int64(adjusted))
+            let start_ns = timestamp_nanos(&start, &values[1], &a);
+            let end_ns = timestamp_nanos(&end, &values[2], &b);
+            let start_sub = subsec_nanos(&start, &values[1]);
+            let end_sub = subsec_nanos(&end, &values[2]);
+            let diff = compute_difference(&a, &b, start_ns, end_ns, start_sub, end_sub, unit, age);
+            Ok(Value::Int64(diff))
         }),
         DataType::Int64,
     ))
 }
 
-fn unit_difference(start: &super::Parts, end: &super::Parts, unit: IntervalKind, age: bool) -> i64 {
+/**
+ * Compute either `date_diff` (`age = false`, calendar/clock boundary crossings) or
+ * `age` (`age = true`, completed full units with nanosecond precision) between `start` and `end`.
+ */
+#[allow(clippy::too_many_arguments)]
+fn compute_difference(
+    start: &super::Parts,
+    end: &super::Parts,
+    start_ns: i128,
+    end_ns: i128,
+    start_subsec_ns: i64,
+    end_subsec_ns: i64,
+    unit: IntervalKind,
+    age: bool,
+) -> i64 {
+    if age {
+        return match unit {
+            IntervalKind::Nanosecond
+            | IntervalKind::Microsecond
+            | IntervalKind::Millisecond
+            | IntervalKind::Second
+            | IntervalKind::Minute
+            | IntervalKind::Hour => {
+                let scale: i128 = match unit {
+                    IntervalKind::Nanosecond => 1,
+                    IntervalKind::Microsecond => 1_000,
+                    IntervalKind::Millisecond => 1_000_000,
+                    IntervalKind::Second => 1_000_000_000,
+                    IntervalKind::Minute => 60 * 1_000_000_000,
+                    IntervalKind::Hour => 3_600 * 1_000_000_000,
+                    _ => unreachable!(),
+                };
+                ((end_ns - start_ns) / scale) as i64
+            }
+            IntervalKind::Day | IntervalKind::Week => {
+                let raw_days = (i128::from(end.days) - i128::from(start.days)) as i64;
+                let start_tod = (start.second_of_day, start_subsec_ns);
+                let end_tod = (end.second_of_day, end_subsec_ns);
+                let completed_days = if raw_days > 0 && end_tod < start_tod {
+                    raw_days - 1
+                } else if raw_days < 0 && end_tod > start_tod {
+                    raw_days + 1
+                } else {
+                    raw_days
+                };
+                if unit == IntervalKind::Week {
+                    completed_days / 7
+                } else {
+                    completed_days
+                }
+            }
+            IntervalKind::Month | IntervalKind::Quarter | IntervalKind::Year => {
+                let a = civil(start);
+                let b = civil(end);
+                let raw_months = (i64::from(b.year) - i64::from(a.year)) * 12 + i64::from(b.month)
+                    - i64::from(a.month);
+                let start_dom = (a.day, start.second_of_day, start_subsec_ns);
+                let end_dom = (b.day, end.second_of_day, end_subsec_ns);
+                let completed_months = if raw_months > 0 && end_dom < start_dom {
+                    raw_months - 1
+                } else if raw_months < 0 && end_dom > start_dom {
+                    raw_months + 1
+                } else {
+                    raw_months
+                };
+                match unit {
+                    IntervalKind::Month => completed_months,
+                    IntervalKind::Quarter => completed_months / 3,
+                    IntervalKind::Year => completed_months / 12,
+                    _ => unreachable!(),
+                }
+            }
+        };
+    }
+
     match unit {
-        IntervalKind::Second | IntervalKind::Minute | IntervalKind::Hour => {
+        IntervalKind::Nanosecond | IntervalKind::Microsecond | IntervalKind::Millisecond => {
             let scale: i128 = match unit {
-                IntervalKind::Second => 1,
-                IntervalKind::Minute => 60,
-                _ => 3_600,
+                IntervalKind::Nanosecond => 1,
+                IntervalKind::Microsecond => 1_000,
+                IntervalKind::Millisecond => 1_000_000,
+                _ => unreachable!(),
             };
-            ((i128::from(end.seconds) - i128::from(start.seconds)) / scale) as i64
+            (end_ns.div_euclid(scale) - start_ns.div_euclid(scale)) as i64
+        }
+        IntervalKind::Second => (i128::from(end.seconds) - i128::from(start.seconds)) as i64,
+        IntervalKind::Minute | IntervalKind::Hour => {
+            let scale: i128 = if unit == IntervalKind::Minute {
+                60
+            } else {
+                3_600
+            };
+            let start_local = i128::from(start.days) * 86_400 + i128::from(start.second_of_day);
+            let end_local = i128::from(end.days) * 86_400 + i128::from(end.second_of_day);
+            (end_local.div_euclid(scale) - start_local.div_euclid(scale)) as i64
         }
         IntervalKind::Day => (i128::from(end.days) - i128::from(start.days)) as i64,
-        IntervalKind::Week if age => ((i128::from(end.days) - i128::from(start.days)) / 7) as i64,
         IntervalKind::Week => {
             ((i128::from(end.days) - 4).div_euclid(7) - (i128::from(start.days) - 4).div_euclid(7))
                 as i64
         }
-        IntervalKind::Month | IntervalKind::Quarter | IntervalKind::Year => {
+        IntervalKind::Month => {
             let a = civil(start);
             let b = civil(end);
-            let months = (i64::from(b.year) - i64::from(a.year)) * 12 + i64::from(b.month)
-                - i64::from(a.month);
-            match unit {
-                IntervalKind::Month => months,
-                IntervalKind::Quarter => months / 3,
-                _ => months / 12,
-            }
+            (i64::from(b.year) - i64::from(a.year)) * 12 + i64::from(b.month) - i64::from(a.month)
         }
-        IntervalKind::Nanosecond | IntervalKind::Microsecond | IntervalKind::Millisecond => {
-            unreachable!("subsecond differences use the original temporal ticks")
+        IntervalKind::Quarter => {
+            let a = civil(start);
+            let b = civil(end);
+            (i64::from(b.year) * 4 + (i64::from(b.month) - 1) / 3)
+                - (i64::from(a.year) * 4 + (i64::from(a.month) - 1) / 3)
+        }
+        IntervalKind::Year => {
+            let a = civil(start);
+            let b = civil(end);
+            i64::from(b.year) - i64::from(a.year)
         }
     }
 }
@@ -760,30 +833,15 @@ fn timestamp_nanos(ty: &DataType, value: &Value, parts: &super::Parts) -> i128 {
     }
 }
 
-fn adjust_age(start: &super::Parts, end: &super::Parts, unit: IntervalKind, raw: i64) -> i64 {
-    let a = civil(start);
-    let b = civil(end);
-    let (before, after) = match unit {
-        IntervalKind::Year => (
-            (b.month, b.day, end.second_of_day) < (a.month, a.day, start.second_of_day),
-            (b.month, b.day, end.second_of_day) > (a.month, a.day, start.second_of_day),
-        ),
-        IntervalKind::Month | IntervalKind::Quarter => (
-            (b.day, end.second_of_day) < (a.day, start.second_of_day),
-            (b.day, end.second_of_day) > (a.day, start.second_of_day),
-        ),
-        IntervalKind::Day | IntervalKind::Week => (
-            end.second_of_day < start.second_of_day,
-            end.second_of_day > start.second_of_day,
-        ),
-        _ => return raw,
-    };
-    if raw > 0 && before {
-        raw - 1
-    } else if raw < 0 && after {
-        raw + 1
-    } else {
-        raw
+/** Sub-second nanoseconds in `0..1_000_000_000` for `DateTime64` values, or `0` otherwise. */
+fn subsec_nanos(ty: &DataType, value: &Value) -> i64 {
+    match ty {
+        DataType::DateTime64(precision, _) => {
+            let ticks = integer(value);
+            let scale = i128::from(ticks_per_second(*precision));
+            (ticks.rem_euclid(scale) * i128::from(ticks_per_second(9 - *precision))) as i64
+        }
+        _ => 0,
     }
 }
 
@@ -901,5 +959,134 @@ mod tests {
             - timestamp_nanos(&DataType::Date, &d1, &p1))
             / 1_000_000) as i64;
         assert_eq!(diff_ms, 86_400_000);
+    }
+
+    #[test]
+    fn date_diff_counts_calendar_and_clock_boundaries_and_age_counts_completed_units() {
+        let utc = TimeZone::utc();
+        let eval = |ty: &DataType, a: Value, b: Value, unit: IntervalKind, age: bool| {
+            let pa = parts(ty, &a, &utc).unwrap();
+            let pb = parts(ty, &b, &utc).unwrap();
+            compute_difference(
+                &pa,
+                &pb,
+                timestamp_nanos(ty, &a, &pa),
+                timestamp_nanos(ty, &b, &pb),
+                subsec_nanos(ty, &a),
+                subsec_nanos(ty, &b),
+                unit,
+                age,
+            )
+        };
+        let date_val = |y: i64, m: i64, d: i64| Value::UInt64(days_from_civil(y, m, d) as u64);
+        let dt_val = |y: i64, m: i64, d: i64, h: i64, min: i64, s: i64| {
+            Value::UInt64((days_from_civil(y, m, d) * 86_400 + h * 3_600 + min * 60 + s) as u64)
+        };
+
+        // `date_diff` counts calendar boundaries crossed (year, quarter, hour, minute).
+        assert_eq!(
+            eval(
+                &DataType::Date,
+                date_val(2021, 12, 29),
+                date_val(2022, 1, 1),
+                IntervalKind::Year,
+                false
+            ),
+            1
+        );
+        assert_eq!(
+            eval(
+                &DataType::Date,
+                date_val(2024, 3, 31),
+                date_val(2024, 4, 1),
+                IntervalKind::Quarter,
+                false
+            ),
+            1
+        );
+        assert_eq!(
+            eval(
+                &DataType::DateTime(None),
+                dt_val(2024, 1, 1, 0, 59, 59),
+                dt_val(2024, 1, 1, 1, 0, 0),
+                IntervalKind::Hour,
+                false
+            ),
+            1
+        );
+        assert_eq!(
+            eval(
+                &DataType::DateTime(None),
+                dt_val(2024, 1, 1, 0, 0, 59),
+                dt_val(2024, 1, 1, 0, 1, 0),
+                IntervalKind::Minute,
+                false
+            ),
+            1
+        );
+
+        // `age` counts completed full units without double-subtracting partial remainders.
+        assert_eq!(
+            eval(
+                &DataType::Date,
+                date_val(2023, 6, 15),
+                date_val(2025, 5, 20),
+                IntervalKind::Year,
+                true
+            ),
+            1
+        );
+        assert_eq!(
+            eval(
+                &DataType::Date,
+                date_val(2025, 5, 20),
+                date_val(2023, 6, 15),
+                IntervalKind::Year,
+                true
+            ),
+            -1
+        );
+        assert_eq!(
+            eval(
+                &DataType::Date,
+                date_val(2024, 1, 20),
+                date_val(2024, 5, 10),
+                IntervalKind::Quarter,
+                true
+            ),
+            1
+        );
+        assert_eq!(
+            eval(
+                &DataType::DateTime(None),
+                dt_val(2024, 1, 1, 12, 0, 0),
+                dt_val(2024, 1, 10, 8, 0, 0),
+                IntervalKind::Week,
+                true
+            ),
+            1
+        );
+        // Sub-second precision for `age('second', ...)` vs boundary crossing for `date_diff`.
+        let dt64 = DataType::DateTime64(3, None);
+        assert_eq!(
+            eval(
+                &dt64,
+                Value::Int64(900),
+                Value::Int64(1_100),
+                IntervalKind::Second,
+                true
+            ),
+            0
+        );
+        assert_eq!(
+            eval(
+                &dt64,
+                Value::Int64(900),
+                Value::Int64(1_100),
+                IntervalKind::Second,
+                false
+            ),
+            1
+        );
     }
 }

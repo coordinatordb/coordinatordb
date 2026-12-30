@@ -324,20 +324,22 @@ fn push_consumer_to_scan(
             }
             _ => false,
         },
-        PlanNode::Join(inner) => {
-            if reg < inner.left_width {
-                // Only push into an inner join's left child when left rows are emitted directly
-                // and unmatched left rows are dropped (`Inner`, `Semi`). Never push across
-                // `Left`/`Right`/`Full`/`Anti`/`RightSemi`/`RightAnti`/`Asof`.
-                if matches!(inner.join_type, JoinType::Inner | JoinType::Semi) {
+        PlanNode::Join(inner) => match inner.join_type {
+            // `RightSemi` outputs only `inner.right`'s columns (`0..right_width`), so `reg`
+            // addresses `inner.right` directly without subtracting `inner.left_width`.
+            JoinType::RightSemi => {
+                push_consumer_to_scan(&mut inner.right, reg, id, key_type, catalog)
+            }
+            // `Semi` outputs only `inner.left`'s columns (`0..left_width`).
+            JoinType::Semi if reg < inner.left_width => {
+                push_consumer_to_scan(&mut inner.left, reg, id, key_type, catalog)
+            }
+            // `Inner` outputs `[left, right]` and drops unmatched rows on both sides.
+            // Never push across `Left`/`Right`/`Full`/`Anti`/`RightAnti`/`Asof`/`AsofLeft`.
+            JoinType::Inner => {
+                if reg < inner.left_width {
                     push_consumer_to_scan(&mut inner.left, reg, id, key_type, catalog)
                 } else {
-                    false
-                }
-            } else {
-                // Only push into an inner join's right child for `Inner` or `RightSemi`
-                // (never `Left`/`Full`/`Right`/`Anti`/`RightAnti` where filtering alters semantics).
-                if matches!(inner.join_type, JoinType::Inner | JoinType::RightSemi) {
                     push_consumer_to_scan(
                         &mut inner.right,
                         reg - inner.left_width,
@@ -345,11 +347,10 @@ fn push_consumer_to_scan(
                         key_type,
                         catalog,
                     )
-                } else {
-                    false
                 }
             }
-        }
+            _ => false,
+        },
         PlanNode::SortingKeyScan(scan)
             if can_attach_to_sorting_key_scan(scan, reg, key_type, catalog) =>
         {

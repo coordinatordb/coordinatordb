@@ -1349,16 +1349,25 @@ pub fn estimate_join_stats(
         }
     }
 
-    let avg_row_bytes = match join_type {
-        JoinType::Semi | JoinType::Anti => left.avg_row_bytes.max(8.0),
-        JoinType::RightSemi | JoinType::RightAnti => right.avg_row_bytes.max(8.0),
-        _ => (left.avg_row_bytes + right.avg_row_bytes).max(8.0),
+    let (avg_row_bytes, out_cols) = match join_type {
+        JoinType::Semi | JoinType::Anti => (
+            left.avg_row_bytes.max(8.0),
+            combined_cols.into_iter().take(left_len).collect(),
+        ),
+        JoinType::RightSemi | JoinType::RightAnti => (
+            right.avg_row_bytes.max(8.0),
+            combined_cols.into_iter().skip(left_len).collect(),
+        ),
+        _ => (
+            (left.avg_row_bytes + right.avg_row_bytes).max(8.0),
+            combined_cols,
+        ),
     };
 
     RelationStats {
         rows: out_rows,
         avg_row_bytes,
-        columns: combined_cols,
+        columns: out_cols,
         known,
     }
 }

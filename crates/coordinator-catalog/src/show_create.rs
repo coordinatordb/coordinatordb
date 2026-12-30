@@ -725,13 +725,23 @@ pub fn mv_leftmost_source(mv: &MaterializedViewDef) -> Result<Option<QualifiedNa
 
 fn leftmost_in_select<'a>(
     select: &'a Select,
-    outer_ctes: &[&'a coordinator_sql::Cte],
-    visited_ctes: &mut Vec<String>,
+    outer_ctes: &[(&'a coordinator_sql::Cte, usize)],
+    visited_ctes: &mut Vec<*const coordinator_sql::Cte>,
 ) -> Option<QualifiedName> {
-    let mut ctes: Vec<&'a coordinator_sql::Cte> = outer_ctes.to_vec();
+    let mut ctes: Vec<(&'a coordinator_sql::Cte, usize)> = outer_ctes.to_vec();
     if let Some(with) = &select.with {
-        for cte in &with.ctes {
-            ctes.push(cte);
+        let base_len = ctes.len();
+        let full_len = base_len + with.ctes.len();
+        for (idx, cte) in with.ctes.iter().enumerate() {
+            // Non-recursive CTEs only see outer CTEs and earlier siblings, never themselves
+            // or later siblings; so `WITH t AS (SELECT * FROM t)` resolves the inner `t` to
+            // the physical table `t` rather than treating it as a self-cycle.
+            let visible = if with.recursive {
+                full_len
+            } else {
+                base_len + idx
+            };
+            ctes.push((cte, visible));
         }
     }
     leftmost_in_body(&select.body, &ctes, visited_ctes)
@@ -739,8 +749,8 @@ fn leftmost_in_select<'a>(
 
 fn leftmost_in_body<'a>(
     body: &'a SelectBody,
-    ctes: &[&'a coordinator_sql::Cte],
-    visited_ctes: &mut Vec<String>,
+    ctes: &[(&'a coordinator_sql::Cte, usize)],
+    visited_ctes: &mut Vec<*const coordinator_sql::Cte>,
 ) -> Option<QualifiedName> {
     match body {
         SelectBody::Select(SelectCore::Query { from, .. }) => from
@@ -754,8 +764,8 @@ fn leftmost_in_body<'a>(
 
 fn leftmost_in_join<'a>(
     tree: &'a JoinTree,
-    ctes: &[&'a coordinator_sql::Cte],
-    visited_ctes: &mut Vec<String>,
+    ctes: &[(&'a coordinator_sql::Cte, usize)],
+    visited_ctes: &mut Vec<*const coordinator_sql::Cte>,
 ) -> Option<QualifiedName> {
     match tree {
         JoinTree::Table(src) => leftmost_in_source(src, ctes, visited_ctes),
@@ -765,23 +775,23 @@ fn leftmost_in_join<'a>(
 
 fn leftmost_in_source<'a>(
     source: &'a TableOrSubquery,
-    ctes: &[&'a coordinator_sql::Cte],
-    visited_ctes: &mut Vec<String>,
+    ctes: &[(&'a coordinator_sql::Cte, usize)],
+    visited_ctes: &mut Vec<*const coordinator_sql::Cte>,
 ) -> Option<QualifiedName> {
     match source {
         TableOrSubquery::Table { name, .. } => {
             if name.schema.is_none()
-                && let Some(cte) = ctes
+                && let Some(&(cte, visible)) = ctes
                     .iter()
                     .rev()
-                    .find(|c| c.name.eq_ignore_ascii_case(&name.name))
+                    .find(|(c, _)| c.name.eq_ignore_ascii_case(&name.name))
             {
-                let key = cte.name.to_ascii_lowercase();
-                if visited_ctes.contains(&key) {
+                let ptr = std::ptr::from_ref(cte);
+                if visited_ctes.contains(&ptr) {
                     return None;
                 }
-                visited_ctes.push(key);
-                let res = leftmost_in_select(&cte.select, ctes, visited_ctes);
+                visited_ctes.push(ptr);
+                let res = leftmost_in_select(&cte.select, &ctes[..visible], visited_ctes);
                 visited_ctes.pop();
                 return res;
             }
@@ -1194,4 +1204,51 @@ fn qualify_expr(e: &mut Expr, home: &TableContext<'_>, ctes: &mut Vec<String>) -
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_select_stmt(sql: &str) -> Select {
+        let ast = parse(sql).unwrap();
+        let Statement::Select(select) = &ast.statements[0] else {
+            unreachable!();
+        };
+        select.as_ref().clone()
+    }
+
+    #[test]
+    fn select_leftmost_source_resolves_non_recursive_cte_shadowing_table() {
+        let select = parse_select_stmt(
+            "WITH events AS (SELECT * FROM events WHERE ok = 1) SELECT * FROM events",
+        );
+        let src = select_leftmost_source(&select).expect("must resolve physical table");
+        assert_eq!(src.schema, None);
+        assert_eq!(src.name, "events");
+    }
+
+    #[test]
+    fn select_leftmost_source_resolves_nested_shadowed_cte_and_prevents_recursive_cycle() {
+        let shadowed = parse_select_stmt(
+            "WITH a AS (SELECT * FROM src), b AS (WITH a AS (SELECT * FROM a) SELECT * FROM a) SELECT * FROM b",
+        );
+        let src = select_leftmost_source(&shadowed).expect("must resolve outer CTE to src");
+        assert_eq!(src.name, "src");
+
+        let forward_ref = parse_select_stmt(
+            "WITH a AS (SELECT * FROM b), b AS (SELECT * FROM src) SELECT * FROM a",
+        );
+        let tbl = select_leftmost_source(&forward_ref)
+            .expect("non-recursive CTE cannot see later sibling CTE");
+        assert_eq!(tbl.name, "b");
+
+        let recursive = parse_select_stmt(
+            "WITH RECURSIVE r AS (SELECT * FROM base UNION ALL SELECT * FROM r) SELECT * FROM r",
+        );
+        assert_eq!(select_leftmost_source(&recursive).unwrap().name, "base");
+
+        let pure_cycle = parse_select_stmt("WITH RECURSIVE r AS (SELECT * FROM r) SELECT * FROM r");
+        assert_eq!(select_leftmost_source(&pure_cycle), None);
+    }
 }

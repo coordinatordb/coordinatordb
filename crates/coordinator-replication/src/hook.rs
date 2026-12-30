@@ -226,10 +226,23 @@ impl ReplicationHookSlot {
         let Some(sink) = self.sink() else {
             return Ok(());
         };
-        let Some(db) = sink.resolve_table_database(frames[0].0) else {
+        let mut group_db: Option<String> = None;
+        let mut replicated_frames = Vec::with_capacity(frames.len());
+        for frame in frames {
+            if let Some(db) = sink.resolve_table_database(frame.0) {
+                if group_db.is_none() {
+                    group_db = Some(db);
+                }
+                replicated_frames.push(frame);
+            }
+        }
+        let Some(db) = group_db else {
             return Ok(());
         };
-        let (_epoch, lsn) = sink.append_entry(ReplicationEntry::MemoryStoreGroup { db, frames })?;
+        let (_epoch, lsn) = sink.append_entry(ReplicationEntry::MemoryStoreGroup {
+            db,
+            frames: replicated_frames,
+        })?;
         if let Some(io) = QueryIo::current() {
             io.note_replicated_lsn(lsn);
         }
@@ -265,5 +278,71 @@ impl ReplicationHookSlot {
             io.note_replicated_lsn(lsn);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct RecordingSink {
+        persistent_table: u128,
+        entries: Mutex<Vec<ReplicationEntry>>,
+    }
+
+    impl ReplicationSink for RecordingSink {
+        fn append_entry(&self, entry: ReplicationEntry) -> Result<(u64, u64)> {
+            let mut entries = self.entries.lock().unwrap();
+            entries.push(entry);
+            Ok((1, entries.len() as u64))
+        }
+
+        fn head_lsn(&self) -> (u64, u64) {
+            (1, self.entries.lock().unwrap().len() as u64)
+        }
+
+        fn resolve_table_database(&self, table_id: u128) -> Option<String> {
+            (table_id == self.persistent_table).then(|| "default".to_owned())
+        }
+    }
+
+    #[test]
+    fn emit_memorystore_group_filters_non_replicated_tables_in_any_order() {
+        let persistent_id = 200u128;
+        let temp_id = 100u128;
+        let sink = Arc::new(RecordingSink {
+            persistent_table: persistent_id,
+            entries: Mutex::new(Vec::new()),
+        });
+        let slot = ReplicationHookSlot::default();
+        slot.set_sink(Some(sink.clone()));
+
+        // Temporary table sorted before persistent table must not drop the persistent frame.
+        slot.emit_memorystore_group(vec![(temp_id, 1, vec![1]), (persistent_id, 2, vec![2, 3])])
+            .unwrap();
+
+        // Persistent table sorted before temporary table must strip the temporary frame.
+        slot.emit_memorystore_group(vec![(persistent_id, 3, vec![4]), (temp_id, 2, vec![5])])
+            .unwrap();
+
+        // Group containing only temporary tables emits nothing.
+        slot.emit_memorystore_group(vec![(temp_id, 3, vec![6])])
+            .unwrap();
+
+        let recorded = sink.entries.lock().unwrap();
+        assert_eq!(
+            *recorded,
+            vec![
+                ReplicationEntry::MemoryStoreGroup {
+                    db: "default".to_owned(),
+                    frames: vec![(persistent_id, 2, vec![2, 3])],
+                },
+                ReplicationEntry::MemoryStoreGroup {
+                    db: "default".to_owned(),
+                    frames: vec![(persistent_id, 3, vec![4])],
+                },
+            ]
+        );
     }
 }

@@ -74,7 +74,7 @@ fn merge_pair_grid(
                     let before = table.packed_keys().len();
                     let track_first = output.track_first;
                     for (offset, &source) in slots[start..end].iter().enumerate() {
-                        if source == u32::MAX {
+                        if source == u32::MAX || first.get(source as usize) == Some(&u128::MAX) {
                             continue;
                         }
                         let target = &mut targets[offset];
@@ -95,6 +95,9 @@ fn merge_pair_grid(
                             *seen = (*seen).min(first.get(source as usize).copied().unwrap_or(0));
                         }
                         pairs.push((source, *target));
+                    }
+                    if pairs.is_empty() {
+                        continue;
                     }
                     let added = table.packed_keys().len() - before;
                     let per_group =
@@ -386,6 +389,7 @@ fn merge_numeric_pairs(
         let mut pairs = Vec::new();
         for partial in it {
             let DenseGroups {
+                first,
                 mut states,
                 index,
                 mut held,
@@ -400,13 +404,29 @@ fn merge_numeric_pairs(
             let Some(GroupTable::NumericPair(dst)) = output.index.as_mut() else {
                 unreachable!()
             };
+            let track_first = output.track_first;
             for (group, &packed) in src.packed_keys().iter().enumerate() {
+                if first.get(group) == Some(&u128::MAX) {
+                    continue;
+                }
                 let next_id = dst.packed_keys().len() as u32;
-                let (target, _) = dst.intern_packed(packed, next_id, &mut pending);
+                let (target, created) = dst.intern_packed(packed, next_id, &mut pending);
+                if track_first {
+                    let seq = first.get(group).copied().unwrap_or(0);
+                    if created {
+                        output.first.push(seq);
+                        pending += size_of::<u128>() as u64;
+                    } else {
+                        let slot = &mut output.first[target as usize];
+                        *slot = (*slot).min(seq);
+                    }
+                }
                 pairs.push((group as u32, target));
             }
             output.held.grow(pending)?;
-            output.merge_states_mut(&mut states, &pairs, &mut held)?;
+            if !pairs.is_empty() {
+                output.merge_states_mut(&mut states, &pairs, &mut held)?;
+            }
             drop(held);
         }
         return Ok(vec![output]);
@@ -422,7 +442,10 @@ fn merge_numeric_pairs(
     let mut max_b = 0u64;
     for partial in &partials {
         if let Some(GroupTable::NumericPair(src)) = partial.index.as_ref() {
-            for &packed in src.packed_keys() {
+            for (group, &packed) in src.packed_keys().iter().enumerate() {
+                if partial.first.get(group) == Some(&u128::MAX) {
+                    continue;
+                }
                 let a_val = packed >> 48;
                 let b_val = packed & PACKED_MASK;
                 min_a = min_a.min(a_val);
@@ -432,6 +455,9 @@ fn merge_numeric_pairs(
             }
         }
     }
+    if min_a > max_a {
+        return Ok(vec![DenseGroups::new(a, rt.memory())]);
+    }
     let a_span = (max_a - min_a + 1) as usize;
     let b_span = (max_b - min_b + 1) as usize;
     if a_span <= 4_096 && b_span <= 262_144 {
@@ -440,7 +466,10 @@ fn merge_numeric_pairs(
         for (p_idx, partial) in partials.iter().enumerate() {
             let stamp = (p_idx + 1) as u32;
             if let Some(GroupTable::NumericPair(src)) = partial.index.as_ref() {
-                for &packed in src.packed_keys() {
+                for (group, &packed) in src.packed_keys().iter().enumerate() {
+                    if partial.first.get(group) == Some(&u128::MAX) {
+                        continue;
+                    }
                     let a_off = ((packed >> 48) - min_a) as usize;
                     if seen[a_off] != stamp {
                         seen[a_off] = stamp;
@@ -455,6 +484,7 @@ fn merge_numeric_pairs(
             .map(|partial| {
                 crate::pipeline::Processor::new(Vec::new(), move || {
                     let DenseGroups {
+                        first,
                         states,
                         index,
                         mut held,
@@ -466,6 +496,9 @@ fn merge_numeric_pairs(
                     let mut partitions: Vec<Vec<(u32, u64)>> =
                         (0..buckets).map(|_| Vec::new()).collect();
                     for (group, &packed) in src.packed_keys().iter().enumerate() {
+                        if first.get(group) == Some(&u128::MAX) {
+                            continue;
+                        }
                         let a_off = ((packed >> 48) - min_a) as usize;
                         let bucket = (a_off * buckets) / a_span;
                         partitions[bucket].push((group as u32, packed));
@@ -481,7 +514,7 @@ fn merge_numeric_pairs(
                         .map(|p| p.capacity() * size_of::<(u32, u64)>())
                         .sum();
                     held.grow(part_bytes as u64)?;
-                    Ok((partitions, states, std::sync::Mutex::new(held)))
+                    Ok((partitions, first, states, std::sync::Mutex::new(held)))
                 })
             })
             .collect();
@@ -517,12 +550,13 @@ fn merge_numeric_pairs(
                     if total_entries == 0 {
                         return Ok(output);
                     }
+                    let track_first = output.track_first;
                     if all_unique_owner {
                         if let Some(GroupTable::NumericPair(dst)) = output.index.as_mut() {
                             dst.reserve_keys_only(total_entries);
                         }
                         let mut pairs = Vec::new();
-                        for (partitions, states, _) in prepared.iter() {
+                        for (partitions, first, states, _) in prepared.iter() {
                             let entries = &partitions[bucket];
                             if entries.is_empty() {
                                 continue;
@@ -534,11 +568,16 @@ fn merge_numeric_pairs(
                             };
                             for &(group, packed) in entries {
                                 let target = dst.append_packed_direct(packed);
+                                if track_first {
+                                    output
+                                        .first
+                                        .push(first.get(group as usize).copied().unwrap_or(0));
+                                }
                                 pairs.push((group, target));
                             }
-                            output
-                                .held
-                                .grow((entries.len() * size_of::<u64>()) as u64)?;
+                            let per_group =
+                                size_of::<u64>() + if track_first { size_of::<u128>() } else { 0 };
+                            output.held.grow((entries.len() * per_group) as u64)?;
                             output.merge_states(states, &pairs)?;
                         }
                         return Ok(output);
@@ -559,7 +598,7 @@ fn merge_numeric_pairs(
                             dst.reserve_keys_only(hint);
                         }
                         let mut pairs = Vec::new();
-                        for (partitions, states, _) in prepared.iter() {
+                        for (partitions, first, states, _) in prepared.iter() {
                             let entries = &partitions[bucket];
                             if entries.is_empty() {
                                 continue;
@@ -575,17 +614,29 @@ fn merge_numeric_pairs(
                                 let b_off = ((packed & PACKED_MASK) - min_b) as usize;
                                 let slot = &mut targets[a_off * b_span + b_off];
                                 let target = if *slot != u32::MAX {
+                                    if track_first {
+                                        let seen = &mut output.first[*slot as usize];
+                                        *seen = (*seen)
+                                            .min(first.get(group as usize).copied().unwrap_or(0));
+                                    }
                                     *slot
                                 } else {
                                     let id = dst.append_packed_direct(packed);
                                     *slot = id;
+                                    if track_first {
+                                        output
+                                            .first
+                                            .push(first.get(group as usize).copied().unwrap_or(0));
+                                    }
                                     added += 1;
                                     id
                                 };
                                 pairs.push((group, target));
                             }
                             if added != 0 {
-                                output.held.grow((added * size_of::<u64>()) as u64)?;
+                                let per_group = size_of::<u64>()
+                                    + if track_first { size_of::<u128>() } else { 0 };
+                                output.held.grow((added * per_group) as u64)?;
                             }
                             output.merge_states(states, &pairs)?;
                         }
@@ -604,7 +655,7 @@ fn merge_numeric_pairs(
                         dst.reserve_groups(hint);
                     }
                     let mut pairs = Vec::new();
-                    for (partitions, states, _) in prepared.iter() {
+                    for (partitions, first, states, _) in prepared.iter() {
                         let entries = &partitions[bucket];
                         if entries.is_empty() {
                             continue;
@@ -617,7 +668,18 @@ fn merge_numeric_pairs(
                         };
                         for &(group, packed) in entries {
                             let next_id = dst.packed_keys().len() as u32;
-                            let (target, _) = dst.intern_packed(packed, next_id, &mut pending);
+                            let (target, created) =
+                                dst.intern_packed(packed, next_id, &mut pending);
+                            if track_first {
+                                let seq = first.get(group as usize).copied().unwrap_or(0);
+                                if created {
+                                    output.first.push(seq);
+                                    pending += size_of::<u128>() as u64;
+                                } else {
+                                    let slot = &mut output.first[target as usize];
+                                    *slot = (*slot).min(seq);
+                                }
+                            }
                             pairs.push((group, target));
                         }
                         output.held.grow(pending)?;
@@ -637,6 +699,7 @@ fn merge_numeric_pairs(
         .map(|partial| {
             crate::pipeline::Processor::new(Vec::new(), move || {
                 let DenseGroups {
+                    first,
                     states,
                     index,
                     mut held,
@@ -648,6 +711,9 @@ fn merge_numeric_pairs(
                 let mut partitions: Vec<Vec<(u32, u64)>> =
                     (0..buckets).map(|_| Vec::new()).collect();
                 for (group, &packed) in src.packed_keys().iter().enumerate() {
+                    if first.get(group) == Some(&u128::MAX) {
+                        continue;
+                    }
                     let h = crate::hash_table::hash_value(packed);
                     partitions[h as usize & (buckets - 1)].push((group as u32, packed));
                 }
@@ -662,7 +728,7 @@ fn merge_numeric_pairs(
                     .map(|p| p.capacity() * size_of::<(u32, u64)>())
                     .sum();
                 held.grow(part_bytes as u64)?;
-                Ok((partitions, states, std::sync::Mutex::new(held)))
+                Ok((partitions, first, states, std::sync::Mutex::new(held)))
             })
         })
         .collect();
@@ -691,8 +757,9 @@ fn merge_numeric_pairs(
                 {
                     dst.reserve_groups(hint);
                 }
+                let track_first = output.track_first;
                 let mut pairs = Vec::new();
-                for (partitions, states, _) in prepared.iter() {
+                for (partitions, first, states, _) in prepared.iter() {
                     let entries = &partitions[bucket];
                     if entries.is_empty() {
                         continue;
@@ -705,7 +772,17 @@ fn merge_numeric_pairs(
                     };
                     for &(group, packed) in entries {
                         let next_id = dst.packed_keys().len() as u32;
-                        let (target, _) = dst.intern_packed(packed, next_id, &mut pending);
+                        let (target, created) = dst.intern_packed(packed, next_id, &mut pending);
+                        if track_first {
+                            let seq = first.get(group as usize).copied().unwrap_or(0);
+                            if created {
+                                output.first.push(seq);
+                                pending += size_of::<u128>() as u64;
+                            } else {
+                                let slot = &mut output.first[target as usize];
+                                *slot = (*slot).min(seq);
+                            }
+                        }
                         pairs.push((group, target));
                     }
                     output.held.grow(pending)?;
@@ -805,6 +882,7 @@ fn merge_direct_u64(
                     let track_first = output.track_first;
                     if start == 0
                         && let Some(src_gid) = *src_null
+                        && first.get(src_gid as usize) != Some(&u128::MAX)
                     {
                         let target = match *null {
                             Some(t) => {
@@ -832,7 +910,8 @@ fn merge_direct_u64(
                     let slice_end = end.min(slots.len());
                     if start < slice_end {
                         for (offset, &source) in slots[start..slice_end].iter().enumerate() {
-                            if source == u32::MAX {
+                            if source == u32::MAX || first.get(source as usize) == Some(&u128::MAX)
+                            {
                                 continue;
                             }
                             let target = &mut targets[offset];
@@ -987,6 +1066,9 @@ pub(in crate::ops) fn merge_dense_groups<'e>(
                 let freed = index.release_after_stored_keys();
                 let mut partitions = (0..buckets).map(|_| Vec::new()).collect::<Vec<_>>();
                 for (group, key) in stored.iter().enumerate() {
+                    if partial.first.get(group) == Some(&u128::MAX) {
+                        continue;
+                    }
                     partitions[key.partition() as usize & (buckets - 1)].push(group as u32);
                 }
                 let mut held = partial.held;
@@ -1133,6 +1215,9 @@ pub(in crate::ops) fn merge_dense_flat(
         let has_u64 =
             numeric.is_some() || index.u64_keys().is_some() || index.direct_keys().is_some();
         for group in 0..groups {
+            if first.get(group) == Some(&u128::MAX) {
+                continue;
+            }
             let numeric_key = if let Some(keys) = &numeric {
                 keys[group]
             } else if let Some((keys, null)) = index.u64_keys() {
@@ -1172,10 +1257,224 @@ pub(in crate::ops) fn merge_dense_flat(
             )?;
             pairs.push((group as u32, target));
         }
-        output.merge_states_mut(&mut states, &pairs, &mut held)?;
+        if !pairs.is_empty() {
+            output.merge_states_mut(&mut states, &pairs, &mut held)?;
+        }
         output.held.grow(pending)?;
         output.held.shrink(temporary);
         drop(held);
     }
     Ok(vec![output])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coordinator_columns::{Column, ColumnBuffer};
+    use coordinator_types::DataType;
+
+    fn test_aggregate(group_types: Vec<DataType>) -> Aggregate {
+        let len = group_types.len();
+        Aggregate {
+            phase: AggregatePhase::Single,
+            key_limit: None,
+            input: Box::new(PlanNode::SingleRow),
+            group_by: Vec::new(),
+            group_types,
+            group_collations: vec![coordinator_types::Collation::Binary; len],
+            grouping_sets: Vec::new(),
+            totals_set_id: None,
+            aggregates: Vec::new(),
+            having: None,
+        }
+    }
+
+    fn numeric_pair_partial(
+        a: &Aggregate,
+        memory: &crate::memory::MemoryTracker,
+        rows: &[(u16, u64, Option<u128>)],
+    ) -> DenseGroups {
+        let mut groups = DenseGroups::new(a, memory);
+        let mut col0 = ColumnBuffer::new(&DataType::UInt16);
+        let mut col1 = ColumnBuffer::new(&DataType::UInt64);
+        for &(k0, k1, _) in rows {
+            col0.push_u64(u64::from(k0)).unwrap();
+            col1.push_u64(k1).unwrap();
+        }
+        let cols = vec![Column::new(Arc::new(col0)), Column::new(Arc::new(col1))];
+        let batch = groups.prepare_group_batch(&cols, None).unwrap();
+        groups.allocate_first();
+        for (&gid, &(_, _, matched_seq)) in batch.ids.iter().zip(rows) {
+            if let Some(seq) = matched_seq {
+                groups.note_group_first(gid, seq);
+            }
+        }
+        groups
+    }
+
+    fn collect_numeric_pair_live_keys(parts: &[DenseGroups]) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        for part in parts {
+            let Some(GroupTable::NumericPair(table)) = part.index.as_ref() else {
+                continue;
+            };
+            for g in 0..part.len() {
+                if part.first.get(g) == Some(&u128::MAX) {
+                    continue;
+                }
+                out.push(table.key_at(g));
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    #[test]
+    fn merge_numeric_pairs_serial_drops_unmatched_and_revives_matched_slots() {
+        let a = test_aggregate(vec![DataType::UInt16, DataType::UInt64]);
+        let mut rt = Runtime::new();
+        let mem = rt.memory().clone();
+        // Partial 0 pre-interned (1, 10) unmatched and (1, 20) matched.
+        let p0 = numeric_pair_partial(&a, &mem, &[(1, 10, None), (1, 20, Some(5))]);
+        // Partial 1 matched (1, 10) (must revive it!), kept (1, 30) unmatched (must drop it!),
+        // and matched (1, 40) (must keep it!).
+        let p1 = numeric_pair_partial(
+            &a,
+            &mem,
+            &[(1, 10, Some(2)), (1, 30, None), (1, 40, Some(9))],
+        );
+
+        let merged = merge_numeric_pairs(&a, vec![p0, p1], &mut rt).unwrap();
+        assert_eq!(
+            collect_numeric_pair_live_keys(&merged),
+            vec![(1, 10), (1, 20), (1, 40)]
+        );
+    }
+
+    #[test]
+    fn merge_numeric_pairs_parallel_bounded_and_hash_drop_unmatched_slots() {
+        let a = test_aggregate(vec![DataType::UInt16, DataType::UInt64]);
+        let mut rt = Runtime::new();
+        let mem = rt.memory().clone();
+
+        // Bounded range path (> PARTITIONED_MERGE_MIN_GROUPS total groups, small a_span & b_span).
+        let rows0: Vec<(u16, u64, Option<u128>)> = (0..600)
+            .map(|i| {
+                (
+                    1,
+                    i,
+                    if i % 2 == 0 {
+                        Some(u128::from(i))
+                    } else {
+                        None
+                    },
+                )
+            })
+            .collect();
+        let rows1: Vec<(u16, u64, Option<u128>)> = (300..900)
+            .map(|i| {
+                (
+                    2,
+                    i,
+                    if i % 3 == 0 {
+                        Some(u128::from(i))
+                    } else {
+                        None
+                    },
+                )
+            })
+            .collect();
+        let p0 = numeric_pair_partial(&a, &mem, &rows0);
+        let p1 = numeric_pair_partial(&a, &mem, &rows1);
+        let merged = merge_numeric_pairs(&a, vec![p0, p1], &mut rt).unwrap();
+        let mut expected: Vec<(u64, u64)> = (0..600)
+            .filter(|i| i % 2 == 0)
+            .map(|i| (1, i))
+            .chain((300..900).filter(|i| i % 3 == 0).map(|i| (2, i)))
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(collect_numeric_pair_live_keys(&merged), expected);
+
+        // Hash-partitioned path (b_span > 262_144) with all-unmatched partial groups omitted.
+        let wide0: Vec<(u16, u64, Option<u128>)> = (0..600)
+            .map(|i| (1, i * 1_000, if i == 0 { Some(1) } else { None }))
+            .collect();
+        let wide1: Vec<(u16, u64, Option<u128>)> =
+            (0..600).map(|i| (1, i * 1_000 + 500, None)).collect();
+        let p0 = numeric_pair_partial(&a, &mem, &wide0);
+        let p1 = numeric_pair_partial(&a, &mem, &wide1);
+        let merged = merge_numeric_pairs(&a, vec![p0, p1], &mut rt).unwrap();
+        assert_eq!(collect_numeric_pair_live_keys(&merged), vec![(1, 0)]);
+
+        // When every pre-interned group across all partials is unmatched, result is empty.
+        let none0: Vec<(u16, u64, Option<u128>)> = (0..600).map(|i| (1, i, None)).collect();
+        let none1: Vec<(u16, u64, Option<u128>)> = (600..1200).map(|i| (2, i, None)).collect();
+        let p0 = numeric_pair_partial(&a, &mem, &none0);
+        let p1 = numeric_pair_partial(&a, &mem, &none1);
+        let merged = merge_numeric_pairs(&a, vec![p0, p1], &mut rt).unwrap();
+        assert!(collect_numeric_pair_live_keys(&merged).is_empty());
+    }
+
+    #[test]
+    fn merge_direct_u64_and_flat_drop_unmatched_slots() {
+        let a = test_aggregate(vec![DataType::UInt16]);
+        let mut rt = Runtime::new();
+        let mem = rt.memory().clone();
+
+        let make_u16_partial = |rows: &[(u16, Option<u128>)]| {
+            let mut groups = DenseGroups::new(&a, &mem);
+            let mut col = ColumnBuffer::new(&DataType::UInt16);
+            for &(k, _) in rows {
+                col.push_u64(u64::from(k)).unwrap();
+            }
+            let cols = vec![Column::new(Arc::new(col))];
+            let batch = groups.prepare_group_batch(&cols, None).unwrap();
+            groups.allocate_first();
+            for (&gid, &(_, seq)) in batch.ids.iter().zip(rows) {
+                if let Some(s) = seq {
+                    groups.note_group_first(gid, s);
+                }
+            }
+            groups
+        };
+
+        // Direct U64 merge skips unmatched sentinel slots.
+        let rows0: Vec<(u16, Option<u128>)> = (0..700)
+            .map(|i| (i, if i == 42 { Some(1) } else { None }))
+            .collect();
+        let rows1: Vec<(u16, Option<u128>)> = (0..700)
+            .map(|i| (i, if i == 99 { Some(2) } else { None }))
+            .collect();
+        let p0 = make_u16_partial(&rows0);
+        let p1 = make_u16_partial(&rows1);
+        let merged = merge_direct_u64(&a, vec![p0, p1], &mut rt, 700).unwrap();
+        let mut keys = Vec::new();
+        for part in &merged {
+            for g in 0..part.len() {
+                if part.first.get(g) == Some(&u128::MAX) {
+                    continue;
+                }
+                keys.push(part.u64_key_at(g).flatten().unwrap());
+            }
+        }
+        keys.sort_unstable();
+        assert_eq!(keys, vec![42, 99]);
+
+        // Flat merge with an empty first partial (track_first = false) still skips unmatched slots
+        // from subsequent partials.
+        let empty = DenseGroups::new(&a, &mem);
+        let p1 = make_u16_partial(&[(10, None), (20, Some(3))]);
+        let merged = merge_dense_flat(&a, vec![empty, p1], &mut rt).unwrap();
+        let mut flat_keys = Vec::new();
+        for part in &merged {
+            for g in 0..part.len() {
+                if part.first.get(g) == Some(&u128::MAX) {
+                    continue;
+                }
+                flat_keys.push(part.u64_key_at(g).flatten().unwrap());
+            }
+        }
+        flat_keys.sort_unstable();
+        assert_eq!(flat_keys, vec![20]);
+    }
 }

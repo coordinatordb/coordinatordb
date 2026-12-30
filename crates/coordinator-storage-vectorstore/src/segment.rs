@@ -5,7 +5,7 @@
  */
 
 use std::cmp::Ordering as CmpOrdering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -743,10 +743,15 @@ impl Segment {
     /**
      * Run vector search on this segment with optional inline filter `allowed`, then perform
      * exact rescoring from the on-disk raw vector column `col_<seg_col>.bin`.
+     *
+     * When this segment does not have a materialized index for `index_id` (for example after
+     * `ALTER TABLE ... ADD INDEX` before `REALIZE INDEX`, or after `CLEAR INDEX`), falls back
+     * to an exact scan over the segment's live rows rather than dropping the segment.
      */
     #[allow(clippy::too_many_arguments)]
     pub fn search_vector(
         &self,
+        table: &TableDef,
         index_id: u128,
         reference: &Value,
         reference_type: &DataType,
@@ -761,7 +766,15 @@ impl Segment {
         metrics: Option<&ScanMetrics>,
     ) -> Result<Vec<(u32, f64)>> {
         let Some(slot) = self.vector_indexes.get(&index_id) else {
-            return Ok(Vec::new());
+            return self.search_vector_exact_fallback(
+                table,
+                index_id,
+                reference,
+                reference_type,
+                limit,
+                allowed,
+                metrics,
+            );
         };
         let seg_col = slot.column;
         let vdef = slot.def;
@@ -1233,33 +1246,262 @@ impl Segment {
         Ok(())
     }
 
+    /** Exact vector search fallback for a segment that lacks a materialized `vector_similarity` index. */
+    #[allow(clippy::too_many_arguments)]
+    fn search_vector_exact_fallback(
+        &self,
+        table: &TableDef,
+        index_id: u128,
+        reference: &Value,
+        reference_type: &DataType,
+        limit: usize,
+        allowed: Option<&RoaringBitmap>,
+        metrics: Option<&ScanMetrics>,
+    ) -> Result<Vec<(u32, f64)>> {
+        let Some((table_col, vdef)) = table.skipping_indexes().iter().find_map(|idx| {
+            if idx.id == index_id
+                && let SkippingIndexKind::VectorSimilarity(vdef) = idx.kind
+                && let Some(&col) = idx.dependencies.first()
+            {
+                Some((col, vdef))
+            } else {
+                None
+            }
+        }) else {
+            return Ok(Vec::new());
+        };
+        let dims = vdef.dimensions as usize;
+        let (query_f32, query_f64) = extract_query_vectors(reference, dims)?;
+        if limit == 0 || allowed.is_some_and(|bm| bm.is_empty()) {
+            return Ok(Vec::new());
+        }
+        let Some(seg_col) = find_seg_col_for_table_col(&self.meta, table, table_col) else {
+            return Ok(Vec::new());
+        };
+        let open = self.open_column(seg_col)?;
+        let col_elem_ty = match &self.meta.columns[seg_col].data_type {
+            DataType::Array(elem) => elem.as_ref().clone(),
+            _ => DataType::Float32,
+        };
+        let ref_elem_ty = match reference_type {
+            DataType::Array(elem) => elem.as_ref(),
+            other => other,
+        };
+        let use_f32 =
+            vector_metric_uses_f32(vdef.metric, &col_elem_ty, ref_elem_ty).unwrap_or(false);
+        let descending = vdef.metric.descending();
+        let query_norm_sq = dot_f32(&query_f32, &query_f32);
+        let query_norm_sq_f64: f64 = query_f64.iter().map(|&x| x * x).sum();
+        let is_fixed_vec = open.fixed_vector_file().is_some();
+        let track = metrics.is_some();
+        let mut raw_buf = Vec::new();
+        let mut elem_f64 = Vec::with_capacity(dims);
+        let mut scored = Vec::new();
+        let mut scanned = 0u64;
+        let mut raw_bytes = 0u64;
+
+        let mut score_doc = |doc_id: u32| -> Result<()> {
+            if !self.tombstones.is_empty() && self.tombstones.contains(doc_id) {
+                return Ok(());
+            }
+            scanned += 1;
+            let dist = if is_fixed_vec {
+                let (scalar, d) = open.read_raw_vector_at(doc_id, &mut raw_buf)?;
+                if track {
+                    raw_bytes = raw_bytes.saturating_add(raw_buf.len() as u64);
+                }
+                if use_f32 && scalar == VectorScalar::F32 {
+                    exact_f32_distance_simd(vdef.metric, &raw_buf, &query_f32, query_norm_sq)
+                } else if !use_f32 && scalar == VectorScalar::F32 {
+                    exact_f32_vs_f64_distance_simd(
+                        vdef.metric,
+                        &raw_buf,
+                        &query_f64,
+                        query_norm_sq_f64,
+                    )
+                } else if use_f32 {
+                    vector_distance(
+                        vdef.metric,
+                        true,
+                        d,
+                        |i| scalar.read_f32(&raw_buf, i) as f64,
+                        |i| query_f32[i] as f64,
+                    )
+                } else {
+                    vector_distance(
+                        vdef.metric,
+                        false,
+                        d,
+                        |i| scalar.read_f64(&raw_buf, i),
+                        |i| query_f64[i],
+                    )
+                }
+            } else {
+                let val = open.read_value_at(doc_id, &mut raw_buf)?;
+                if track {
+                    raw_bytes = raw_bytes.saturating_add(raw_buf.len() as u64);
+                }
+                let Value::Array(items) = val else {
+                    return Err(Error::new(
+                        coordinator_types::ErrorCode::IllegalTypeOfArgument,
+                        "vector_similarity column requires Array values",
+                    ));
+                };
+                if items.len() != dims {
+                    return Err(Error::new(
+                        coordinator_types::ErrorCode::IllegalTypeOfArgument,
+                        format!(
+                            "vector dimension mismatch: expected {dims}, got {}",
+                            items.len()
+                        ),
+                    ));
+                }
+                elem_f64.clear();
+                for item in items.iter() {
+                    elem_f64.push(value_as_f64(item)?);
+                }
+                if use_f32 {
+                    vector_distance(
+                        vdef.metric,
+                        true,
+                        dims,
+                        |i| (elem_f64[i] as f32) as f64,
+                        |i| query_f32[i] as f64,
+                    )
+                } else {
+                    vector_distance(vdef.metric, false, dims, |i| elem_f64[i], |i| query_f64[i])
+                }
+            };
+            if dist.is_finite() {
+                scored.push((doc_id, dist));
+            }
+            Ok(())
+        };
+
+        if let Some(bm) = allowed {
+            for doc_id in bm.iter() {
+                score_doc(doc_id)?;
+            }
+        } else {
+            for doc_id in 0..self.meta.row_count {
+                score_doc(doc_id)?;
+            }
+        }
+
+        if let Some(m) = metrics {
+            record_vector_strategy(m, "prefilter");
+            m.add_search_candidates(scanned);
+            m.add_search_rescored(scanned);
+            m.add_rows_scanned(scanned);
+            if raw_bytes > 0 {
+                m.add_bytes_compressed(raw_bytes);
+                m.add_bytes_uncompressed(raw_bytes);
+            }
+        }
+        scored.sort_by(|a, b| {
+            let ord = if descending {
+                b.1.total_cmp(&a.1)
+            } else {
+                a.1.total_cmp(&b.1)
+            };
+            ord.then_with(|| a.0.cmp(&b.0))
+        });
+        scored.truncate(limit);
+        Ok(scored)
+    }
+
     /** Collect lightweight BM25 corpus statistics for `index_id` and `query` on this segment. */
-    pub fn text_term_stats(&self, index_id: u128, query: &str) -> Result<Option<Bm25TermStats>> {
-        let Some(loaded) = self.load_text_index(index_id)? else {
+    pub fn text_term_stats(
+        &self,
+        table: &TableDef,
+        index_id: u128,
+        query: &str,
+    ) -> Result<Option<Bm25TermStats>> {
+        if let Some(loaded) = self.load_text_index(index_id)? {
+            return loaded.term_stats(query).map(Some);
+        }
+        let Some(table_col) = table.skipping_indexes().iter().find_map(|idx| {
+            if idx.id == index_id
+                && matches!(idx.kind, SkippingIndexKind::FullText(_))
+                && let Some(&col) = idx.dependencies.first()
+            {
+                Some(col)
+            } else {
+                None
+            }
+        }) else {
             return Ok(None);
         };
-        loaded.term_stats(query).map(Some)
+        let Some(seg_col) = find_seg_col_for_table_col(&self.meta, table, table_col) else {
+            return Ok(Some(Bm25TermStats::default()));
+        };
+        let open = self.open_column(seg_col)?;
+        let mut scratch = Vec::new();
+        let mut docs = Vec::with_capacity(self.live_rows() as usize);
+        for d in 0..self.meta.row_count {
+            if !self.tombstones.is_empty() && self.tombstones.contains(d) {
+                continue;
+            }
+            if let Value::String(bytes) = open.read_value_at(d, &mut scratch)? {
+                docs.push(String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
+        crate::text::exact_term_stats_from_docs(&docs, query).map(Some)
     }
 
     /** Run disk-backed Tantivy BM25 search on this segment with optional inline filter bitmap and global IDF stats. */
     pub fn search_text(
         &self,
+        table: &TableDef,
         index_id: u128,
         query: &str,
         limit: usize,
         allowed: Option<&RoaringBitmap>,
         global_stats: Option<&Bm25TermStats>,
     ) -> Result<Vec<(u32, f64)>> {
-        let Some(loaded) = self.load_text_index(index_id)? else {
+        if let Some(loaded) = self.load_text_index(index_id)? {
+            return loaded.search(
+                query,
+                limit,
+                self.tombstones.as_ref(),
+                allowed,
+                global_stats,
+            );
+        }
+        let Some(table_col) = table.skipping_indexes().iter().find_map(|idx| {
+            if idx.id == index_id
+                && matches!(idx.kind, SkippingIndexKind::FullText(_))
+                && let Some(&col) = idx.dependencies.first()
+            {
+                Some(col)
+            } else {
+                None
+            }
+        }) else {
             return Ok(Vec::new());
         };
-        loaded.search(
-            query,
-            limit,
-            self.tombstones.as_ref(),
-            allowed,
-            global_stats,
-        )
+        if limit == 0
+            || query.trim().is_empty()
+            || allowed.is_some_and(|bm| bm.is_empty())
+            || global_stats.is_some_and(|stats| stats.total_docs == 0)
+        {
+            return Ok(Vec::new());
+        }
+        let Some(seg_col) = find_seg_col_for_table_col(&self.meta, table, table_col) else {
+            return Ok(Vec::new());
+        };
+        let open = self.open_column(seg_col)?;
+        let mut scratch = Vec::new();
+        let mut docs = Vec::with_capacity(self.live_rows() as usize);
+        for d in 0..self.meta.row_count {
+            if !self.tombstones.is_empty() && self.tombstones.contains(d) {
+                continue;
+            }
+            if let Value::String(bytes) = open.read_value_at(d, &mut scratch)? {
+                docs.push((d, String::from_utf8_lossy(&bytes).into_owned()));
+            }
+        }
+        crate::text::exact_search_in_ram(&docs, query, limit, allowed, global_stats)
     }
 
     /** Read requested logical `columns` of `doc_id` aligned to current `table` schema. */
@@ -1515,6 +1757,33 @@ pub fn build_segment(
     settings: Settings,
     rows: &[Row],
 ) -> Result<Arc<Segment>> {
+    build_segment_with_skip_indexes(
+        files,
+        seg_dir,
+        seg_id,
+        level,
+        table,
+        settings,
+        rows,
+        &HashSet::new(),
+    )
+}
+
+/**
+ * Build and persist an immutable segment while omitting any skipping index whose ID is in
+ * `skip_indexes` (used by `ALTER TABLE ... CLEAR INDEX` and targeted `REALIZE INDEX`).
+ */
+#[allow(clippy::too_many_arguments)]
+pub fn build_segment_with_skip_indexes(
+    files: Arc<dyn FileStore>,
+    seg_dir: String,
+    seg_id: u64,
+    level: u32,
+    table: &TableDef,
+    settings: Settings,
+    rows: &[Row],
+    skip_indexes: &HashSet<u128>,
+) -> Result<Arc<Segment>> {
     files.create_dir(&seg_dir)?;
     let row_count = u32::try_from(rows.len())
         .map_err(|_| Error::format("VectorStore segment exceeds u32::MAX rows"))?;
@@ -1595,6 +1864,9 @@ pub fn build_segment(
         HashMap::new();
     let mut text_index_ids = Vec::new();
     for idx in table.skipping_indexes() {
+        if skip_indexes.contains(&idx.id) {
+            continue;
+        }
         match idx.kind {
             SkippingIndexKind::VectorSimilarity(vdef) => {
                 let table_col = idx.dependencies[0];
@@ -1638,6 +1910,7 @@ pub fn build_segment(
         text_index_ids,
         payload_index_cols,
         total_bytes,
+        schema_rev: table.storage.metadata_revision,
     };
     let meta_bytes = meta.encode()?;
     write_all_file(

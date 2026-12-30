@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::sync::Arc;
 
+use coordinator_blocks::{Method, read_block, write_block};
 use coordinator_catalog::TableDef;
 use coordinator_files::FileStore;
 use coordinator_snapshot::SnapshotPin;
@@ -26,7 +27,7 @@ use coordinator_storage::{
 };
 use coordinator_types::{Error, ErrorCode, Result};
 
-use crate::part::meta::PartMeta;
+use crate::part::meta::{IndexMeta, PartMeta};
 use crate::part::{META_FILE, PartName, part_dir, table_dir};
 use crate::parts::{PartEntry, PartLease, PartSets, PartVersion, next_tmp, validate_part_dir};
 use crate::replication;
@@ -455,8 +456,94 @@ fn validate_rel_path(rel_path: &str) -> Result<()> {
 }
 
 /**
+ * Whether `idx_meta` represents a projection rather than a skipping/vector/text index.
+ *
+ * Non-empty projections always record `projection_rows > 0`, `projection_input_rows > 0`,
+ * or `projection_version > 0`. For zero-row parts, fall back to checking whether the
+ * `.marks` file is a valid compressed block starting with `idx_meta.id.to_le_bytes()`,
+ * which uniquely identifies a projection directory.
+ */
+fn is_projection_index_meta(
+    files: &dyn FileStore,
+    tmp_full: &str,
+    idx_meta: &IndexMeta,
+) -> Result<bool> {
+    if idx_meta.projection_rows > 0
+        || idx_meta.projection_input_rows > 0
+        || idx_meta.projection_version > 0
+    {
+        return Ok(true);
+    }
+    let (_, marks_name) = crate::part::skipping::file_names(idx_meta.id);
+    let marks_path = format!("{tmp_full}/{marks_name}");
+    if idx_meta.marks_bytes == 0 || !files.exists(&marks_path)? {
+        return Ok(false);
+    }
+    let file = files.open_read(&marks_path)?;
+    let len = usize::try_from(file.len()?).unwrap_or(0);
+    if len == 0 {
+        return Ok(false);
+    }
+    let mut raw = vec![0u8; len];
+    file.read_exact_at(&mut raw, 0)?;
+    let mut decoded = Vec::new();
+    Ok(read_block(&raw, &mut decoded).ok() == Some(raw.len())
+        && decoded.starts_with(&idx_meta.id.to_le_bytes()))
+}
+
+/**
+ * Rewrite the 16-byte projection generation prefix inside a projection `.marks` directory
+ * block from `old_id` to `new_id` so `part::projection::Pages::read_directory` accepts the
+ * remapped projection. Returns the new compressed `.marks` file byte length.
+ */
+fn rewrite_projection_marks_id(
+    files: &dyn FileStore,
+    marks_path: &str,
+    old_id: u128,
+    new_id: u128,
+) -> Result<u64> {
+    let raw = {
+        let file = files.open_read(marks_path)?;
+        let len = usize::try_from(file.len()?).map_err(|_| {
+            Error::new(
+                ErrorCode::BackupCorrupted,
+                "projection directory marks file exceeds addressable memory",
+            )
+        })?;
+        let mut buf = vec![0u8; len];
+        file.read_exact_at(&mut buf, 0)?;
+        buf
+    };
+    let mut decoded = Vec::new();
+    let used = read_block(&raw, &mut decoded).map_err(|err| {
+        Error::new(
+            ErrorCode::BackupCorrupted,
+            format!("corrupt projection directory in backup: {}", err.message()),
+        )
+    })?;
+    if used != raw.len() || !decoded.starts_with(&old_id.to_le_bytes()) {
+        return Err(Error::new(
+            ErrorCode::BackupCorrupted,
+            "projection directory header does not match its part metadata ID",
+        ));
+    }
+    decoded[..16].copy_from_slice(&new_id.to_le_bytes());
+    let mut encoded = Vec::new();
+    write_block(Method::Lz4, &decoded, &mut encoded)?;
+    let out = files.create(marks_path)?;
+    out.write_all_at(&encoded, 0)?;
+    Ok(encoded.len() as u64)
+}
+
+/**
  * Adapt `meta.ttl.disk` (when the source disk name does not exist locally) and remap skipping
- * index / projection IDs when restoring into a freshly created table with new catalog index IDs.
+ * index and projection IDs independently when restoring into a table with freshly generated
+ * catalog IDs.
+ *
+ * Skipping indexes and projections are classified and remapped separately so out-of-order
+ * materialization (for example, `ADD PROJECTION` realized before `ADD INDEX`) never swaps
+ * their IDs, and remapped projections have their embedded 16-byte directory ID rewritten to
+ * match the target catalog ID.
  */
 fn adapt_staged_part_meta(
     files: &dyn FileStore,
@@ -487,24 +574,51 @@ fn adapt_staged_part_meta(
         dirty = true;
     }
 
-    // Remap skipping index & projection IDs if restoring into a table with freshly generated IDs.
-    let target_ids: Vec<u128> = table
-        .skipping_indexes()
-        .iter()
-        .map(|i| i.id)
-        .chain(table.projections().iter().map(|p| p.id))
-        .collect();
-    if !meta.indexes.is_empty()
-        && meta.indexes.len() == target_ids.len()
-        && meta.indexes.iter().any(|idx| !target_ids.contains(&idx.id))
+    // Classify skipping/vector/text indexes separately from projections so out-of-order
+    // `meta.indexes` entries can never cross-map skipping indexes onto projections or vice versa.
+    let target_skip_ids: Vec<u128> = table.skipping_indexes().iter().map(|i| i.id).collect();
+    let target_proj_ids: Vec<u128> = table.projections().iter().map(|p| p.id).collect();
+    let mut skip_positions = Vec::new();
+    let mut proj_positions = Vec::new();
+    for (pos, idx_meta) in meta.indexes.iter().enumerate() {
+        if is_projection_index_meta(files, tmp_full, idx_meta)? {
+            proj_positions.push(pos);
+        } else {
+            skip_positions.push(pos);
+        }
+    }
+
+    let mut remaps: Vec<(usize, u128, bool)> = Vec::new();
+    if !skip_positions.is_empty()
+        && skip_positions.len() == target_skip_ids.len()
+        && skip_positions
+            .iter()
+            .any(|&pos| !target_skip_ids.contains(&meta.indexes[pos].id))
     {
-        // Rename via temporary names first to avoid cycles if old and new ID sets overlap.
-        let mut pending_renames = Vec::with_capacity(meta.indexes.len());
-        for (idx_meta, &new_id) in meta.indexes.iter_mut().zip(&target_ids) {
-            let old_id = idx_meta.id;
-            if old_id == new_id {
-                continue;
+        for (pos, &new_id) in skip_positions.into_iter().zip(&target_skip_ids) {
+            if meta.indexes[pos].id != new_id {
+                remaps.push((pos, new_id, false));
             }
+        }
+    }
+    if !proj_positions.is_empty()
+        && proj_positions.len() == target_proj_ids.len()
+        && proj_positions
+            .iter()
+            .any(|&pos| !target_proj_ids.contains(&meta.indexes[pos].id))
+    {
+        for (pos, &new_id) in proj_positions.into_iter().zip(&target_proj_ids) {
+            if meta.indexes[pos].id != new_id {
+                remaps.push((pos, new_id, true));
+            }
+        }
+    }
+
+    if !remaps.is_empty() {
+        // Rename via temporary names first to avoid cycles if old and new ID sets overlap.
+        let mut pending_renames = Vec::with_capacity(remaps.len());
+        for (pos, new_id, is_projection) in remaps {
+            let old_id = meta.indexes[pos].id;
             let (old_data, old_marks) = crate::part::skipping::file_names(old_id);
             let tmp_tag = next_tmp();
             let tmp_data = format!("tmp_idx_remap_{tmp_tag}.idx");
@@ -521,11 +635,10 @@ fn adapt_staged_part_meta(
                     &format!("{tmp_full}/{tmp_marks}"),
                 )?;
             }
-            pending_renames.push((tmp_data, tmp_marks, new_id));
-            idx_meta.id = new_id;
+            pending_renames.push((pos, old_id, new_id, is_projection, tmp_data, tmp_marks));
             dirty = true;
         }
-        for (tmp_data, tmp_marks, new_id) in pending_renames {
+        for (pos, old_id, new_id, is_projection, tmp_data, tmp_marks) in pending_renames {
             let (new_data, new_marks) = crate::part::skipping::file_names(new_id);
             if files.exists(&format!("{tmp_full}/{tmp_data}"))? {
                 files.rename(
@@ -533,12 +646,21 @@ fn adapt_staged_part_meta(
                     &format!("{tmp_full}/{new_data}"),
                 )?;
             }
+            let new_marks_path = format!("{tmp_full}/{new_marks}");
             if files.exists(&format!("{tmp_full}/{tmp_marks}"))? {
-                files.rename(
-                    &format!("{tmp_full}/{tmp_marks}"),
-                    &format!("{tmp_full}/{new_marks}"),
-                )?;
+                files.rename(&format!("{tmp_full}/{tmp_marks}"), &new_marks_path)?;
+                if is_projection {
+                    let old_marks_bytes = meta.indexes[pos].marks_bytes;
+                    let new_marks_bytes =
+                        rewrite_projection_marks_id(files, &new_marks_path, old_id, new_id)?;
+                    meta.bytes = meta
+                        .bytes
+                        .saturating_sub(old_marks_bytes)
+                        .saturating_add(new_marks_bytes);
+                    meta.indexes[pos].marks_bytes = new_marks_bytes;
+                }
             }
+            meta.indexes[pos].id = new_id;
         }
     }
 
@@ -969,5 +1091,252 @@ mod tests {
             .list(&crate::part::table_dir(def.storage.table_id))
             .unwrap();
         assert!(entries.iter().all(|e| !e.starts_with("tmp_")));
+    }
+
+    #[test]
+    fn adapt_staged_part_meta_separates_out_of_order_projection_and_rewrites_marks_id() {
+        let files: Arc<dyn FileStore> = Arc::new(MemFiles::new());
+        let engine = ColumnStoreEngine::new();
+        let src_def = make_table_def(701, "src_idx_proj", false);
+        insert_rows(
+            &engine,
+            &files,
+            &src_def,
+            vec![vec![Value::Int64(1), Value::Int64(10), Value::string("a")]],
+        );
+
+        let part_path = format!("{}/all_1_1_0", crate::part::table_dir(701));
+        let (mut meta, _) =
+            crate::part::meta::PartMeta::read_sized(files.as_ref(), &part_path).unwrap();
+
+        // Simulate a part where a projection (old_proj_id) was realized BEFORE a skipping
+        // index (old_skip_id), so `meta.indexes` holds `[proj, skip]` (reverse of catalog order).
+        let old_proj_id: u128 = 0xAA01;
+        let old_skip_id: u128 = 0xBB02;
+        let new_skip_id: u128 = 0x1111;
+        let new_proj_id: u128 = 0x2222;
+
+        let (proj_data_name, proj_marks_name) = crate::part::skipping::file_names(old_proj_id);
+        let proj_data = b"proj-data-payload";
+        files
+            .create(&format!("{part_path}/{proj_data_name}"))
+            .unwrap()
+            .write_all_at(proj_data, 0)
+            .unwrap();
+        let mut proj_dir_payload = old_proj_id.to_le_bytes().to_vec();
+        proj_dir_payload.extend_from_slice(&[1, 2, 3, 4]);
+        let mut proj_marks_encoded = Vec::new();
+        coordinator_blocks::write_block(
+            coordinator_blocks::Method::Lz4,
+            &proj_dir_payload,
+            &mut proj_marks_encoded,
+        )
+        .unwrap();
+        files
+            .create(&format!("{part_path}/{proj_marks_name}"))
+            .unwrap()
+            .write_all_at(&proj_marks_encoded, 0)
+            .unwrap();
+
+        let (skip_data_name, skip_marks_name) = crate::part::skipping::file_names(old_skip_id);
+        let skip_data = b"skip-data-payload";
+        let skip_marks = [0u8; 16];
+        files
+            .create(&format!("{part_path}/{skip_data_name}"))
+            .unwrap()
+            .write_all_at(skip_data, 0)
+            .unwrap();
+        files
+            .create(&format!("{part_path}/{skip_marks_name}"))
+            .unwrap()
+            .write_all_at(&skip_marks, 0)
+            .unwrap();
+
+        meta.indexes = vec![
+            crate::part::meta::IndexMeta {
+                id: old_proj_id,
+                bytes: proj_data.len() as u64,
+                raw_bytes: proj_data.len() as u64,
+                marks_bytes: proj_marks_encoded.len() as u64,
+                invalid: Vec::new(),
+                projection_rows: 1,
+                projection_input_rows: 1,
+                separated_granules: 0,
+                projection_version: 0,
+                default_revision: None,
+            },
+            crate::part::meta::IndexMeta {
+                id: old_skip_id,
+                bytes: skip_data.len() as u64,
+                raw_bytes: skip_data.len() as u64,
+                marks_bytes: skip_marks.len() as u64,
+                invalid: Vec::new(),
+                projection_rows: 0,
+                projection_input_rows: 0,
+                separated_granules: 0,
+                projection_version: 0,
+                default_revision: None,
+            },
+        ];
+        meta.bytes += proj_data.len() as u64
+            + proj_marks_encoded.len() as u64
+            + skip_data.len() as u64
+            + skip_marks.len() as u64;
+        meta.write(files.as_ref(), &part_path, false).unwrap();
+
+        // Build target table definition with fresh skipping index and projection IDs.
+        let sql = "CREATE TABLE dst_idx_proj (
+            p Int64,
+            id Int64,
+            val String,
+            INDEX idx_p p TYPE minmax GRANULARITY 1,
+            PROJECTION proj_val (SELECT * ORDER BY val)
+        ) ENGINE = ColumnStore ORDER BY id";
+        let coordinator_sql::Statement::CreateTable(stmt) =
+            &coordinator_sql::parse(sql).unwrap().statements[0]
+        else {
+            unreachable!()
+        };
+        struct Int64IndexInference;
+        impl coordinator_catalog::ColumnTypeInference for Int64IndexInference {
+            fn expression_type(
+                &self,
+                _table: &TableDef,
+                _untyped: &[usize],
+                _expr: coordinator_catalog::ColumnExpression<'_>,
+            ) -> coordinator_types::Result<Option<DataType>> {
+                Ok(Some(DataType::Int64))
+            }
+            fn default_value(
+                &self,
+                _table: &TableDef,
+                _expr: &coordinator_sql::Expr,
+                _ty: &DataType,
+            ) -> coordinator_types::Result<Option<Value>> {
+                Ok(None)
+            }
+            fn check_aggregate_states(&self, _ty: &DataType) -> coordinator_types::Result<()> {
+                Ok(())
+            }
+        }
+        let mut dst_def =
+            coordinator_catalog::table_def_from_ast(stmt, Some(&Int64IndexInference)).unwrap();
+        dst_def.storage.table_id = 702;
+        dst_def.storage.own_files = true;
+        dst_def.storage.sorting_key = Some(SortingKey {
+            columns: vec![1],
+            primary_len: 1,
+        });
+        dst_def.storage.skipping_indexes[0].id = new_skip_id;
+        Arc::make_mut(dst_def.storage.projections.as_mut().unwrap())[0].id = new_proj_id;
+
+        let part_name = crate::part::PartName::from_dir("all_1_1_0").unwrap();
+        super::adapt_staged_part_meta(files.as_ref(), &part_path, &dst_def, part_name).unwrap();
+
+        // `validate_part_dir` verifies exact file sizes and `meta.bytes` accounting.
+        let validated =
+            crate::parts::validate_part_dir(files.as_ref(), &part_path, part_name).unwrap();
+        assert_eq!(validated.rows, 1);
+
+        let (adapted_meta, _) =
+            crate::part::meta::PartMeta::read_sized(files.as_ref(), &part_path).unwrap();
+        // Projection stayed mapped to `new_proj_id` and skipping index to `new_skip_id`.
+        assert_eq!(adapted_meta.indexes[0].id, new_proj_id);
+        assert_eq!(adapted_meta.indexes[0].projection_rows, 1);
+        assert_eq!(adapted_meta.indexes[1].id, new_skip_id);
+        assert_eq!(adapted_meta.indexes[1].projection_rows, 0);
+
+        // Verify the projection `.marks` compressed block header was rewritten to `new_proj_id`.
+        let (new_proj_data, new_proj_marks) = crate::part::skipping::file_names(new_proj_id);
+        let mut got_proj_data = vec![0u8; proj_data.len()];
+        files
+            .open_read(&format!("{part_path}/{new_proj_data}"))
+            .unwrap()
+            .read_exact_at(&mut got_proj_data, 0)
+            .unwrap();
+        assert_eq!(&got_proj_data, proj_data);
+
+        let marks_file = files
+            .open_read(&format!("{part_path}/{new_proj_marks}"))
+            .unwrap();
+        let mut marks_raw = vec![0u8; marks_file.len().unwrap() as usize];
+        marks_file.read_exact_at(&mut marks_raw, 0).unwrap();
+        let mut marks_decoded = Vec::new();
+        assert_eq!(
+            coordinator_blocks::read_block(&marks_raw, &mut marks_decoded).unwrap(),
+            marks_raw.len()
+        );
+        assert_eq!(&marks_decoded[..16], &new_proj_id.to_le_bytes());
+        assert_eq!(&marks_decoded[16..], &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn restore_remaps_projection_marks_generation_header() {
+        let src_files: Arc<dyn FileStore> = Arc::new(MemFiles::new());
+        let dst_files: Arc<dyn FileStore> = Arc::new(MemFiles::new());
+        let engine = ColumnStoreEngine::new();
+        let mut src_def = make_table_def(601, "proj_src", false);
+        let mut dst_def = make_table_def(602, "proj_dst", false);
+
+        let mk_proj = |id: u128| coordinator_catalog::ProjectionDef {
+            id,
+            name: "by_p".to_owned(),
+            keys: vec![0],
+            aggregates: vec![coordinator_catalog::ProjectionAggregate {
+                kind: coordinator_catalog::ProjectionAggregateKind::Count,
+                column: None,
+                result_type: DataType::UInt64,
+            }],
+        };
+        let src_proj_id = 0x1111_2222_3333_4444_5555_6666_7777_8888_u128;
+        let dst_proj_id = 0x9999_aaaa_bbbb_cccc_dddd_eeee_ffff_0001_u128;
+        src_def.storage.projections = Some(Arc::new(vec![mk_proj(src_proj_id)]));
+        dst_def.storage.projections = Some(Arc::new(vec![mk_proj(dst_proj_id)]));
+
+        let rows: Vec<Vec<Value>> = (0..500i64)
+            .map(|i| {
+                vec![
+                    Value::Int64((i * 7) % 3),
+                    Value::Int64(i * 10),
+                    Value::string(format!("projection_test_payload_value_{i:04}")),
+                ]
+            })
+            .collect();
+        insert_rows(&engine, &src_files, &src_def, rows);
+
+        let handle = engine
+            .pin_table_backup(&src_files, &src_def, u64::MAX, None)
+            .unwrap();
+        let mut session = engine
+            .restore_table_begin(&dst_files, &dst_def, RestoreTableMode::Create, None)
+            .unwrap();
+        copy_backup_to_restore(&src_files, &dst_files, handle.as_ref(), session.as_mut());
+        session.commit(false).unwrap();
+
+        let set = dst_files
+            .caches()
+            .get::<PartSets>()
+            .get(dst_def.storage.table_id);
+        let active = set.active(&*dst_files).unwrap();
+        assert_eq!(active.len(), 1);
+        let part_path =
+            crate::part::part_dir(dst_def.storage.table_id, &active[0].name.to_string());
+        let key = crate::key::Key::of(&dst_def).unwrap();
+        let reader =
+            crate::part::reader::PartReader::open(&*dst_files, &part_path, &dst_def, &key).unwrap();
+        assert_eq!(reader.meta().indexes.len(), 1);
+        assert_eq!(reader.meta().indexes[0].id, dst_proj_id);
+
+        let pages = crate::part::projection::groups(
+            &reader,
+            &dst_def,
+            &[dst_proj_id],
+            &[0],
+            reader.meta().granules,
+        );
+        assert!(
+            pages.is_some(),
+            "restored projection directory must open under the remapped projection ID"
+        );
     }
 }

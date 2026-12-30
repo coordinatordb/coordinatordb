@@ -896,7 +896,7 @@ impl SearchMorsels {
                     let mut agg = Bm25TermStats::default();
                     let mut any = false;
                     for seg in &segments {
-                        if let Some(seg_stats) = seg.text_term_stats(t.index, &t.query)? {
+                        if let Some(seg_stats) = seg.text_term_stats(&table, t.index, &t.query)? {
                             agg.merge_from(&seg_stats);
                             any = true;
                         }
@@ -1023,6 +1023,7 @@ impl VectorScanMorsels for SearchMorsels {
             CandidateProbe::Vector(v) => {
                 let ef = (v.expansion_search as usize).max(self.settings.graph_ef_search);
                 seg.search_vector(
+                    &self.table,
                     v.index,
                     &v.reference,
                     &v.reference_type,
@@ -1039,6 +1040,7 @@ impl VectorScanMorsels for SearchMorsels {
             }
             CandidateProbe::Text(t) => {
                 let hits = seg.search_text(
+                    &self.table,
                     t.index,
                     &t.query,
                     t.candidates as usize,

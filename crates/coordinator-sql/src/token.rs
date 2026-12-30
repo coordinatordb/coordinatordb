@@ -298,7 +298,7 @@ pub(crate) fn statement_prefix_len(sql: &str) -> Result<Option<usize>> {
                     allows_declare = true;
                     0
                 }
-                (1 | 3, TokenKind::Ident) if token.text(sql).eq_ignore_ascii_case("trigger") => {
+                (1 | 3, TokenKind::Keyword(Keyword::Trigger)) => {
                     allows_blocks = true;
                     0
                 }
@@ -357,7 +357,11 @@ fn opens_compound_block(sql: &str, block_depth: usize, previous: Option<&Token>)
         return false;
     };
     if block_depth == 0 {
-        !matches!(prev.kind, TokenKind::Dot | TokenKind::Keyword(Keyword::On))
+        !matches!(
+            prev.kind,
+            TokenKind::Dot | TokenKind::Keyword(Keyword::On | Keyword::Trigger | Keyword::Exists)
+        ) && !(matches!(prev.kind, TokenKind::Ident)
+            && prev.text(sql).eq_ignore_ascii_case("procedure"))
     } else {
         matches!(
             prev.kind,

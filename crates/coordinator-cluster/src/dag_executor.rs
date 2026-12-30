@@ -1042,6 +1042,12 @@ impl NodeCoordinator {
                 }
                 local_by_stage.insert(*stage_id, (elapsed_ns(t0), lstats));
             }
+            // Abort local and remote exchange inboxes before joining in-flight remote
+            // scatter RPCs so workers pushing into this doomed exchange fail fast instead
+            // of running to completion or waiting for `shuffle_timeout_ms`.
+            if let Some(err) = &local_err {
+                guard.abort_now(err.message());
+            }
 
             let remote_results = pending.map(|p| p.wait()).unwrap_or_default();
             let mut remote_by_stage: HashMap<u16, Vec<(String, u64)>> = HashMap::new();
@@ -1627,6 +1633,12 @@ impl NodeCoordinator {
                     break;
                 }
             }
+            // Abort local and remote exchange inboxes before joining in-flight remote
+            // scatter RPCs so workers pushing into this doomed exchange fail fast instead
+            // of running to completion or waiting for `shuffle_timeout_ms`.
+            if let Some(err) = &local_err {
+                guard.abort_now(err.message());
+            }
 
             let remote_results = pending.map(|p| p.wait()).unwrap_or_default();
             let mut first_err = local_err;
@@ -1895,7 +1907,15 @@ fn is_dag_fallback_error(err: &Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
+
+    use coordinator_files::DiskSpace;
+    use coordinator_plan::{OutputChannel, PlanNode, StageInput};
     use coordinator_sql::{NumberLiteral, NumberValue};
+
+    use crate::topology::{ClusterConfig, NodeAuth, NodeTls, RemoteShardConfig, SelfNodeConfig};
+    use crate::transport::{LocalDiskProbe, LocalExecutor, NodeStatusInfo, RemoteInsertStream};
 
     #[test]
     fn effective_shuffle_settings_propagates_read_merged_final() {
@@ -1919,5 +1939,280 @@ mod tests {
         let disabled =
             effective_shuffle_settings(&disabled_settings, WireCompression::Lz4, 16 * 1024 * 1024);
         assert!(!disabled.optimizer.read_merged_final);
+    }
+
+    struct AbortUnblockedTransport {
+        aborted: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    struct NoopPushSink;
+    impl ShufflePushSink for NoopPushSink {
+        fn push_block(&mut self, _wire_frame: &[u8]) -> Result<(), Error> {
+            Ok(())
+        }
+        fn finish(self: Box<Self>) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    impl NodeTransport for AbortUnblockedTransport {
+        fn probe_status(&self, endpoint: &NodeEndpoint) -> Result<NodeStatusInfo, Error> {
+            Ok(NodeStatusInfo {
+                free_bytes: 800,
+                total_bytes: 1000,
+                readonly: false,
+                node_id: endpoint.id.clone(),
+                server_version: "0.1.44".into(),
+                ..NodeStatusInfo::default()
+            })
+        }
+        fn query(
+            &self,
+            _endpoint: &NodeEndpoint,
+            _current_db: &str,
+            _sql: &str,
+            _settings: &[Setting],
+        ) -> Result<QueryResult, Error> {
+            Err(Error::new(ErrorCode::UnsupportedFeature, "unused"))
+        }
+        fn begin_insert(
+            &self,
+            _endpoint: &NodeEndpoint,
+            _current_db: &str,
+            _prefix: &str,
+            _format: &str,
+            _settings: &[Setting],
+        ) -> Result<Box<dyn RemoteInsertStream>, Error> {
+            Err(Error::new(ErrorCode::UnsupportedFeature, "unused"))
+        }
+        fn supports_shuffle(&self) -> bool {
+            true
+        }
+        fn shuffle_prepare(
+            &self,
+            _endpoint: &NodeEndpoint,
+            _req: &ShufflePrepareRequest,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+        fn dag_stage_scatter(
+            &self,
+            _endpoint: &NodeEndpoint,
+            _req: &DagStageScatterRequest,
+        ) -> Result<(), Error> {
+            // Simulate a remote worker blocked until the coordinator broadcasts
+            // `REQUEST_SHUFFLE_ABORT`. If the coordinator waits for `pending` before
+            // calling `guard.abort_now()`, this times out instead of unblocking immediately.
+            let (lock, cv) = &*self.aborted;
+            let guard = lock.lock().unwrap();
+            let (guard, _) = cv
+                .wait_timeout_while(guard, Duration::from_secs(2), |aborted| !*aborted)
+                .unwrap();
+            if *guard {
+                Err(Error::new(
+                    ErrorCode::QueryWasCancelled,
+                    "aborted by coordinator",
+                ))
+            } else {
+                Err(Error::new(
+                    ErrorCode::TimeoutExceeded,
+                    "coordinator waited on remote wave before aborting",
+                ))
+            }
+        }
+        fn shuffle_abort(
+            &self,
+            _endpoint: &NodeEndpoint,
+            _exchange_id: u128,
+            _reason: &str,
+        ) -> Result<(), Error> {
+            let (lock, cv) = &*self.aborted;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+            Ok(())
+        }
+        fn open_shuffle_push(
+            &self,
+            _endpoint: &NodeEndpoint,
+            _exchange_id: u128,
+            _input_idx: u16,
+            _sender_id: &str,
+        ) -> Result<Box<dyn ShufflePushSink>, Error> {
+            Ok(Box::new(NoopPushSink))
+        }
+    }
+
+    struct FailingStage0Local;
+
+    impl LocalExecutor for FailingStage0Local {
+        fn current_database(&self) -> &str {
+            "default"
+        }
+        fn has_temporary_object(&self, _name: &str) -> bool {
+            false
+        }
+        fn query_local(&mut self, _sql: &str, _settings: &[Setting]) -> Result<QueryResult, Error> {
+            Err(Error::new(ErrorCode::UnsupportedFeature, "unused"))
+        }
+        fn insert_local_tsv(
+            &mut self,
+            _prefix: &str,
+            _tsv_bytes: &[u8],
+            _settings: &[Setting],
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+        fn plan_distributed_dag(
+            &mut self,
+            _sql: &str,
+            _settings: &[Setting],
+            _params: &QueryParams,
+            _cluster_stats: &ClusterStats,
+            _dag_config: DagPlanConfig,
+        ) -> Result<DistributedDag, Error> {
+            let stage0 = DagStage {
+                id: 0,
+                wave: 0,
+                placement: StagePlacement::AllShards,
+                root: PlanNode::SingleRow,
+                inputs: Vec::new(),
+                output: StageOutput::Distribute(vec![OutputChannel {
+                    input_idx: 0,
+                    target_placement: StagePlacement::AllShards,
+                    routing: ExchangeRouting::HashPartition {
+                        key_columns: vec![0],
+                        key_collations: vec![coordinator_types::Collation::Binary],
+                        null_policy: NullKeyPolicy::HashNull,
+                        emit_columns: None,
+                    },
+                    schema: vec![DataType::UInt64],
+                }]),
+                output_types: vec![DataType::UInt64],
+                output_columns: vec!["id".into()],
+            };
+            let stage1 = DagStage {
+                id: 1,
+                wave: 1,
+                placement: StagePlacement::AllShards,
+                root: PlanNode::ExchangeScan {
+                    input_idx: 0,
+                    types: vec![DataType::UInt64],
+                },
+                inputs: vec![StageInput {
+                    input_idx: 0,
+                    upstream_stage: 0,
+                    upstream_placement: StagePlacement::AllShards,
+                    types: vec![DataType::UInt64],
+                }],
+                output: StageOutput::Gather {
+                    order_by: Vec::new(),
+                    limit: None,
+                    offset: 0,
+                    with_ties: false,
+                    visible_columns: 1,
+                },
+                output_types: vec![DataType::UInt64],
+                output_columns: vec!["id".into()],
+            };
+            Ok(DistributedDag {
+                stages: vec![stage0, stage1],
+                root_stage: 1,
+                total_waves: 2,
+                result_columns: vec!["id".into()],
+                result_types: vec![DataType::UInt64],
+                ctes: Vec::new(),
+                subqueries: Vec::new(),
+                generated: Vec::new(),
+                plan_fingerprint: 0x1234,
+            })
+        }
+        fn execute_dag_stage_stream<'a>(
+            &'a mut self,
+            _sql: &str,
+            _settings: &[Setting],
+            _params: &QueryParams,
+            _cluster_stats: &ClusterStats,
+            _dag_config: DagPlanConfig,
+            _stage_id: u16,
+            _expected_fingerprint: u64,
+            _exchange_source: Option<Arc<dyn coordinator_storage::ExchangeSource>>,
+        ) -> Result<Box<dyn LocalBlockStream + 'a>, Error> {
+            Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "local stage 0 failed",
+            ))
+        }
+    }
+
+    struct StubDisk;
+    impl LocalDiskProbe for StubDisk {
+        fn disk_space(&self) -> Result<Option<DiskSpace>, Error> {
+            Ok(Some(DiskSpace {
+                free: 800,
+                total: 1000,
+            }))
+        }
+    }
+
+    #[test]
+    fn local_scatter_failure_aborts_remote_wave_before_waiting() {
+        let aborted = Arc::new((Mutex::new(false), Condvar::new()));
+        let transport = Arc::new(AbortUnblockedTransport {
+            aborted: Arc::clone(&aborted),
+        });
+        let cfg = ClusterConfig {
+            self_node: SelfNodeConfig {
+                id: "node-1".into(),
+                ..SelfNodeConfig::default()
+            },
+            health_interval_ms: 60_000,
+            remote_shards: vec![RemoteShardConfig {
+                id: "node-2".into(),
+                primary: NodeEndpoint {
+                    id: "node-2".into(),
+                    address: "127.0.0.1:9002".into(),
+                    auth: NodeAuth::default(),
+                    tls: NodeTls::default(),
+                    weight: 1,
+                    max_disk_usage_percent: 90,
+                    timeout_ms: 5_000,
+                },
+                replicas: Vec::new(),
+            }],
+            ..ClusterConfig::default()
+        };
+        let coord = NodeCoordinator::start(
+            cfg,
+            "0.1.44",
+            Arc::clone(&transport) as Arc<dyn NodeTransport>,
+            Arc::new(StubDisk),
+            Arc::new(|_, _| {}),
+        );
+        coord.probe_all_nodes();
+
+        let mut local = FailingStage0Local;
+        let err = coord
+            .run_distributed_dag_stream(&mut local, "default", "SELECT 1 / 0", &[], &[])
+            .err()
+            .expect("local scatter error must fail the DAG");
+        assert_eq!(err.error_code(), ErrorCode::InvalidArgument);
+        assert!(
+            *aborted.0.lock().unwrap(),
+            "remote wave must be aborted before joining"
+        );
+        assert_eq!(
+            coord.live_remote_workers().unwrap().len(),
+            1,
+            "healthy worker cancelled by abort must stay online"
+        );
+
+        // Reset and verify the `EXPLAIN ANALYZE` DAG path aborts early as well.
+        *aborted.0.lock().unwrap() = false;
+        let err = coord
+            .run_explain_analyze_dag(&mut local, "default", "SELECT 1 / 0", &[], &[])
+            .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::InvalidArgument);
+        assert!(*aborted.0.lock().unwrap());
+        assert_eq!(coord.live_remote_workers().unwrap().len(), 1);
     }
 }

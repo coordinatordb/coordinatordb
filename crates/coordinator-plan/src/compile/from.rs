@@ -3569,11 +3569,62 @@ fn build_source_leaf(
                 coordinator_types::RowPolicyOp::Select,
                 coordinator_types::RowPolicyPhase::Using,
             )?;
-            let pred = super::rls::and_opt(pred, rls);
             let pred = apply_sample_predicate(ctx, tos, src, table, *db, pred)?;
             let explicit_final = matches!(tos, TableOrSubquery::Table { final_: true, .. });
             let effective_final =
                 (explicit_final || ctx.settings.read_merged_final) && table.storage.merges_rows;
+            if let Some(rls_pred) = rls {
+                // Enforce RLS as a security barrier strictly below any user WHERE predicate:
+                // only RLS conjuncts may enter PREWHERE or the inner Filter so hidden rows
+                // (including rows where a nullable RLS predicate evaluates to NULL) are
+                // dropped before potentially error-raising user expressions run. Constant
+                // key, partition, and skipping-index bounds may still be derived from both
+                // predicates without evaluating user expressions on hidden rows.
+                let bounds_pred = super::rls::and_opt(Some(rls_pred.clone()), pred.clone());
+                let indexes = if effective_final {
+                    Vec::new()
+                } else {
+                    super::skipping::filters(ctx, table, *base, bounds_pred.iter())?
+                };
+                let partition_filter = super::partition::filters(
+                    ctx,
+                    table,
+                    *base,
+                    effective_final,
+                    bounds_pred.iter(),
+                )?;
+                let mut access = sorting_key_access(
+                    table,
+                    *db,
+                    Some(rls_pred),
+                    *base,
+                    Some(used.id()),
+                    effective_final,
+                );
+                if let PlanNode::SortingKeyScan(scan) = &mut access.node {
+                    if pred.is_some()
+                        && let Some(bp) = &bounds_pred
+                    {
+                        scan.key = crate::access_path::sorting_key_bounds(table, bp, *base, true);
+                    }
+                    scan.indexes = indexes
+                        .into_iter()
+                        .filter(|filter| !super::skipping::redundant_ordered_union(filter, scan))
+                        .collect();
+                    scan.partition_filter = partition_filter;
+                }
+                if pred.is_some() {
+                    let node = match access.residual {
+                        Some(rls_res) => PlanNode::Filter {
+                            input: Box::new(access.node),
+                            predicate: rls_res,
+                        },
+                        None => access.node,
+                    };
+                    return Ok((node, pred));
+                }
+                return Ok((access.node, access.residual));
+            }
             // Data-skipping indexes summarize unmerged per-granule values and could drop
             // newer superseding or deleting rows; suppress them under FINAL while keeping
             // partition pruning (merges are strictly intra-partition).
@@ -3611,8 +3662,36 @@ fn build_source_leaf(
                 coordinator_types::RowPolicyOp::Select,
                 coordinator_types::RowPolicyPhase::Using,
             )?;
-            let pred = super::rls::and_opt(pred, rls);
             let pred = apply_sample_predicate(ctx, tos, src, table, *db, pred)?;
+            let pred = match (rls, pred) {
+                (Some(rls_pred), Some(user_pred)) => {
+                    // Enforce RLS in its own inner Filter so hidden rows (including NULL RLS
+                    // outcomes) never reach potentially error-raising user WHERE predicates.
+                    let scan = if *base != 0 {
+                        PlanNode::SeqScan(SeqScan {
+                            columns: None,
+                            source: Some(used.id()),
+                            table: table.name.clone(),
+                            db: *db,
+                            column_count: table.columns.len(),
+                            include_row_locator: false,
+                            runtime_filters: Vec::new(),
+                        })
+                    } else {
+                        let mut access = plan_table_access(catalog, table, *db, None)?;
+                        if let PlanNode::SeqScan(scan) = &mut access.node {
+                            scan.source = Some(used.id());
+                        }
+                        access.node
+                    };
+                    let rls_node = PlanNode::Filter {
+                        input: Box::new(scan),
+                        predicate: rls_pred,
+                    };
+                    return Ok((rls_node, Some(user_pred)));
+                }
+                (rls, pred) => super::rls::and_opt(rls, pred),
+            };
             // This access planner expects table-local registers. A correlated table
             // starts after the outer prefix, so keep its predicate as a residual
             // rather than mistaking an outer register for a local access key.

@@ -49,6 +49,15 @@ pub struct SqlEngine {
     pub(crate) rt: Runtime,
     pub(crate) request_defaults: coordinator_exec::QuerySettings,
     pub(crate) overridden_settings: HashSet<String>,
+    /**
+     * Saved pre-statement session `QuerySettings` while a statement-scoped settings
+     * overlay (request settings or active `SETTINGS PROFILE`) is installed on `self.rt`.
+     *
+     * Transaction snapshots (`BEGIN`, `SAVEPOINT`) read from this slot and rollbacks
+     * write back to it so temporary request/profile overlays never leak into session state
+     * and failed `COMMIT` rollbacks are not overwritten when the overlay is popped.
+     */
+    pub(crate) statement_session_settings: Option<coordinator_exec::QuerySettings>,
     pub(crate) maintenance: Vec<MaintenanceUser>,
     input_batch: Option<InputBatch>,
     /** Keeps a SELECT plan alive while its externally pulled cursor borrows it. */
@@ -420,6 +429,7 @@ impl SqlEngine {
             rt,
             request_defaults,
             overridden_settings: HashSet::new(),
+            statement_session_settings: None,
             maintenance: Vec::new(),
             input_batch: None,
             stream_plan: None,
@@ -522,6 +532,7 @@ impl SqlEngine {
             rt,
             request_defaults: shared.settings.clone(),
             overridden_settings: HashSet::new(),
+            statement_session_settings: None,
             maintenance: Vec::new(),
             input_batch: None,
             stream_plan: None,
@@ -616,6 +627,7 @@ impl SqlEngine {
             rt,
             request_defaults,
             overridden_settings: HashSet::new(),
+            statement_session_settings: None,
             maintenance: Vec::new(),
             input_batch: None,
             stream_plan: None,
@@ -1023,6 +1035,34 @@ impl SqlEngine {
     }
 
     /**
+     * Return the session-level [`coordinator_exec::QuerySettings`] without any active
+     * per-statement request or settings-profile overlay.
+     */
+    pub(crate) fn session_base_query_settings(&self) -> coordinator_exec::QuerySettings {
+        self.statement_session_settings
+            .as_ref()
+            .unwrap_or_else(|| self.rt.query_settings())
+            .clone()
+    }
+
+    /**
+     * Restore session-level [`coordinator_exec::QuerySettings`] (for example on `ROLLBACK`,
+     * `ROLLBACK TO SAVEPOINT`, or failed `COMMIT`), preserving any active statement overlay
+     * until statement completion so nested rollbacks keep the current overlay and top-level
+     * rollbacks publish the restored settings once the statement finishes.
+     */
+    pub(crate) fn restore_session_query_settings(
+        &mut self,
+        settings: coordinator_exec::QuerySettings,
+    ) {
+        if self.statement_session_settings.is_some() {
+            self.statement_session_settings = Some(settings);
+        } else {
+            self.rt.set_query_settings(settings);
+        }
+    }
+
+    /**
      * Format options for the current statement, with server confinement applied to
      * `protobuf_schema_root` whenever the database has a data directory.
      */
@@ -1137,6 +1177,7 @@ impl SqlEngine {
         self.refresh_snapshot();
         self.rt.set_current_database(&self.current_name);
         if apply_statement_base {
+            self.statement_session_settings = Some(session_settings);
             self.rt.set_query_settings(request_settings);
         }
         let ran = self.run_with_statement_settings(statement, source, &request, |engine| {
@@ -1146,17 +1187,18 @@ impl SqlEngine {
         });
         let mut settings_err = None;
         if apply_statement_base {
+            let restored_session = self
+                .statement_session_settings
+                .take()
+                .expect("statement_session_settings installed when apply_statement_base is true");
             match statement {
                 coordinator_sql::Statement::Set(changes) if ran.is_ok() => {
-                    match crate::settings::with_settings(session_settings, changes) {
+                    match crate::settings::with_settings(restored_session, changes) {
                         Ok(updated) => self.rt.set_query_settings(updated),
                         Err(error) => settings_err = Some(error),
                     }
                 }
-                coordinator_sql::Statement::Rollback
-                | coordinator_sql::Statement::RollbackToSavepoint(_)
-                    if ran.is_ok() => {}
-                _ => self.rt.set_query_settings(session_settings),
+                _ => self.rt.set_query_settings(restored_session),
             }
         }
         if let coordinator_sql::Statement::Set(changes) = statement
@@ -1689,7 +1731,7 @@ impl SqlEngine {
                 )?;
                 let mode = match (statement, &plan.root) {
                     (coordinator_sql::Statement::Insert(ins), PlanNode::Insert(plan_ins)) => {
-                        match engine.is_async_insert_eligible(ins, plan_ins) {
+                        match engine.is_async_insert_eligible(ins, &plan, plan_ins) {
                             Some(target) => {
                                 let qs = engine.rt.query_settings();
                                 InputBatchMode::AsyncBuffer(Box::new(AsyncBatchAccumulator {
@@ -1842,9 +1884,11 @@ impl SqlEngine {
                                 let dl = (acc.settings.wait_for_async_insert
                                     && acc.settings.wait_timeout_sec > 0)
                                     .then(|| {
-                                        Instant::now()
-                                            + Duration::from_secs(acc.settings.wait_timeout_sec)
-                                    });
+                                        Instant::now().checked_add(Duration::from_secs(
+                                            acc.settings.wait_timeout_sec,
+                                        ))
+                                    })
+                                    .flatten();
                                 flush_acc(engine, acc, dl)?;
                             }
                             acc.reservation.grow(blk_bytes)?;
@@ -1922,8 +1966,11 @@ impl SqlEngine {
                         let wait_deadline = (acc.settings.wait_for_async_insert
                             && acc.settings.wait_timeout_sec > 0)
                             .then(|| {
-                                Instant::now() + Duration::from_secs(acc.settings.wait_timeout_sec)
-                            });
+                                Instant::now().checked_add(Duration::from_secs(
+                                    acc.settings.wait_timeout_sec,
+                                ))
+                            })
+                            .flatten();
                         flush_acc(engine, acc, wait_deadline)?;
                         if acc.settings.wait_for_async_insert {
                             let waiters = std::mem::take(&mut acc.mid_stream_waiters);
@@ -2187,22 +2234,27 @@ impl SqlEngine {
     }
 
     pub(crate) fn execute_plan_collect(&mut self, plan: &Plan) -> Result<Vec<Row>> {
-        self.sync_sequence_write_guard(false);
-        let mut cursor = self.executor.execute(
-            plan,
-            &self.snapshot,
-            StorageSet {
-                session: &self.session,
-            },
-        )?;
-        let mut rows = Vec::new();
-        let mut held = Reservation::new(self.rt.memory());
-        while let Some(row) = cursor.next_row(&mut self.rt)? {
-            held.grow(row_bytes(&row))?;
-            rows.push(row);
-            self.rt.check_result_rows(rows.len() as u64)?;
-        }
-        Ok(rows)
+        let prev_seq_blocked = self.rt.sequence_writes_blocked();
+        self.sync_sequence_write_guard(prev_seq_blocked);
+        let result = (|| -> Result<Vec<Row>> {
+            let mut cursor = self.executor.execute(
+                plan,
+                &self.snapshot,
+                StorageSet {
+                    session: &self.session,
+                },
+            )?;
+            let mut rows = Vec::new();
+            let mut held = Reservation::new(self.rt.memory());
+            while let Some(row) = cursor.next_row(&mut self.rt)? {
+                held.grow(row_bytes(&row))?;
+                rows.push(row);
+                self.rt.check_result_rows(rows.len() as u64)?;
+            }
+            Ok(rows)
+        })();
+        self.rt.set_sequence_writes_blocked(prev_seq_blocked);
+        result
     }
     fn install_compilers(&self) {
         let fills = Arc::new(PlannedFills::new(self.planner.clone()));
@@ -2441,7 +2493,14 @@ impl Engine for SqlEngine {
             None => "DEALLOCATE ALL".to_owned(),
         };
         let query_log = crate::query_log::PendingQueryLog::start_raw(self, &log_sql, "Deallocate");
-        let res = self.exec_deallocate(name);
+        self.sync_system_user_scope();
+        let res = if !self.access.is_unrestricted()
+            && let Err(error) = self.statement_access().check_account_active()
+        {
+            Err(error)
+        } else {
+            self.exec_deallocate(name)
+        };
         if let Some(log) = query_log {
             let outcome = match &res {
                 Ok(()) => Ok(()),

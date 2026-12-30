@@ -195,10 +195,12 @@ struct ColumnSort<'e> {
 impl<'e> ColumnSort<'e> {
     /**
      * Evaluate all sort-key columns for `block`, cloning direct column references in O(1)
-     * without copying any underlying buffer bytes.
+     * without copying any underlying buffer bytes. Also returns the allocated byte size of
+     * newly computed (non-cloned) key columns for memory accounting.
      */
-    fn eval_key_columns(&self, block: &Block, rt: &mut Runtime) -> Result<Vec<Column>> {
+    fn eval_key_columns(&self, block: &Block, rt: &mut Runtime) -> Result<(Vec<Column>, u64)> {
         let mut key_columns = Vec::with_capacity(self.keys.len());
+        let mut computed_bytes = 0u64;
         for key in self.keys {
             if let EvalExpr::Column(reg) = &key.expr {
                 let col = block.column(*reg)?;
@@ -207,7 +209,7 @@ impl<'e> ColumnSort<'e> {
                     continue;
                 }
             }
-            key_columns.push(eval_block(
+            let col = eval_block(
                 &key.expr,
                 &key.ty,
                 block,
@@ -216,9 +218,11 @@ impl<'e> ColumnSort<'e> {
                     env: self.env,
                     outer: &[],
                 },
-            )?);
+            )?;
+            computed_bytes = computed_bytes.saturating_add(col.allocated_bytes());
+            key_columns.push(col);
         }
-        Ok(key_columns)
+        Ok((key_columns, computed_bytes))
     }
 
     /**
@@ -254,6 +258,7 @@ impl<'e> ColumnSort<'e> {
     ) -> Result<()> {
         let mut first_schema = None;
         let mut key_arena: Vec<Vec<Column>> = Vec::with_capacity(blocks.len());
+        let mut key_held = Reservation::batched(rt.memory());
         let mut total_rows = 0usize;
         let mut all_dense = !self.keys.is_empty();
         for block in blocks {
@@ -276,7 +281,10 @@ impl<'e> ColumnSort<'e> {
             if first_schema.is_none() {
                 first_schema = Some(Arc::clone(block.schema()));
             }
-            let key_columns = self.eval_key_columns(&block, rt)?;
+            let (key_columns, computed_bytes) = self.eval_key_columns(&block, rt)?;
+            if computed_bytes > 0 {
+                key_held.grow(computed_bytes)?;
+            }
             if all_dense && dense_key_slices(&key_columns).is_none() {
                 all_dense = false;
             }
@@ -287,6 +295,8 @@ impl<'e> ColumnSort<'e> {
         let schema =
             first_schema.unwrap_or_else(|| Arc::new(BlockSchema::new(self.input_types.to_vec())));
         if total_rows == 0 {
+            drop(key_arena);
+            drop(key_held);
             held.settle();
             self.held = Some(held);
             self.sorted = SortResult::Empty;
@@ -314,6 +324,7 @@ impl<'e> ColumnSort<'e> {
             } else {
                 let mut indices = Vec::with_capacity(total_rows);
                 for (bi, block) in self.arena.iter().enumerate() {
+                    rt.check_deadline()?;
                     let b = bi as u32;
                     for r in 0..block.rows() as u32 {
                         indices.push((b, r));
@@ -333,6 +344,7 @@ impl<'e> ColumnSort<'e> {
             };
             drop(dense_blocks);
             drop(key_arena);
+            drop(key_held);
             held.settle();
             self.held = Some(held);
             self.sorted = SortResult::Indices(indices);
@@ -349,6 +361,9 @@ impl<'e> ColumnSort<'e> {
             rt.check_deadline()?;
             let block_index = bi as u32;
             for row in 0..block.rows() {
+                if row & 8191 == 0 {
+                    rt.check_deadline()?;
+                }
                 let keys = key_columns
                     .iter()
                     .zip(self.keys)
@@ -369,6 +384,7 @@ impl<'e> ColumnSort<'e> {
             }
         }
         drop(key_arena);
+        drop(key_held);
         all.sort_unstable_by(SortItem::output_cmp);
         held.settle();
         self.held = Some(held);
@@ -943,15 +959,21 @@ fn is_numeric_key_slice(slice: &KeySlice<'_>) -> bool {
 fn parallel_sample_sort<T: Ord + Copy + Send + Sync + 'static>(
     mut items: Vec<T>,
     workers: usize,
-    process: Option<Arc<QueryStatus>>,
+    rt: &Runtime,
     extract: impl Fn(T) -> (u32, u32) + Send + Sync,
 ) -> Result<Vec<(u32, u32)>> {
+    let check = rt.statement_check();
+    check.check()?;
     let n = items.len();
     let p = workers.min(n / 16_384).max(1);
     if p <= 1 {
         items.sort_unstable();
         return Ok(items.into_iter().map(extract).collect());
     }
+    let process = rt.query_status();
+    // Reserve peak temporary partition buffer memory (`local` + `buckets`) against the query budget.
+    let mut work_held = Reservation::new(rt.memory());
+    work_held.grow((n * size_of::<T>()) as u64)?;
     let sample_count = (p * 16).min(n);
     let step = (n / sample_count).max(1);
     let mut samples = Vec::with_capacity(sample_count);
@@ -971,24 +993,32 @@ fn parallel_sample_sort<T: Ord + Copy + Send + Sync + 'static>(
         let chunk = items.drain(..take).collect::<Vec<_>>();
         let splitters = Arc::clone(&splitters);
         let process = process.clone();
+        let check = check.clone();
         let (send, recv) = mpsc::channel();
         WorkerPool::spawn_cooperative(move || {
             let _thread = process.as_ref().map(QueryStatus::enter_thread);
-            let mut local: Vec<Vec<T>> = (0..p).map(|_| Vec::new()).collect();
-            for item in chunk {
-                let bucket = splitters.partition_point(|s| *s < item);
-                local[bucket].push(item);
-            }
-            let _ = send.send(local);
+            let res: Result<Vec<Vec<T>>> = (|| {
+                let mut local: Vec<Vec<T>> = (0..p).map(|_| Vec::new()).collect();
+                for (i, item) in chunk.into_iter().enumerate() {
+                    if i & 8191 == 0 {
+                        check.check()?;
+                    }
+                    let bucket = splitters.partition_point(|s| *s < item);
+                    local[bucket].push(item);
+                }
+                Ok(local)
+            })();
+            let _ = send.send(res);
         });
         chunk_receivers.push(recv);
     }
     drop(items);
     let mut buckets: Vec<Vec<T>> = (0..p).map(|_| Vec::new()).collect();
     for recv in chunk_receivers {
+        check.check()?;
         let local = WorkerPool::receive(&recv).map_err(|_| {
             Error::internal("parallel sort partition worker stopped without a result")
-        })?;
+        })??;
         for (dst, mut src) in buckets.iter_mut().zip(local) {
             dst.append(&mut src);
         }
@@ -996,18 +1026,25 @@ fn parallel_sample_sort<T: Ord + Copy + Send + Sync + 'static>(
     let mut sort_receivers = Vec::with_capacity(p);
     for mut bucket in buckets {
         let process = process.clone();
+        let check = check.clone();
         let (send, recv) = mpsc::channel();
         WorkerPool::spawn_cooperative(move || {
             let _thread = process.as_ref().map(QueryStatus::enter_thread);
-            bucket.sort_unstable();
-            let _ = send.send(bucket);
+            let res: Result<Vec<T>> = (|| {
+                check.check()?;
+                bucket.sort_unstable();
+                check.check()?;
+                Ok(bucket)
+            })();
+            let _ = send.send(res);
         });
         sort_receivers.push(recv);
     }
     let mut out = Vec::with_capacity(n);
     for recv in sort_receivers {
+        check.check()?;
         let sorted = WorkerPool::receive(&recv)
-            .map_err(|_| Error::internal("parallel sort worker stopped without a result"))?;
+            .map_err(|_| Error::internal("parallel sort worker stopped without a result"))??;
         out.extend(sorted.into_iter().map(&extract));
     }
     Ok(out)
@@ -1055,6 +1092,7 @@ fn rank_low_cardinality_string_key(
     const MAX_DICT: usize = 4096;
     let rank_bytes = (total_rows * size_of::<u32>()) as u64;
     held.grow(rank_bytes)?;
+    let mut dict_held = Reservation::batched(rt.memory());
     let mut short: HashMap<u128, u32> = HashMap::new();
     let mut long: HashMap<Box<[u8]>, u32> = HashMap::new();
     let mut entries: Vec<Box<[u8]>> = Vec::new();
@@ -1067,6 +1105,9 @@ fn rank_low_cardinality_string_key(
         };
         let rows = arena_lens[bi];
         for r in 0..rows {
+            if r & 8191 == 0 {
+                rt.check_deadline()?;
+            }
             let sr = start + r;
             let s0 = if sr == 0 { 0 } else { ends.end(sr - 1) };
             let slice = &bytes[s0..ends.end(sr)];
@@ -1079,6 +1120,9 @@ fn rank_low_cardinality_string_key(
                         return Ok(None);
                     }
                     let id = entries.len() as u32;
+                    dict_held.grow(
+                        (slice.len() + size_of::<Box<[u8]>>() + size_of::<(u128, u32)>()) as u64,
+                    )?;
                     short.insert(sk, id);
                     entries.push(Box::from(slice));
                     id
@@ -1091,6 +1135,10 @@ fn rank_low_cardinality_string_key(
                     return Ok(None);
                 }
                 let id = entries.len() as u32;
+                // Both `long` and `entries` hold an owned copy of the string bytes.
+                dict_held.grow(
+                    (slice.len() * 2 + size_of::<Box<[u8]>>() * 2 + size_of::<u32>()) as u64,
+                )?;
                 let owned: Box<[u8]> = Box::from(slice);
                 long.insert(owned.clone(), id);
                 entries.push(owned);
@@ -1099,6 +1147,7 @@ fn rank_low_cardinality_string_key(
             raw_ids.push(id);
         }
     }
+    rt.check_deadline()?;
     let mut order: Vec<u32> = (0..entries.len() as u32).collect();
     order.sort_unstable_by(|&a, &b| entries[a as usize].cmp(&entries[b as usize]));
     let mut rank_of = vec![0u32; entries.len()];
@@ -1110,7 +1159,10 @@ fn rank_low_cardinality_string_key(
             pos as u32
         };
     }
-    for id in &mut raw_ids {
+    for (i, id) in raw_ids.iter_mut().enumerate() {
+        if i & 8191 == 0 {
+            rt.check_deadline()?;
+        }
         *id = rank_of[*id as usize];
     }
     Ok(Some((raw_ids, rank_bytes)))
@@ -1144,7 +1196,6 @@ fn sort_packed_numeric_keys(
         .min(WorkerPool::capacity())
         .max(1);
     let use_parallel = total_rows >= PARALLEL_SORT_MIN_ROWS && workers > 1;
-    let process = rt.query_status();
 
     if leading_binary_string {
         let arena_lens: Vec<usize> = arena.iter().map(Block::rows).collect();
@@ -1175,7 +1226,7 @@ fn sort_packed_numeric_keys(
             drop(ranks);
             held.shrink(rank_bytes);
             let sorted = if use_parallel {
-                parallel_sample_sort(packed, workers, process, |(_, b, r)| (b, r))?
+                parallel_sample_sort(packed, workers, rt, |(_, b, r)| (b, r))?
             } else {
                 packed.sort_unstable();
                 packed.into_iter().map(|(_, b, r)| (b, r)).collect()
@@ -1208,7 +1259,7 @@ fn sort_packed_numeric_keys(
             drop(ranks);
             held.shrink(rank_bytes);
             let sorted = if use_parallel {
-                parallel_sample_sort(packed, workers, process, |(_, _, b, r)| (b, r))?
+                parallel_sample_sort(packed, workers, rt, |(_, _, b, r)| (b, r))?
             } else {
                 packed.sort_unstable();
                 packed.into_iter().map(|(_, _, b, r)| (b, r)).collect()
@@ -1244,7 +1295,7 @@ fn sort_packed_numeric_keys(
         drop(ranks);
         held.shrink(rank_bytes);
         let sorted = if use_parallel {
-            parallel_sample_sort(packed, workers, process, |(_, _, _, b, r)| (b, r))?
+            parallel_sample_sort(packed, workers, rt, |(_, _, _, b, r)| (b, r))?
         } else {
             packed.sort_unstable();
             packed.into_iter().map(|(_, _, _, b, r)| (b, r)).collect()
@@ -1262,9 +1313,13 @@ fn sort_packed_numeric_keys(
         let mut is_strict_desc = true;
         let mut prev: Option<u64> = None;
         for cols in dense_blocks {
+            rt.check_deadline()?;
             let s0 = &cols[0];
             let rows = key_slice_len(s0);
             for r in 0..rows {
+                if r & 8191 == 0 {
+                    rt.check_deadline()?;
+                }
                 let k = encode_numeric_slice_row(s0, r, d0, l0);
                 if let Some(p) = prev {
                     if k < p {
@@ -1286,6 +1341,7 @@ fn sort_packed_numeric_keys(
         if is_asc {
             let mut out = Vec::with_capacity(total_rows);
             for (bi, cols) in dense_blocks.iter().enumerate() {
+                rt.check_deadline()?;
                 let b = bi as u32;
                 for r in 0..key_slice_len(&cols[0]) as u32 {
                     out.push((b, r));
@@ -1296,6 +1352,7 @@ fn sort_packed_numeric_keys(
         if is_strict_desc {
             let mut out = Vec::with_capacity(total_rows);
             for (bi, cols) in dense_blocks.iter().enumerate().rev() {
+                rt.check_deadline()?;
                 let b = bi as u32;
                 for r in (0..key_slice_len(&cols[0]) as u32).rev() {
                     out.push((b, r));
@@ -1316,7 +1373,7 @@ fn sort_packed_numeric_keys(
             }
         }
         let sorted = if use_parallel {
-            parallel_sample_sort(packed, workers, process, |(_, b, r)| (b, r))?
+            parallel_sample_sort(packed, workers, rt, |(_, b, r)| (b, r))?
         } else {
             packed.sort_unstable();
             packed.into_iter().map(|(_, b, r)| (b, r)).collect()
@@ -1349,7 +1406,7 @@ fn sort_packed_numeric_keys(
             }
         }
         let sorted = if use_parallel {
-            parallel_sample_sort(packed, workers, process, |(_, _, b, r)| (b, r))?
+            parallel_sample_sort(packed, workers, rt, |(_, _, b, r)| (b, r))?
         } else {
             packed.sort_unstable();
             packed.into_iter().map(|(_, _, b, r)| (b, r)).collect()
@@ -1385,7 +1442,7 @@ fn sort_packed_numeric_keys(
         }
     }
     let sorted = if use_parallel {
-        parallel_sample_sort(packed, workers, process, |(_, _, _, b, r)| (b, r))?
+        parallel_sample_sort(packed, workers, rt, |(_, _, _, b, r)| (b, r))?
     } else {
         packed.sort_unstable();
         packed.into_iter().map(|(_, _, _, b, r)| (b, r)).collect()
@@ -1494,5 +1551,67 @@ fn gather_dense_column(
             Ok(Some(Column::new(Arc::new(buf))))
         }
         _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use coordinator_system::{ClientInfo, QueryCancellation, QueryId};
+
+    use super::*;
+    use crate::settings::QuerySettings;
+
+    #[test]
+    fn rank_low_cardinality_string_key_enforces_memory_limit() {
+        // 512 distinct 1 KiB strings = ~1 MiB across `long` + `entries`, well under MAX_DICT (4096).
+        let n = 512usize;
+        let buf = ColumnBuffer::from_string_rows(n, |i, out| {
+            let prefix = format!("sort-key-{i:06}-");
+            out.extend_from_slice(prefix.as_bytes());
+            out.resize(out.len() + 1024, b'x');
+        });
+        let col = Column::new(Arc::new(buf));
+        let cols = vec![col];
+        let dense = dense_key_slices(&cols).expect("dense string key slice");
+        let dense_blocks = vec![dense];
+
+        let mut rt = Runtime::new();
+        rt.set_query_settings(QuerySettings {
+            max_query_memory: 64 * 1024,
+            ..QuerySettings::default()
+        });
+        rt.start_statement_memory();
+        let mut held = Reservation::new(rt.memory());
+
+        let err = rank_low_cardinality_string_key(&dense_blocks, &[n], false, n, &rt, &mut held)
+            .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::QueryMemoryLimitExceeded);
+    }
+
+    #[test]
+    fn parallel_sample_sort_checks_cancellation_and_memory_limit() {
+        let items: Vec<(u64, u32, u32)> = (0..40_000u64)
+            .rev()
+            .enumerate()
+            .map(|(i, k)| (k, 0, i as u32))
+            .collect();
+
+        // Cancelled runtime must fail immediately without sorting.
+        let cancellation = QueryCancellation::default();
+        cancellation.cancel();
+        let mut rt = Runtime::new();
+        rt.set_query_context(QueryId::random(), ClientInfo::default(), cancellation);
+        let err = parallel_sample_sort(items.clone(), 4, &rt, |(_, b, r)| (b, r)).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::QueryWasCancelled);
+
+        // Tight memory limit must reject the parallel partition working buffer.
+        let mut rt = Runtime::new();
+        rt.set_query_settings(QuerySettings {
+            max_query_memory: 64 * 1024,
+            ..QuerySettings::default()
+        });
+        rt.start_statement_memory();
+        let err = parallel_sample_sort(items, 4, &rt, |(_, b, r)| (b, r)).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::QueryMemoryLimitExceeded);
     }
 }

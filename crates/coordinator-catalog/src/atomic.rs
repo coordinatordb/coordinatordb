@@ -4670,6 +4670,7 @@ impl TemporaryCatalog {
     pub fn plan_column_commands(
         &self,
         catalog: &AtomicCatalog,
+        current: DatabaseId,
         name: &str,
         commands: &[AlterCommand],
     ) -> Result<ColumnCommandsPlan> {
@@ -4677,13 +4678,14 @@ impl TemporaryCatalog {
             .tables
             .get(&name.to_ascii_lowercase())
             .ok_or_else(|| Error::new(ErrorCode::UnknownTable, format!("Unknown table {name}")))?;
-        let snapshot = catalog.snapshot(DatabaseId::DEFAULT, self);
-        catalog.plan_columns(&snapshot, DatabaseId::DEFAULT, entry, commands)
+        let snapshot = catalog.snapshot(current, self);
+        catalog.plan_columns(&snapshot, DatabaseId::TEMPORARY, entry, commands)
     }
 
     pub fn create_table(
         &mut self,
         catalog: &AtomicCatalog,
+        current: DatabaseId,
         create: &CreateTable,
     ) -> Result<TableDef> {
         let _guard = catalog
@@ -4728,11 +4730,11 @@ impl TemporaryCatalog {
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
             ),
             temporary: self.clone(),
-            current: DatabaseId::DEFAULT,
+            current,
             current_name: None,
             root: catalog.root.clone(),
         };
-        crate::constraints::link_constraints(&snapshot, DatabaseId::DEFAULT, &mut def)?;
+        crate::constraints::link_constraints(&snapshot, DatabaseId::TEMPORARY, &mut def)?;
         let owned_sequences = prepare_owned_sequences_for_table(
             &snapshot,
             DatabaseId::TEMPORARY,
@@ -4820,6 +4822,7 @@ impl TemporaryCatalog {
     pub fn alter_columns(
         &mut self,
         catalog: &AtomicCatalog,
+        current: DatabaseId,
         name: &str,
         commands: &[AlterCommand],
         prepare: impl FnOnce(&TableDef, &ColumnCommandsPlan) -> Result<()>,
@@ -4831,8 +4834,8 @@ impl TemporaryCatalog {
                 format!("Unknown temporary table {name}"),
             )
         })?;
-        let snapshot = catalog.snapshot(DatabaseId::DEFAULT, self);
-        let mut plan = catalog.plan_columns(&snapshot, DatabaseId::DEFAULT, &entry, commands)?;
+        let snapshot = catalog.snapshot(current, self);
+        let mut plan = catalog.plan_columns(&snapshot, DatabaseId::TEMPORARY, &entry, commands)?;
         let (added_sequences, renamed_sequences, dropped_sequences) =
             reconcile_altered_owned_sequences(
                 &snapshot,

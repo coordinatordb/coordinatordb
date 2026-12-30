@@ -461,8 +461,9 @@ fn move_ticks(p: u8, zone: &TimeZone, unit: IntervalKind, t: i64, delta: i64) ->
         };
     }
     if let Some(c) = Calendar::of(unit, delta) {
-        // The quotient and remainder truncate toward zero, as C's `div`.
-        let (whole, rem) = (t / multiplier, t % multiplier);
+        // Floor-divide so pre-epoch sub-second timestamps keep their true calendar second
+        // and non-negative fractional offset (matching `write_date_time64`).
+        let (whole, rem) = (t.div_euclid(multiplier), t.rem_euclid(multiplier));
         let moved = c.move_instant(zone, whole, false);
         return Ok((moved as u64)
             .wrapping_mul(multiplier as u64)
@@ -530,5 +531,52 @@ mod tests {
         for bad in ["", "abc", "2024-01-01x", "2024-02-30;"] {
             assert_eq!(moved(bad), Err(ErrorCode::CannotParseDatetime), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn pre_epoch_datetime64_calendar_moves_keep_true_second_and_fraction() {
+        use crate::time::{parse_date_time64, write_date_time64};
+
+        let utc = TimeZone::utc();
+        let dt_type = DataType::DateTime64(3, Some(utc.clone()));
+        let move_by = |text: &str, unit: IntervalKind, delta: i64| -> String {
+            let ticks = parse_date_time64(text.as_bytes(), 3, &utc).unwrap();
+            let kernel = TemporalKernel::moving(
+                ArithmeticOp::Plus,
+                &dt_type,
+                &DataType::Interval(unit),
+                true,
+            );
+            let Value::Int64(out_ticks) = kernel
+                .apply(&Value::Int64(ticks), &Value::Int64(delta))
+                .unwrap()
+            else {
+                unreachable!()
+            };
+            let mut out = Vec::new();
+            write_date_time64(out_ticks, 3, &utc, &mut out);
+            String::from_utf8(out).unwrap()
+        };
+
+        assert_eq!(
+            move_by("1969-02-28 23:59:59.500", IntervalKind::Month, 1),
+            "1969-03-28 23:59:59.500"
+        );
+        assert_eq!(
+            move_by("1969-01-30 23:59:59.500", IntervalKind::Month, 1),
+            "1969-02-28 23:59:59.500"
+        );
+        assert_eq!(
+            move_by("1969-04-30 23:59:59.500", IntervalKind::Month, 1),
+            "1969-05-30 23:59:59.500"
+        );
+        assert_eq!(
+            move_by("1967-02-28 23:59:59.500", IntervalKind::Year, 1),
+            "1968-02-28 23:59:59.500"
+        );
+        assert_eq!(
+            move_by("1969-12-31 23:59:59.500", IntervalKind::Month, 1),
+            "1970-01-31 23:59:59.500"
+        );
     }
 }

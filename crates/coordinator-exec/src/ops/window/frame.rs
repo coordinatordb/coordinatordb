@@ -368,6 +368,106 @@ fn end_offset(
     }
 }
 
+/** Exact numeric value of the first `ORDER BY` key for `RANGE` frame bounds. */
+#[derive(Debug, Clone, Copy)]
+pub(super) enum RangeValue {
+    Int(i128),
+    Float(f64),
+}
+
+/** Precomputed threshold test for one side of a `RANGE` offset band. */
+#[derive(Debug, Clone, Copy)]
+enum RangeBand {
+    Int { bound: i128, want_ge: bool },
+    Float { bound: f64, want_ge: bool },
+    All(bool),
+}
+
+impl RangeBand {
+    fn new(xc: RangeValue, e: &Value, following: bool, desc: bool, is_start: bool) -> Self {
+        // Exact IEEE-754 power of two: 2^127. Every finite `f < TWO_POW_127` satisfies
+        // `f.ceil() <= 2^127 - 2^74 < i128::MAX`, so casting to `i128` never saturates.
+        const TWO_POW_127: f64 = f64::from_bits(0x47E0_0000_0000_0000);
+        let want_ge = desc != is_start;
+        let add = desc != following;
+        match xc {
+            RangeValue::Int(xc_int) => {
+                let delta = match e {
+                    Value::Int64(i) if *i >= 0 => Some(i128::from(*i)),
+                    Value::UInt64(u) => Some(i128::from(*u)),
+                    Value::Float64(f) if f.is_finite() && *f >= 0.0 => {
+                        let rounded = if add == want_ge { f.ceil() } else { f.floor() };
+                        (rounded < TWO_POW_127).then_some(rounded as i128)
+                    }
+                    _ => Some(0),
+                };
+                match delta.and_then(|d| {
+                    if add {
+                        xc_int.checked_add(d)
+                    } else {
+                        xc_int.checked_sub(d)
+                    }
+                }) {
+                    Some(bound) => Self::Int { bound, want_ge },
+                    // Overflow past +∞ allows only `<=`; underflow past -∞ allows only `>=`.
+                    None => Self::All(add != want_ge),
+                }
+            }
+            RangeValue::Float(xc_f) => {
+                let delta = numeric_f64(e).unwrap_or(0.0);
+                let bound = if add { xc_f + delta } else { xc_f - delta };
+                Self::Float { bound, want_ge }
+            }
+        }
+    }
+
+    #[inline]
+    fn contains(self, xi: RangeValue) -> bool {
+        match (self, xi) {
+            (Self::All(v), _) => v,
+            (Self::Int { bound, want_ge }, RangeValue::Int(x)) => {
+                if want_ge {
+                    x >= bound
+                } else {
+                    x <= bound
+                }
+            }
+            (Self::Float { bound, want_ge }, RangeValue::Float(x)) => {
+                if want_ge {
+                    x >= bound
+                } else {
+                    x <= bound
+                }
+            }
+            (Self::Int { bound, want_ge }, RangeValue::Float(x)) => {
+                let bound = bound as f64;
+                if want_ge { x >= bound } else { x <= bound }
+            }
+            (Self::Float { bound, want_ge }, RangeValue::Int(x)) => {
+                let x = x as f64;
+                if want_ge { x >= bound } else { x <= bound }
+            }
+        }
+    }
+}
+
+/**
+ * Exact non-negative `i128` floor of a `RANGE <offset> PRECEDING AND CURRENT ROW` offset
+ * for integer ordering keys (`lower >= value - floor(offset)` / `lower <= value + floor(offset)`).
+ */
+pub(super) fn preceding_offset_i128(offset: &Value) -> Option<i128> {
+    const TWO_POW_127: f64 = f64::from_bits(0x47E0_0000_0000_0000);
+    match offset {
+        Value::Int64(n) if *n >= 0 => Some(i128::from(*n)),
+        Value::UInt64(u) => Some(i128::from(*u)),
+        Value::Float64(f) if f.is_finite() && *f >= 0.0 => {
+            let floored = f.floor();
+            (floored < TWO_POW_127).then_some(floored as i128)
+        }
+        _ => None,
+    }
+}
+
 fn range_bound(
     part: &Partition,
     c: usize,
@@ -376,7 +476,7 @@ fn range_bound(
     desc: bool,
     is_start: bool,
 ) -> Option<i64> {
-    let xc = match numeric_at(part, c) {
+    let xc = match range_at(part, c) {
         Some(x) => x,
         // Non-numeric (or absent) current value ⇒ peer semantics.
         None => {
@@ -384,30 +484,15 @@ fn range_bound(
             return Some(if is_start { lo as i64 } else { hi as i64 - 1 });
         }
     };
-    let off = if following {
-        numeric_f64(e).unwrap_or(0.0)
-    } else {
-        -numeric_f64(e).unwrap_or(0.0)
-    };
-    // The comparison threshold and direction, per ASC/DESC and start/end.
-    let threshold = if desc { xc - off } else { xc + off };
-
-    let in_band = |xi: f64| -> bool {
-        match (desc, is_start) {
-            (false, true) => xi >= threshold,  // ASC start
-            (false, false) => xi <= threshold, // ASC end
-            (true, true) => xi <= threshold,   // DESC start
-            (true, false) => xi >= threshold,  // DESC end
-        }
-    };
+    let band = RangeBand::new(xc, e, following, desc, is_start);
 
     // Locate the contiguous numeric run `[num_lo, num_hi)` that contains `c`. "Is numeric"
     // is a true-suffix over `[0, c]` (so its first true is `num_lo`) and a true-prefix over
     // `[c, len)` (so its first false is `num_hi`); both hold because the numeric values are
     // one contiguous block and `c` itself is numeric ⇒ `num_lo <= c < num_hi` (never empty).
     let len = part.len();
-    let num_lo = first_true(0, c + 1, |p| numeric_at(part, p).is_some());
-    let num_hi = first_true(c, len, |p| numeric_at(part, p).is_none());
+    let num_lo = first_true(0, c + 1, |p| range_at(part, p).is_some());
+    let num_hi = first_true(c, len, |p| range_at(part, p).is_none());
 
     // The search is load-bearing on numerics being EXACTLY the contiguous run
     // `[num_lo, num_hi)` — a property established UPSTREAM by `Partition::new`'s sort under
@@ -416,15 +501,15 @@ fn range_bound(
     // with values of no numeric reading inside its order) fails loudly at its cause instead
     // of silently producing a wrong frame. O(n), compiled out of release.
     debug_assert!(
-        (0..len).all(|p| numeric_at(part, p).is_some() == (num_lo..num_hi).contains(&p)),
+        (0..len).all(|p| range_at(part, p).is_some() == (num_lo..num_hi).contains(&p)),
         "range_bound: numeric ORDER BY values must form the single contiguous run \
          [{num_lo}, {num_hi})",
     );
 
-    // `in_band` over `[num_lo, num_hi)` is partitioned (SUFFIX for START, PREFIX for END).
+    // `band.contains` over `[num_lo, num_hi)` is partitioned (SUFFIX for START, PREFIX for END).
     // A non-numeric position is never in-band — matching the linear reference and keeping
     // this total even if the run somehow held one (it never does for a sorted partition).
-    let in_band_at = |p: usize| numeric_at(part, p).map(&in_band).unwrap_or(false);
+    let in_band_at = |p: usize| range_at(part, p).is_some_and(|xi| band.contains(xi));
     if is_start {
         // First in-band position; `num_hi` (none in-band) ⇒ empty from this side.
         let p = first_true(num_lo, num_hi, in_band_at);
@@ -438,22 +523,35 @@ fn range_bound(
 
 /**
  * The numeric value of the FIRST `ORDER BY` key at ordered position `p`, or `None` when
- * it has none (NULL or NaN, see [`numeric_f64`]). The RANGE band is measured against this.
+ * it has none (NULL or NaN, see [`range_value`]). The RANGE band is measured against this.
  */
-fn numeric_at(part: &Partition, p: usize) -> Option<f64> {
-    part.numeric_order(p)
+fn range_at(part: &Partition, p: usize) -> Option<RangeValue> {
+    part.range_order(p)
 }
 
-pub(super) fn numeric_key(value: &BlockKey) -> Option<f64> {
+pub(super) fn range_key(value: &BlockKey) -> Option<RangeValue> {
     match value {
-        BlockKey::Signed(value) => Some(*value as f64),
-        BlockKey::Unsigned(value) => Some(*value as f64),
+        BlockKey::Signed(value) => Some(RangeValue::Int(i128::from(*value))),
+        BlockKey::Unsigned(value) => Some(RangeValue::Int(i128::from(*value))),
         BlockKey::Float(bits) => {
             let value = f64::from_bits(*bits);
-            (!value.is_nan()).then_some(value)
+            (!value.is_nan()).then_some(RangeValue::Float(value))
         }
-        BlockKey::Value(value) => numeric_f64(value),
+        BlockKey::Value(value) => range_value(value),
         BlockKey::Null | BlockKey::String(_) | BlockKey::SortKey(_) => None,
+    }
+}
+
+fn range_value(v: &Value) -> Option<RangeValue> {
+    match v {
+        Value::Int64(i) => Some(RangeValue::Int(i128::from(*i))),
+        Value::UInt64(u) => Some(RangeValue::Int(i128::from(*u))),
+        Value::Int128(_) => v.as_i128().map(RangeValue::Int),
+        Value::UInt128(_) => v.as_u128().map(|u| {
+            i128::try_from(u).map_or_else(|_| RangeValue::Float(u as f64), RangeValue::Int)
+        }),
+        Value::Float64(r) if !r.is_nan() => Some(RangeValue::Float(*r)),
+        _ => None,
     }
 }
 
@@ -491,33 +589,19 @@ fn range_bound_linear(
     desc: bool,
     is_start: bool,
 ) -> Option<i64> {
-    let xc = match part.numeric_order(c) {
+    let xc = match part.range_order(c) {
         Some(x) => x,
         None => {
             let (lo, hi) = part.peer_bounds(c);
             return Some(if is_start { lo as i64 } else { hi as i64 - 1 });
         }
     };
-    let off = if following {
-        numeric_f64(e).unwrap_or(0.0)
-    } else {
-        -numeric_f64(e).unwrap_or(0.0)
-    };
-    let threshold = if desc { xc - off } else { xc + off };
-
-    let in_band = |xi: f64| -> bool {
-        match (desc, is_start) {
-            (false, true) => xi >= threshold,
-            (false, false) => xi <= threshold,
-            (true, true) => xi <= threshold,
-            (true, false) => xi >= threshold,
-        }
-    };
+    let band = RangeBand::new(xc, e, following, desc, is_start);
 
     if is_start {
         for p in 0..part.len() {
-            if let Some(xi) = part.numeric_order(p)
-                && in_band(xi)
+            if let Some(xi) = part.range_order(p)
+                && band.contains(xi)
             {
                 return Some(p as i64);
             }
@@ -526,8 +610,8 @@ fn range_bound_linear(
     } else {
         let mut found = None;
         for p in 0..part.len() {
-            if let Some(xi) = part.numeric_order(p)
-                && in_band(xi)
+            if let Some(xi) = part.range_order(p)
+                && band.contains(xi)
             {
                 found = Some(p as i64);
             }
@@ -561,7 +645,7 @@ fn signed_rows(e: &Value, following: bool) -> i64 {
  * holds it — and it sorts after (or before) every number, so reading it as non-numeric
  * keeps the numeric run contiguous and NaN rows frame by peer group.
  */
-pub(super) fn numeric_f64(v: &Value) -> Option<f64> {
+fn numeric_f64(v: &Value) -> Option<f64> {
     match v {
         Value::Int64(i) => Some(*i as f64),
         Value::UInt64(u) => Some(*u as f64),
@@ -1134,5 +1218,73 @@ mod tests {
         assert!(f(Range, UnboundedPreceding, CurrentRow).is_default());
         assert!(!f(Rows, UnboundedPreceding, CurrentRow).is_default());
         assert!(!f(Range, UnboundedPreceding, UnboundedFollowing).is_default());
+    }
+
+    #[test]
+    fn range_int64_above_2_pow_53_and_nanosecond_timestamps_stay_exact() {
+        // Keys above 2^53 (9_007_199_254_740_992) lose precision in f64; exact i128 bounds
+        // keep distinct adjacent integers and nanosecond timestamps separate.
+        let p = part_int(&[
+            9_007_199_254_740_992,
+            9_007_199_254_740_993,
+            9_007_199_254_740_994,
+        ]);
+        let zero = f(
+            FrameUnits::Range,
+            ResolvedBound::Preceding(Value::Int64(0)),
+            ResolvedBound::Following(Value::Int64(0)),
+        );
+        assert_eq!(
+            frames(&p, &zero, &[key(false)]),
+            vec![vec![0], vec![1], vec![2]]
+        );
+
+        let prec1 = f(
+            FrameUnits::Range,
+            ResolvedBound::Preceding(Value::Int64(1)),
+            ResolvedBound::CurrentRow,
+        );
+        assert_eq!(
+            frames(&p, &prec1, &[key(false)]),
+            vec![vec![0], vec![0, 1], vec![1, 2]]
+        );
+
+        let sym1 = f(
+            FrameUnits::Range,
+            ResolvedBound::Preceding(Value::Int64(1)),
+            ResolvedBound::Following(Value::Int64(1)),
+        );
+        assert_eq!(
+            frames(&p, &sym1, &[key(false)]),
+            vec![vec![0, 1], vec![0, 1, 2], vec![1, 2]]
+        );
+
+        // DateTime64(9)-scale timestamps (~1.7e18): 100 ns window must not collapse into f64 ULP.
+        let ns = part_int(&[
+            1_700_000_000_000_000_000,
+            1_700_000_000_000_000_050,
+            1_700_000_000_000_000_150,
+        ]);
+        let ns100 = f(
+            FrameUnits::Range,
+            ResolvedBound::Preceding(Value::Int64(100)),
+            ResolvedBound::CurrentRow,
+        );
+        assert_eq!(
+            frames(&ns, &ns100, &[key(false)]),
+            vec![vec![0], vec![0, 1], vec![1, 2]]
+        );
+
+        // Fractional float offset over integer keys uses floor/ceil per bound direction.
+        let ints = part_int(&[10, 11, 12, 13]);
+        let frac = f(
+            FrameUnits::Range,
+            ResolvedBound::Following(Value::Float64(1.5)),
+            ResolvedBound::Following(Value::Float64(2.5)),
+        );
+        assert_eq!(
+            frames(&ints, &frac, &[key(false)]),
+            vec![vec![2], vec![3], Vec::new(), Vec::new()]
+        );
     }
 }

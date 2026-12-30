@@ -1000,12 +1000,41 @@ impl ObjectBackend {
 
             let mut offset = 0u64;
             let mut parts_uploaded = 0u64;
-            let mut in_flight = Vec::with_capacity(max_inflight);
+            let mut in_flight: tokio::task::JoinSet<std::result::Result<(), object_store::Error>> =
+                tokio::task::JoinSet::new();
 
             while offset < total_len {
+                // Keep at most `max_inflight` UploadPart tasks running concurrently using a
+                // sliding window so parts upload in parallel without buffering extra chunks.
+                while in_flight.len() >= max_inflight {
+                    match in_flight.join_next().await {
+                        Some(Ok(Ok(()))) => {}
+                        Some(Ok(Err(err))) => {
+                            in_flight.abort_all();
+                            while in_flight.join_next().await.is_some() {}
+                            let _ = upload.abort().await;
+                            metrics.has_failed.store(true, Ordering::Relaxed);
+                            return Err(obj_err("UploadPart", key, err));
+                        }
+                        Some(Err(join_err)) => {
+                            in_flight.abort_all();
+                            while in_flight.join_next().await.is_some() {}
+                            let _ = upload.abort().await;
+                            metrics.has_failed.store(true, Ordering::Relaxed);
+                            return Err(Error::new(
+                                ErrorCode::ObjectStorageError,
+                                format!("multipart UploadPart task failed for {key}: {join_err}"),
+                            ));
+                        }
+                        None => break,
+                    }
+                }
+
                 let len = (total_len - offset).min(chunk_size) as usize;
                 let mut buf = vec![0u8; len];
                 if let Err(err) = file.read_exact_at(&mut buf, offset) {
+                    in_flight.abort_all();
+                    while in_flight.join_next().await.is_some() {}
                     let _ = upload.abort().await;
                     return Err(Error::new(
                         ErrorCode::IoError,
@@ -1015,25 +1044,33 @@ impl ObjectBackend {
                     ));
                 }
                 offset += len as u64;
-                in_flight.push(upload.put_part(PutPayload::from(Bytes::from(buf))));
+                // `MultipartUpload::put_part` returns a lazy future; spawn it immediately so
+                // multiple parts execute concurrently on the object-I/O runtime.
+                let fut = upload.put_part(PutPayload::from(Bytes::from(buf)));
+                in_flight.spawn(fut);
                 parts_uploaded += 1;
-
-                if in_flight.len() >= max_inflight {
-                    for fut in in_flight.drain(..) {
-                        if let Err(err) = fut.await {
-                            let _ = upload.abort().await;
-                            metrics.has_failed.store(true, Ordering::Relaxed);
-                            return Err(obj_err("UploadPart", key, err));
-                        }
-                    }
-                }
             }
 
-            for fut in in_flight {
-                if let Err(err) = fut.await {
-                    let _ = upload.abort().await;
-                    metrics.has_failed.store(true, Ordering::Relaxed);
-                    return Err(obj_err("UploadPart", key, err));
+            while let Some(res) = in_flight.join_next().await {
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        in_flight.abort_all();
+                        while in_flight.join_next().await.is_some() {}
+                        let _ = upload.abort().await;
+                        metrics.has_failed.store(true, Ordering::Relaxed);
+                        return Err(obj_err("UploadPart", key, err));
+                    }
+                    Err(join_err) => {
+                        in_flight.abort_all();
+                        while in_flight.join_next().await.is_some() {}
+                        let _ = upload.abort().await;
+                        metrics.has_failed.store(true, Ordering::Relaxed);
+                        return Err(Error::new(
+                            ErrorCode::ObjectStorageError,
+                            format!("multipart UploadPart task failed for {key}: {join_err}"),
+                        ));
+                    }
                 }
             }
 
@@ -1673,5 +1710,309 @@ impl Write for ObjectMultipartWriter {
 impl Drop for ObjectMultipartWriter {
     fn drop(&mut self) {
         self.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::stream::BoxStream;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, ObjectMeta, PutMultipartOptions, PutResult,
+        UploadPart,
+    };
+    use std::pin::Pin;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::sync::Barrier;
+
+    #[derive(Debug)]
+    struct MockMultipartState {
+        active: AtomicUsize,
+        peak_active: AtomicUsize,
+        parts_seen: AtomicUsize,
+        total_bytes: AtomicU64,
+        completed: AtomicBool,
+        aborted: AtomicBool,
+        barrier: Option<Arc<Barrier>>,
+        fail_part_index: Option<usize>,
+    }
+
+    impl MockMultipartState {
+        fn new(barrier_parties: Option<usize>, fail_part_index: Option<usize>) -> Arc<Self> {
+            Arc::new(Self {
+                active: AtomicUsize::new(0),
+                peak_active: AtomicUsize::new(0),
+                parts_seen: AtomicUsize::new(0),
+                total_bytes: AtomicU64::new(0),
+                completed: AtomicBool::new(false),
+                aborted: AtomicBool::new(false),
+                barrier: barrier_parties.map(|n| Arc::new(Barrier::new(n))),
+                fail_part_index,
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct MockMultipartUpload {
+        state: Arc<MockMultipartState>,
+        next_part: usize,
+    }
+
+    impl MultipartUpload for MockMultipartUpload {
+        fn put_part(&mut self, data: PutPayload) -> UploadPart {
+            let state = Arc::clone(&self.state);
+            let part_idx = self.next_part;
+            self.next_part += 1;
+            Box::pin(async move {
+                let now = state.active.fetch_add(1, Ordering::SeqCst) + 1;
+                state.peak_active.fetch_max(now, Ordering::SeqCst);
+
+                struct ActiveGuard(Arc<MockMultipartState>);
+                impl Drop for ActiveGuard {
+                    fn drop(&mut self) {
+                        self.0.active.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+                let _guard = ActiveGuard(Arc::clone(&state));
+
+                if let Some(barrier) = &state.barrier {
+                    tokio::time::timeout(Duration::from_secs(3), barrier.wait())
+                        .await
+                        .map_err(|_| object_store::Error::Generic {
+                            store: "mock",
+                            source: io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "multipart parts were not polled concurrently",
+                            )
+                            .into(),
+                        })?;
+                }
+
+                if state.fail_part_index == Some(part_idx) {
+                    return Err(object_store::Error::Generic {
+                        store: "mock",
+                        source: io::Error::other("injected part upload failure").into(),
+                    });
+                }
+
+                if state.fail_part_index.is_some() {
+                    // Hold sibling parts open so abort_all cancels them on failure.
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+
+                state.parts_seen.fetch_add(1, Ordering::SeqCst);
+                state
+                    .total_bytes
+                    .fetch_add(data.content_length() as u64, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+
+        fn complete<'life0, 'async_trait>(
+            &'life0 mut self,
+        ) -> Pin<Box<dyn Future<Output = object_store::Result<PutResult>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let state = Arc::clone(&self.state);
+            Box::pin(async move {
+                state.completed.store(true, Ordering::SeqCst);
+                Ok(PutResult {
+                    e_tag: None,
+                    version: None,
+                    extensions: Default::default(),
+                })
+            })
+        }
+
+        fn abort<'life0, 'async_trait>(
+            &'life0 mut self,
+        ) -> Pin<Box<dyn Future<Output = object_store::Result<()>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let state = Arc::clone(&self.state);
+            Box::pin(async move {
+                state.aborted.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct MockMultipartStore {
+        state: Arc<MockMultipartState>,
+    }
+
+    impl fmt::Display for MockMultipartStore {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "MockMultipartStore")
+        }
+    }
+
+    impl ObjectStore for MockMultipartStore {
+        fn put_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _location: &'life1 ObjectPath,
+            _payload: PutPayload,
+            _opts: PutOptions,
+        ) -> Pin<Box<dyn Future<Output = object_store::Result<PutResult>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { unreachable!("put_opts should not be called in multipart test") })
+        }
+
+        fn put_multipart_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _location: &'life1 ObjectPath,
+            _opts: PutMultipartOptions,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = object_store::Result<Box<dyn MultipartUpload>>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let state = Arc::clone(&self.state);
+            Box::pin(async move {
+                Ok(Box::new(MockMultipartUpload {
+                    state,
+                    next_part: 0,
+                }) as Box<dyn MultipartUpload>)
+            })
+        }
+
+        fn get_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _location: &'life1 ObjectPath,
+            _options: GetOptions,
+        ) -> Pin<Box<dyn Future<Output = object_store::Result<GetResult>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { unreachable!("get_opts not used") })
+        }
+
+        fn delete_stream(
+            &self,
+            _locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+        ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+            unreachable!("delete_stream not used")
+        }
+
+        fn list(
+            &self,
+            _prefix: Option<&ObjectPath>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            unreachable!("list not used")
+        }
+
+        fn list_with_delimiter<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _prefix: Option<&'life1 ObjectPath>,
+        ) -> Pin<Box<dyn Future<Output = object_store::Result<ListResult>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { unreachable!("list_with_delimiter not used") })
+        }
+
+        fn copy_opts<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            _from: &'life1 ObjectPath,
+            _to: &'life2 ObjectPath,
+            _options: CopyOptions,
+        ) -> Pin<Box<dyn Future<Output = object_store::Result<()>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { unreachable!("copy_opts not used") })
+        }
+    }
+
+    fn backend_for_mock(
+        state: Arc<MockMultipartState>,
+        chunk_size: u64,
+        max_concurrency: usize,
+    ) -> ObjectBackend {
+        let runtime = Arc::new(RuntimeBridge::new_owned(2).expect("tokio runtime"));
+        ObjectBackend {
+            kind: ObjectStoreKind::S3,
+            bucket_identity: "memory://mock".to_string(),
+            bucket_root_identity: "memory://mock".to_string(),
+            display_uri: "memory://mock".to_string(),
+            prefix: String::new(),
+            store: Arc::new(MockMultipartStore { state }),
+            runtime,
+            metrics: Arc::new(BackendMetrics::default()),
+            multipart_chunk_size: chunk_size,
+            max_concurrency,
+        }
+    }
+
+    #[test]
+    fn put_file_uploads_multipart_parts_concurrently_up_to_max_concurrency() {
+        let max_concurrency = 4;
+        let chunk_size = 1024u64;
+        let total_len = chunk_size * 8;
+        let state = MockMultipartState::new(Some(max_concurrency), None);
+        let backend = backend_for_mock(Arc::clone(&state), chunk_size, max_concurrency);
+
+        let mut tmp = tempfile::tempfile().expect("tempfile");
+        tmp.write_all(&vec![0xAB; total_len as usize])
+            .expect("write staged file");
+
+        backend
+            .put_file("parts/data.bin", &tmp, total_len)
+            .expect("concurrent multipart upload should succeed");
+
+        assert_eq!(state.peak_active.load(Ordering::SeqCst), max_concurrency);
+        assert_eq!(state.parts_seen.load(Ordering::SeqCst), 8);
+        assert_eq!(state.total_bytes.load(Ordering::SeqCst), total_len);
+        assert!(state.completed.load(Ordering::SeqCst));
+        assert!(!state.aborted.load(Ordering::SeqCst));
+        let snap = backend.metrics.snapshot();
+        assert_eq!(snap.put_bytes, total_len);
+        assert_eq!(snap.put_requests, 10);
+    }
+
+    #[test]
+    fn put_file_aborts_multipart_upload_and_cancels_inflight_parts_on_error() {
+        let max_concurrency = 4;
+        let chunk_size = 1024u64;
+        let total_len = chunk_size * 6;
+        let state = MockMultipartState::new(Some(max_concurrency), Some(1));
+        let backend = backend_for_mock(Arc::clone(&state), chunk_size, max_concurrency);
+
+        let mut tmp = tempfile::tempfile().expect("tempfile");
+        tmp.write_all(&vec![0xCD; total_len as usize])
+            .expect("write staged file");
+
+        let err = backend
+            .put_file("parts/fail.bin", &tmp, total_len)
+            .expect_err("failed part must abort multipart upload");
+
+        assert_eq!(err.error_code(), ErrorCode::ObjectStorageError);
+        assert!(state.aborted.load(Ordering::SeqCst));
+        assert!(!state.completed.load(Ordering::SeqCst));
+        assert_eq!(state.active.load(Ordering::SeqCst), 0);
+        assert!(backend.metrics.snapshot().has_failed);
     }
 }

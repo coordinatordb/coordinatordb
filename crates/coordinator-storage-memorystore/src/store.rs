@@ -236,10 +236,6 @@ impl MemTable {
         self.publish_constraint_snapshot(&version);
     }
 
-    fn publish_store_snapshot(&self, version: &Arc<Version>, logical_seq: u64, physical_seq: u64) {
-        self.publish_store_snapshot_at(version, logical_seq, physical_seq, None);
-    }
-
     fn publish_store_snapshot_at(
         &self,
         version: &Arc<Version>,
@@ -654,6 +650,16 @@ impl MemTable {
         if state.sequence >= sequence {
             return Ok(false);
         }
+        let expected = state
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| Error::format("Memory commit sequence overflows"))?;
+        if sequence != expected {
+            return Err(Error::format(format!(
+                "replicated Memory frame commit {sequence} does not follow sequence {}",
+                state.sequence
+            )));
+        }
         let format::Frame::Complete(change) = format::decode_frame(frame_bytes, sequence)? else {
             return Err(Error::format("replicated Memory frame is incomplete"));
         };
@@ -663,14 +669,143 @@ impl MemTable {
             persistence.append(frame_bytes, "replicated", &None, || {})?;
             persistence.last_commit = sequence;
         }
+        let tx_log = self.store_tx_log();
+        let ram_guard = tx_log
+            .as_ref()
+            .filter(|log| log.oldest_active_snapshot_lsn().is_some())
+            .map(|log| log.begin_ram_publish());
+        let commit_lsn = ram_guard.as_ref().map(|g| g.commit_lsn());
         let version = Arc::new(next);
         *self.locked() = Arc::clone(&version);
         state.sequence = sequence;
         state.logical_seq += 1;
         let logical_seq = state.logical_seq;
-        self.publish_store_snapshot(&version, logical_seq, sequence);
+        self.publish_store_snapshot_at(&version, logical_seq, sequence, commit_lsn);
+        if let Some(guard) = ram_guard {
+            guard.publish();
+        }
         self.search_cache.retain_version(&version);
         self.publish_constraint_snapshot(&version);
+        Ok(true)
+    }
+
+    /**
+     * Atomically validate, durably persist, and publish a multi-table replicated group commit.
+     *
+     * Validates every table's commit sequence contiguity and frame payload before writing to disk
+     * or mutating RAM so a corrupt or out-of-order frame can never leave a half-applied group.
+     */
+    pub(crate) fn apply_replicated_group(
+        files: &dyn coordinator_files::FileStore,
+        store: &Arc<MemoryStoreRegistry>,
+        frames: &[(u128, u64, Vec<u8>)],
+    ) -> Result<bool> {
+        let mut by_table: BTreeMap<u128, Vec<(u64, &[u8])>> = BTreeMap::new();
+        for (table_id, sequence, frame_bytes) in frames {
+            by_table
+                .entry(*table_id)
+                .or_default()
+                .push((*sequence, frame_bytes.as_slice()));
+        }
+        let entries: Vec<_> = by_table
+            .into_iter()
+            .map(|(table_id, list)| (table_id, store.table(table_id), list))
+            .collect();
+
+        let _gate = entries
+            .iter()
+            .any(|(_, table, _)| table.has_constraints())
+            .then(|| crate::constraints::manager(files).write());
+
+        let mut tx_locks = Vec::with_capacity(entries.len());
+        let mut states = Vec::with_capacity(entries.len());
+        for (_, table, _) in &entries {
+            tx_locks.push(table.lock_tx_commit());
+            states.push(table.lock_commit());
+        }
+
+        let mut records: Vec<(u128, u64, VersionChange)> = Vec::new();
+        let mut staged: Vec<(usize, u128, Arc<Version>, u64, u64)> = Vec::new();
+
+        for (idx, ((table_id, table, table_frames), state)) in
+            entries.iter().zip(states.iter()).enumerate()
+        {
+            if let Some(persistence) = &state.persistence {
+                persistence.check()?;
+            }
+            let mut cur_seq = state.sequence;
+            let mut cur_version = table.current();
+            let mut applied_count = 0u64;
+            for &(sequence, frame_bytes) in table_frames {
+                if cur_seq >= sequence {
+                    continue;
+                }
+                let expected = cur_seq
+                    .checked_add(1)
+                    .ok_or_else(|| Error::format("Memory commit sequence overflows"))?;
+                if sequence != expected {
+                    return Err(Error::format(format!(
+                        "replicated Memory frame commit {sequence} does not follow sequence {cur_seq}"
+                    )));
+                }
+                let format::Frame::Complete(change) = format::decode_frame(frame_bytes, sequence)?
+                else {
+                    return Err(Error::format("replicated Memory frame is incomplete"));
+                };
+                let next = change.apply(&cur_version)?;
+                cur_version = Arc::new(next);
+                cur_seq = sequence;
+                applied_count += 1;
+                records.push((*table_id, sequence, change));
+            }
+            if applied_count > 0 {
+                staged.push((
+                    idx,
+                    *table_id,
+                    cur_version,
+                    cur_seq,
+                    state.logical_seq + applied_count,
+                ));
+            }
+        }
+
+        if records.is_empty() {
+            return Ok(false);
+        }
+
+        crate::constraints::manager(files).append_committed_group(files, &records)?;
+
+        let tx_log = store.tx_log();
+        let ram_guard = tx_log
+            .as_ref()
+            .filter(|log| log.oldest_active_snapshot_lsn().is_some())
+            .map(|log| log.begin_ram_publish());
+        let commit_lsn = ram_guard.as_ref().map(|g| g.commit_lsn());
+
+        let mut store_updates = Vec::with_capacity(staged.len());
+        for (idx, table_id, version, final_seq, final_logical) in staged {
+            let table = &entries[idx].1;
+            let state = &mut states[idx];
+            *table.locked() = Arc::clone(&version);
+            state.sequence = final_seq;
+            state.logical_seq = final_logical;
+            table.search_cache.retain_version(&version);
+            table.publish_constraint_snapshot(&version);
+            store_updates.push((
+                table_id,
+                CommittedEntry {
+                    version,
+                    logical_seq: final_logical,
+                    physical_seq: final_seq,
+                },
+            ));
+        }
+        store.publish_snapshot_at(store_updates, commit_lsn);
+        if let Some(guard) = ram_guard {
+            guard.publish();
+        }
+        drop(states);
+        drop(tx_locks);
         Ok(true)
     }
 
@@ -904,9 +1039,24 @@ impl MemoryStoreRegistry {
         self.tx_log.get().cloned()
     }
 
-    /** Return an immutable MVCC snapshot of every committed MemoryStore table in this database. */
-    pub fn snapshot(&self) -> Arc<BTreeMap<u128, CommittedEntry>> {
-        Arc::clone(&self.snapshot.read().unwrap_or_else(PoisonError::into_inner))
+    /**
+     * Return an immutable MVCC snapshot of every committed MemoryStore table as of `snapshot_lsn`.
+     *
+     * Acquires `snapshot` before `lsn_history` (matching [`Self::publish_snapshot_at`]) so a
+     * concurrent commit cannot interleave between an empty history check and reading `snapshot`.
+     */
+    pub fn snapshot_map_at_lsn(&self, snapshot_lsn: u64) -> Arc<BTreeMap<u128, CommittedEntry>> {
+        let current = self.snapshot.read().unwrap_or_else(PoisonError::into_inner);
+        let history = self
+            .lsn_history
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !history.is_empty()
+            && let Some((_, snap)) = history.range(..=snapshot_lsn).next_back()
+        {
+            return Arc::clone(snap);
+        }
+        Arc::clone(&current)
     }
 
     /**
@@ -921,24 +1071,8 @@ impl MemoryStoreRegistry {
         table_id: u128,
         snapshot_lsn: u64,
     ) -> Option<CommittedEntry> {
-        {
-            let history = self
-                .lsn_history
-                .read()
-                .unwrap_or_else(PoisonError::into_inner);
-            if !history.is_empty()
-                && let Some((_, snap)) = history.range(..=snapshot_lsn).next_back()
-            {
-                return snap.get(&table_id).cloned();
-            }
-        }
-        if let Some(entry) = self
-            .snapshot
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&table_id)
-            .cloned()
-        {
+        let snap = self.snapshot_map_at_lsn(snapshot_lsn);
+        if let Some(entry) = snap.get(&table_id).cloned() {
             return Some(entry);
         }
         self.existing(table_id).map(|t| t.committed_entry())
@@ -1243,5 +1377,133 @@ mod tests {
         drop(guard);
         waiter.join().unwrap();
         assert!(table.lock_dml_unless(|| true).is_some());
+    }
+
+    #[test]
+    fn tx_begin_uses_snapshot_lsn_excluding_later_commits() {
+        use coordinator_files::FileStore;
+
+        let files = Arc::new(coordinator_files::MemFiles::new());
+        let tx_log = TxCommitLog::of(files.as_ref());
+        let store = files.caches().get::<MemoryStoreRegistry>();
+        store.bind_tx_log(Arc::clone(&tx_log));
+
+        let table = store.table(11);
+        let v1 = Arc::new(Version {
+            rows: 1,
+            ..Version::default()
+        });
+        *table.locked() = Arc::clone(&v1);
+        store.publish_snapshot([(
+            11,
+            CommittedEntry {
+                version: Arc::clone(&v1),
+                logical_seq: 1,
+                physical_seq: 1,
+            },
+        )]);
+
+        // Pin snapshot LSN before a concurrent commit publishes v2 at a higher LSN.
+        let pin = tx_log.pin_snapshot();
+        let snapshot_lsn = pin.lsn();
+
+        let ram_guard = tx_log.begin_ram_publish();
+        let commit_lsn = ram_guard.commit_lsn();
+        let v2 = Arc::new(Version {
+            rows: 2,
+            ..Version::default()
+        });
+        *table.locked() = Arc::clone(&v2);
+        store.publish_snapshot_at(
+            [(
+                11,
+                CommittedEntry {
+                    version: Arc::clone(&v2),
+                    logical_seq: 2,
+                    physical_seq: 2,
+                },
+            )],
+            Some(commit_lsn),
+        );
+        ram_guard.publish();
+
+        // A transaction starting with `snapshot_lsn` must observe v1, not v2.
+        let tx_state = crate::tx::MemoryStoreTxState::default();
+        tx_state.begin(files.as_ref(), 42, snapshot_lsn);
+        assert_eq!(tx_state.version_of(11, &table).unwrap().rows, 1);
+        assert_eq!(table.current().rows, 2);
+        drop(pin);
+    }
+
+    #[test]
+    fn single_engine_prepare_tx_aborted_before_commit_log_does_not_resurrect_on_recovery() {
+        use coordinator_columns::ColumnBuffer;
+        use coordinator_files::FileStore;
+        use coordinator_types::Value;
+
+        let dir = std::env::temp_dir().join(format!(
+            "memorystore_tx_prepare_abort_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files: Arc<dyn FileStore> = Arc::new(coordinator_files::DiskFiles::new(&dir));
+        let engine = crate::MemoryStoreEngine::new();
+        let coordinator_sql::Statement::CreateTable(stmt) =
+            &coordinator_sql::parse("CREATE TABLE t (id Int64) ENGINE = MemoryStore")
+                .unwrap()
+                .statements[0]
+        else {
+            unreachable!()
+        };
+        let mut def = coordinator_catalog::table_def_from_ast(stmt, None).unwrap();
+        def.storage.table_id = 77;
+        def.storage.own_files = true;
+        files
+            .create_dir(&coordinator_types::table_data_path(77))
+            .unwrap();
+        let mut write_ctx = coordinator_storage::WriteCtx::new(&files);
+        coordinator_storage::StorageEngine::create_table(&engine, &mut write_ctx, &def).unwrap();
+
+        let tx_state = crate::tx::MemoryStoreTxState::default();
+        tx_state.begin(files.as_ref(), 99, 0);
+        let store = files.caches().get::<MemoryStoreRegistry>();
+        let shared = store.table(77);
+        let schema = shared.schema(&["id".to_string()], &[DataType::Int64]);
+        let mut col = ColumnBuffer::new(&DataType::Int64);
+        col.push(Value::Int64(123)).unwrap();
+        let mut candidate = Version::default();
+        candidate
+            .blocks
+            .push(crate::block::BlockRef::whole(Block::new(
+                1,
+                schema,
+                vec![col],
+            )));
+        candidate.next_block = 2;
+        candidate.recount().unwrap();
+        tx_state
+            .stage_write(files.as_ref(), &def, &shared, candidate)
+            .unwrap();
+
+        // Prepare single-engine (`multi_engine = false`) and abort before `tx_commit.log` records commit.
+        let prepared = tx_state
+            .prepare_tx(files.as_ref(), 99, false, None)
+            .unwrap()
+            .expect("dirty tx prepares");
+        prepared.abort(files.as_ref());
+        drop(files);
+
+        // Fresh open + recovery must not replay the aborted transaction's rows.
+        let reopened: Arc<dyn FileStore> = Arc::new(coordinator_files::DiskFiles::new(&dir));
+        let read_ctx = coordinator_storage::ReadCtx::new(&reopened);
+        coordinator_storage::StorageEngine::recover(&engine, read_ctx, &[&def]).unwrap();
+        let recovered = reopened
+            .caches()
+            .get::<MemoryStoreRegistry>()
+            .existing(77)
+            .expect("table recovered");
+        assert_eq!(recovered.current().rows, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

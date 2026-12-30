@@ -494,6 +494,29 @@ fn right_semi_and_right_anti_joins() {
                 vec![Value::UInt64(4)],
             ]
         );
+
+        // Window functions and QUALIFY Top-N over RIGHT SEMI / RIGHT ANTI must see the full
+        // `left ++ right` register layout (`plan_schema` matches `BlockHashJoin`/`MembershipJoin`).
+        assert_eq!(
+            query_rows(
+                &mut db,
+                "SELECT r.id, r.label, row_number() OVER (ORDER BY r.id) AS rn \
+                 FROM l RIGHT SEMI JOIN r ON l.id = r.id \
+                 QUALIFY rn <= 1 \
+                 ORDER BY r.id"
+            ),
+            vec![vec![Value::UInt64(1), s("r1"), Value::UInt64(1)]]
+        );
+        assert_eq!(
+            query_rows(
+                &mut db,
+                "SELECT r.id, r.label, row_number() OVER (ORDER BY r.id) AS rn \
+                 FROM l RIGHT ANTI JOIN r ON l.id = r.id \
+                 QUALIFY rn <= 1 \
+                 ORDER BY r.id"
+            ),
+            vec![vec![Value::UInt64(3), s("r3"), Value::UInt64(1)]]
+        );
     }
 }
 
@@ -963,5 +986,368 @@ fn recursive_cte_union_distinct_cycles_and_seed_dedup() {
             vec![Value::UInt64(2), s("x")],
             vec![Value::UInt64(2), s("y")],
         ]
+    );
+}
+
+#[test]
+fn range_join_aggregate_handles_neg_inf_suffix_and_nullable_keys() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute("CREATE TABLE rl (k UInt64, v Float64) ENGINE = MemoryStore")
+        .unwrap();
+    db.execute("CREATE TABLE rr (k UInt64, v Float64) ENGINE = MemoryStore")
+        .unwrap();
+    db.execute("INSERT INTO rl VALUES (1, 5.0)").unwrap();
+    db.execute("INSERT INTO rr VALUES (1, -1e308), (1, -1e308), (1, -1e20), (1, 10.0)")
+        .unwrap();
+    assert_eq!(
+        query_rows(
+            &mut db,
+            "SELECT count(), sum(rr.v), sum(rl.v - rr.v) \
+             FROM rl INNER JOIN rr ON rl.k = rr.k AND rl.v < rr.v"
+        ),
+        vec![vec![
+            Value::UInt64(1),
+            Value::Float64(10.0),
+            Value::Float64(-5.0),
+        ]]
+    );
+    assert_eq!(
+        query_rows(
+            &mut db,
+            "SELECT count(), sum(rr.v) \
+             FROM rl INNER JOIN rr ON rl.k = rr.k AND rl.v <= rr.v"
+        ),
+        vec![vec![Value::UInt64(1), Value::Float64(10.0)]]
+    );
+
+    db.execute("CREATE TABLE rln (k Nullable(UInt64), v Float64) ENGINE = MemoryStore")
+        .unwrap();
+    db.execute("CREATE TABLE rrn (k Nullable(UInt64), v Float64) ENGINE = MemoryStore")
+        .unwrap();
+    db.execute("INSERT INTO rln VALUES (NULL, 5.0), (1, 5.0)")
+        .unwrap();
+    db.execute("INSERT INTO rrn VALUES (NULL, 10.0), (1, 10.0)")
+        .unwrap();
+    assert_eq!(
+        query_rows(
+            &mut db,
+            "SELECT count(), sum(rrn.v) \
+             FROM rln INNER JOIN rrn ON rln.k = rrn.k AND rln.v < rrn.v"
+        ),
+        vec![vec![Value::UInt64(1), Value::Float64(10.0)]]
+    );
+}
+
+#[test]
+fn pair_anti_join_aggregate_preserves_null_left_keys() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute("CREATE TABLE pal (id Nullable(UInt64), label String) ENGINE = MemoryStore")
+        .unwrap();
+    db.execute("CREATE TABLE par (id UInt64, label String) ENGINE = MemoryStore")
+        .unwrap();
+    db.execute("INSERT INTO pal VALUES (NULL, 'x'), (1, 'a'), (2, 'b')")
+        .unwrap();
+    db.execute("INSERT INTO par VALUES (1, 'a')").unwrap();
+
+    assert_eq!(
+        query_rows(
+            &mut db,
+            "SELECT count() FROM (SELECT DISTINCT id, label FROM pal) AS l \
+             LEFT ANTI JOIN par AS r ON l.id = r.id AND l.label = r.label"
+        ),
+        vec![vec![Value::UInt64(2)]]
+    );
+    assert_eq!(
+        query_rows(
+            &mut db,
+            "SELECT l.label, count() FROM (SELECT DISTINCT id, label FROM pal) AS l \
+             LEFT ANTI JOIN par AS r ON l.id = r.id AND l.label = r.label \
+             GROUP BY l.label ORDER BY l.label"
+        ),
+        vec![
+            vec![s("b"), Value::UInt64(1)],
+            vec![s("x"), Value::UInt64(1)],
+        ]
+    );
+}
+
+#[test]
+fn direct_join_aggregate_handles_nullable_build_key_for_nonnull_probe_group() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute("CREATE TABLE djl (id Int64, v UInt64) ENGINE = MemoryStore")
+        .unwrap();
+    db.execute("CREATE TABLE djr (id Nullable(Int64), tag String) ENGINE = MemoryStore")
+        .unwrap();
+    db.execute("INSERT INTO djl VALUES (1, 10), (2, 20)")
+        .unwrap();
+    db.execute("INSERT INTO djr VALUES (NULL, 'n'), (1, 'a')")
+        .unwrap();
+
+    assert_eq!(
+        query_rows(
+            &mut db,
+            "SELECT djl.id, count(), sum(djl.v) \
+             FROM djl INNER JOIN djr ON djl.id = djr.id \
+             GROUP BY djl.id ORDER BY djl.id"
+        ),
+        vec![vec![Value::Int64(1), Value::UInt64(1), Value::UInt64(10)]]
+    );
+}
+
+#[test]
+fn join_aggregate_fast_paths_preserve_order_by_nullable_keys_and_range_suffix_sums() {
+    let mut db = Connection::open_in_memory().unwrap();
+
+    db.execute("CREATE TABLE l_ord (id UInt64, val String, ord UInt64) ENGINE = MemoryStore")
+        .unwrap();
+    db.execute("CREATE TABLE r_ord (id UInt64, grp String) ENGINE = MemoryStore")
+        .unwrap();
+    db.execute("INSERT INTO l_ord VALUES (1, 'b', 20), (1, 'a', 10), (2, 'c', 30)")
+        .unwrap();
+    db.execute("INSERT INTO r_ord VALUES (1, 'g1'), (2, 'g2')")
+        .unwrap();
+    assert_eq!(
+        query_rows(
+            &mut db,
+            "SELECT r.grp, groupArray(l.val ORDER BY l.ord ASC) \
+             FROM l_ord AS l INNER JOIN r_ord AS r ON l.id = r.id \
+             GROUP BY r.grp ORDER BY r.grp"
+        ),
+        vec![
+            vec![s("g1"), Value::Array(vec![s("a"), s("b")].into())],
+            vec![s("g2"), Value::Array(vec![s("c")].into())],
+        ]
+    );
+
+    db.execute("CREATE TABLE l_rng_inf (k UInt64, v Float64) ENGINE = MemoryStore")
+        .unwrap();
+    db.execute("CREATE TABLE r_rng_inf (k UInt64, v Float64) ENGINE = MemoryStore")
+        .unwrap();
+    db.execute("INSERT INTO l_rng_inf VALUES (1, 0.0), (2, 1e308)")
+        .unwrap();
+    db.execute("INSERT INTO r_rng_inf VALUES (1, -1.0 / 0.0), (1, 10.0), (2, 1e308), (2, 1e308)")
+        .unwrap();
+    assert_eq!(
+        query_rows(
+            &mut db,
+            "SELECT count(), sum(r.v), sum(r.v - l.v) \
+             FROM l_rng_inf AS l INNER JOIN r_rng_inf AS r \
+             ON l.k = r.k AND l.v < r.v"
+        ),
+        vec![vec![
+            Value::UInt64(1),
+            Value::Float64(10.0),
+            Value::Float64(10.0),
+        ]]
+    );
+    assert_eq!(
+        query_rows(
+            &mut db,
+            "SELECT count(), sum(l.v - r.v) \
+             FROM l_rng_inf AS l INNER JOIN r_rng_inf AS r \
+             ON l.k = r.k AND l.v >= r.v"
+        ),
+        vec![vec![Value::UInt64(3), Value::Float64(f64::INFINITY)]]
+    );
+}
+
+#[test]
+fn asof_join_handles_nullable_computed_and_cast_keys() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute(
+        "CREATE TABLE trades_null ( \
+            id Int64, \
+            sym Nullable(Int32), \
+            ts Nullable(Int32) \
+         ) ENGINE = MemoryStore",
+    )
+    .unwrap();
+    db.execute(
+        "CREATE TABLE quotes_wide ( \
+            sym Int64, \
+            ts Int64, \
+            price Int64 \
+         ) ENGINE = MemoryStore",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO trades_null VALUES \
+            (1, 1, 10), \
+            (2, NULL, 15), \
+            (3, 1, NULL), \
+            (4, 1, 25)",
+    )
+    .unwrap();
+    db.execute("INSERT INTO quotes_wide VALUES (1, 5, 100), (1, 20, 200)")
+        .unwrap();
+
+    assert_eq!(
+        query_rows(
+            &mut db,
+            "SELECT t.id, q.price \
+             FROM trades_null AS t LEFT ASOF JOIN quotes_wide AS q \
+               ON t.sym = q.sym AND t.ts + 0 >= q.ts + 0 \
+             ORDER BY t.id"
+        ),
+        vec![
+            vec![Value::Int64(1), Value::Int64(100)],
+            vec![Value::Int64(2), Value::Null],
+            vec![Value::Int64(3), Value::Null],
+            vec![Value::Int64(4), Value::Int64(200)],
+        ]
+    );
+
+    assert_eq!(
+        query_rows(
+            &mut db,
+            "SELECT t.id, q.price \
+             FROM trades_null AS t ASOF JOIN quotes_wide AS q \
+               ON t.sym + 0 = q.sym AND t.ts >= q.ts \
+             ORDER BY t.id"
+        ),
+        vec![
+            vec![Value::Int64(1), Value::Int64(100)],
+            vec![Value::Int64(4), Value::Int64(200)],
+        ]
+    );
+}
+
+#[test]
+fn direct_join_aggregate_handles_nullable_computed_probe_keys() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute(
+        "CREATE TABLE probe_str ( \
+            id Nullable(Int32), \
+            tag Nullable(String), \
+            score Nullable(Float32) \
+         ) ENGINE = MemoryStore",
+    )
+    .unwrap();
+    db.execute(
+        "CREATE TABLE dim_str ( \
+            id Int64, \
+            tag String, \
+            score Float64, \
+            grp String \
+         ) ENGINE = MemoryStore",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO probe_str \
+         SELECT \
+            if(number % 3 = 0, NULL, to_int32(number % 2)), \
+            if(number % 5 = 0, NULL, if(number % 2 = 0, 'ALPHA', 'BETA')), \
+            if(number % 7 = 0, NULL, to_float32(number % 2)) \
+         FROM numbers(70000)",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO dim_str VALUES \
+            (0, 'alpha', 0.0, 'g0'), \
+            (1, 'beta', 1.0, 'g1')",
+    )
+    .unwrap();
+
+    let str_rows = query_rows(
+        &mut db,
+        "SELECT d.grp, count() \
+         FROM probe_str AS p INNER JOIN dim_str AS d \
+           ON lower(p.tag) = d.tag \
+         GROUP BY d.grp \
+         ORDER BY d.grp",
+    );
+    assert_eq!(str_rows.len(), 2);
+    assert_eq!(str_rows[0], vec![s("g0"), Value::UInt64(28_000)]);
+    assert_eq!(str_rows[1], vec![s("g1"), Value::UInt64(28_000)]);
+
+    let text_int_rows = query_rows(
+        &mut db,
+        "SELECT d.grp, count() \
+         FROM probe_str AS p INNER JOIN dim_str AS d \
+           ON p.id = d.id AND lower(p.tag) = d.tag \
+         GROUP BY d.grp \
+         ORDER BY d.grp",
+    );
+    assert_eq!(
+        text_int_rows,
+        vec![
+            vec![s("g0"), Value::UInt64(18_667)],
+            vec![s("g1"), Value::UInt64(18_666)],
+        ]
+    );
+
+    let float_int_rows = query_rows(
+        &mut db,
+        "SELECT d.grp, count() \
+         FROM probe_str AS p INNER JOIN dim_str AS d \
+           ON p.id = d.id AND p.score = d.score \
+         GROUP BY d.grp \
+         ORDER BY d.grp",
+    );
+    assert_eq!(
+        float_int_rows,
+        vec![
+            vec![s("g0"), Value::UInt64(20_000)],
+            vec![s("g1"), Value::UInt64(20_000)],
+        ]
+    );
+}
+
+#[test]
+fn window_fast_paths_handle_constant_float64_and_bool_columns() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute("CREATE TABLE win_const (p UInt64, ord UInt64) ENGINE = MemoryStore")
+        .unwrap();
+    db.execute("INSERT INTO win_const VALUES (1, 10), (1, 20), (2, 30)")
+        .unwrap();
+
+    assert_eq!(
+        query_rows(
+            &mut db,
+            "SELECT count(), sum(v) \
+             FROM ( \
+                 SELECT p, v, avg(v) OVER (PARTITION BY p) AS a \
+                 FROM (SELECT p, to_float64(2.5) AS v FROM win_const) \
+             ) \
+             WHERE v >= a"
+        ),
+        vec![vec![Value::UInt64(3), Value::Float64(7.5)]]
+    );
+
+    assert_eq!(
+        query_rows(
+            &mut db,
+            "SELECT count(), sum(prev_v) \
+             FROM ( \
+                 SELECT lag(v, 1, 0.0) OVER (PARTITION BY p ORDER BY flag, ord) AS prev_v \
+                 FROM (SELECT p, ord, true AS flag, to_float64(4.0) AS v FROM win_const) \
+             )"
+        ),
+        vec![vec![Value::UInt64(3), Value::Float64(4.0)]]
+    );
+
+    assert_eq!(
+        query_rows(
+            &mut db,
+            "SELECT count() \
+             FROM ( \
+                 SELECT p, v, rank() OVER (PARTITION BY p ORDER BY v) AS rk \
+                 FROM (SELECT p, to_float64(1.0) AS v FROM win_const) \
+             ) \
+             WHERE rk = 1"
+        ),
+        vec![vec![Value::UInt64(3)]]
+    );
+
+    assert_eq!(
+        query_rows(
+            &mut db,
+            "SELECT sum(s) \
+             FROM ( \
+                 SELECT sum(v) OVER (PARTITION BY p ORDER BY ord RANGE BETWEEN CURRENT ROW AND CURRENT ROW) AS s \
+                 FROM (SELECT p, ord, to_float64(3.0) AS v FROM win_const) \
+             )"
+        ),
+        vec![vec![Value::Float64(9.0)]]
     );
 }

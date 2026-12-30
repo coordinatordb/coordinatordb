@@ -32,7 +32,7 @@ use roaring::RoaringBitmap;
 
 use crate::codec::{SegmentMeta, read_all_file, write_all_file};
 use crate::segment::Segment;
-use crate::store::{Manifest, VectorStoreRegistry, Version};
+use crate::store::{Manifest, SharedTable, VectorStoreRegistry, Version, VersionLease};
 
 static NEXT_RESTORE_TMP: AtomicU64 = AtomicU64::new(1);
 
@@ -47,15 +47,25 @@ enum RestoreSessionState {
 /**
  * RAII handle holding a `VectorStore` table's pinned snapshot for online backup.
  *
- * Dropping this handle immediately releases the table's [`Version`] and [`SnapshotPin`],
- * unblocking `retire_after_readers` cleanup for superseded segments of this table.
+ * Dropping this handle immediately releases the table's [`VersionLease`], [`Version`], and
+ * [`SnapshotPin`], unblocking deferred cleanup for superseded segments and tombstones.
  */
 pub(crate) struct VectorStoreBackupHandle {
+    files: Arc<dyn FileStore>,
+    shared: Arc<SharedTable>,
     _snapshot_pin: SnapshotPin,
     _version: Arc<Version>,
+    lease: Option<VersionLease>,
     units: Vec<BackupUnit>,
     inline_files: Vec<BackupInlineFile>,
     pinned_bytes: u64,
+}
+
+impl Drop for VectorStoreBackupHandle {
+    fn drop(&mut self) {
+        drop(self.lease.take());
+        self.shared.prune_lsn_history(self.files.as_ref());
+    }
 }
 
 impl TableBackupHandle for VectorStoreBackupHandle {
@@ -89,13 +99,31 @@ pub(crate) fn table_has_data(files: &dyn FileStore, table: &TableDef) -> Result<
     if let Some(shared) = reg.existing(table.storage.table_id) {
         return Ok(shared.current().total_rows() > 0);
     }
-    let manifest_path = format!("{}/manifest.bin", table_data_path(table.storage.table_id));
+    let root = table_data_path(table.storage.table_id);
+    let manifest_path = format!("{root}/manifest.bin");
     if !files.exists(&manifest_path)? {
         return Ok(false);
     }
     let bytes = read_all_file(files, &manifest_path)?;
     let manifest = Manifest::decode(&bytes)?;
-    Ok(!manifest.entries.is_empty())
+    for entry in &manifest.entries {
+        let seg_dir = format!("{root}/seg_{:012}", entry.seg_id);
+        let meta_bytes = read_all_file(files, &format!("{seg_dir}/meta.bin"))?;
+        let meta = SegmentMeta::decode(&meta_bytes)?;
+        let deleted = if entry.tomb_rev > 0 {
+            let tomb_bytes =
+                read_all_file(files, &format!("{seg_dir}/tomb_{:08}.roar", entry.tomb_rev))?;
+            let bm = RoaringBitmap::deserialize_from(tomb_bytes.as_slice())
+                .map_err(|e| Error::format(format!("corrupt VectorStore tombstones: {e}")))?;
+            bm.len()
+        } else {
+            0
+        };
+        if u64::from(meta.row_count) > deleted {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /**
@@ -123,10 +151,9 @@ pub(crate) fn pin_table_backup(
         ));
     }
 
-    let table_id = table.storage.table_id;
     let snapshot_pin = files.snapshots().pin();
     let reg = files.caches().get::<VectorStoreRegistry>();
-    let shared = reg.table(table_id);
+    let shared = reg.open_or_recover(files, table)?;
     if shared.is_gone() {
         return Err(Error::new(
             ErrorCode::UnknownTable,
@@ -134,7 +161,7 @@ pub(crate) fn pin_table_backup(
         ));
     }
 
-    let version = shared.version_at_lsn(snapshot_lsn);
+    let (version, lease) = shared.version_at_lsn_leased(files, snapshot_lsn);
     let manifest_bytes = Manifest::from_version(&version).encode();
     let mut pinned_bytes = manifest_bytes.len() as u64;
     let inline_files = vec![BackupInlineFile {
@@ -178,8 +205,11 @@ pub(crate) fn pin_table_backup(
     }
 
     Ok(Box::new(VectorStoreBackupHandle {
+        files: Arc::clone(files),
+        shared,
         _snapshot_pin: snapshot_pin,
         _version: version,
+        lease: Some(lease),
         units,
         inline_files,
         pinned_bytes,
@@ -265,6 +295,11 @@ pub(crate) fn restore_table_begin(
     }
     let root = table_data_path(table.storage.table_id);
     files.create_dir(&root)?;
+    // Recover any existing persisted manifest BEFORE staging `tmp_restore_*` directories so
+    // cold tables do not wipe/collide with existing segments on APPEND/REPLACE and startup
+    // orphan cleanup does not sweep our freshly staged restore directories.
+    let reg = files.caches().get::<VectorStoreRegistry>();
+    let _ = reg.open_or_recover(files, table)?;
     Ok(Box::new(VectorStoreRestoreSession {
         files: Arc::clone(files),
         table: table.clone(),
@@ -1276,5 +1311,223 @@ mod tests {
             .list(&coordinator_types::table_data_path(def.storage.table_id))
             .unwrap();
         assert!(entries.iter().all(|e| !e.starts_with("tmp_restore_")));
+    }
+
+    #[test]
+    fn compaction_and_delete_between_lsn_pin_and_pin_table_backup_keep_files_alive_after_phase2_drop()
+     {
+        let files: Arc<dyn FileStore> = Arc::new(MemFiles::new());
+        let dst_files: Arc<dyn FileStore> = Arc::new(MemFiles::new());
+        let engine = VectorStoreEngine::new();
+        let def = make_search_table(50, "race_vs");
+        let dst_def = make_search_table(51, "race_vs_dst");
+        engine
+            .create_table(&mut WriteCtx::new(&files), &def)
+            .unwrap();
+        engine
+            .create_table(&mut WriteCtx::new(&dst_files), &dst_def)
+            .unwrap();
+
+        insert_rows(
+            &engine,
+            &files,
+            &def,
+            vec![
+                vec![
+                    Value::Int64(1),
+                    Value::string("row one"),
+                    Value::Array(
+                        vec![
+                            Value::Float64(1.0),
+                            Value::Float64(0.0),
+                            Value::Float64(0.0),
+                            Value::Float64(0.0),
+                        ]
+                        .into(),
+                    ),
+                ],
+                vec![
+                    Value::Int64(2),
+                    Value::string("row two"),
+                    Value::Array(
+                        vec![
+                            Value::Float64(0.0),
+                            Value::Float64(1.0),
+                            Value::Float64(0.0),
+                            Value::Float64(0.0),
+                        ]
+                        .into(),
+                    ),
+                ],
+                vec![
+                    Value::Int64(3),
+                    Value::string("row three"),
+                    Value::Array(
+                        vec![
+                            Value::Float64(0.0),
+                            Value::Float64(0.0),
+                            Value::Float64(1.0),
+                            Value::Float64(0.0),
+                        ]
+                        .into(),
+                    ),
+                ],
+            ],
+        );
+        // Delete row 3 BEFORE the backup snapshot so seg_1 has `tomb_00000001.roar`.
+        delete_by_id(&engine, &files, &def, 3);
+
+        // Phase 2 begins (mirrors `backup/runner.rs`): pin both `phase2_pin` and `lsn_guard`.
+        let phase2_pin = files.snapshots().pin();
+        let lsn_guard = TxCommitLog::of(files.as_ref()).pin_snapshot();
+        let snapshot_lsn = lsn_guard.lsn();
+
+        // Concurrent DELETE (bumps tomb_rev 1 -> 2, retiring `tomb_00000001.roar`) AND
+        // concurrent INSERT + compaction (retiring `seg_000000000001`) arrive AFTER
+        // `snapshot_lsn` was captured and BEFORE `pin_table_backup` runs!
+        delete_by_id(&engine, &files, &def, 2);
+        insert_rows(
+            &engine,
+            &files,
+            &def,
+            vec![vec![
+                Value::Int64(4),
+                Value::string("row four after snapshot"),
+                Value::Array(
+                    vec![
+                        Value::Float64(0.0),
+                        Value::Float64(0.0),
+                        Value::Float64(0.0),
+                        Value::Float64(1.0),
+                    ]
+                    .into(),
+                ),
+            ]],
+        );
+        let shared = files
+            .caches()
+            .get::<VectorStoreRegistry>()
+            .table(def.storage.table_id);
+        assert!(compact_all(&files, &shared, &def, Settings::default(), None).unwrap());
+
+        // Now Phase 2 calls `pin_table_backup` and immediately drops `lsn_guard` + `phase2_pin`.
+        let handle = engine
+            .pin_table_backup(&files, &def, snapshot_lsn, None)
+            .unwrap();
+        drop(lsn_guard);
+        drop(phase2_pin);
+
+        assert_eq!(handle.units().len(), 1);
+        let pinned_seg_dir = format!(
+            "{}/{}",
+            coordinator_types::table_data_path(def.storage.table_id),
+            handle.units()[0].name
+        );
+        assert!(
+            files.exists(&pinned_seg_dir).unwrap(),
+            "leased segment directory must remain intact after phase2_pin drops"
+        );
+        assert!(
+            files
+                .exists(&format!("{pinned_seg_dir}/tomb_00000001.roar"))
+                .unwrap(),
+            "leased tombstone revision must remain intact after phase2_pin drops"
+        );
+
+        // Phase 4 copies the pinned unit and restores exact pre-delete/pre-compaction rows [1, 2].
+        let mut session = engine
+            .restore_table_begin(&dst_files, &dst_def, RestoreTableMode::Create, None)
+            .unwrap();
+        copy_backup_to_restore(&files, &dst_files, handle.as_ref(), session.as_mut());
+        session.commit(false).unwrap();
+        assert_eq!(scan_ids(&engine, &dst_files, &dst_def), vec![1, 2]);
+
+        // Dropping the backup handle releases the VersionLease and immediately reclaims the segment.
+        drop(handle);
+        assert!(
+            !files.exists(&pinned_seg_dir).unwrap(),
+            "dropping backup handle must immediately reclaim deferred segment directory"
+        );
+    }
+
+    #[test]
+    fn cold_table_backup_append_restore_and_all_tombstoned_has_data() {
+        let dir =
+            std::env::temp_dir().join(format!("coordinator_vs_backup_cold_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src_def = make_search_table(60, "cold_src");
+        let engine = VectorStoreEngine::new();
+
+        // Populate `src_def` on disk, then drop the FileStore (clearing `VectorStoreRegistry`).
+        {
+            let files: Arc<dyn FileStore> = Arc::new(coordinator_files::DiskFiles::new(&dir));
+            engine
+                .create_table(&mut WriteCtx::new(&files), &src_def)
+                .unwrap();
+            insert_rows(
+                &engine,
+                &files,
+                &src_def,
+                vec![vec![
+                    Value::Int64(10),
+                    Value::string("persisted cold row"),
+                    Value::Array(
+                        vec![
+                            Value::Float64(1.0),
+                            Value::Float64(0.0),
+                            Value::Float64(0.0),
+                            Value::Float64(0.0),
+                        ]
+                        .into(),
+                    ),
+                ]],
+            );
+        }
+
+        // Open a brand-new `DiskFiles` handle with an empty cache (no prior `recover` / `open_table`).
+        let cold_files: Arc<dyn FileStore> = Arc::new(coordinator_files::DiskFiles::new(&dir));
+        assert!(
+            engine
+                .backup_table_has_data(cold_files.as_ref(), &src_def)
+                .unwrap()
+        );
+        let handle = engine
+            .pin_table_backup(&cold_files, &src_def, u64::MAX, None)
+            .unwrap();
+        assert_eq!(
+            handle.units().len(),
+            1,
+            "cold backup must recover manifest.bin instead of emitting 0 segments"
+        );
+
+        // Append-restore onto the same cold table via a fresh handle (empty cache) must preserve
+        // existing row 10 and allocate a non-colliding segment ID.
+        let cold_files2: Arc<dyn FileStore> = Arc::new(coordinator_files::DiskFiles::new(&dir));
+        let mut append_session = engine
+            .restore_table_begin(&cold_files2, &src_def, RestoreTableMode::Append, None)
+            .unwrap();
+        copy_backup_to_restore(
+            &cold_files,
+            &cold_files2,
+            handle.as_ref(),
+            append_session.as_mut(),
+        );
+        append_session.commit(false).unwrap();
+        assert_eq!(scan_ids(&engine, &cold_files2, &src_def), vec![10, 10]);
+
+        // Deleting all rows and reopening cold must report `backup_table_has_data == false`.
+        delete_by_id(&engine, &cold_files2, &src_def, 10);
+        drop(handle);
+        drop(cold_files);
+        drop(cold_files2);
+
+        let cold_files3: Arc<dyn FileStore> = Arc::new(coordinator_files::DiskFiles::new(&dir));
+        assert!(
+            !engine
+                .backup_table_has_data(cold_files3.as_ref(), &src_def)
+                .unwrap(),
+            "cold table with all rows tombstoned must report no live data"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

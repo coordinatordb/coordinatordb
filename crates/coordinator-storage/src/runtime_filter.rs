@@ -2632,6 +2632,9 @@ impl RuntimeFilterBuilder {
             }
         }
         initial_hashes.push(triggering_hash);
+        // Release the exact small-set heap buffers before resizing the memory reservation
+        // to the promoted representation so `SmallKeySet::Bytes` bytes are not double-counted.
+        drop(set);
 
         if let Some(est) = self.expected_keys
             && est > SMALL_SET_MAX_KEYS
@@ -2648,7 +2651,8 @@ impl RuntimeFilterBuilder {
         let max_by_bytes = (self.max_bytes / std::mem::size_of::<u64>()).max(128);
         let cap = max_by_bytes.min(MAX_HASH_BUFFER_LEN);
         let initial_bytes = (initial_hashes.capacity() * std::mem::size_of::<u64>()) as u64;
-        if self.reservation.grow(initial_bytes).is_err() {
+        let env_bytes = self.min_max.as_ref().map_or(0, MinMaxEnvelope::heap_bytes);
+        if !self.resize_reservation(initial_bytes.saturating_add(env_bytes)) {
             // Try direct bloom at maximum affordable size before bypassing.
             let min_blocks = choose_block_count(initial_hashes.len() as u64, self.max_blocks);
             match min_blocks {
@@ -2666,15 +2670,10 @@ impl RuntimeFilterBuilder {
 
     fn install_direct_bloom(&mut self, blocks: usize, initial_hashes: &[u64]) {
         let bloom_bytes = (blocks * BLOOM_BLOCK_BYTES) as u64;
-        let current = self.reservation.bytes();
-        if bloom_bytes > current {
-            if self.reservation.grow(bloom_bytes - current).is_err() {
-                self.mark_bypassed();
-                return;
-            }
-        } else if current > bloom_bytes {
-            self.reservation.shrink(current - bloom_bytes);
-            self.reservation.settle();
+        let env_bytes = self.min_max.as_ref().map_or(0, MinMaxEnvelope::heap_bytes);
+        if !self.resize_reservation(bloom_bytes.saturating_add(env_bytes)) {
+            self.mark_bypassed();
+            return;
         }
         let mut bloom = SplitBlockBloom::with_blocks(blocks);
         let max_useful_keys = bloom.max_useful_keys();
@@ -2734,9 +2733,20 @@ impl RuntimeFilterBuilder {
                         }
                     } else {
                         let target_bytes = (next_cap * std::mem::size_of::<u64>()) as u64;
+                        let env_bytes = self.min_max.as_ref().map_or(0, MinMaxEnvelope::heap_bytes);
+                        let target_total = target_bytes.saturating_add(env_bytes);
                         if target_bytes > *reserved_bytes {
-                            let delta = target_bytes - *reserved_bytes;
-                            if self.reservation.grow(delta).is_err() {
+                            let current = self.reservation.bytes();
+                            let grew = if target_total > current {
+                                self.reservation.grow(target_total - current).is_ok()
+                            } else {
+                                if current > target_total {
+                                    self.reservation.shrink(current - target_total);
+                                    self.reservation.settle();
+                                }
+                                true
+                            };
+                            if !grew {
                                 // Budget cannot hold a larger hash buffer; compact and try Bloom.
                                 hashes.sort_unstable();
                                 hashes.dedup();
@@ -3459,5 +3469,36 @@ mod tests {
         assert!(stats.rows.is_none());
         assert!(stats.total_bytes.is_none());
         assert!(stats.columns.is_empty());
+    }
+
+    #[test]
+    fn bytes_small_set_promotion_releases_prior_reservation_under_tight_budget() {
+        // Budget fits ~15 large strings in SmallKeySet::Bytes, then forces spill to HashBuffer
+        // (which only needs ~256 bytes for hashes + 0 envelope bytes because strings > 256 B).
+        let mem = MemoryTracker::new(8 * 1024);
+        let mut builder = RuntimeFilterBuilder::new(DataType::String, 64 * 1024, &mem);
+        let mut keys = Vec::new();
+        for i in 0..40usize {
+            let key = format!("key-{i:04}-{}", "x".repeat(500));
+            builder.insert_bytes(key.as_bytes());
+            keys.push(key);
+        }
+        assert!(
+            !builder.is_bypassed(),
+            "spilling from SmallKeySet::Bytes must shrink old string reservation instead of bypassing"
+        );
+        assert!(
+            mem.used() < 4 * 1024,
+            "promoted HashBuffer reservation ({}) must not retain old SmallKeySet::Bytes bytes",
+            mem.used()
+        );
+
+        let filter = builder.build(15);
+        let data = filter.data().expect("filter must be Ready");
+        assert!(data.bloom().is_some());
+        assert_eq!(mem.used(), data.memory_bytes());
+        for key in &keys {
+            assert!(filter.may_contain_bytes(key.as_bytes()));
+        }
     }
 }

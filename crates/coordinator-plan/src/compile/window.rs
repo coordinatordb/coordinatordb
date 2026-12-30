@@ -602,12 +602,15 @@ fn bind_arg_list(inner: &Scope, ctx: &mut PlanCtx, args: &FunctionArgs) -> Resul
 
 /**
  * Bind the integer argument `e` of the window function `name` — its `what` (the `ntile`
- * count, an offset, the `nth_value` row number).
+ * count, an offset, the `nth_value` row number). The executor evaluates this argument
+ * once per window with no input row, so it must be a statement-level constant.
  *
  * # Errors
  *
- * `ILLEGAL_TYPE_OF_ARGUMENT` when `e`'s type is no integer (`lag(x, 1.5)`); every
- * binder error of `e`.
+ * * `ILLEGAL_TYPE_OF_ARGUMENT` when `e`'s type is no integer (`lag(x, 1.5)`).
+ * * `INVALID_ARGUMENT` when `e` references a column, correlated subquery, or
+ *   non-deterministic function.
+ * * Every binder error of `e`.
  */
 fn integer_arg(
     inner: &Scope,
@@ -621,6 +624,12 @@ fn integer_arg(
         return Err(Error::new(
             ErrorCode::IllegalTypeOfArgument,
             format!("the {what} of {name}() must be an integer, {} given", b.ty),
+        ));
+    }
+    if !super::select::limit_expr_is_constant(ctx, &b.expr) {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!("the {what} of {name}() must be a constant expression"),
         ));
     }
     Ok(b.expr)
@@ -722,16 +731,40 @@ fn bind_frame(
  *
  * # Errors
  *
- * Every binder error from the offset expression propagates unchanged.
+ * * `INVALID_ARGUMENT` when an offset expression references a column, correlated
+ *   subquery, or non-deterministic function.
+ * * Every binder error from the offset expression propagates unchanged.
  */
 fn bind_frame_bound(inner: &Scope, ctx: &mut PlanCtx, b: &AstFrameBound) -> Result<FrameBound> {
     Ok(match b {
         AstFrameBound::UnboundedPreceding => FrameBound::UnboundedPreceding,
-        AstFrameBound::Preceding(e) => FrameBound::Preceding(bind_expr(inner, ctx, e)?),
+        AstFrameBound::Preceding(e) => FrameBound::Preceding(bind_frame_offset(inner, ctx, e)?),
         AstFrameBound::CurrentRow => FrameBound::CurrentRow,
-        AstFrameBound::Following(e) => FrameBound::Following(bind_expr(inner, ctx, e)?),
+        AstFrameBound::Following(e) => FrameBound::Following(bind_frame_offset(inner, ctx, e)?),
         AstFrameBound::UnboundedFollowing => FrameBound::UnboundedFollowing,
     })
+}
+
+/**
+ * Bind one `PRECEDING`/`FOLLOWING` frame offset and verify that it is a statement-level
+ * constant. The window executor evaluates frame bounds once before partitioning without
+ * an input row, so column references or correlated subqueries would otherwise fail with
+ * an internal out-of-range register error at runtime.
+ *
+ * # Errors
+ *
+ * * `INVALID_ARGUMENT` - `e` is not a statement-level constant.
+ * * Every binder error of `e`.
+ */
+fn bind_frame_offset(inner: &Scope, ctx: &mut PlanCtx, e: &Expr) -> Result<EvalExpr> {
+    let expr = bind_expr(inner, ctx, e)?;
+    if !super::select::limit_expr_is_constant(ctx, &expr) {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "window frame offset must be a constant expression",
+        ));
+    }
+    Ok(expr)
 }
 
 /**
@@ -1623,5 +1656,33 @@ mod tests {
             )
             .contains("misuse of window function")
         );
+    }
+
+    #[test]
+    fn window_counts_and_frame_offsets_reject_non_constant_expressions() {
+        for sql in [
+            "SELECT ntile(v) OVER (ORDER BY id) FROM t",
+            "SELECT lag(v, id) OVER (ORDER BY id) FROM t",
+            "SELECT lead(v, id) OVER (ORDER BY id) FROM t",
+            "SELECT nth_value(v, id) OVER (ORDER BY id) FROM t",
+            "SELECT sum(v) OVER (ORDER BY id ROWS BETWEEN id PRECEDING AND CURRENT ROW) FROM t",
+            "SELECT sum(v) OVER (ORDER BY id RANGE BETWEEN CURRENT ROW AND v FOLLOWING) FROM t",
+            "SELECT ntile((SELECT id)) OVER (ORDER BY id) FROM t",
+            "SELECT sum(v) OVER (ORDER BY id ROWS BETWEEN (SELECT id) PRECEDING AND CURRENT ROW) FROM t",
+        ] {
+            let msg = plan_err(sql, ErrorCode::InvalidArgument);
+            assert!(msg.contains("constant"), "{sql}: got {msg}");
+        }
+        // Statement-level constant expressions (including arithmetic, uncorrelated subqueries,
+        // and constant SELECT aliases) continue to bind cleanly.
+        for sql in [
+            "SELECT ntile(1 + 1) OVER (ORDER BY id) FROM t",
+            "SELECT lag(v, (SELECT 1)) OVER (ORDER BY id) FROM t",
+            "SELECT nth_value(v, 1 + 1) OVER (ORDER BY id) FROM t",
+            "SELECT 2 AS k, ntile(k) OVER (ORDER BY id) FROM t",
+            "SELECT sum(v) OVER (ORDER BY id ROWS BETWEEN 1 + 1 PRECEDING AND (SELECT 1) FOLLOWING) FROM t",
+        ] {
+            let _ = plan(sql);
+        }
     }
 }

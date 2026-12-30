@@ -351,8 +351,17 @@ impl ArrowDecoder {
     }
 
     fn set_memory(&mut self, memory: &MemoryTracker) -> Result<()> {
-        if let Self::Protocol { source, .. } = self {
+        if let Self::Protocol {
+            source,
+            pending,
+            memory: protocol_memory,
+            ..
+        } = self
+        {
             source.set_memory(memory)?;
+            pending.set_memory(memory)?;
+            *protocol_memory = memory.clone();
+            return Ok(());
         }
         self.pending_mut().set_memory(memory)
     }
@@ -1024,5 +1033,59 @@ mod tests {
         assert!(total > 0);
         drop(parquet_decoder);
         assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn protocol_set_memory_rebinds_stream_reader_and_output_budget() {
+        let initial = MemoryTracker::new(1024 * 1024);
+        let statement = MemoryTracker::new(1024 * 1024);
+        let input = vec![
+            InputColumn::new("id", DataType::Int32),
+            InputColumn::new("name", DataType::String.make_nullable()),
+        ];
+        let mut decoder = NativeArrowDecoder::new(
+            InputFormat::resolve("arrow_stream").unwrap(),
+            input,
+            InputConfig::default(),
+            &FormatOptions::default(),
+            None,
+            initial.clone(),
+        )
+        .unwrap();
+        decoder.set_memory(&statement).unwrap();
+        let decoded = decoder
+            .push(include_bytes!(
+                "../../../coordinator/tests/golden/formats/simple.arrowstream"
+            ))
+            .unwrap();
+        assert!(!decoded.is_empty());
+        assert_eq!(initial.peak(), 0);
+        assert!(statement.peak() > 0);
+        assert_eq!(statement.used(), 0);
+
+        let tight = MemoryTracker::new(1_024);
+        let dict_input = vec![
+            InputColumn::new("id", DataType::Int32),
+            InputColumn::new(
+                "name",
+                DataType::from_name("LowCardinality(Nullable(String))").unwrap(),
+            ),
+        ];
+        let mut dict_decoder = NativeArrowDecoder::new(
+            InputFormat::resolve("arrow_stream").unwrap(),
+            dict_input,
+            InputConfig::default(),
+            &FormatOptions::default(),
+            None,
+            MemoryTracker::unlimited(),
+        )
+        .unwrap();
+        dict_decoder.set_memory(&tight).unwrap();
+        let error = dict_decoder
+            .push(include_bytes!(
+                "../../../coordinator/tests/golden/formats/dictionary.arrowstream"
+            ))
+            .unwrap_err();
+        assert_eq!(error.error_code(), ErrorCode::QueryMemoryLimitExceeded);
     }
 }

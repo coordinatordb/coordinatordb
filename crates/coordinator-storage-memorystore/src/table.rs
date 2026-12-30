@@ -910,78 +910,94 @@ impl StorageTable for MemoryStoreTable {
             if let Some(program) = &ttl {
                 let _ = crate::ttl::apply_locked(&self.table, &self.def, program, &self.observer)?;
             }
-            let version = self.table.current();
-            let block_count = version.blocks.iter().count();
-            if final_
-                && !self.def.skipping_indexes().is_empty()
-                && block_count > 1
-                && version.rows > 0
-            {
-                let schema = self.table.schema(&self.names, &self.types);
-                let mut columns: Vec<ColumnBuffer> =
-                    self.types.iter().map(ColumnBuffer::new).collect();
-                for block_ref in version.blocks.iter() {
-                    let removed = block_ref.removed.as_deref();
-                    let sources: Vec<crate::columns::ColumnSource> = self
-                        .names
-                        .iter()
-                        .zip(&self.types)
-                        .map(|(name, ty)| {
-                            crate::columns::ColumnSource::of(&block_ref.block.schema, name, ty)
-                        })
-                        .collect::<Result<_>>()?;
-                    for row in 0..block_ref.block.rows {
-                        if removed.is_some_and(|m| m.contains(row)) {
-                            continue;
-                        }
-                        for (col_idx, source) in sources.iter().enumerate() {
-                            match source {
-                                crate::columns::ColumnSource::Stored { index, cast: None } => {
-                                    columns[col_idx].push_from(
-                                        &block_ref.block.columns[*index],
-                                        row as usize,
-                                    )?;
-                                }
-                                other => {
-                                    columns[col_idx].push(
-                                        other.value(&block_ref.block.columns, row as usize)?,
-                                    )?;
+            if final_ && !self.def.skipping_indexes().is_empty() {
+                let mut merged_version = None;
+                for _ in 0..8 {
+                    let version = self.table.current();
+                    let source_blocks: Vec<BlockRef> = version.blocks.iter().cloned().collect();
+                    if source_blocks.len() <= 1 || version.rows == 0 {
+                        break;
+                    }
+                    let schema = self.table.schema(&self.names, &self.types);
+                    let mut columns: Vec<ColumnBuffer> =
+                        self.types.iter().map(ColumnBuffer::new).collect();
+                    for block_ref in &source_blocks {
+                        let removed = block_ref.removed.as_deref();
+                        let sources: Vec<crate::columns::ColumnSource> = self
+                            .names
+                            .iter()
+                            .zip(&self.types)
+                            .map(|(name, ty)| {
+                                crate::columns::ColumnSource::of(&block_ref.block.schema, name, ty)
+                            })
+                            .collect::<Result<_>>()?;
+                        for row in 0..block_ref.block.rows {
+                            if removed.is_some_and(|m| m.contains(row)) {
+                                continue;
+                            }
+                            for (col_idx, source) in sources.iter().enumerate() {
+                                match source {
+                                    crate::columns::ColumnSource::Stored { index, cast: None } => {
+                                        columns[col_idx].push_from(
+                                            &block_ref.block.columns[*index],
+                                            row as usize,
+                                        )?;
+                                    }
+                                    other => {
+                                        columns[col_idx].push(
+                                            other.value(&block_ref.block.columns, row as usize)?,
+                                        )?;
+                                    }
                                 }
                             }
                         }
                     }
+                    if let Some(new_version) = publish_merged_blocks(
+                        &self.table,
+                        &self.def.name,
+                        &self.observer,
+                        &schema,
+                        &source_blocks,
+                        columns,
+                    )? {
+                        merged_version = Some(new_version);
+                        break;
+                    }
                 }
-                let (_, new_version) =
-                    self.table
-                        .commit_physical(&self.def.name, &self.observer, |base| {
-                            let mut next = Version {
-                                next_block: base.next_block,
-                                ..Version::default()
-                            };
-                            let mut change = VersionChange::new(base);
-                            change.removals.extend(base.blocks.iter().map(BlockRef::id));
-                            let merged = Block::new(next.next_block, Arc::clone(&schema), columns);
-                            let merged_ref = BlockRef::whole(merged);
-                            next.rows = merged_ref.block.rows;
-                            next.bytes = merged_ref.block.bytes;
-                            next.next_block += 1;
-                            next.blocks.push(merged_ref.clone());
-                            change.adds.push(merged_ref);
-                            change.next_block = next.next_block;
-                            Ok(Prepared {
-                                version: next,
-                                change,
-                                value: (),
-                            })
-                        })?;
-                self.table.search_cache().retain_version(&new_version);
-                if !self.def.skipping_indexes().is_empty() {
+                if let Some(new_version) = merged_version {
+                    self.table.search_cache().retain_version(&new_version);
                     let blocks: Vec<BlockRef> = new_version.blocks.iter().cloned().collect();
                     self.table
                         .search_cache()
                         .warm_blocks(ctx.files(), &self.def, &blocks)?;
+                } else {
+                    let version = self.table.current();
+                    let blocks: Vec<BlockRef> = version
+                        .blocks
+                        .iter()
+                        .filter(|b| b.deleted > 0)
+                        .cloned()
+                        .collect();
+                    if !blocks.is_empty() {
+                        let Some(rewritten) = compact::rewrite(&blocks, || false)? else {
+                            return Ok(());
+                        };
+                        let applied = compact::publish(
+                            &self.table,
+                            &self.def.name,
+                            &blocks,
+                            rewritten,
+                            &self.observer,
+                        )?;
+                        if let Some(observer) = &self.observer {
+                            observer.rewritten(&self.def.name, applied);
+                        }
+                        let current = self.table.current();
+                        self.table.search_cache().retain_version(&current);
+                    }
                 }
             } else {
+                let version = self.table.current();
                 let blocks: Vec<BlockRef> = version
                     .blocks
                     .iter()
@@ -1530,5 +1546,141 @@ impl StorageTable for MemoryStoreTable {
             })
         })?;
         Ok(0)
+    }
+}
+
+/**
+ * Atomically replace `source_blocks` with `merged_columns` in `table` if and only if
+ * every block in `source_blocks` is still held unchanged in `base`.
+ *
+ * Concurrently appended blocks that are not in `source_blocks` are preserved untouched;
+ * if any block in `source_blocks` was concurrently modified or removed, returns `Ok(None)`
+ * so the caller can retry on the newer version without losing or resurrecting rows.
+ */
+fn publish_merged_blocks(
+    table: &MemTable,
+    name: &str,
+    observer: &Option<Arc<dyn Observer>>,
+    schema: &Arc<crate::block::BlockSchema>,
+    source_blocks: &[BlockRef],
+    merged_columns: Vec<ColumnBuffer>,
+) -> Result<Option<Arc<Version>>> {
+    let (committed, version) = table.commit_physical(name, observer, |base| {
+        if !source_blocks.iter().all(|old| base.holds(old)) {
+            return Ok(Prepared {
+                version: base.clone(),
+                change: VersionChange::new(base),
+                value: false,
+            });
+        }
+        let next_block = base
+            .next_block
+            .checked_add(1)
+            .ok_or_else(|| Error::internal("Memory block id space exhausted"))?;
+        let merged = Block::new(base.next_block, Arc::clone(schema), merged_columns);
+        let merged_ref = BlockRef::whole(merged);
+        let mut change = VersionChange::new(base);
+        change
+            .removals
+            .extend(source_blocks.iter().map(BlockRef::id));
+        change.adds.push(merged_ref);
+        change.next_block = next_block;
+        let next = change.apply(base)?;
+        Ok(Prepared {
+            version: next,
+            change,
+            value: true,
+        })
+    })?;
+    Ok(committed.then_some(version))
+}
+
+#[cfg(test)]
+mod optimize_tests {
+    use super::*;
+
+    #[test]
+    fn publish_merged_blocks_preserves_concurrent_inserts_and_rejects_stale_source_blocks() {
+        let table = Arc::new(MemTable::default());
+        let schema = table.schema(&["id".to_owned()], &[DataType::Int64]);
+
+        let append_one = |val: i64| {
+            table
+                .commit("t", &None, |base| {
+                    let mut next = base.clone();
+                    let mut col = ColumnBuffer::new(&DataType::Int64);
+                    col.push(Value::Int64(val))?;
+                    let id = next.next_block;
+                    next.append(Arc::clone(&schema), vec![col]);
+                    let mut change = VersionChange::new(base);
+                    change.next_block = next.next_block;
+                    change.adds.push(next.blocks.get(id).unwrap().clone());
+                    Ok(Prepared {
+                        version: next,
+                        change,
+                        value: (),
+                    })
+                })
+                .unwrap();
+        };
+
+        append_one(1);
+        append_one(2);
+        let snap = table.current();
+        let source_blocks: Vec<BlockRef> = snap.blocks.iter().cloned().collect();
+
+        // Concurrent INSERT arrives after OPTIMIZE snapshotted blocks [1, 2].
+        append_one(3);
+
+        let mut merged = ColumnBuffer::new(&DataType::Int64);
+        merged.push(Value::Int64(1)).unwrap();
+        merged.push(Value::Int64(2)).unwrap();
+
+        let published =
+            publish_merged_blocks(&table, "t", &None, &schema, &source_blocks, vec![merged])
+                .unwrap()
+                .expect("unchanged source blocks must commit while preserving concurrent insert");
+        let mut values: Vec<i64> = Vec::new();
+        for blk in published.blocks.iter() {
+            for r in 0..blk.block.rows {
+                let Value::Int64(v) = blk.block.value(0, r).unwrap() else {
+                    unreachable!();
+                };
+                values.push(v);
+            }
+        }
+        values.sort_unstable();
+        assert_eq!(
+            values,
+            vec![1, 2, 3],
+            "concurrently inserted row 3 must not be lost during OPTIMIZE FINAL"
+        );
+
+        // If a source block is modified concurrently before publish, merge must abort (Ok(None)).
+        let snap2 = table.current();
+        let source_blocks2: Vec<BlockRef> = snap2.blocks.iter().cloned().collect();
+        table
+            .commit("t", &None, |base| {
+                let mut next = base.clone();
+                let mut change = VersionChange::new(base);
+                let first_id = next.blocks.iter().next().unwrap().id();
+                next.blocks.remove(first_id);
+                next.recount()?;
+                change.removals.push(first_id);
+                Ok(Prepared {
+                    version: next,
+                    change,
+                    value: (),
+                })
+            })
+            .unwrap();
+        let mut stale = ColumnBuffer::new(&DataType::Int64);
+        stale.push(Value::Int64(999)).unwrap();
+        assert!(
+            publish_merged_blocks(&table, "t", &None, &schema, &source_blocks2, vec![stale])
+                .unwrap()
+                .is_none(),
+            "stale merge must not overwrite concurrently modified source blocks"
+        );
     }
 }

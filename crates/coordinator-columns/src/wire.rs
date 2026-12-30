@@ -327,7 +327,16 @@ pub fn decode_block_wire(
                         cursor = tail;
                     }
                     let stream_bytes: usize = slices.iter().map(|s| s.len()).sum();
-                    buf.reserve(row_count.min(stream_bytes));
+                    // Every encoded column stream uses at least one byte per row.
+                    if row_count > stream_bytes {
+                        return Err(Error::new(
+                            ErrorCode::FormatError,
+                            format!(
+                                "wire column stream has {stream_bytes} bytes for {row_count} rows of {ty}"
+                            ),
+                        ));
+                    }
+                    buf.reserve(row_count);
                     buf.read_streams(row_count, &mut slices)?;
                     if slices.iter().any(|s| !s.is_empty()) {
                         return Err(Error::new(
@@ -489,5 +498,23 @@ mod tests {
             reconstructed.extend(part.to_rows().unwrap());
         }
         assert_eq!(reconstructed, rows);
+    }
+
+    #[test]
+    fn wire_decode_rejects_oversized_row_count_before_stream_allocation() {
+        let schema = Arc::new(BlockSchema::new(vec![
+            DataType::from_name("Tuple(UInt8, String)").unwrap(),
+        ]));
+        let mut raw = Vec::new();
+        write_var_uint(u64::from(u32::MAX), &mut raw);
+        write_var_uint(1, &mut raw);
+        raw.push(COL_TAG_STREAMS);
+        write_var_uint(0, &mut raw);
+        write_var_uint(0, &mut raw);
+
+        let mut frame = Vec::new();
+        write_block(Method::None, &raw, &mut frame).unwrap();
+        let err = decode_block_wire(&schema, &frame, &MemoryTracker::unlimited()).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::FormatError);
     }
 }

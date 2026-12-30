@@ -249,7 +249,7 @@ pub(crate) fn recover(files: &dyn FileStore) -> Result<()> {
                 }
             }
             Err(err) => {
-                if committed.contains(&tx_id_from_name) {
+                if committed.contains(&tx_id_from_name) || tx_log.is_in_doubt_tx(tx_id_from_name) {
                     return Err(err);
                 }
                 let _ = files.remove_file(&file);
@@ -324,13 +324,7 @@ pub(crate) fn reconcile_tx(
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let removed = guard.intents.remove(&tx_id);
-        if let Some((_, ref parts)) = removed {
-            for part in parts {
-                guard.hidden_parts.remove(&(part.table_id, part.final_name));
-            }
-        }
-        removed
+        guard.intents.remove(&tx_id)
     };
     let Some((intent_file, parts)) = entry else {
         return Ok(Vec::new());
@@ -352,17 +346,24 @@ pub(crate) fn reconcile_tx(
         Ok(())
     })();
     if let Err(err) = disk_res {
-        // Restore the in-doubt intent and hidden-part markers so a retry can finish
-        // reconciliation and aborted parts never become visible after a transient I/O error.
+        // Restore the in-doubt intent entry while `hidden_parts` remains intact so a retry can
+        // finish reconciliation and readers never observe partial or aborted parts.
+        let mut guard = in_doubt_cache
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.intents.insert(tx_id, (intent_file, parts));
+        return Err(err);
+    }
+    // Reveal reconciled parts only after all disk promotions/deletions and intent removal succeed.
+    {
         let mut guard = in_doubt_cache
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         for part in &parts {
-            guard.hidden_parts.insert((part.table_id, part.final_name));
+            guard.hidden_parts.remove(&(part.table_id, part.final_name));
         }
-        guard.intents.insert(tx_id, (intent_file, parts));
-        return Err(err);
     }
     if committed {
         Ok(affected.into_iter().collect())
@@ -460,5 +461,130 @@ mod tests {
                 .exists(&part_dir(table_id, &part_abort.to_string()))
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn recover_fails_on_corrupt_in_doubt_intent_instead_of_deleting_it() {
+        let store = MemFiles::new();
+        store.create_dir("").unwrap();
+        let log = TxCommitLog::of(&store);
+        log.recover(&store).unwrap();
+
+        let tx_id = log.allocate_tx_id();
+        log.record_prepared_dtx(&store, 2001u128, tx_id, false)
+            .unwrap();
+        let path = intent_path(tx_id);
+        let file = store.create(&path).unwrap();
+        file.write_all_at(b"corrupt-intent-bytes", 0).unwrap();
+        drop(file);
+
+        let err = recover(&store).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::FormatError);
+        assert!(
+            store.exists(&path).unwrap(),
+            "corrupt in-doubt intent must not be silently deleted"
+        );
+    }
+
+    #[test]
+    fn reconcile_tx_keeps_parts_hidden_until_disk_work_succeeds() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ObserveHideOnRename {
+            inner: MemFiles,
+            table_id: u128,
+            part: PartName,
+            saw_hidden: AtomicBool,
+        }
+
+        impl FileStore for ObserveHideOnRename {
+            fn open(&self, path: &str) -> Result<Box<dyn coordinator_files::StoreFile>> {
+                self.inner.open(path)
+            }
+            fn create(&self, path: &str) -> Result<Box<dyn coordinator_files::StoreFile>> {
+                self.inner.create(path)
+            }
+            fn exists(&self, path: &str) -> Result<bool> {
+                self.inner.exists(path)
+            }
+            fn is_dir(&self, path: &str) -> Result<bool> {
+                self.inner.is_dir(path)
+            }
+            fn create_dir(&self, path: &str) -> Result<()> {
+                self.inner.create_dir(path)
+            }
+            fn remove_file(&self, path: &str) -> Result<()> {
+                self.inner.remove_file(path)
+            }
+            fn remove_dir(&self, path: &str) -> Result<()> {
+                self.inner.remove_dir(path)
+            }
+            fn list(&self, path: &str) -> Result<Vec<String>> {
+                self.inner.list(path)
+            }
+            fn rename(&self, from: &str, to: &str) -> Result<()> {
+                self.inner.rename(from, to)
+            }
+            fn rename_new(&self, from: &str, to: &str) -> Result<()> {
+                self.inner.rename_new(from, to)
+            }
+            fn hard_link(&self, from: &str, to: &str) -> Result<()> {
+                self.inner.hard_link(from, to)
+            }
+            fn rename_dir(&self, from: &str, to: &str) -> Result<()> {
+                if is_in_doubt_part(self, self.table_id, self.part) {
+                    self.saw_hidden.store(true, Ordering::SeqCst);
+                }
+                self.inner.rename_dir(from, to)
+            }
+            fn sync_dir(&self, path: &str) -> Result<()> {
+                self.inner.sync_dir(path)
+            }
+            fn snapshots(&self) -> &std::sync::Arc<coordinator_snapshot::SnapshotPins> {
+                self.inner.snapshots()
+            }
+            fn caches(&self) -> &std::sync::Arc<coordinator_files::StoreCaches> {
+                self.inner.caches()
+            }
+            fn remove_after_readers(&self, paths: Vec<String>) -> Result<()> {
+                self.inner.remove_after_readers(paths)
+            }
+        }
+
+        let table_id = 55u128;
+        let part = PartName::new_block(3);
+        let store = ObserveHideOnRename {
+            inner: MemFiles::new(),
+            table_id,
+            part,
+            saw_hidden: AtomicBool::new(false),
+        };
+        let log = TxCommitLog::of(&store);
+        log.recover(&store).unwrap();
+
+        let tx_id = log.allocate_tx_id();
+        let final_path = part_dir(table_id, &part.to_string());
+        store.create_dir(&final_path).unwrap();
+        write_pending(
+            &store,
+            tx_id,
+            &[TxCommitPart {
+                table_id,
+                tmp_dir: "tmp_abort_3".to_owned(),
+                final_name: part,
+            }],
+            false,
+        )
+        .unwrap();
+        log.record_prepared_dtx(&store, 3001u128, tx_id, false)
+            .unwrap();
+        recover(&store).unwrap();
+
+        reconcile_tx(&store, tx_id, false).unwrap();
+        assert!(
+            store.saw_hidden.load(Ordering::SeqCst),
+            "aborted in-doubt part must remain hidden while rollback removes it from disk"
+        );
+        assert!(!is_in_doubt_part(&store, table_id, part));
     }
 }

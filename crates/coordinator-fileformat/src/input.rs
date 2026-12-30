@@ -650,13 +650,6 @@ impl InputDecoder {
                 )
             };
             self.binary_offset += used;
-            let pending = consumed + self.binary.len() - self.binary_offset;
-            if pending > self.max_record_bytes {
-                return Err(Error::new(
-                    ErrorCode::FormatError,
-                    "Input record exceeds the configured size limit",
-                ));
-            }
             match result {
                 Ok(true) => {
                     let parsed = parsed.expect("a complete header has a schema");
@@ -672,7 +665,18 @@ impl InputDecoder {
                     return Err(error);
                 }
                 Err(error) if finish => return Err(error),
-                Err(_) => return Ok(rows),
+                Err(_) => {
+                    // Only remaining bytes of an incomplete header count against the header
+                    // record limit; trailing data rows after a complete header are bounded
+                    // separately per row.
+                    let pending = consumed
+                        .checked_add(self.binary.len() - self.binary_offset)
+                        .ok_or_else(record_too_large)?;
+                    if pending > self.max_record_bytes {
+                        return Err(record_too_large());
+                    }
+                    return Ok(rows);
+                }
             }
         }
         loop {
@@ -876,13 +880,18 @@ fn bind_header(
         ));
     }
     for candidate in &candidates {
-        if candidate.path.is_empty() || matches!(&candidate.data_type, DataType::Tuple(_)) {
+        if candidate.path.is_empty()
+            || matches!(&candidate.data_type, DataType::Tuple(def) if !def.elements.is_empty())
+        {
             continue;
         }
         let flattened = used.iter().any(|(used_column, used_path)| {
             *used_column == candidate.column && !used_path.is_empty()
         });
-        if flattened && !used.contains(&(candidate.column, candidate.path.clone())) {
+        let provided = used.iter().any(|(used_column, used_path)| {
+            *used_column == candidate.column && candidate.path.starts_with(used_path)
+        });
+        if flattened && !provided {
             return Err(Error::new(
                 ErrorCode::IncorrectData,
                 format!(
@@ -1375,9 +1384,6 @@ fn infer_binary_header(reader: &mut dyn Read, config: InputConfig) -> Result<Inp
             )
         };
         offset += used;
-        if consumed + bytes.len() - offset > config.max_record_bytes {
-            return Err(record_too_large());
-        }
         match result {
             Ok(true) => return inferred_binary_header(&header.schema()),
             Ok(false) => unreachable!("a binary header is complete or returns an EOF error"),
@@ -1385,7 +1391,14 @@ fn infer_binary_header(reader: &mut dyn Read, config: InputConfig) -> Result<Inp
                 return Err(error);
             }
             Err(error) if read == 0 => return Err(error),
-            Err(_) => {}
+            Err(_) => {
+                let pending = consumed
+                    .checked_add(bytes.len() - offset)
+                    .ok_or_else(record_too_large)?;
+                if pending > config.max_record_bytes {
+                    return Err(record_too_large());
+                }
+            }
         }
     }
 }
@@ -1710,13 +1723,7 @@ fn infer_json_node(node: &JsonNode) -> DataType {
                     types.push(infer_json_node(node));
                 }
             }
-            DataType::Tuple(
-                coordinator_types::TupleDef {
-                    elements: types.into(),
-                    names: Some(names.into()),
-                }
-                .into(),
-            )
+            DataType::tuple(types, Some(names)).unwrap_or(DataType::String)
         }
     }
 }
@@ -2222,5 +2229,74 @@ mod tests {
         }
         total += decoder.finish().unwrap().len();
         assert_eq!(total, 200);
+    }
+
+    #[test]
+    fn binary_rows_header_limit_excludes_following_data_rows() {
+        let format = InputFormat::resolve("binary_rows_with_column_names_and_types").unwrap();
+        // Header: 1 column, name "id", type "UInt8" (10 bytes total), followed by 32 one-byte rows.
+        let mut data = vec![1, 2, b'i', b'd', 5, b'U', b'I', b'n', b't', b'8'];
+        data.extend(0u8..32);
+        let config = InputConfig {
+            max_record_bytes: 16,
+            ..InputConfig::default()
+        };
+
+        let schema = infer_schema(format, &mut Cursor::new(&data), config).unwrap();
+        assert_eq!(schema, [InputColumn::new("id", DataType::UInt8)]);
+
+        let mut decoder = InputDecoder::new(format, schema, config).unwrap();
+        let mut rows = decoder.push(&data).unwrap();
+        rows.extend(decoder.finish().unwrap());
+        assert_eq!(rows.len(), 32);
+        assert_eq!(rows[0], [Value::UInt64(0)]);
+        assert_eq!(rows[31], [Value::UInt64(31)]);
+    }
+
+    #[test]
+    fn csv_nested_tuple_headers_accept_partial_flattening_and_require_empty_tuples() {
+        let format = InputFormat::resolve("csv_with_column_names").unwrap();
+        let nested_schema = vec![InputColumn::new(
+            "t",
+            DataType::from_name("Tuple(a Tuple(x UInt8, y UInt8), b UInt8)").unwrap(),
+        )];
+        let mut decoder = InputDecoder::new(format, nested_schema, InputConfig::default()).unwrap();
+        let mut rows = decoder.push(b"t.a,t.b\n\"(1,2)\",3\n").unwrap();
+        rows.extend(decoder.finish().unwrap());
+        assert_eq!(
+            rows,
+            vec![vec![Value::Tuple(
+                vec![
+                    Value::Tuple(vec![Value::UInt64(1), Value::UInt64(2)].into()),
+                    Value::UInt64(3),
+                ]
+                .into()
+            )]]
+        );
+
+        let empty_tuple_schema = vec![InputColumn::new(
+            "t",
+            DataType::from_name("Tuple(a Tuple(), b UInt8)").unwrap(),
+        )];
+        let mut decoder =
+            InputDecoder::new(format, empty_tuple_schema, InputConfig::default()).unwrap();
+        let error = decoder.push(b"t.b\n3\n").unwrap_err();
+        assert_eq!(error.error_code(), ErrorCode::IncorrectData);
+    }
+
+    #[test]
+    fn json_lines_nested_objects_with_reserved_or_empty_keys_infer_as_string() {
+        let format = InputFormat::resolve("json_lines").unwrap();
+        let data = b"{\"meta\":{\"null\":1,\"\":2}}\n{\"meta\":{\"a\":3}}\n";
+        let schema = infer_schema(format, &mut Cursor::new(data), InputConfig::default()).unwrap();
+        assert_eq!(schema[0].name, "meta");
+        assert_eq!(schema[0].data_type, DataType::String.make_nullable());
+
+        let mut decoder = InputDecoder::new(format, schema, InputConfig::default()).unwrap();
+        let mut rows = decoder.push(data).unwrap();
+        rows.extend(decoder.finish().unwrap());
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][0], Value::string(r#"{"null":1,"":2}"#));
+        assert_eq!(rows[1][0], Value::string(r#"{"a":3}"#));
     }
 }

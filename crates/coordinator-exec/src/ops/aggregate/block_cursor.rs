@@ -486,6 +486,12 @@ impl<'e> BlockAggregateCursor<'e> {
  * Collect matching group IDs directly for a simple `Column <op> Literal` (or swapped)
  * filter over contiguous non-null numeric columns, avoiding `Bool` column materialization,
  * `RowSelection::Indices`, and `Block::selected` cloning for `countIf` / `count() FILTER`.
+ *
+ * Only runs when the bound comparison's column and literal types share the same physical
+ * scale and unit (e.g. plain integers, matching-scale `DateTime64`/`Time64`, same-unit
+ * `Interval`, or `Float64` against a float/exact integer). Scaled or cross-family types
+ * such as `Decimal` vs integer, `Date` vs `DateTime`, or `DateTime64` with different
+ * scales return `None` so evaluation falls back to the general comparison kernel.
  */
 fn try_collect_filtered_group_ids(
     filter: &EvalExpr,
@@ -498,13 +504,13 @@ fn try_collect_filtered_group_ids(
         null_safe: false,
         left,
         right,
-        ..
+        call,
     } = filter
     else {
         return None;
     };
-    let (col_reg, lit, op) = match (left.as_ref(), right.as_ref()) {
-        (EvalExpr::Column(c), EvalExpr::Literal(v)) => (*c, v, *op),
+    let (col_reg, lit, op, side) = match (left.as_ref(), right.as_ref()) {
+        (EvalExpr::Column(c), EvalExpr::Literal(v)) => (*c, v, *op, 0usize),
         (EvalExpr::Literal(v), EvalExpr::Column(c)) => {
             let flipped = match op {
                 ComparisonOp::Equals => ComparisonOp::Equals,
@@ -514,12 +520,17 @@ fn try_collect_filtered_group_ids(
                 ComparisonOp::Greater => ComparisonOp::Less,
                 ComparisonOp::GreaterOrEquals => ComparisonOp::LessOrEquals,
             };
-            (*c, v, flipped)
+            (*c, v, flipped, 1usize)
         }
         _ => return None,
     };
+    let col_ty = call.arg_types().get(side)?.remove_nullable();
+    let lit_ty = call.arg_types().get(1 - side)?.remove_nullable();
     let col = block.column(col_reg).ok()?;
     let (buf, sel) = col.buffer()?;
+    if buf.data_type().remove_nullable() != col_ty {
+        return None;
+    }
     let view = buf.view();
     if view.nulls.is_some() {
         return None;
@@ -577,36 +588,89 @@ fn try_collect_filtered_group_ids(
         }};
     }
     match (view.values, lit) {
-        (ColumnView::Float64(vs), Value::Float64(t)) => scan_num!(vs, *t),
-        (ColumnView::Float64(vs), Value::UInt64(t)) if *t <= (1u64 << 53) => {
+        (ColumnView::Float64(vs), Value::Float64(t))
+            if *col_ty == DataType::Float64 && lit_ty.is_float() =>
+        {
+            scan_num!(vs, *t)
+        }
+        (ColumnView::Float64(vs), Value::UInt64(t))
+            if *col_ty == DataType::Float64 && lit_ty.is_integer() && *t <= (1u64 << 53) =>
+        {
             scan_num!(vs, *t as f64)
         }
-        (ColumnView::Float64(vs), Value::Int64(t)) if t.unsigned_abs() <= (1u64 << 53) => {
+        (ColumnView::Float64(vs), Value::Int64(t))
+            if *col_ty == DataType::Float64
+                && lit_ty.is_integer()
+                && t.unsigned_abs() <= (1u64 << 53) =>
+        {
             scan_num!(vs, *t as f64)
         }
-        (ColumnView::UInt64(vs), Value::UInt64(t)) => scan_num!(vs, *t),
-        (ColumnView::UInt32(vs), Value::UInt64(t)) => {
+        (ColumnView::UInt64(vs), Value::UInt64(t))
+            if *col_ty == DataType::UInt64 && lit_ty.is_integer() =>
+        {
+            scan_num!(vs, *t)
+        }
+        (ColumnView::UInt32(vs), Value::UInt64(t))
+            if (*col_ty == DataType::UInt32 && lit_ty.is_integer())
+                || (matches!(col_ty, DataType::DateTime(_))
+                    && (matches!(lit_ty, DataType::DateTime(_)) || lit_ty.is_integer()))
+                || (*col_ty == DataType::IPv4 && *lit_ty == DataType::IPv4) =>
+        {
             let t = u32::try_from(*t).ok()?;
             scan_num!(vs, t)
         }
-        (ColumnView::UInt16(vs), Value::UInt64(t)) => {
+        (ColumnView::UInt16(vs), Value::UInt64(t))
+            if (*col_ty == DataType::UInt16 && lit_ty.is_integer())
+                || (*col_ty == DataType::Date
+                    && (*lit_ty == DataType::Date || lit_ty.is_integer())) =>
+        {
             let t = u16::try_from(*t).ok()?;
             scan_num!(vs, t)
         }
-        (ColumnView::UInt8(vs), Value::UInt64(t)) => {
+        (ColumnView::UInt8(vs), Value::UInt64(t))
+            if (*col_ty == DataType::UInt8 && lit_ty.is_integer())
+                || (*col_ty == DataType::Bool
+                    && (*lit_ty == DataType::Bool || lit_ty.is_integer())) =>
+        {
             let t = u8::try_from(*t).ok()?;
             scan_num!(vs, t)
         }
-        (ColumnView::Int64(vs), Value::Int64(t)) => scan_num!(vs, *t),
-        (ColumnView::Int32(vs), Value::Int64(t)) => {
+        (ColumnView::Int64(vs), Value::Int64(t))
+            if (*col_ty == DataType::Int64 && lit_ty.is_integer())
+                || matches!(
+                    (col_ty, lit_ty),
+                    (DataType::DateTime64(a, _), DataType::DateTime64(b, _)) if a == b
+                )
+                || matches!(
+                    (col_ty, lit_ty),
+                    (DataType::Time64(a), DataType::Time64(b)) if a == b
+                )
+                || matches!(
+                    (col_ty, lit_ty),
+                    (DataType::Interval(a), DataType::Interval(b)) if a == b
+                ) =>
+        {
+            scan_num!(vs, *t)
+        }
+        (ColumnView::Int32(vs), Value::Int64(t))
+            if (*col_ty == DataType::Int32 && lit_ty.is_integer())
+                || (*col_ty == DataType::Date32
+                    && (*lit_ty == DataType::Date32 || lit_ty.is_integer()))
+                || (*col_ty == DataType::Time
+                    && (*lit_ty == DataType::Time || lit_ty.is_integer())) =>
+        {
             let t = i32::try_from(*t).ok()?;
             scan_num!(vs, t)
         }
-        (ColumnView::Int16(vs), Value::Int64(t)) => {
+        (ColumnView::Int16(vs), Value::Int64(t))
+            if *col_ty == DataType::Int16 && lit_ty.is_integer() =>
+        {
             let t = i16::try_from(*t).ok()?;
             scan_num!(vs, t)
         }
-        (ColumnView::Int8(vs), Value::Int64(t)) => {
+        (ColumnView::Int8(vs), Value::Int64(t))
+            if *col_ty == DataType::Int8 && lit_ty.is_integer() =>
+        {
             let t = i8::try_from(*t).ok()?;
             scan_num!(vs, t)
         }
@@ -1480,5 +1544,247 @@ impl BlockCursor for BlockAggregateCursor<'_> {
             };
             self.output = Some(stream.next(self.a, self.env, rt)?);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::try_collect_filtered_group_ids;
+    use std::sync::Arc;
+
+    use coordinator_columns::{Block, BlockSchema, Column, ColumnBuffer};
+    use coordinator_expr::EvalExpr;
+    use coordinator_types::{
+        ArgType, Collation, CompareSource, ComparisonOp, DataType, IntervalKind, Value,
+    };
+
+    fn single_col_block(ty: DataType, values: Vec<Value>) -> Block {
+        let rows = values.len();
+        let mut buf = ColumnBuffer::new(&ty);
+        for v in values {
+            buf.push(v).expect("push value into test column");
+        }
+        let schema = Arc::new(BlockSchema::new(vec![ty]));
+        Block::new(schema, vec![Some(Column::new(Arc::new(buf)))], rows).expect("build test block")
+    }
+
+    fn cmp_col_lit(op: ComparisonOp, col_ty: &DataType, lit_ty: &DataType, lit: Value) -> EvalExpr {
+        let call = CompareSource::dispatch(
+            op,
+            Collation::Binary,
+            ArgType::column(col_ty),
+            ArgType::known(lit_ty, &lit),
+        )
+        .expect("dispatch comparison");
+        EvalExpr::Compare {
+            op,
+            null_safe: false,
+            call: Arc::new(call),
+            left: Box::new(EvalExpr::Column(0)),
+            right: Box::new(EvalExpr::Literal(lit)),
+        }
+    }
+
+    #[test]
+    fn filtered_group_ids_rejects_scaled_and_cross_family_comparisons() {
+        let group_ids = [10u32, 20];
+
+        // Decimal(9, 2) (-0.50 -> raw -50) vs Int64(-1): raw -50 < -1 would be wrongly true.
+        let dec32 = DataType::Decimal {
+            precision: 9,
+            scale: 2,
+        };
+        let dec32_block =
+            single_col_block(dec32.clone(), vec![Value::Int64(-50), Value::Int64(250)]);
+        let filter = cmp_col_lit(
+            ComparisonOp::Less,
+            &dec32,
+            &DataType::Int64,
+            Value::Int64(-1),
+        );
+        assert_eq!(
+            try_collect_filtered_group_ids(&filter, &dec32_block, &group_ids),
+            None
+        );
+
+        // Decimal(9, 2) (2.50 -> raw 250) vs Decimal(9, 4) (1.0000 -> raw 10000).
+        let dec32_s4 = DataType::Decimal {
+            precision: 9,
+            scale: 4,
+        };
+        let filter = cmp_col_lit(
+            ComparisonOp::Greater,
+            &dec32,
+            &dec32_s4,
+            Value::Int64(10_000),
+        );
+        assert_eq!(
+            try_collect_filtered_group_ids(&filter, &dec32_block, &group_ids),
+            None
+        );
+
+        // Decimal(18, 2) (0.05 -> raw 5) vs Int64(1): raw 5 > 1 would be wrongly true.
+        let dec64 = DataType::Decimal {
+            precision: 18,
+            scale: 2,
+        };
+        let dec64_block = single_col_block(dec64.clone(), vec![Value::Int64(5), Value::Int64(500)]);
+        let filter = cmp_col_lit(
+            ComparisonOp::Greater,
+            &dec64,
+            &DataType::Int64,
+            Value::Int64(1),
+        );
+        assert_eq!(
+            try_collect_filtered_group_ids(&filter, &dec64_block, &group_ids),
+            None
+        );
+
+        // Float64 (2.0) vs Decimal(9, 2) (1.50 -> raw Value::Int64(150)).
+        let f64_dec_block = single_col_block(
+            DataType::Float64,
+            vec![Value::Float64(2.0), Value::Float64(0.5)],
+        );
+        let filter = cmp_col_lit(
+            ComparisonOp::Greater,
+            &DataType::Float64,
+            &dec32,
+            Value::Int64(150),
+        );
+        assert_eq!(
+            try_collect_filtered_group_ids(&filter, &f64_dec_block, &group_ids),
+            None
+        );
+
+        // DateTime (3600s) vs Date (2 days = 172800s): raw 3600 < 2 would be wrongly false.
+        let dt = DataType::DateTime(None);
+        let dt_block = single_col_block(dt.clone(), vec![Value::UInt64(3600), Value::UInt64(0)]);
+        let filter = cmp_col_lit(ComparisonOp::Less, &dt, &DataType::Date, Value::UInt64(2));
+        assert_eq!(
+            try_collect_filtered_group_ids(&filter, &dt_block, &group_ids),
+            None
+        );
+
+        // Date (1 day = 86400s) vs DateTime (60s): raw 1 > 60 would be wrongly false.
+        let date_block = single_col_block(DataType::Date, vec![Value::UInt64(1), Value::UInt64(0)]);
+        let filter = cmp_col_lit(
+            ComparisonOp::Greater,
+            &DataType::Date,
+            &dt,
+            Value::UInt64(60),
+        );
+        assert_eq!(
+            try_collect_filtered_group_ids(&filter, &date_block, &group_ids),
+            None
+        );
+
+        // DateTime64(3) (2000ms = 2s) vs DateTime64(6) (1_000_000us = 1s).
+        let dt64_ms = DataType::DateTime64(3, None);
+        let dt64_us = DataType::DateTime64(6, None);
+        let dt64_block =
+            single_col_block(dt64_ms.clone(), vec![Value::Int64(2000), Value::Int64(500)]);
+        let filter = cmp_col_lit(
+            ComparisonOp::Greater,
+            &dt64_ms,
+            &dt64_us,
+            Value::Int64(1_000_000),
+        );
+        assert_eq!(
+            try_collect_filtered_group_ids(&filter, &dt64_block, &group_ids),
+            None
+        );
+
+        // DateTime64(3) (500ms = 0.5s) vs Int64(1).
+        let filter = cmp_col_lit(
+            ComparisonOp::Greater,
+            &dt64_ms,
+            &DataType::Int64,
+            Value::Int64(1),
+        );
+        assert_eq!(
+            try_collect_filtered_group_ids(&filter, &dt64_block, &group_ids),
+            None
+        );
+
+        // Float64 (2.0) vs DateTime64(3) (1000ms = 1.0s): raw 2.0 > 1000.0 would be wrongly false.
+        let f64_block = single_col_block(
+            DataType::Float64,
+            vec![Value::Float64(2.0), Value::Float64(0.5)],
+        );
+        let filter = cmp_col_lit(
+            ComparisonOp::Greater,
+            &DataType::Float64,
+            &dt64_ms,
+            Value::Int64(1000),
+        );
+        assert_eq!(
+            try_collect_filtered_group_ids(&filter, &f64_block, &group_ids),
+            None
+        );
+
+        // Interval(Day) (1 day = 24h) vs Interval(Hour) (12h): raw 1 > 12 would be wrongly false.
+        let day = DataType::Interval(IntervalKind::Day);
+        let hour = DataType::Interval(IntervalKind::Hour);
+        let interval_block = single_col_block(day.clone(), vec![Value::Int64(1), Value::Int64(0)]);
+        let filter = cmp_col_lit(ComparisonOp::Greater, &day, &hour, Value::Int64(12));
+        assert_eq!(
+            try_collect_filtered_group_ids(&filter, &interval_block, &group_ids),
+            None
+        );
+    }
+
+    #[test]
+    fn filtered_group_ids_preserves_same_unit_fast_paths() {
+        let group_ids = [10u32, 20, 30];
+
+        let i32_block = single_col_block(
+            DataType::Int32,
+            vec![Value::Int64(-5), Value::Int64(0), Value::Int64(7)],
+        );
+        let filter = cmp_col_lit(
+            ComparisonOp::Greater,
+            &DataType::Int32,
+            &DataType::Int64,
+            Value::Int64(0),
+        );
+        assert_eq!(
+            try_collect_filtered_group_ids(&filter, &i32_block, &group_ids),
+            Some(vec![30])
+        );
+
+        let dt64_ms = DataType::DateTime64(3, None);
+        let dt64_block = single_col_block(
+            dt64_ms.clone(),
+            vec![Value::Int64(500), Value::Int64(1000), Value::Int64(2500)],
+        );
+        let filter = cmp_col_lit(
+            ComparisonOp::GreaterOrEquals,
+            &dt64_ms,
+            &dt64_ms,
+            Value::Int64(1000),
+        );
+        assert_eq!(
+            try_collect_filtered_group_ids(&filter, &dt64_block, &group_ids),
+            Some(vec![20, 30])
+        );
+
+        let f64_block = single_col_block(
+            DataType::Float64,
+            vec![
+                Value::Float64(1.5),
+                Value::Float64(f64::NAN),
+                Value::Float64(3.0),
+            ],
+        );
+        let filter = cmp_col_lit(
+            ComparisonOp::Greater,
+            &DataType::Float64,
+            &DataType::Int64,
+            Value::Int64(2),
+        );
+        assert_eq!(
+            try_collect_filtered_group_ids(&filter, &f64_block, &group_ids),
+            Some(vec![30])
+        );
     }
 }

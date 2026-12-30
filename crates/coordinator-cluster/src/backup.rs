@@ -565,16 +565,15 @@ impl NodeCoordinator {
                 "RESTORE is not allowed inside an active transaction",
             ));
         }
-        if self.config.self_node.role == NodeRoleKind::Replica {
+        let opts = parse_cluster_restore_options(&stmt.settings)?;
+        self.ensure_catalog_caught_up()?;
+        let snap = self.topology.snapshot();
+        if snap.self_config.role == NodeRoleKind::Replica || snap.local_shard_primary.is_some() {
             return Err(Error::new(
                 ErrorCode::ReadOnly,
                 "RESTORE is not allowed on a read-only replica node",
             ));
         }
-
-        let opts = parse_cluster_restore_options(&stmt.settings)?;
-        self.ensure_catalog_caught_up()?;
-        let snap = self.topology.snapshot();
 
         let restore_id = match &opts.id {
             Some(id) => id.clone(),
@@ -1990,11 +1989,15 @@ fn plan_cluster_restore_ddl(
             name: src_db,
             target: rename,
         } => {
-            if !catalog
+            let db_present = catalog
                 .databases
                 .iter()
                 .any(|d| d.name.eq_ignore_ascii_case(src_db))
-            {
+                || catalog
+                    .tables
+                    .iter()
+                    .any(|t| t.database.eq_ignore_ascii_case(src_db));
+            if !db_present {
                 return Err(Error::new(
                     ErrorCode::BackupNotFound,
                     format!("Database {src_db} not found in backup manifest"),
@@ -2068,7 +2071,7 @@ fn plan_cluster_restore_ddl(
             for func in &catalog.functions {
                 if func.kind != "table" {
                     pre.push(ClusterDdlStep::no_rollback(
-                        rewrite_function_ddl_for_cluster(&func.create_sql)?,
+                        rewrite_function_ddl_for_cluster(&func.create_sql, opts.mode)?,
                     ));
                 }
             }
@@ -2402,7 +2405,7 @@ fn append_views_mvs_and_dependents_for_cluster(
         for func in &catalog.functions {
             if func.kind == "table" {
                 post.push(ClusterDdlStep::no_rollback(
-                    rewrite_function_ddl_for_cluster(&func.create_sql)?,
+                    rewrite_function_ddl_for_cluster(&func.create_sql, mode)?,
                 ));
             }
         }
@@ -2586,27 +2589,67 @@ fn cluster_table_schema_compatible(
         if live_col.name != bk_col.name {
             return Ok(false);
         }
-        if let Some(ty_str) = &bk_col.type_name
-            && let Ok(parsed_ty) = DataType::from_name(ty_str)
-            && live_col.data_type != parsed_ty
-        {
-            return Ok(false);
+        if let Some(ty_str) = &bk_col.type_name {
+            let Ok(parsed_ty) = DataType::from_name(ty_str) else {
+                return Ok(false);
+            };
+            if live_col.data_type != parsed_ty {
+                return Ok(false);
+            }
         }
     }
+    // Compare sorting key (`ORDER BY`) expressions so incompatible sort orders trigger stash+recreate.
+    let backup_order = ct
+        .storage
+        .as_ref()
+        .and_then(|s| s.order_by.as_ref())
+        .map(|k| {
+            k.elements
+                .iter()
+                .map(coordinator_sql::format_expr)
+                .collect::<Vec<_>>()
+        });
+    let live_order = existing.storage.sorting_key.as_ref().map(|k| {
+        k.columns
+            .iter()
+            .filter_map(|&idx| existing.columns.get(idx).map(|c| c.name.clone()))
+            .collect::<Vec<_>>()
+    });
+    match (live_order, backup_order) {
+        (None, None) => {}
+        (Some(live), Some(bk)) if live.len() == bk.len() => {
+            for (l, b) in live.iter().zip(&bk) {
+                if !l.eq_ignore_ascii_case(b.trim_matches('`').trim_matches('"')) {
+                    return Ok(false);
+                }
+            }
+        }
+        _ => return Ok(false),
+    }
+    // Compare partition key presence and expressions verbatim (not just element count).
     let backup_part = ct
         .storage
         .as_ref()
         .and_then(|s| s.partition_by.as_ref())
-        .map(|k| k.elements.len());
-    let live_part = existing
-        .storage
-        .partition_key
-        .as_ref()
-        .map(|k| k.exprs.len());
+        .map(|k| {
+            k.elements
+                .iter()
+                .map(coordinator_sql::format_expr)
+                .collect::<Vec<_>>()
+        });
+    let live_part = existing.storage.partition_key.as_ref().map(|k| {
+        k.exprs
+            .iter()
+            .map(coordinator_sql::format_expr)
+            .collect::<Vec<_>>()
+    });
     Ok(live_part == backup_part)
 }
 
-fn rewrite_function_ddl_for_cluster(create_sql: &str) -> Result<String, Error> {
+fn rewrite_function_ddl_for_cluster(
+    create_sql: &str,
+    mode: ClusterRestoreMode,
+) -> Result<String, Error> {
     let mut ast = parse(create_sql).map_err(|err| {
         Error::new(
             ErrorCode::BackupCorrupted,
@@ -2619,12 +2662,19 @@ fn rewrite_function_ddl_for_cluster(create_sql: &str) -> Result<String, Error> {
             "Expected a single CREATE FUNCTION statement in cluster backup manifest",
         ));
     }
-    let Some(Statement::CreateFunction(cf)) = ast.statements.pop() else {
+    let Some(Statement::CreateFunction(mut cf)) = ast.statements.pop() else {
         return Err(Error::new(
             ErrorCode::BackupCorrupted,
             "Expected CREATE FUNCTION DDL in cluster backup manifest",
         ));
     };
+    if mode == ClusterRestoreMode::Replace {
+        cf.or_replace = true;
+        cf.if_not_exists = false;
+    } else {
+        cf.or_replace = false;
+        cf.if_not_exists = true;
+    }
     Ok(coordinator_sql::format_create_function(
         &cf,
         Layout::OneLine,
@@ -2693,15 +2743,18 @@ fn rewrite_mv_ddl_for_cluster(
     if let Some(name) = dst_name {
         cmv.name.name = name.to_owned();
     }
+    if let Some(to) = &mut cmv.to
+        && (to.schema.is_none()
+            || (renamed
+                && !src_db.eq_ignore_ascii_case(dst_db)
+                && to
+                    .schema
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(src_db))))
+    {
+        to.schema = Some(dst_db.to_owned());
+    }
     if renamed && !src_db.eq_ignore_ascii_case(dst_db) {
-        if let Some(to) = &mut cmv.to
-            && to
-                .schema
-                .as_deref()
-                .is_some_and(|s| s.eq_ignore_ascii_case(src_db))
-        {
-            to.schema = Some(dst_db.to_owned());
-        }
         rewrite_select_database(&mut cmv.select, src_db, dst_db);
     }
     Ok(format_create_materialized_view(&cmv, None, Layout::OneLine))
@@ -2756,13 +2809,14 @@ fn rewrite_table_ddl_for_cluster(
         for tc in constraints {
             if let TableConstraintKind::ForeignKey(fk) = &mut tc.kind {
                 fk.referenced_uuid = None;
-                if renamed
-                    && !src_db.eq_ignore_ascii_case(dst_db)
-                    && fk
-                        .references
-                        .schema
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case(src_db))
+                if fk.references.schema.is_none()
+                    || (renamed
+                        && !src_db.eq_ignore_ascii_case(dst_db)
+                        && fk
+                            .references
+                            .schema
+                            .as_deref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(src_db)))
                 {
                     fk.references.schema = Some(dst_db.to_owned());
                 }
@@ -2833,12 +2887,14 @@ fn rewrite_dict_ddl_for_cluster(
     cd.uuid = None;
     cd.source_uuid = None;
     cd.name.schema = Some(dst_db.to_owned());
-    if renamed
-        && cd
-            .source
-            .schema
-            .as_deref()
-            .is_none_or(|s| s.eq_ignore_ascii_case(src_db))
+    if cd.source.schema.is_none()
+        || (renamed
+            && !src_db.eq_ignore_ascii_case(dst_db)
+            && cd
+                .source
+                .schema
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(src_db)))
     {
         cd.source.schema = Some(dst_db.to_owned());
     }
@@ -3521,5 +3577,131 @@ mod tests {
         assert!(post_sqls.iter().any(|s| s.contains("CREATE PROCEDURE")
             && s.contains("dst.orders")
             && !s.contains("src.")));
+    }
+
+    #[test]
+    fn cluster_schema_compatibility_and_function_conflict_modes() {
+        use coordinator_catalog::{
+            ColumnDef, ConstraintDefs, PartitionKey, SortingKey, StorageBinding, TableDef,
+        };
+
+        let live = TableDef {
+            name: "events".to_owned(),
+            columns: vec![
+                ColumnDef::new("id", DataType::UInt64),
+                ColumnDef::new("region", DataType::String),
+                ColumnDef::new("ts", DataType::UInt64),
+            ],
+            checks: Vec::new(),
+            constraints: ConstraintDefs::default(),
+            storage: StorageBinding {
+                engine: "ColumnStore".to_owned(),
+                sorting_key: Some(SortingKey {
+                    columns: vec![0],
+                    primary_len: 1,
+                }),
+                partition_key: Some(PartitionKey {
+                    exprs: vec![coordinator_sql::parse_expr("region").unwrap()],
+                    columns: vec![1],
+                    data_types: vec![DataType::String],
+                }),
+                ..StorageBinding::default()
+            },
+        };
+        let entry = CatalogTableDto {
+            database: "default".to_owned(),
+            name: "events".to_owned(),
+            uuid: String::new(),
+            engine: "ColumnStore".to_owned(),
+            create_sql: String::new(),
+        };
+
+        // Exact match is compatible.
+        assert!(
+            cluster_table_schema_compatible(
+                &live,
+                &entry,
+                "CREATE TABLE IF NOT EXISTS default.events(id UInt64, region String, ts UInt64) ENGINE = ColumnStore PARTITION BY region ORDER BY id"
+            )
+            .unwrap()
+        );
+        // Different ORDER BY column must be incompatible.
+        assert!(
+            !cluster_table_schema_compatible(
+                &live,
+                &entry,
+                "CREATE TABLE IF NOT EXISTS default.events(id UInt64, region String, ts UInt64) ENGINE = ColumnStore PARTITION BY region ORDER BY ts"
+            )
+            .unwrap()
+        );
+        // Different PARTITION BY expression with same element count must be incompatible.
+        assert!(
+            !cluster_table_schema_compatible(
+                &live,
+                &entry,
+                "CREATE TABLE IF NOT EXISTS default.events(id UInt64, region String, ts UInt64) ENGINE = ColumnStore PARTITION BY ts ORDER BY id"
+            )
+            .unwrap()
+        );
+
+        // User-defined function DDL respects Replace vs Create/Append conflict mode.
+        let raw_fn = "CREATE FUNCTION double_it AS (x) -> x * 2";
+        let replace_sql =
+            rewrite_function_ddl_for_cluster(raw_fn, ClusterRestoreMode::Replace).unwrap();
+        assert!(
+            replace_sql.contains("CREATE OR REPLACE FUNCTION"),
+            "{replace_sql}"
+        );
+        let create_sql =
+            rewrite_function_ddl_for_cluster(raw_fn, ClusterRestoreMode::Create).unwrap();
+        assert!(
+            create_sql.contains("CREATE FUNCTION IF NOT EXISTS"),
+            "{create_sql}"
+        );
+    }
+
+    #[test]
+    fn unqualified_fk_mv_to_and_dict_sources_are_qualified_for_cluster_restore() {
+        let fk_same_db = rewrite_table_ddl_for_cluster(
+            "CREATE TABLE shop.orders (id Int64, uid Int64, FOREIGN KEY (uid) REFERENCES users (id)) ENGINE = MemoryStore",
+            "shop",
+            "shop",
+            "orders",
+            false,
+        )
+        .unwrap();
+        assert!(fk_same_db.contains("REFERENCES shop.users"), "{fk_same_db}");
+
+        let fk_renamed = rewrite_table_ddl_for_cluster(
+            "CREATE TABLE shop.orders (id Int64, uid Int64, FOREIGN KEY (uid) REFERENCES users (id)) ENGINE = MemoryStore",
+            "shop",
+            "shop_v2",
+            "orders",
+            true,
+        )
+        .unwrap();
+        assert!(
+            fk_renamed.contains("REFERENCES shop_v2.users"),
+            "{fk_renamed}"
+        );
+
+        let mv_same_db = rewrite_mv_ddl_for_cluster(
+            "CREATE MATERIALIZED VIEW shop.mv TO summary AS SELECT id FROM shop.orders",
+            "shop",
+            "shop",
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(mv_same_db.contains("TO shop.summary"), "{mv_same_db}");
+
+        let dict_same_db = rewrite_dict_ddl_for_cluster(
+            "CREATE DICTIONARY shop.d SOURCE users KEY (id)",
+            "shop",
+            "shop",
+            false,
+        )
+        .unwrap();
+        assert!(dict_same_db.contains("shop.users"), "{dict_same_db}");
     }
 }

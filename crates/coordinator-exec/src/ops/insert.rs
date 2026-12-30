@@ -1044,9 +1044,6 @@ pub fn materialize_insert_block<'e>(
             }
         }
         row_count += 1;
-        if let Some(process) = rt.query_status() {
-            process.add_written(1, bytes);
-        }
     }
     drop(held);
 

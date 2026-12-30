@@ -772,7 +772,10 @@ fn redirect_target(base: &str, location: &str) -> Result<String> {
     if !matches!(target.scheme(), "http" | "https") || target.host_str().is_none() {
         return Err(Error::new(
             ErrorCode::IoError,
-            format!("Redirect target {target} is not an HTTP(S) URL"),
+            format!(
+                "Redirect target {} is not an HTTP(S) URL",
+                sanitize_url_for_error(target.as_str())
+            ),
         ));
     }
     target.set_fragment(None);
@@ -866,8 +869,19 @@ fn validate_url_target(url: &str, block_private: bool) -> Result<()> {
             ),
         )
     })?;
+    let mut saw_any = false;
     for addr in addrs {
+        saw_any = true;
         check_ip_allowed(domain, addr.ip(), block_private)?;
+    }
+    if !saw_any {
+        return Err(Error::new(
+            ErrorCode::IoError,
+            format!(
+                "URL host {} resolved to no IP addresses",
+                sanitize_url_for_error(url)
+            ),
+        ));
     }
     Ok(())
 }
@@ -938,12 +952,21 @@ fn check_ip_allowed(host: &str, ip: IpAddr, block_private: bool) -> Result<()> {
     Ok(())
 }
 
-/** Extract an embedded IPv4 address from IPv4-mapped, IPv4-compatible, NAT64, or 6to4 IPv6 addresses. */
+/** Extract an embedded IPv4 address from IPv4-mapped, SIIT, IPv4-compatible, NAT64, or 6to4 IPv6 addresses. */
 fn extract_embedded_v4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
     if let Some(mapped) = v6.to_ipv4_mapped() {
         return Some(mapped);
     }
     let s = v6.segments();
+    // IPv4-translated SIIT (`::ffff:0:0:0/96`, RFC 2765).
+    if s[0..4] == [0, 0, 0, 0] && s[4] == 0xffff && s[5] == 0 {
+        return Some(Ipv4Addr::new(
+            (s[6] >> 8) as u8,
+            s[6] as u8,
+            (s[7] >> 8) as u8,
+            s[7] as u8,
+        ));
+    }
     // Deprecated IPv4-compatible IPv6 (`::a.b.c.d`, excluding `::` and `::1`).
     if s[0..6] == [0, 0, 0, 0, 0, 0] && !(s[6] == 0 && s[7] <= 1) {
         return Some(Ipv4Addr::new(
@@ -953,8 +976,11 @@ fn extract_embedded_v4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
             s[7] as u8,
         ));
     }
-    // NAT64 well-known prefix `64:ff9b::/96` (RFC 6052).
-    if s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
+    // NAT64 well-known prefix `64:ff9b::/96` (RFC 6052) and local-use `64:ff9b:1::/48` (RFC 8215).
+    if s[0] == 0x0064
+        && s[1] == 0xff9b
+        && (s[2..6] == [0, 0, 0, 0] || (s[2] == 0x0001 && s[3..6] == [0, 0, 0]))
+    {
         return Some(Ipv4Addr::new(
             (s[6] >> 8) as u8,
             s[6] as u8,
@@ -976,9 +1002,10 @@ fn extract_embedded_v4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
 
 fn is_blocked_v4(ip: Ipv4Addr, block_private: bool) -> bool {
     let octets = ip.octets();
-    // Always block link-local / cloud metadata (169.254.0.0/16), unspecified (0.0.0.0/8),
-    // broadcast, and multicast.
+    // Always block link-local / AWS+GCP+Azure IMDS (169.254.0.0/16), Alibaba Cloud IMDS
+    // (100.100.100.200), unspecified (0.0.0.0/8), broadcast, and multicast.
     let always_blocked = ip.is_link_local()
+        || octets == [100, 100, 100, 200]
         || ip.is_unspecified()
         || octets[0] == 0
         || ip.is_broadcast()
@@ -1003,7 +1030,8 @@ fn is_blocked_v6(ip: Ipv6Addr, block_private: bool) -> bool {
     }
     if block_private {
         let is_unique_local = (segments[0] & 0xFE00) == 0xFC00;
-        return ip.is_loopback() || is_unique_local;
+        let is_site_local = (segments[0] & 0xFFC0) == 0xFEC0;
+        return ip.is_loopback() || is_unique_local || is_site_local;
     }
     false
 }
@@ -1401,5 +1429,32 @@ mod redirect_tests {
                 .error_code(),
             ErrorCode::IoError
         );
+    }
+
+    #[test]
+    fn ssrf_blocks_metadata_siit_local_nat64_and_site_local_ranges() {
+        // Always blocked even when `block_private = false`:
+        for url in [
+            "http://100.100.100.200/latest/meta-data/",
+            "http://[::ffff:0:169.254.169.254]/latest/meta-data/",
+            "http://[64:ff9b:1::169.254.169.254]/latest/meta-data/",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+        ] {
+            let err = validate_url_literal(url, false).unwrap_err();
+            assert_eq!(err.error_code(), ErrorCode::AccessDenied, "url: {url}");
+        }
+
+        // Blocked when `block_private = true`:
+        for url in [
+            "http://[::ffff:0:127.0.0.1]/secret.csv",
+            "http://[64:ff9b:1::10.0.0.1]/secret.csv",
+            "http://[fec0::1]/secret.csv",
+        ] {
+            let err = validate_url_literal(url, true).unwrap_err();
+            assert_eq!(err.error_code(), ErrorCode::AccessDenied, "url: {url}");
+        }
+
+        // Public IPv4/IPv6 remains allowed:
+        validate_url_literal("https://93.184.216.34/data.csv", true).unwrap();
     }
 }

@@ -400,6 +400,14 @@ fn aggregate_dense_worker(
     while let Some(m) = iter.next(shared) {
         let failed = guarded(|| {
             shared.each_block(m, ctx, |ctx, i, block| {
+                let block = if let Some(strings) = &shared.strings {
+                    let Some(rest) = strings.remainder(block, place(m, i))? else {
+                        return Ok(true);
+                    };
+                    rest
+                } else {
+                    block
+                };
                 if let Some(registers) = &registers
                     && !matches!(shared.routing.get(), Some(None))
                 {

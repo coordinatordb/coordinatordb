@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
-use coordinator_columns::{Block, BlockSchema, Column, ColumnBuffer, ColumnView};
+use coordinator_columns::{Block, BlockSchema, Column, ColumnBuffer};
 use coordinator_expr::{EvalContext, EvalExpr, eval_block_auto};
 use coordinator_plan::{PlanNode, Window, WindowFunc, WindowFuncKind, runs_anywhere};
 use coordinator_system::QueryStatus;
-use coordinator_types::{Collation, DataType, Error, NullOrder, Result, Row, Value};
+use coordinator_types::{Collation, DataType, NullOrder, Result, Row, Value};
 
 use crate::BlockCursor;
 use crate::context::EvalCtx;
@@ -14,7 +14,7 @@ use crate::ops::parallel::WorkerCtx;
 use crate::pipeline::Processor;
 use crate::runtime::Runtime;
 
-use super::engine::{unsigned_window_key, visit_unsigned_window_keys};
+use super::engine::{Float64Column, unsigned_window_key, visit_unsigned_window_keys};
 use super::filter_agg::project_chunk_with_ctx;
 use super::{NO_OUTER, set_reservation};
 
@@ -258,13 +258,8 @@ impl RankPartWorker {
             return Ok(());
         }
         let val_col = block.column(val_col_idx)?;
-        let Some((val_buf, val_sel)) = val_col.buffer() else {
-            return Err(Error::internal("expected buffered Float64 rank payload"));
-        };
-        let ColumnView::Float64(vals_slice) = val_buf.view().values else {
-            return Err(Error::internal("expected Float64 rank payload"));
-        };
-        let vals_contig = val_sel.contiguous(vals_slice);
+        let vals = Float64Column::from_column(val_col, "rank payload")?;
+        let vals_contig = vals.contiguous();
 
         let eval_owned;
         let part_col = if let EvalExpr::Column(c) = part_expr {
@@ -359,7 +354,7 @@ impl RankPartWorker {
                 let dst = &mut self.parts[pid];
                 let will_grow = dst.len() == dst.capacity();
                 let before = if will_grow { dst.capacity() } else { 0 };
-                dst.push(vals_slice[val_sel.source_row(row)]);
+                dst.push(vals.get(row));
                 if will_grow {
                     self.tracked += ((dst.capacity() - before) * size_of::<f64>()) as u64;
                 }

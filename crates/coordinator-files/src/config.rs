@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use coordinator_types::{Error, ErrorCode, Result};
 
@@ -654,9 +654,7 @@ impl StorageConfig {
         let mut local_dirs: BTreeSet<PathBuf> = BTreeSet::new();
 
         for disk in &self.disks {
-            if disk.name.is_empty() {
-                return Err(config_error("disk names must not be empty"));
-            }
+            validate_disk_name(&disk.name)?;
             if !names.insert(disk.name.clone()) {
                 return Err(config_error(format!("disk {} is repeated", disk.name)));
             }
@@ -690,7 +688,7 @@ impl StorageConfig {
                                 disk.name
                             )));
                         }
-                        if ep.starts_with("http://") && !s3.allow_http {
+                        if is_plain_http_endpoint(ep) && !s3.allow_http {
                             return Err(config_error(format!(
                                 "S3 disk {} uses http:// endpoint without allow_http = true",
                                 disk.name
@@ -713,7 +711,7 @@ impl StorageConfig {
                                 disk.name
                             )));
                         }
-                        if ep.starts_with("http://") && !r2.allow_http {
+                        if is_plain_http_endpoint(ep) && !r2.allow_http {
                             return Err(config_error(format!(
                                 "R2 disk {} uses http:// endpoint without allow_http = true",
                                 disk.name
@@ -834,7 +832,7 @@ impl StorageConfig {
                                 conn.name
                             )));
                         }
-                        if ep.starts_with("http://") && !s3.allow_http {
+                        if is_plain_http_endpoint(ep) && !s3.allow_http {
                             return Err(config_error(format!(
                                 "S3 connection '{}' uses http:// endpoint without allow_http = true",
                                 conn.name
@@ -857,7 +855,7 @@ impl StorageConfig {
                                 conn.name
                             )));
                         }
-                        if ep.starts_with("http://") && !r2.allow_http {
+                        if is_plain_http_endpoint(ep) && !r2.allow_http {
                             return Err(config_error(format!(
                                 "R2 connection '{}' uses http:// endpoint without allow_http = true",
                                 conn.name
@@ -913,6 +911,7 @@ fn validate_object_common(
             "object disk {disk_name} requires a non-empty <bucket>"
         )));
     }
+    validate_object_prefix(&format!("object disk {disk_name}"), &common.prefix)?;
     if common.metadata_path.as_os_str().is_empty() {
         return Err(config_error(format!(
             "object disk {disk_name} requires a non-empty <metadata_path>"
@@ -970,11 +969,7 @@ fn validate_connection_common(name: &str, common: &ObjectConnectionCommon) -> Re
             "object connection '{name}' requires a non-empty <bucket>"
         )));
     }
-    if common.prefix.split('/').any(|segment| segment == "..") {
-        return Err(config_error(format!(
-            "object connection '{name}' prefix must not contain '..'"
-        )));
-    }
+    validate_object_prefix(&format!("object connection '{name}'"), &common.prefix)?;
     if common.multipart_chunk_size < MIN_MULTIPART_CHUNK_SIZE {
         return Err(config_error(format!(
             "object connection '{name}' multipart_chunk_size must be at least {MIN_MULTIPART_CHUNK_SIZE} bytes"
@@ -991,6 +986,75 @@ fn validate_connection_common(name: &str, common: &ObjectConnectionCommon) -> Re
         )));
     }
     Ok(())
+}
+
+/**
+ * Validate that a disk name is a single safe path segment.
+ *
+ * Disk names are joined directly into local backup/restore directories (`<dir>/disks/<name>`)
+ * and remote backup prefixes (`<prefix>/<name>`), so path separators, traversal segments,
+ * NUL bytes, and whitespace-only names must be rejected at configuration time.
+ *
+ * # Errors
+ *
+ * Returns `CONFIGURATION_ERROR` if `name` is empty, whitespace-only, or not a single normal
+ * path component free of `/`, `\`, and NUL.
+ */
+fn validate_disk_name(name: &str) -> Result<()> {
+    if name.trim().is_empty() {
+        return Err(config_error("disk names must not be empty"));
+    }
+    if name.contains('/') || name.contains('\\') || name.contains('\0') {
+        return Err(config_error(format!(
+            "disk name '{name}' must not contain path separators or NUL bytes"
+        )));
+    }
+    let mut components = Path::new(name).components();
+    if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
+        return Err(config_error(format!(
+            "disk name '{name}' must be a single path segment"
+        )));
+    }
+    Ok(())
+}
+
+/**
+ * Validate an object-storage key prefix shared by disks and named connections.
+ *
+ * Empty prefixes (including bare `/`) select the bucket root. Non-empty prefixes must not
+ * contain traversal segments (`.` or `..`), empty interior segments (`//`), backslashes, or
+ * NUL bytes, which object-storage path parsers reject at runtime.
+ *
+ * # Errors
+ *
+ * Returns `CONFIGURATION_ERROR` when `prefix` contains an invalid character or path segment.
+ */
+fn validate_object_prefix(owner: &str, prefix: &str) -> Result<()> {
+    if prefix.contains('\\') || prefix.contains('\0') {
+        return Err(config_error(format!(
+            "{owner} prefix must not contain '\\' or NUL bytes"
+        )));
+    }
+    let trimmed = prefix.trim_matches('/');
+    if !trimmed.is_empty()
+        && trimmed
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return Err(config_error(format!(
+            "{owner} prefix must not contain '..', '.', or empty path segments"
+        )));
+    }
+    Ok(())
+}
+
+/** Return `true` if `endpoint` uses an unencrypted `http://` scheme (case-insensitively). */
+fn is_plain_http_endpoint(endpoint: &str) -> bool {
+    endpoint
+        .trim()
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
 }
 
 /** Construct one configuration error with a stable cause code. */
@@ -1089,5 +1153,111 @@ impl BackupsConfig {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_s3_disk(name: &str, prefix: &str) -> DiskConfig {
+        let mut s3 = S3DiskConfig::default();
+        s3.common.bucket = "analytics".to_string();
+        s3.common.prefix = prefix.to_string();
+        s3.common.metadata_path = PathBuf::from("/var/lib/cdb/s3-meta");
+        DiskConfig::s3(name, s3)
+    }
+
+    fn valid_s3_connection(name: &str, prefix: &str) -> ObjectConnectionConfig {
+        let mut s3 = S3ConnectionConfig::default();
+        s3.common.bucket = "analytics".to_string();
+        s3.common.prefix = prefix.to_string();
+        ObjectConnectionConfig::s3(name, s3)
+    }
+
+    #[test]
+    fn rejects_unsafe_disk_names() {
+        for bad_name in ["", "   ", ".", "..", "../escape", "a/b", r"a\b", "a\0b"] {
+            let cfg = StorageConfig {
+                disks: vec![DiskConfig::local(bad_name, "/var/lib/cdb/cold")],
+                ..StorageConfig::default()
+            };
+            let err = cfg
+                .validate()
+                .expect_err(&format!("expected disk name {bad_name:?} to fail"));
+            assert_eq!(err.error_code(), ErrorCode::ConfigurationError);
+        }
+
+        let valid = StorageConfig {
+            disks: vec![DiskConfig::local("nvme_2", "/var/lib/cdb/cold")],
+            ..StorageConfig::default()
+        };
+        assert!(valid.validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_object_disk_and_connection_prefixes() {
+        for bad_prefix in [
+            "..",
+            "cluster/../other",
+            ".",
+            "cluster/./shard",
+            "cluster//shard",
+            r"cluster\shard",
+            "cluster\0shard",
+        ] {
+            let disk_cfg = StorageConfig {
+                disks: vec![valid_s3_disk("s3_cold", bad_prefix)],
+                ..StorageConfig::default()
+            };
+            let err = disk_cfg
+                .validate()
+                .expect_err(&format!("expected disk prefix {bad_prefix:?} to fail"));
+            assert_eq!(err.error_code(), ErrorCode::ConfigurationError);
+
+            let conn_cfg = StorageConfig {
+                connections: vec![valid_s3_connection("s3_conn", bad_prefix)],
+                ..StorageConfig::default()
+            };
+            let err = conn_cfg.validate().expect_err(&format!(
+                "expected connection prefix {bad_prefix:?} to fail"
+            ));
+            assert_eq!(err.error_code(), ErrorCode::ConfigurationError);
+        }
+
+        for good_prefix in ["", "/", "/prod/", "cluster-a/shard-1"] {
+            let disk_cfg = StorageConfig {
+                disks: vec![valid_s3_disk("s3_cold", good_prefix)],
+                ..StorageConfig::default()
+            };
+            assert!(
+                disk_cfg.validate().is_ok(),
+                "expected disk prefix {good_prefix:?} to succeed"
+            );
+
+            let conn_cfg = StorageConfig {
+                connections: vec![valid_s3_connection("s3_conn", good_prefix)],
+                ..StorageConfig::default()
+            };
+            assert!(
+                conn_cfg.validate().is_ok(),
+                "expected connection prefix {good_prefix:?} to succeed"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_case_insensitive_plain_http_endpoint_without_allow_http() {
+        let mut s3 = S3DiskConfig::default();
+        s3.common.bucket = "analytics".to_string();
+        s3.common.metadata_path = PathBuf::from("/var/lib/cdb/s3-meta");
+        s3.endpoint = Some("HTTP://127.0.0.1:9000".to_string());
+        s3.allow_http = false;
+        let cfg = StorageConfig {
+            disks: vec![DiskConfig::s3("s3_cold", s3)],
+            ..StorageConfig::default()
+        };
+        let err = cfg.validate().unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::ConfigurationError);
     }
 }

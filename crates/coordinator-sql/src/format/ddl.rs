@@ -148,8 +148,13 @@ fn write_function_params(w: &mut Writer, params: &[FunctionParam]) {
     w.push(")");
 }
 
+/**
+ * Choose a dollar-quote delimiter (`$$`, `$fn$`, `$fn1$`, ...) that cannot match inside
+ * `body` or across the `body + delim` closing boundary (for example, when `body` ends with
+ * an identifier like `col$` or `col$fn` immediately before the closing delimiter).
+ */
 fn dollar_quote_delimiter(body: &str) -> String {
-    if !body.contains("$$") {
+    if is_safe_dollar_delim(body, "$$") {
         return "$$".to_string();
     }
     let mut n = 0usize;
@@ -159,11 +164,27 @@ fn dollar_quote_delimiter(body: &str) -> String {
         } else {
             format!("$fn{n}$")
         };
-        if !body.contains(&tag) {
+        if is_safe_dollar_delim(body, &tag) {
             return tag;
         }
         n += 1;
     }
+}
+
+/**
+ * Return `true` when `delim` neither occurs inside `body` nor forms a premature closing
+ * match across the boundary between the end of `body` and the start of `delim`.
+ */
+fn is_safe_dollar_delim(body: &str, delim: &str) -> bool {
+    if body.contains(delim) {
+        return false;
+    }
+    for overlap in 1..delim.len() {
+        if body.ends_with(&delim[..overlap]) && delim.starts_with(&delim[overlap..]) {
+            return false;
+        }
+    }
+    true
 }
 
 /** Format a `CREATE [TEMPORARY] SEQUENCE` statement in canonical SQL syntax. */
@@ -1314,4 +1335,28 @@ pub fn format_create_trigger(create: &CreateTrigger, layout: Layout) -> String {
     let mut w = Writer::new(layout);
     w.create_trigger(create);
     w.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Statement, parse};
+
+    #[test]
+    fn table_function_dollar_quote_avoids_closing_boundary_collisions() {
+        for sql in [
+            "CREATE FUNCTION f1() RETURNS TABLE (x Int64) AS $$ SELECT 1 AS col$ $$",
+            "CREATE FUNCTION f2() RETURNS TABLE (x Int64) AS $q$ SELECT '$$' AS s, 1 AS col$fn $q$",
+            "CREATE FUNCTION f3() RETURNS TABLE (x Int64) AS $q$ SELECT '$$', '$fn$', 1 AS col$fn1 $q$",
+        ] {
+            let parsed = parse(sql).unwrap_or_else(|e| panic!("failed to parse `{sql}`: {e}"));
+            let Statement::CreateFunction(create) = &parsed.statements[0] else {
+                panic!("expected CreateFunction");
+            };
+            let formatted = format_create_function(create, Layout::OneLine);
+            let reparsed = parse(&formatted)
+                .unwrap_or_else(|e| panic!("round-trip failed for `{formatted}`: {e}"));
+            assert_eq!(reparsed.statements[0], parsed.statements[0], "{formatted}");
+        }
+    }
 }

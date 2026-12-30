@@ -1305,3 +1305,45 @@ fn corrupt_and_fuzzed_inputs_never_panic_or_corrupt_out() {
         }
     }
 }
+
+#[test]
+fn chain_rejects_oversized_inner_block_before_allocating() {
+    // Craft a tiny valid RLE constant block claiming 1 GiB of decompressed output.
+    let huge_rows: u32 = 1_000_000_000;
+    let mut rle_payload = vec![
+        1,    // elem_width = 1
+        0x00, // flags = Constant
+        Method::None as u8,
+    ];
+    rle_payload.extend_from_slice(&huge_rows.to_le_bytes());
+    rle_payload.push(0x00); // constant value
+    let inner_rle = seal_custom(Method::Rle, huge_rows, &rle_payload);
+
+    // Wrap the 1 GiB inner block inside a Method::Chain claiming 8 final bytes.
+    let mut chain_payload = vec![1, TransformKind::Delta as u8, 1];
+    chain_payload.extend_from_slice(&inner_rle);
+    let chain_block = seal_custom(Method::Chain, 8, &chain_payload);
+
+    let mut out = vec![0xaa, 0xbb];
+    let err = read_block(&chain_block, &mut out).unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::CannotDecompress);
+    assert_eq!(out, [0xaa, 0xbb]);
+
+    // Trailing garbage after a valid inner block is rejected with CannotDecompress.
+    let small_inner = seal_custom(Method::None, 8, &[0u8; 8]);
+    let mut trailing_payload = vec![1, TransformKind::Delta as u8, 1];
+    trailing_payload.extend_from_slice(&small_inner);
+    trailing_payload.push(0xff);
+    let trailing_block = seal_custom(Method::Chain, 8, &trailing_payload);
+    let err = read_block(&trailing_block, &mut out).unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::CannotDecompress);
+    assert_eq!(out, [0xaa, 0xbb]);
+
+    // Truncated inner block still reports FormatError.
+    let mut trunc_payload = vec![1, TransformKind::Delta as u8, 1];
+    trunc_payload.extend_from_slice(&small_inner[..small_inner.len() - 1]);
+    let trunc_block = seal_custom(Method::Chain, 8, &trunc_payload);
+    let err = read_block(&trunc_block, &mut out).unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::FormatError);
+    assert_eq!(out, [0xaa, 0xbb]);
+}

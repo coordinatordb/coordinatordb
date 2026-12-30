@@ -246,7 +246,8 @@ impl Regex {
         }
         offsets.push(text.len());
         let mut failed = std::collections::HashSet::new();
-        for at in 0..=chars.len() {
+        let end_at = if full { 0 } else { chars.len() };
+        for at in 0..=end_at {
             if offsets[at] < start {
                 continue;
             }
@@ -490,6 +491,8 @@ struct Flags {
     dot_all: bool,
     /** `m`: `^` and `$` match at line boundaries too. */
     multi_line: bool,
+    /** `U`: swap greedy and ungreedy quantifiers (`a*` ungreedy, `a*?` greedy). */
+    ungreedy: bool,
 }
 
 /** A recursive-descent parser of the pattern's characters. */
@@ -575,7 +578,7 @@ impl Parser {
                 return Err("a repetition operator repeats a repetition".to_string());
             }
             repeated = true;
-            let greedy = !self.eat('?');
+            let greedy = (!self.eat('?')) ^ self.flags.ungreedy;
             atom = Node::Repeat {
                 node: Box::new(atom),
                 min,
@@ -671,11 +674,12 @@ impl Parser {
                 if !self.eat('<') {
                     return Err("a named group needs <name>".to_string());
                 }
-                while self.peek().is_some_and(|c| c != '>') {
+                let name_start = self.pos;
+                while self.peek().is_some_and(is_word) {
                     self.pos += 1;
                 }
-                if !self.eat('>') {
-                    return Err("a group name is not closed".to_string());
+                if self.pos == name_start || !self.eat('>') {
+                    return Err("invalid or unclosed group name".to_string());
                 }
                 true
             } else {
@@ -685,7 +689,7 @@ impl Parser {
                         'i' => self.flags.fold_case = on,
                         's' => self.flags.dot_all = on,
                         'm' => self.flags.multi_line = on,
-                        'U' => {}
+                        'U' => self.flags.ungreedy = on,
                         '-' if on => on = false,
                         ')' => return Ok(None),
                         ':' => break,
@@ -873,6 +877,23 @@ impl Parser {
     }
 }
 
+/** Previous Unicode scalar value before `c`, skipping the UTF-16 surrogate gap. */
+fn prev_char(c: char) -> Option<char> {
+    match c as u32 {
+        0 => None,
+        0xE000 => Some('\u{D7FF}'),
+        code => char::from_u32(code - 1),
+    }
+}
+
+/** Next Unicode scalar value after `c`, skipping the UTF-16 surrogate gap. */
+fn next_char(c: char) -> Option<char> {
+    match c as u32 {
+        0xD7FF => Some('\u{E000}'),
+        code => char::from_u32(code + 1),
+    }
+}
+
 /** The characters not in `ranges`. */
 fn complement(ranges: &[(char, char)]) -> Vec<(char, char)> {
     let mut sorted = ranges.to_vec();
@@ -882,13 +903,15 @@ fn complement(ranges: &[(char, char)]) -> Vec<(char, char)> {
     for (lo, hi) in sorted {
         if let Some(n) = next
             && n < lo
+            && let Some(prev) = prev_char(lo)
         {
-            out.push((n, char::from_u32(lo as u32 - 1).unwrap_or(n)));
+            out.push((n, prev));
         }
-        next = char::from_u32(hi as u32 + 1).or(next.filter(|&n| n > hi));
-        if next.is_some_and(|n| n <= hi) {
-            next = None;
-        }
+        next = match next {
+            Some(n) if n > hi => Some(n),
+            Some(_) => next_char(hi),
+            None => None,
+        };
     }
     if let Some(n) = next {
         out.push((n, char::MAX));
@@ -1068,6 +1091,21 @@ mod tests {
         assert!(!matches("a(?i:b)c", "aBC"));
         assert!(matches("(?i)a(?-i)b", "Ab"));
         assert!(!matches("(?i)a(?-i)b", "AB"));
+        assert_eq!(
+            Regex::new("(?U)<.*>").unwrap().extract_first("<a><b>"),
+            Some("<a>")
+        );
+        assert_eq!(
+            Regex::new("(?U)<.*?>").unwrap().extract_first("<a><b>"),
+            Some("<a><b>")
+        );
+        assert_eq!(
+            Regex::new("(?U:<.*>)(<.*>)")
+                .unwrap()
+                .find_at("<a><b><c>", 0)
+                .map(|m| (m.group(0), m.group(1))),
+            Some((Some((0, 9)), Some((3, 9))))
+        );
     }
 
     #[test]
@@ -1110,6 +1148,10 @@ mod tests {
             r"\q",
             "[z-a]",
             "(?x)",
+            "(?<>a)",
+            "(?P<>a)",
+            "(?<=<tag>)x",
+            "(?<!<tag>)x",
             "[[:nope:]]",
         ] {
             assert!(Regex::new(pattern).is_err(), "{pattern} should not compile");

@@ -519,35 +519,63 @@ impl LifecycleMerge {
         rows: usize,
         tombstone_rows: &[bool],
     ) -> Result<()> {
-        for rule in &self.program.columns {
-            let target = self.stored.binary_search(&rule.position).map_err(|_| {
-                Error::internal(format!(
-                    "TTL column position {} is not stored",
-                    rule.position
-                ))
-            })?;
-            let mut expired = Vec::with_capacity(rows);
-            for at in 0..rows {
-                if tombstone_rows.get(at) == Some(&true) {
-                    expired.push(false);
-                    continue;
-                }
-                for (index, &position) in self.stored.iter().enumerate() {
-                    self.row[position] = out[index].value(at)?;
-                }
-                let value = rule.expr.eval(&self.row)?;
-                expired.push(
-                    crate::ttl::expiration(&rule.ty, &value)?.is_some_and(|at| at <= self.now),
-                );
+        if self.program.columns.is_empty() || rows == 0 {
+            return Ok(());
+        }
+        let targets = self
+            .program
+            .columns
+            .iter()
+            .map(|rule| {
+                self.stored.binary_search(&rule.position).map_err(|_| {
+                    Error::internal(format!(
+                        "TTL column position {} is not stored",
+                        rule.position
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // Evaluate every column TTL rule against the pre-expiration granule before replacing
+        // any column buffer, so an earlier column resetting to NULL or epoch 0 cannot alter a
+        // later column's expiration decision.
+        let mut expired_masks = vec![vec![false; rows]; self.program.columns.len()];
+        let mut any_expired = vec![false; self.program.columns.len()];
+        for at in 0..rows {
+            if tombstone_rows.get(at) == Some(&true) {
+                continue;
             }
-            if !expired.iter().any(|expired| *expired) {
+            for (index, &position) in self.stored.iter().enumerate() {
+                self.row[position] = out[index].value(at)?;
+            }
+            for ((rule, mask), changed) in self
+                .program
+                .columns
+                .iter()
+                .zip(&mut expired_masks)
+                .zip(&mut any_expired)
+            {
+                let value = rule.expr.eval(&self.row)?;
+                if crate::ttl::expiration(&rule.ty, &value)?.is_some_and(|at| at <= self.now) {
+                    mask[at] = true;
+                    *changed = true;
+                }
+            }
+        }
+        for ((rule, target), (expired, changed)) in self
+            .program
+            .columns
+            .iter()
+            .zip(targets)
+            .zip(expired_masks.into_iter().zip(any_expired))
+        {
+            if !changed {
                 continue;
             }
             let column = &self.types[rule.position];
             let mut replacement = ColumnBuffer::new(column);
             let default = column.default_value();
-            for (at, expired) in expired.into_iter().enumerate() {
-                if expired {
+            for (at, is_expired) in expired.into_iter().enumerate() {
+                if is_expired {
                     replacement.push(default.clone())?;
                 } else {
                     replacement.push_from(&out[target], at)?;
@@ -1187,5 +1215,134 @@ fn sift_down(heap: &mut [usize], mut at: usize, parts: &[Input<'_>], key: &[usiz
         }
         heap.swap(at, first);
         at = first;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coordinator_storage::{RowExpr, TtlColumnProgram};
+
+    struct OffsetSeconds {
+        reads: [usize; 1],
+        delta_secs: u64,
+    }
+
+    impl RowExpr for OffsetSeconds {
+        fn is_deterministic(&self) -> bool {
+            true
+        }
+
+        fn eval(&self, row: &[Value]) -> Result<Value> {
+            match &row[self.reads[0]] {
+                Value::Null => Ok(Value::Null),
+                Value::UInt64(secs) => Ok(Value::UInt64(secs.saturating_add(self.delta_secs))),
+                other => Err(Error::internal(format!("unexpected test value {other:?}"))),
+            }
+        }
+
+        fn holds(&self, _row: &[Value]) -> Result<bool> {
+            Ok(true)
+        }
+
+        fn reads(&self) -> &[usize] {
+            &self.reads
+        }
+    }
+
+    #[test]
+    fn column_ttl_rules_evaluate_against_pre_expiration_granule() {
+        const DAY: u64 = 86_400;
+        const SECOND_NS: i128 = 1_000_000_000;
+        let now_secs = 2_000_000_000u64;
+        let now_ns = i128::from(now_secs) * SECOND_NS;
+        let two_days_ago = now_secs - 2 * DAY;
+
+        // Case 1: Non-null DateTime expires after 1 day (resets to epoch 0), while payload
+        // retains for 30 days. Payload must stay intact instead of seeing epoch 0 + 30 days.
+        let dt = DataType::DateTime(None);
+        let mut lifecycle = LifecycleMerge {
+            program: Arc::new(TtlProgram {
+                current_database: Arc::from("default"),
+                rules: Vec::new(),
+                columns: vec![
+                    TtlColumnProgram {
+                        id: Arc::from("ts"),
+                        position: 0,
+                        expr: Arc::new(OffsetSeconds {
+                            reads: [0],
+                            delta_secs: DAY,
+                        }),
+                        ty: dt.clone(),
+                    },
+                    TtlColumnProgram {
+                        id: Arc::from("payload"),
+                        position: 1,
+                        expr: Arc::new(OffsetSeconds {
+                            reads: [0],
+                            delta_secs: 30 * DAY,
+                        }),
+                        ty: dt.clone(),
+                    },
+                ],
+            }),
+            stored: Arc::from([0usize, 1usize]),
+            types: vec![dt.clone(), DataType::String],
+            row: vec![Value::Null; 2],
+            now: now_ns,
+            row_rules: false,
+            rollup: None,
+        };
+        let mut out = vec![ColumnBuffer::new(&dt), ColumnBuffer::new(&DataType::String)];
+        out[0].push(Value::UInt64(two_days_ago)).unwrap();
+        out[1].push(Value::string("keep")).unwrap();
+        lifecycle.apply_columns(&mut out, 1, &[]).unwrap();
+        assert_eq!(out[0].value(0).unwrap(), Value::UInt64(0));
+        assert_eq!(out[1].value(0).unwrap(), Value::string("keep"));
+
+        // Case 2: Nullable(DateTime) expires to NULL in the same pass as a secret column
+        // referencing it; secret must still expire instead of observing ts = NULL.
+        let nullable_dt = DataType::Nullable(Arc::new(dt));
+        let mut lifecycle_null = LifecycleMerge {
+            program: Arc::new(TtlProgram {
+                current_database: Arc::from("default"),
+                rules: Vec::new(),
+                columns: vec![
+                    TtlColumnProgram {
+                        id: Arc::from("ts"),
+                        position: 0,
+                        expr: Arc::new(OffsetSeconds {
+                            reads: [0],
+                            delta_secs: DAY,
+                        }),
+                        ty: nullable_dt.clone(),
+                    },
+                    TtlColumnProgram {
+                        id: Arc::from("secret"),
+                        position: 1,
+                        expr: Arc::new(OffsetSeconds {
+                            reads: [0],
+                            delta_secs: DAY,
+                        }),
+                        ty: nullable_dt.clone(),
+                    },
+                ],
+            }),
+            stored: Arc::from([0usize, 1usize]),
+            types: vec![nullable_dt.clone(), DataType::String],
+            row: vec![Value::Null; 2],
+            now: now_ns,
+            row_rules: false,
+            rollup: None,
+        };
+        let mut out_null = vec![
+            ColumnBuffer::new(&nullable_dt),
+            ColumnBuffer::new(&DataType::String),
+        ];
+        out_null[0].push(Value::UInt64(two_days_ago)).unwrap();
+        out_null[1].push(Value::string("top-secret")).unwrap();
+        lifecycle_null.apply_columns(&mut out_null, 1, &[]).unwrap();
+        assert_eq!(out_null[0].value(0).unwrap(), Value::Null);
+        assert_eq!(out_null[1].value(0).unwrap(), Value::string(""));
     }
 }

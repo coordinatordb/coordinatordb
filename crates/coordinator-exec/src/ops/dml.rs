@@ -608,6 +608,15 @@ impl MergeCursor<'_> {
                             "MERGE command cannot affect the same target row a second time",
                         ));
                     }
+                    let old_row: Row = row[base..base + n].to_vec();
+                    if node.rls_update_using.is_some() {
+                        let mut ctx = EvalCtx {
+                            rt,
+                            env,
+                            outer: &old_row,
+                        };
+                        enforce_rls_check(node.rls_update_using.as_ref(), &old_row, &mut ctx)?;
+                    }
                     let mut new_vals = Vec::with_capacity(assignments.len());
                     {
                         let mut ctx = EvalCtx {
@@ -618,15 +627,6 @@ impl MergeCursor<'_> {
                         for &(col_idx, ref expr) in assignments {
                             new_vals.push((col_idx, eval(expr, &row, &mut ctx)?));
                         }
-                    }
-                    let old_row: Row = row[base..base + n].to_vec();
-                    if node.rls_update_using.is_some() {
-                        let mut ctx = EvalCtx {
-                            rt,
-                            env,
-                            outer: &old_row,
-                        };
-                        enforce_rls_check(node.rls_update_using.as_ref(), &old_row, &mut ctx)?;
                     }
                     let mut target_row: Row = old_row.clone();
                     for (col_idx, val) in new_vals {

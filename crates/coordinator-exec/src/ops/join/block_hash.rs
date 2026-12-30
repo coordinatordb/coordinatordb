@@ -280,11 +280,15 @@ pub(super) fn block_join_projected<'e>(
         required,
         residual: j.on.as_ref(),
         residual_columns: j.on.as_ref().map(|expr| {
-            let mut used = vec![false; j.left_width + j.right_width];
-            for register in coordinator_expr::column_refs(expr) {
-                used[register] = true;
+            if crate::ops::block::has_correlated_subquery(expr, env) {
+                vec![true; j.left_width + j.right_width]
+            } else {
+                let mut used = vec![false; j.left_width + j.right_width];
+                for register in coordinator_expr::column_refs(expr) {
+                    used[register] = true;
+                }
+                used
             }
-            used
         }),
         residual_matched: false,
         swap_output: swap,

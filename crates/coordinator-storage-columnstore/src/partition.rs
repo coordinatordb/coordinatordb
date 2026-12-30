@@ -328,7 +328,7 @@ pub fn format_partition_id(values: &[Value], types: &[DataType]) -> PartitionId 
 }
 
 fn format_id_component(val: &Value, ty: &DataType, is_composite: bool) -> Option<String> {
-    let base = ty.remove_nullable().remove_low_cardinality();
+    let base = ty.base();
     match val {
         Value::Null => Some("null".to_string()),
         Value::Int64(n) => match base {
@@ -539,7 +539,7 @@ pub fn format_partition_value(values: &[Value], types: &[DataType]) -> String {
 }
 
 fn format_display_value(val: &Value, ty: &DataType) -> String {
-    let base = ty.remove_nullable().remove_low_cardinality();
+    let base = ty.base();
     match val {
         Value::Null => "NULL".to_string(),
         Value::Int64(n) => match base {
@@ -754,5 +754,60 @@ fn range_may_match(
         ComparisonOp::LessOrEquals => min_cmp != Ordering::Greater,
         ComparisonOp::Greater => max_cmp == Ordering::Greater,
         ComparisonOp::GreaterOrEquals => max_cmp != Ordering::Less,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn low_cardinality_nullable_partition_keys_use_base_type_formatting() {
+        let lc_nullable_date =
+            DataType::LowCardinality(Arc::new(DataType::Nullable(Arc::new(DataType::Date))));
+        let lc_nullable_bool =
+            DataType::LowCardinality(Arc::new(DataType::Nullable(Arc::new(DataType::Bool))));
+        let lc_nullable_int =
+            DataType::LowCardinality(Arc::new(DataType::Nullable(Arc::new(DataType::Int64))));
+
+        // Day 20089 is 2025-01-01.
+        let date_val = Value::UInt64(20_089);
+        assert_eq!(
+            format_partition_id(
+                std::slice::from_ref(&date_val),
+                std::slice::from_ref(&lc_nullable_date)
+            )
+            .as_str(),
+            "20250101"
+        );
+        assert_eq!(
+            format_partition_value(&[date_val], &[lc_nullable_date]),
+            "'2025-01-01'"
+        );
+
+        let bool_val = Value::UInt64(1);
+        assert_eq!(
+            format_partition_id(
+                std::slice::from_ref(&bool_val),
+                std::slice::from_ref(&lc_nullable_bool)
+            )
+            .as_str(),
+            "1"
+        );
+        assert_eq!(
+            format_partition_value(&[bool_val], &[lc_nullable_bool]),
+            "true"
+        );
+
+        let int_val = Value::Int64(42);
+        assert_eq!(
+            format_partition_id(
+                std::slice::from_ref(&int_val),
+                std::slice::from_ref(&lc_nullable_int)
+            )
+            .as_str(),
+            "42"
+        );
+        assert_eq!(format_partition_value(&[int_val], &[lc_nullable_int]), "42");
     }
 }

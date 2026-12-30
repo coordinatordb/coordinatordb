@@ -1890,3 +1890,210 @@ fn explain_analyze_plans_select_and_dml_with_mutates_flag_and_estimates() {
         PlanNode::ExplainAnalyze(_)
     )));
 }
+
+#[test]
+fn dml_statements_enforce_full_rbac_privileges() {
+    use crate::{Privilege, SelectAccess, StatementAccess};
+    use std::sync::Arc;
+
+    struct GrantSet {
+        allow_select: bool,
+        allow_insert: bool,
+        allow_update: bool,
+        allow_delete: bool,
+    }
+    impl SelectAccess for GrantSet {
+        fn table_allowed(&self, _user: &str, _database: &str, _object: &str) -> bool {
+            self.allow_select
+        }
+        fn dictionary_allowed(&self, _user: &str, _database: &str, _object: &str) -> bool {
+            self.allow_select
+        }
+        fn statement_allowed(
+            &self,
+            _user: &str,
+            privilege: Privilege,
+            _database: &str,
+            _object: &str,
+        ) -> bool {
+            match privilege {
+                Privilege::Select => self.allow_select,
+                Privilege::Insert => self.allow_insert,
+                Privilege::Update => self.allow_update,
+                Privilege::Delete => self.allow_delete,
+                _ => false,
+            }
+        }
+    }
+
+    let mut td = tdef("t", vec![col("id", "Int64"), col("v", "Int64")]);
+    td.storage.capabilities = td
+        .storage
+        .capabilities
+        .with(coordinator_catalog::Capability::LightweightUpdate)
+        .with(coordinator_catalog::Capability::LightweightDelete);
+    td.storage.relational_constraints = true;
+    td.constraints.uniques.push(coordinator_catalog::UniqueDef {
+        name: Some("u_id".to_owned()),
+        columns: vec![0],
+    });
+    let cat = TestCatalog::single(coordinator_types::DatabaseId::DEFAULT, vec![td]);
+
+    let plan_as = |sql: &str, grants: GrantSet| -> Result<Plan> {
+        let ast = parse(sql)?;
+        let stmt = ast.statements.first().expect("one statement");
+        let resources = Arc::new(coordinator_functions::TableFunctionBindResources::default());
+        let access = StatementAccess::new("bob", &grants);
+        QueryPlanner::new().plan_with_access(stmt, &cat, resources, access)
+    };
+
+    // INSERT-only user must NOT bypass UPDATE/DELETE/SELECT via ON CONFLICT DO UPDATE, REPLACE, or RETURNING.
+    let insert_only = || GrantSet {
+        allow_select: false,
+        allow_insert: true,
+        allow_update: false,
+        allow_delete: false,
+    };
+    assert!(plan_as("INSERT INTO t VALUES (1, 2)", insert_only()).is_ok());
+    assert_eq!(
+        plan_as("REPLACE INTO t VALUES (1, 2)", insert_only())
+            .unwrap_err()
+            .error_code(),
+        ErrorCode::AccessDenied
+    );
+    assert_eq!(
+        plan_as(
+            "INSERT INTO t VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+            insert_only()
+        )
+        .unwrap_err()
+        .error_code(),
+        ErrorCode::AccessDenied
+    );
+    assert_eq!(
+        plan_as("INSERT INTO t VALUES (1, 2) RETURNING v", insert_only())
+            .unwrap_err()
+            .error_code(),
+        ErrorCode::AccessDenied
+    );
+
+    // INSERT+UPDATE user without SELECT still cannot read existing target rows via ON CONFLICT DO UPDATE.
+    let ins_upd_no_sel = || GrantSet {
+        allow_select: false,
+        allow_insert: true,
+        allow_update: true,
+        allow_delete: false,
+    };
+    assert!(
+        plan_as(
+            "INSERT INTO t VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+            ins_upd_no_sel()
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        plan_as(
+            "INSERT INTO t VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET v = t.v + 1",
+            ins_upd_no_sel()
+        )
+        .unwrap_err()
+        .error_code(),
+        ErrorCode::AccessDenied
+    );
+
+    // Zero-privilege user must NOT run DO-NOTHING MERGE, and INSERT-only user must NOT probe target via MERGE ON.
+    let no_grants = GrantSet {
+        allow_select: false,
+        allow_insert: false,
+        allow_update: false,
+        allow_delete: false,
+    };
+    assert_eq!(
+        plan_as(
+            "MERGE INTO t USING (SELECT 1 AS id) s ON t.id = s.id WHEN MATCHED THEN DO NOTHING",
+            no_grants
+        )
+        .unwrap_err()
+        .error_code(),
+        ErrorCode::AccessDenied
+    );
+    assert_eq!(
+        plan_as(
+            "MERGE INTO t USING (SELECT 1 AS id, 2 AS v) s ON t.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v)",
+            insert_only()
+        )
+        .unwrap_err()
+        .error_code(),
+        ErrorCode::AccessDenied
+    );
+
+    // UPDATE/DELETE without SELECT may run unconditional writes, but reading target columns requires SELECT.
+    let upd_only = || GrantSet {
+        allow_select: false,
+        allow_insert: false,
+        allow_update: true,
+        allow_delete: false,
+    };
+    assert!(plan_as("UPDATE t SET v = 0", upd_only()).is_ok());
+    assert_eq!(
+        plan_as("UPDATE t SET v = 0 WHERE id = 1", upd_only())
+            .unwrap_err()
+            .error_code(),
+        ErrorCode::AccessDenied
+    );
+    let del_only = || GrantSet {
+        allow_select: false,
+        allow_insert: false,
+        allow_update: false,
+        allow_delete: true,
+    };
+    assert!(plan_as("DELETE FROM t", del_only()).is_ok());
+    assert_eq!(
+        plan_as("DELETE FROM t WHERE id = 1", del_only())
+            .unwrap_err()
+            .error_code(),
+        ErrorCode::AccessDenied
+    );
+}
+
+#[test]
+fn with_fill_nullable_from_to_preserves_null_through_cast() {
+    let td = tdef("t", vec![col("ts", "Int64"), col("v", "Int64")]);
+    let cat = TestCatalog::single(coordinator_types::DatabaseId::DEFAULT, vec![td]);
+    let plan = plan_sql(
+        "SELECT ts, v FROM t ORDER BY ts WITH FILL FROM CAST(NULL AS Nullable(Int32)) TO CAST(NULL AS Nullable(Int64)) STEP 1",
+        &cat,
+    )
+    .expect("WITH FILL with Nullable FROM/TO must plan cleanly");
+
+    fn find_fill(node: &PlanNode) -> Option<&crate::Fill> {
+        match node {
+            PlanNode::Fill(f) => Some(f),
+            PlanNode::Project { input, .. }
+            | PlanNode::Filter { input, .. }
+            | PlanNode::Sort { input, .. }
+            | PlanNode::Limit { input, .. }
+            | PlanNode::Parallel { input } => find_fill(input),
+            _ => None,
+        }
+    }
+
+    let fill = find_fill(&plan.root).expect("PlanNode::Fill must exist");
+    let spec = fill.keys[0].fill.as_ref().expect("FillSpec must exist");
+    // `FROM CAST(NULL AS Nullable(Int32))` must cast NULL -> NULL cleanly instead of throwing.
+    if let Some(EvalExpr::Cast { caster, .. }) = &spec.from {
+        assert_eq!(
+            caster.cast(Value::Null).unwrap(),
+            Value::Null,
+            "FROM cast must preserve NULL so it becomes unbounded None at runtime"
+        );
+    }
+    // `TO CAST(NULL AS Nullable(Int64))` already matches `Int64` base type and must preserve NULL.
+    if let Some(EvalExpr::Cast { caster, .. }) = &spec.to {
+        assert_eq!(
+            caster.cast(Value::Null).unwrap(),
+            Value::Null,
+            "TO cast must preserve NULL so it becomes unbounded None at runtime"
+        );
+    }
+}

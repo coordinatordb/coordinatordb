@@ -42,21 +42,91 @@ struct Group {
     operations: Vec<Operation>,
     created: BTreeSet<String>,
     snapshots: Vec<(String, u32)>,
+    /** Equivalence classes of paths known to share an inode via `HardLink`. */
+    hard_links: Vec<BTreeSet<String>>,
     next_blob: u32,
 }
 
 impl Group {
-    /** Invalidate `path` and any hard-linked paths sharing the same pre-mutation blob index. */
+    /** Record that `from` and `to` share an inode. */
+    fn link_paths(&mut self, from: &str, to: &str) {
+        let from_idx = self.hard_links.iter().position(|set| set.contains(from));
+        let to_idx = self.hard_links.iter().position(|set| set.contains(to));
+        match (from_idx, to_idx) {
+            (Some(a), Some(b)) if a == b => {}
+            (Some(a), Some(b)) => {
+                let (keep, remove) = if a < b { (a, b) } else { (b, a) };
+                let other = self.hard_links.swap_remove(remove);
+                self.hard_links[keep].extend(other);
+            }
+            (Some(a), None) => {
+                self.hard_links[a].insert(to.to_string());
+            }
+            (None, Some(b)) => {
+                self.hard_links[b].insert(from.to_string());
+            }
+            (None, None) => {
+                let mut set = BTreeSet::new();
+                set.insert(from.to_string());
+                set.insert(to.to_string());
+                self.hard_links.push(set);
+            }
+        }
+    }
+
+    /** Detach `path` from its hard-link alias set after an unlink or overwrite rename. */
+    fn unlink_path(&mut self, path: &str) {
+        for set in &mut self.hard_links {
+            set.remove(path);
+        }
+        self.hard_links.retain(|set| set.len() > 1);
+    }
+
+    /** Detach every path under `dir` from hard-link alias sets. */
+    fn unlink_dir(&mut self, dir: &str) {
+        for set in &mut self.hard_links {
+            set.retain(|p| !inside(p, dir));
+        }
+        self.hard_links.retain(|set| set.len() > 1);
+    }
+
+    /** Update alias sets when `from` is renamed onto `to`. */
+    fn rename_link_path(&mut self, from: &str, to: &str) {
+        self.unlink_path(to);
+        for set in &mut self.hard_links {
+            if set.remove(from) {
+                set.insert(to.to_string());
+            }
+        }
+    }
+
+    /** Update alias sets when directory `from` is renamed onto `to`. */
+    fn rename_link_dir(&mut self, from: &str, to: &str) {
+        self.unlink_dir(to);
+        for set in &mut self.hard_links {
+            let moved: Vec<String> = set.iter().filter(|p| inside(p, from)).cloned().collect();
+            for path in moved {
+                set.remove(&path);
+                set.insert(format!("{to}{}", &path[from.len()..]));
+            }
+        }
+    }
+
+    /** Invalidate `path` and any hard-linked paths sharing its inode or pre-mutation blob index. */
     fn invalidate_snapshot_for(&mut self, path: &str) {
-        let shared_idx = self
+        let mut aliases = BTreeSet::new();
+        aliases.insert(path.to_string());
+        if let Some(set) = self.hard_links.iter().find(|set| set.contains(path)) {
+            aliases.extend(set.iter().cloned());
+        }
+        let shared_indices: BTreeSet<u32> = self
             .snapshots
             .iter()
-            .find(|(p, _)| p == path)
-            .map(|&(_, idx)| idx);
-        match shared_idx {
-            Some(idx) => self.snapshots.retain(|(p, i)| p != path && *i != idx),
-            None => self.snapshots.retain(|(p, _)| p != path),
-        }
+            .filter(|(p, _)| aliases.contains(p))
+            .map(|&(_, idx)| idx)
+            .collect();
+        self.snapshots
+            .retain(|(p, i)| !aliases.contains(p) && !shared_indices.contains(i));
     }
 
     fn record(&mut self, operation: Operation) {
@@ -64,22 +134,25 @@ impl Group {
             && self.created.contains(path)
         {
             // File length changed after creation; invalidate any earlier pre-close snapshot
-            // (including hard-link aliases sharing the same blob) so post-truncate bytes are captured.
+            // (including hard-link aliases sharing the same inode) so post-truncate bytes are captured.
             self.invalidate_snapshot_for(path);
             return;
         }
         match &operation {
             Operation::CreateFile(path) => {
-                self.snapshots.retain(|(p, _)| p != path);
+                // `create` truncates an existing inode in place on POSIX, affecting any hard links.
+                self.invalidate_snapshot_for(path);
                 self.created.insert(path.clone());
             }
             Operation::RemoveFile(path) => {
                 self.created.remove(path);
                 self.snapshots.retain(|(p, _)| p != path);
+                self.unlink_path(path);
             }
             Operation::RemoveDir(path) => {
                 self.created.retain(|created| !inside(created, path));
                 self.snapshots.retain(|(p, _)| !inside(p, path));
+                self.unlink_dir(path);
             }
             Operation::Rename(from, to) | Operation::RenameNew(from, to) => {
                 self.snapshots.retain(|(p, _)| p != to);
@@ -93,8 +166,10 @@ impl Group {
                 } else {
                     self.created.remove(to);
                 }
+                self.rename_link_path(from, to);
             }
             Operation::HardLink(from, to) => {
+                self.link_paths(from, to);
                 if let Some(&(_, idx)) = self.snapshots.iter().find(|(p, _)| p == from)
                     && !self.snapshots.iter().any(|(p, _)| p == to)
                 {
@@ -121,6 +196,7 @@ impl Group {
                     self.created.remove(&path);
                     self.created.insert(format!("{to}{}", &path[from.len()..]));
                 }
+                self.rename_link_dir(from, to);
             }
             _ => {}
         }
@@ -134,12 +210,27 @@ impl Group {
     }
 }
 
+/** Monotonic `(committed_ns, commit_order)` allocator so timestamps never invert commit order. */
+struct CommitClock {
+    next_order: u64,
+    last_committed_ns: u64,
+}
+
+impl CommitClock {
+    fn allocate(&mut self) -> (u64, u64) {
+        let order = self.next_order;
+        self.next_order = self.next_order.saturating_add(1);
+        let committed_ns = now_ns().max(self.last_committed_ns);
+        self.last_committed_ns = committed_ns;
+        (committed_ns, order)
+    }
+}
+
 /** Committed recovery groups and the next process-local group id. */
 pub struct RecoveryJournal {
     root: Option<PathBuf>,
     next: AtomicU64,
-    commit_order: AtomicU64,
-    last_committed_ns: AtomicU64,
+    commit_clock: Mutex<CommitClock>,
     groups: Mutex<HashMap<u64, Group>>,
 }
 
@@ -148,8 +239,10 @@ impl Default for RecoveryJournal {
         Self {
             root: None,
             next: AtomicU64::new(1),
-            commit_order: AtomicU64::new(1),
-            last_committed_ns: AtomicU64::new(0),
+            commit_clock: Mutex::new(CommitClock {
+                next_order: 1,
+                last_committed_ns: 0,
+            }),
             groups: Mutex::new(HashMap::new()),
         }
     }
@@ -176,34 +269,18 @@ impl RecoveryJournal {
                 .max()?;
             Some(latest.saturating_add(1).max(1))
         });
-        let commit_order = root
+        let (next_order, last_committed_ns) = root
             .as_ref()
-            .and_then(|root| latest_commit_order(&root.join("recovery").join("groups")))
-            .unwrap_or(1);
+            .map(|root| latest_commit_state(&root.join("recovery").join("groups")))
+            .unwrap_or((1, 0));
         Self {
             root,
             next: AtomicU64::new(next.unwrap_or(1)),
-            commit_order: AtomicU64::new(commit_order),
-            last_committed_ns: AtomicU64::new(0),
+            commit_clock: Mutex::new(CommitClock {
+                next_order,
+                last_committed_ns,
+            }),
             groups: Mutex::new(HashMap::new()),
-        }
-    }
-
-    /** Return a monotonically non-decreasing Unix timestamp in ns so NTP steps never invert replay order. */
-    fn monotonic_now_ns(&self) -> u64 {
-        let wall = now_ns();
-        let mut prev = self.last_committed_ns.load(Ordering::Relaxed);
-        loop {
-            let candidate = wall.max(prev);
-            match self.last_committed_ns.compare_exchange_weak(
-                prev,
-                candidate,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return candidate,
-                Err(actual) => prev = actual,
-            }
         }
     }
 
@@ -285,7 +362,13 @@ impl RecoveryJournal {
         if group.operations.is_empty() {
             return Ok(());
         }
-        let commit_order = self.commit_order.fetch_add(1, Ordering::Relaxed);
+        // Allocate timestamp and commit order atomically so concurrent commits can never
+        // invert timestamp order relative to replay order during point-in-time recovery.
+        let (committed_ns, commit_order) = self
+            .commit_clock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .allocate();
         let parent = root.join("recovery").join("groups");
         std::fs::create_dir_all(&parent)?;
         let temporary = parent.join(format!("tmp_{id}"));
@@ -309,7 +392,7 @@ impl RecoveryJournal {
         let snapshots = group.snapshots;
         let mut manifest = Vec::new();
         manifest.extend_from_slice(MAGIC);
-        put_u64(&mut manifest, self.monotonic_now_ns());
+        put_u64(&mut manifest, committed_ns);
         put_u64(&mut manifest, commit_order);
         put_u32(&mut manifest, group.operations.len() as u32);
         for operation in &group.operations {
@@ -893,20 +976,34 @@ fn cleanup_staging(root: &Path) {
     }
 }
 
-/** Find the next commit sequence without loading large operation payloads. */
-fn latest_commit_order(groups: &Path) -> Option<u64> {
-    let latest = std::fs::read_dir(groups)
-        .ok()?
-        .filter_map(|entry| {
-            let path = entry.ok()?.path().join("manifest");
-            let mut file = std::fs::File::open(path).ok()?;
-            let mut header = [0u8; 24];
-            std::io::Read::read_exact(&mut file, &mut header).ok()?;
-            (header[..8] == *MAGIC)
-                .then(|| u64::from_le_bytes(header[16..24].try_into().expect("eight bytes")))
-        })
-        .max()?;
-    Some(latest.saturating_add(1).max(1))
+/** Find the next commit sequence and highest committed timestamp without loading payloads. */
+fn latest_commit_state(groups: &Path) -> (u64, u64) {
+    let Ok(entries) = std::fs::read_dir(groups) else {
+        return (1, 0);
+    };
+    let mut max_order: Option<u64> = None;
+    let mut max_committed_ns: u64 = 0;
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with("tmp_") {
+            continue;
+        }
+        let path = entry.path().join("manifest");
+        let Ok(mut file) = std::fs::File::open(path) else {
+            continue;
+        };
+        let mut header = [0u8; 24];
+        if std::io::Read::read_exact(&mut file, &mut header).is_err() || header[..8] != *MAGIC {
+            continue;
+        }
+        let committed_ns = u64::from_le_bytes(header[8..16].try_into().expect("eight bytes"));
+        let order = u64::from_le_bytes(header[16..24].try_into().expect("eight bytes"));
+        max_committed_ns = max_committed_ns.max(committed_ns);
+        max_order = Some(max_order.map_or(order, |current| current.max(order)));
+    }
+    (
+        max_order.map_or(1, |latest| latest.saturating_add(1).max(1)),
+        max_committed_ns,
+    )
 }
 
 fn inside(path: &str, parent: &str) -> bool {
@@ -1013,5 +1110,89 @@ mod tests {
         assert!(!target.exists("base/new").unwrap());
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(target.root());
+    }
+
+    #[test]
+    fn hard_link_created_before_close_invalidates_alias_snapshot_on_mutation() {
+        let root = directory("hardlink_open");
+        let target = directory("hardlink_open_target");
+        let source = RecoveryFiles::new(Arc::new(DiskFiles::new(&root)), Some(root.clone()));
+        source.create_dir("base").unwrap();
+
+        let group = source.journal.begin();
+        let io = Arc::new(QueryIo::default());
+        io.set_recovery_group(group);
+        let scope = io.enter();
+        {
+            let writer = source.create("base/a").unwrap();
+            writer.write_all_at(b"v1", 0).unwrap();
+            // Create the hard link before `writer` closes and snapshots `base/a`.
+            source.hard_link("base/a", "base/b").unwrap();
+            drop(writer);
+        }
+        // Mutating via `base/b` must invalidate the stale `base/a` pre-close snapshot too.
+        source
+            .open("base/b")
+            .unwrap()
+            .write_all_at(b"v2", 0)
+            .unwrap();
+        drop(scope);
+        source.journal.commit(source.as_ref(), group, true).unwrap();
+
+        let target_files = DiskFiles::new(&target);
+        target_files.create_dir("base").unwrap();
+        assert_eq!(
+            restore_groups(&target_files, &root.join("recovery"), 0, u64::MAX).unwrap(),
+            1
+        );
+        assert_eq!(contents(&target_files, "base/a"), b"v2");
+        assert_eq!(contents(&target_files, "base/b"), b"v2");
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(target);
+    }
+
+    #[test]
+    fn restart_preserves_monotonic_committed_timestamps() {
+        let root = directory("restart_clock");
+        let future_group = root
+            .join("recovery")
+            .join("groups")
+            .join(format!("{:020}", 1u64));
+        std::fs::create_dir_all(future_group.join("blobs")).unwrap();
+        let future_ns = now_ns().saturating_add(60_000_000_000);
+        let mut manifest = Vec::new();
+        manifest.extend_from_slice(MAGIC);
+        put_u64(&mut manifest, future_ns);
+        put_u64(&mut manifest, 7);
+        put_u32(&mut manifest, 0);
+        put_u32(&mut manifest, 0);
+        std::fs::write(future_group.join("manifest"), &manifest).unwrap();
+
+        let restarted = RecoveryFiles::new(Arc::new(DiskFiles::new(&root)), Some(root.clone()));
+        let group = restarted.journal.begin();
+        let io = Arc::new(QueryIo::default());
+        io.set_recovery_group(group);
+        let scope = io.enter();
+        restarted.create_dir("after_restart").unwrap();
+        drop(scope);
+        restarted
+            .journal
+            .commit(restarted.as_ref(), group, true)
+            .unwrap();
+
+        let committed_manifest = std::fs::read(
+            root.join("recovery")
+                .join("groups")
+                .join(format!("{group:020}"))
+                .join("manifest"),
+        )
+        .unwrap();
+        let mut reader = Reader::new(&committed_manifest);
+        assert_eq!(reader.take(8).unwrap(), MAGIC);
+        let committed_ns = reader.u64().unwrap();
+        let order = reader.u64().unwrap();
+        assert!(committed_ns >= future_ns);
+        assert_eq!(order, 8);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

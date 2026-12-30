@@ -339,3 +339,54 @@ fn cluster_sql_expansion_and_aborted_tx_rust_api_edge_cases() {
     );
     db.execute("ROLLBACK").unwrap();
 }
+
+#[test]
+fn prepared_statements_enforce_account_revocation_and_own_memory_limit() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute("CREATE USER admin WITH PASSWORD 'admin-pw' ADMIN")
+        .unwrap();
+    db.set_user("admin");
+    db.execute("CREATE USER alice WITH PASSWORD 'alice-pw'")
+        .unwrap();
+
+    // Prepared statement's own `SETTINGS max_query_memory` must take effect under SQL `EXECUTE`.
+    db.execute(
+        "PREPARE mem_cap AS
+         SELECT number, repeat('x', 1024) FROM numbers(20000) ORDER BY number DESC
+         SETTINGS max_query_memory = 16384",
+    )
+    .unwrap();
+    assert_eq!(
+        db.query("EXECUTE mem_cap").unwrap_err().error_code(),
+        ErrorCode::QueryMemoryLimitExceeded
+    );
+
+    // Switch to `alice`, prepare a statement while active, then disable `alice`.
+    db.set_user("alice");
+    db.prepare("p_live", "SELECT 1").unwrap();
+    db.set_user("admin");
+    db.execute("ALTER USER alice DISABLE").unwrap();
+
+    // Disabled user must be rejected immediately on prepare, execute, expand, and deallocate.
+    db.set_user("alice");
+    assert_eq!(
+        db.prepare("p_blocked", "SELECT 1")
+            .unwrap_err()
+            .error_code(),
+        ErrorCode::AccountDisabled
+    );
+    assert_eq!(
+        db.execute_prepared("p_live", &[]).unwrap_err().error_code(),
+        ErrorCode::AccountDisabled
+    );
+    assert_eq!(
+        db.expand_prepared_sql("p_live", &[])
+            .unwrap_err()
+            .error_code(),
+        ErrorCode::AccountDisabled
+    );
+    assert_eq!(
+        db.deallocate("p_live").unwrap_err().error_code(),
+        ErrorCode::AccountDisabled
+    );
+}

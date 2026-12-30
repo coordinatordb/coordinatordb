@@ -113,17 +113,18 @@ impl MemoryTracker {
         if bytes == 0 || !self.counts() {
             return Ok(());
         }
-        self.reserve_own(bytes)?;
+        let now = self.reserve_own(bytes)?;
         if let Some(parent) = &self.0.parent
             && let Err(error) = parent.reserve(bytes)
         {
             self.release_own(bytes);
             return Err(error);
         }
+        self.0.peak.fetch_max(now, Ordering::Relaxed);
         Ok(())
     }
 
-    fn reserve_own(&self, bytes: u64) -> Result<()> {
+    fn reserve_own(&self, bytes: u64) -> Result<u64> {
         let budget = &self.0;
         let prev = budget.used.fetch_add(bytes, Ordering::Relaxed);
         let overflow = prev.checked_add(bytes).is_none();
@@ -148,8 +149,7 @@ impl MemoryTracker {
             };
             return Err(Error::new(code, message));
         }
-        budget.peak.fetch_max(now, Ordering::Relaxed);
-        Ok(())
+        Ok(now)
     }
 
     fn reserve_ahead(&self, bytes: u64, ahead: u64) -> Result<u64> {
@@ -157,29 +157,27 @@ impl MemoryTracker {
             return Ok(0);
         }
         let budget = &self.0;
-        let with_ahead = bytes.saturating_add(ahead);
-        let taken = if ahead > 0
+        let (taken, now) = if ahead > 0
+            && let Some(with_ahead) = bytes.checked_add(ahead)
             && budget
                 .used
                 .load(Ordering::Relaxed)
-                .saturating_add(with_ahead)
-                <= budget.limit
+                .checked_add(with_ahead)
+                .is_some_and(|candidate| candidate <= budget.limit)
         {
-            let now = budget
-                .used
-                .fetch_add(with_ahead, Ordering::Relaxed)
-                .saturating_add(with_ahead);
-            if now <= budget.limit {
-                budget.peak.fetch_max(now, Ordering::Relaxed);
-                with_ahead
+            let prev = budget.used.fetch_add(with_ahead, Ordering::Relaxed);
+            if let Some(now) = prev.checked_add(with_ahead)
+                && now <= budget.limit
+            {
+                (with_ahead, now)
             } else {
                 budget.used.fetch_sub(with_ahead, Ordering::Relaxed);
-                self.reserve_own(bytes)?;
-                bytes
+                let now = self.reserve_own(bytes)?;
+                (bytes, now)
             }
         } else {
-            self.reserve_own(bytes)?;
-            bytes
+            let now = self.reserve_own(bytes)?;
+            (bytes, now)
         };
         if let Some(parent) = &budget.parent
             && let Err(error) = parent.reserve(taken)
@@ -191,6 +189,7 @@ impl MemoryTracker {
             }
             return Err(error);
         }
+        budget.peak.fetch_max(now, Ordering::Relaxed);
         Ok(taken)
     }
 
@@ -268,14 +267,25 @@ impl Reservation {
      * The query or server memory-limit error of the budget that cannot take `bytes`.
      */
     pub fn grow(&mut self, bytes: u64) -> Result<()> {
-        let held = self.bytes.saturating_add(bytes);
-        let delta = held - self.bytes;
+        if bytes == 0 {
+            return Ok(());
+        }
+        if !self.tracker.counts() {
+            self.bytes = self.bytes.saturating_add(bytes);
+            return Ok(());
+        }
+        let Some(held) = self.bytes.checked_add(bytes) else {
+            // `self.tracker.used() >= self.taken >= self.bytes`, so reserving `bytes`
+            // is guaranteed to fail cleanly with the tracker's memory-limit error code.
+            self.tracker.reserve(bytes)?;
+            unreachable!("overflowing reservation must be rejected by MemoryTracker::reserve");
+        };
         if held > self.taken {
             self.taken += self.tracker.reserve_ahead(held - self.taken, self.ahead)?;
         }
         self.bytes = held;
         if self.spillable {
-            self.tracker.add_spillable(delta);
+            self.tracker.add_spillable(bytes);
         }
         Ok(())
     }
@@ -400,7 +410,35 @@ mod tests {
         let mut held = Reservation::batched(&query);
         held.grow(512).unwrap();
         assert_eq!((query.used(), server.used(), held.bytes()), (512, 512, 512));
+        assert_eq!(query.peak(), 512);
         drop(held);
         assert_eq!((query.used(), server.used()), (0, 0));
+    }
+
+    #[test]
+    fn parent_refusal_does_not_inflate_query_peak() {
+        let server = MemoryTracker::new_server(100);
+        let query = MemoryTracker::with_parent(10_000, &server);
+        query.reserve(40).unwrap();
+        let err = query.reserve(5_000).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::ServerMemoryLimitExceeded);
+        assert_eq!(query.used(), 40);
+        assert_eq!(query.peak(), 40);
+        query.release(40);
+    }
+
+    #[test]
+    fn reserve_ahead_and_grow_reject_u64_overflow_without_wrapping() {
+        let query = MemoryTracker::new(u64::MAX);
+        let mut held = Reservation::batched(&query);
+        let initial = u64::MAX - 1024;
+        held.grow(initial).unwrap();
+        assert_eq!(query.used(), initial);
+        let err = held.grow(2048).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::QueryMemoryLimitExceeded);
+        assert_eq!(query.used(), initial);
+        assert_eq!(held.bytes(), initial);
+        drop(held);
+        assert_eq!(query.used(), 0);
     }
 }

@@ -1336,12 +1336,12 @@ pub(crate) fn topo_sort_backup_views(views: Vec<BackupViewEntry>) -> Vec<BackupV
     if views.len() <= 1 {
         return views;
     }
+    // Database names in `AtomicCatalog` are case-sensitive, whereas view names within a
+    // database are ASCII-case-insensitive; preserve exact database case so views in
+    // case-distinct databases (e.g. `app.v` and `APP.v`) never overwrite each other.
     let mut by_key: BTreeMap<(String, String), BackupViewEntry> = BTreeMap::new();
     for v in views {
-        by_key.insert(
-            (v.database.to_ascii_lowercase(), v.name.to_ascii_lowercase()),
-            v,
-        );
+        by_key.insert((v.database.clone(), v.name.to_ascii_lowercase()), v);
     }
     let deps_map: HashMap<(String, String), Vec<(String, String)>> = by_key
         .iter()
@@ -1353,7 +1353,7 @@ pub(crate) fn topo_sort_backup_views(views: Vec<BackupViewEntry>) -> Vec<BackupV
                 for (dep_db, dep_name) in
                     coordinator_sql::collect_select_table_refs(&cv.select, &v.database)
                 {
-                    let dep_key = (dep_db.to_ascii_lowercase(), dep_name.to_ascii_lowercase());
+                    let dep_key = (dep_db, dep_name.to_ascii_lowercase());
                     if &dep_key != k && by_key.contains_key(&dep_key) {
                         deps.push(dep_key);
                     }
@@ -1432,4 +1432,45 @@ fn map_io_or_cancel(err: std::io::Error) -> Error {
 
 fn unwrap_cancel_error(err: Error) -> Error {
     err
+}
+
+#[cfg(test)]
+mod tests {
+    use super::topo_sort_backup_views;
+    use crate::backup::manifest::BackupViewEntry;
+
+    fn view_entry(database: &str, name: &str, create_sql: &str) -> BackupViewEntry {
+        BackupViewEntry {
+            database: database.to_owned(),
+            name: name.to_owned(),
+            create_sql: create_sql.to_owned(),
+        }
+    }
+
+    #[test]
+    fn topo_sort_backup_views_preserves_same_named_views_across_case_distinct_databases() {
+        let views = vec![
+            view_entry(
+                "app",
+                "child",
+                "CREATE VIEW IF NOT EXISTS app.child AS SELECT * FROM app.v",
+            ),
+            view_entry("app", "v", "CREATE VIEW IF NOT EXISTS app.v AS SELECT 1"),
+            view_entry("APP", "v", "CREATE VIEW IF NOT EXISTS APP.v AS SELECT 2"),
+        ];
+
+        let sorted = topo_sort_backup_views(views);
+        let keys: Vec<(&str, &str)> = sorted
+            .iter()
+            .map(|v| (v.database.as_str(), v.name.as_str()))
+            .collect();
+        assert_eq!(sorted.len(), 3, "no view may be silently overwritten");
+        assert!(keys.contains(&("app", "v")));
+        assert!(keys.contains(&("APP", "v")));
+        assert!(keys.contains(&("app", "child")));
+
+        let base_pos = keys.iter().position(|&k| k == ("app", "v")).unwrap();
+        let child_pos = keys.iter().position(|&k| k == ("app", "child")).unwrap();
+        assert!(base_pos < child_pos, "parent view must precede dependent");
+    }
 }

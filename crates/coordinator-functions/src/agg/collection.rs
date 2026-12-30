@@ -2609,12 +2609,22 @@ impl AggregateAccumulator for IntegerUniq {
             out.reserve((count as usize).saturating_mul(8));
         }
         if let Some((base, words)) = &self.dense {
+            let is_u64 = self.types == [DataType::UInt64];
             for (offset, &word) in words.iter().enumerate() {
                 let mut remaining = word;
                 let word_base = base + offset as u64;
                 while remaining != 0 {
                     let first = (word_base << 6) | u64::from(remaining.trailing_zeros());
-                    out.extend_from_slice(&first.to_le_bytes());
+                    if is_u64 {
+                        out.extend_from_slice(&first.to_le_bytes());
+                    } else {
+                        coordinator_fileformat::value_codec::write_value(
+                            &self.types[0],
+                            &Value::UInt64(first),
+                            out,
+                        )
+                        .map_err(in_state)?;
+                    }
                     remaining &= remaining - 1;
                 }
             }
@@ -2918,7 +2928,11 @@ impl AggregateKernel for ArgExtremumKernel {
     }
 
     fn stored_extremum(&self) -> Option<bool> {
-        (!self.nullable).then_some(self.max)
+        (!self.nullable
+            && !self.value.holds_null()
+            && !self.key.holds_null()
+            && self.collation == Collation::Binary)
+            .then_some(self.max)
     }
 
     fn new_accumulator(&self) -> Box<dyn AggregateAccumulator> {
@@ -3446,5 +3460,76 @@ mod tests {
             .unwrap();
         assert_eq!(groups.finalize(0, &mut ctx).unwrap(), Value::UInt64(1));
         assert_eq!(groups.finalize(1, &mut ctx).unwrap(), Value::UInt64(0));
+    }
+
+    #[test]
+    fn uniq_exact_narrow_unsigned_dense_state_round_trips_at_native_width() {
+        let registry = FunctionRegistry::builtins();
+        let function = registry.resolve_aggregate("uniqExact", 1).unwrap();
+        let mut ctx = crate::testing::Ctx::default();
+
+        for (type_name, elem_width) in [
+            ("UInt8", 1usize),
+            ("UInt16", 2),
+            ("UInt32", 4),
+            ("Date", 2),
+            ("DateTime('UTC')", 4),
+            ("UInt64", 8),
+        ] {
+            let ty = DataType::from_name(type_name).unwrap();
+            let bound = function
+                .bind("uniqExact", std::slice::from_ref(&ty), Collation::Binary)
+                .unwrap();
+
+            let mut buf = coordinator_columns::ColumnBuffer::new(&ty);
+            for v in [1u64, 2, 3, 2, 10] {
+                buf.push(Value::UInt64(v)).unwrap();
+            }
+            let col = coordinator_columns::Column::new(std::sync::Arc::new(buf));
+
+            let mut src = bound.kernel.new_accumulator();
+            src.step_block(&[col], &mut ctx).unwrap();
+
+            let mut bytes = Vec::new();
+            src.write_state(&mut bytes).unwrap();
+            // 1-byte VarUInt count (4) + 4 elements at the type's exact physical width.
+            assert_eq!(bytes.len(), 1 + 4 * elem_width, "{type_name}");
+
+            let mut dst = bound.kernel.new_accumulator();
+            let mut slice = bytes.as_slice();
+            dst.merge_state(&mut slice).unwrap();
+            assert!(slice.is_empty(), "trailing bytes for {type_name}");
+            assert_eq!(
+                dst.finalize(&mut ctx).unwrap(),
+                Value::UInt64(4),
+                "{type_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn arg_extremum_disables_stored_extremum_for_non_binary_collation_and_nullable_key() {
+        let registry = FunctionRegistry::builtins();
+        let arg_min = registry.resolve_aggregate("argMin", 2).unwrap();
+        let non_binary = arg_min
+            .bind(
+                "argMin",
+                &[DataType::UInt64, DataType::String],
+                Collation::Locale(std::num::NonZeroU32::new(1).unwrap()),
+            )
+            .unwrap();
+        assert_eq!(non_binary.kernel.stored_extremum(), None);
+
+        let composite_nullable_key = arg_min
+            .bind(
+                "argMin",
+                &[
+                    DataType::Array(DataType::Int64.into()),
+                    DataType::UInt64.make_nullable(),
+                ],
+                Collation::Binary,
+            )
+            .unwrap();
+        assert_eq!(composite_nullable_key.kernel.stored_extremum(), None);
     }
 }

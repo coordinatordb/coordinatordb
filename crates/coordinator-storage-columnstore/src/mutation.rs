@@ -31,13 +31,14 @@ use crate::part::{part_dir, table_dir};
 /** The start of the name of a mutation's file. */
 const FILE_PREFIX: &str = "mutation_";
 
-/** Escape `\\`, `\t`, and `\n` for single-line structured headers in `mutation_<N>.txt`. */
+/** Escape `\\`, `\t`, `\n`, and `\r` for single-line structured headers in `mutation_<N>.txt`. */
 fn push_escaped_field(value: &str, out: &mut String) {
     for ch in value.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
             '\t' => out.push_str("\\t"),
             '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
             other => out.push(other),
         }
     }
@@ -52,6 +53,7 @@ fn unescape_field(input: &str) -> Result<String> {
                 Some('\\') => out.push('\\'),
                 Some('t') => out.push('\t'),
                 Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
                 _ => return Err(Error::format("invalid escape in mutation header")),
             }
         } else {
@@ -215,43 +217,83 @@ fn unescape(line: &str) -> Option<String> {
 }
 
 /**
- * Each command of a `commands` line: the text in each of its top-level parentheses. A quoted
- * string or name may hold anything; `'` and `"` and a backquote each end only at their own,
- * doubled or after a backslash they go on.
+ * Each command of a `commands` line: the text in each of its top-level parentheses. Quoted
+ * strings/identifiers and SQL comments (`-- ...`, `# ...`, `#!...`, and nested `/* ... */`)
+ * may hold arbitrary parentheses or quotes without breaking command boundaries.
  */
 fn split_commands(line: &str) -> Option<Vec<String>> {
     let mut commands = Vec::new();
     let mut depth = 0usize;
     let mut start = 0;
     let mut quote: Option<char> = None;
-    let mut chars = line.char_indices();
-    while let Some((at, c)) = chars.next() {
+    let mut block_comment = 0usize;
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if block_comment > 0 {
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                block_comment += 1;
+                i += 2;
+            } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                block_comment -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
         if let Some(open) = quote {
+            let c = line[i..].chars().next()?;
+            i += c.len_utf8();
             if c == '\\' {
-                chars.next();
+                let escaped = line[i..].chars().next()?;
+                i += escaped.len_utf8();
             } else if c == open {
                 quote = None;
             }
             continue;
         }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            block_comment = 1;
+            i += 2;
+            continue;
+        }
+        if (bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-'))
+            || (bytes[i] == b'#' && matches!(bytes.get(i + 1), Some(b' ' | b'!')))
+        {
+            if let Some(nl) = bytes[i + 2..].iter().position(|&b| b == b'\n') {
+                i += 2 + nl + 1;
+                continue;
+            }
+            // A trailing single-line comment on the last command has no newline before the
+            // wrapper's closing `)` at the very end of `line`.
+            if depth == 1 && bytes.last() == Some(&b')') {
+                commands.push(line[start..bytes.len() - 1].to_string());
+                depth = 0;
+                break;
+            }
+            return None;
+        }
+        let c = line[i..].chars().next()?;
         match c {
             '\'' | '"' | '`' => quote = Some(c),
             '(' => {
                 if depth == 0 {
-                    start = at + 1;
+                    start = i + 1;
                 }
                 depth += 1;
             }
             ')' => {
                 depth = depth.checked_sub(1)?;
                 if depth == 0 {
-                    commands.push(line[start..at].to_string());
+                    commands.push(line[start..i].to_string());
                 }
             }
             _ => {}
         }
+        i += c.len_utf8();
     }
-    (depth == 0 && quote.is_none()).then_some(commands)
+    (depth == 0 && quote.is_none() && block_comment == 0).then_some(commands)
 }
 
 /** The bytes of the file of a mutation. */
@@ -599,6 +641,42 @@ mod tests {
             parse_file("mutation_2.txt", text.as_bytes()).unwrap(),
             (1_793_577_105, texts, "default".to_string())
         );
+    }
+
+    #[test]
+    fn mutation_commands_with_sql_comments_and_cr_column_names_round_trip() {
+        let texts = vec![
+            "UPDATE s = 'ok' /* nested /* ) don't ( */ */ WHERE a = 1".to_string(),
+            "DELETE WHERE a = 1 -- remove (stale)\nAND b = 2".to_string(),
+            "DELETE WHERE c = 3 -- trailing (comment with 'quote')".to_string(),
+        ];
+        let text = file_text(1_793_577_105, &texts, "default");
+        assert_eq!(
+            parse_file("mutation_9.txt", text.as_bytes()).unwrap(),
+            (1_793_577_105, texts, "default".to_string())
+        );
+
+        let files = MemFiles::new();
+        let columns = vec![ColumnCommand::Rename {
+            from: "col\rwith\tcr".into(),
+            to: "col_new".into(),
+        }];
+        write_file(
+            &files,
+            7,
+            10,
+            100,
+            &["RENAME COLUMN \"col\rwith\tcr\" TO col_new".into()],
+            "default",
+            true,
+            Some(&MutationBody::Columns(columns.clone())),
+        )
+        .unwrap();
+        let reopened = read_file(&files, 7, 10, &file_name(10)).unwrap();
+        let Body::Columns(actions) = reopened.body else {
+            panic!("expected schema mutation")
+        };
+        assert_eq!(actions, columns);
     }
 
     #[test]

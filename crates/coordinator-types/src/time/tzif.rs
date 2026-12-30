@@ -90,7 +90,13 @@ impl ZoneRules {
      */
     pub fn from_posix(rule: &str) -> Result<ZoneRules, TzifError> {
         let rule = PosixRule::parse(rule.as_bytes())?;
-        Ok(ZoneRules::build(rule.std_offset, Vec::new(), Some(rule)))
+        let initial = rule
+            .transitions_in(1900)
+            .first()
+            .map_or(rule.std_offset, |&(t, _)| {
+                rule.offset_at(t.saturating_sub(1))
+            });
+        Ok(ZoneRules::build(initial, Vec::new(), Some(rule)))
     }
 
     /**
@@ -107,13 +113,23 @@ impl ZoneRules {
                     .clamp(1800, GENERATE_THROUGH_YEAR + 1),
                 None => 1900,
             };
-            for year in first_year..=GENERATE_THROUGH_YEAR {
+            // Generate through `GENERATE_THROUGH_YEAR + 1` so an early-January
+            // transition of year `GENERATE_THROUGH_YEAR + 1` whose UTC or local
+            // threshold falls in late December of `GENERATE_THROUGH_YEAR` (via positive
+            // UTC offset or negative RFC 8536 transition time) is present before the
+            // `year > GENERATE_THROUGH_YEAR` dynamic fallback takes over.
+            let mut generated = Vec::new();
+            for year in first_year..=GENERATE_THROUGH_YEAR + 1 {
                 for change in rule.transitions_in(year) {
                     if change.0 > after {
-                        changes.push(change);
+                        generated.push(change);
                     }
                 }
             }
+            // Negative or >24h RFC 8536 transition times can place a transition in an
+            // adjacent calendar year; sort generated entries to preserve binary-search order.
+            generated.sort_by_key(|c| c.0);
+            changes.extend(generated);
         }
         // Drop no-op entries so every transition is a real change of offset; the
         // thresholds below assume consecutive offsets differ.
@@ -797,5 +813,35 @@ mod tests {
                 .offset_at(utc(2024, 7, 1, 0, 0)),
             -4 * 3600
         );
+    }
+
+    #[test]
+    fn year_boundary_and_southern_hemisphere_initial_offset_are_accurate() {
+        // 2301-01-01 is Tuesday (weekday 2): M1.1.2/0 in STD (+11h) is 2300-12-31 13:00 UTC,
+        // which falls inside `GENERATE_THROUGH_YEAR` (2300).
+        let plus_year_boundary = ZoneRules::from_posix("STD-11DST-12,M1.1.2/0,M7.1.2/0").unwrap();
+        assert_eq!(
+            plus_year_boundary.offset_at(utc(2300, 12, 31, 12, 59)),
+            11 * 3600
+        );
+        assert_eq!(
+            plus_year_boundary.offset_at(utc(2300, 12, 31, 13, 0)),
+            12 * 3600
+        );
+
+        // Negative RFC 8536 transition time on 2301-01-01 places BOTH the UTC
+        // transition and local threshold on 2300-12-31 12:00.
+        let neg_time = ZoneRules::from_posix("STD0DST-1,M1.1.2/-12,M7.1.2/0").unwrap();
+        assert_eq!(neg_time.offset_at(utc(2300, 12, 31, 11, 59)), 0);
+        assert_eq!(neg_time.offset_at(utc(2300, 12, 31, 12, 0)), 3600);
+        assert_eq!(
+            neg_time.local_to_utc(utc(2300, 12, 31, 13, 0)),
+            utc(2300, 12, 31, 12, 0)
+        );
+
+        // Southern-hemisphere POSIX rules start the year in DST, not standard time.
+        let santiago = ZoneRules::from_posix("<-04>4<-03>,M9.1.6/24,M4.1.6/24").unwrap();
+        assert_eq!(santiago.offset_at(utc(1900, 1, 15, 0, 0)), -3 * 3600);
+        assert_eq!(santiago.offset_at(utc(1900, 7, 15, 0, 0)), -4 * 3600);
     }
 }

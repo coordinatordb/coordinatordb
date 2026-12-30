@@ -240,9 +240,14 @@ fn plan_mutations(
 
 /** Whether a single part has row-level lifecycle work due now. */
 fn ttl_due(files: &dyn FileStore, shape: &TableShape, part: &PartEntry) -> Result<bool> {
-    if shape.def.storage.clause.as_ref().is_none_or(|clause| {
-        clause.ttl.is_empty() && shape.def.columns.iter().all(|column| column.ttl.is_none())
-    }) {
+    let has_table_ttl = shape
+        .def
+        .storage
+        .clause
+        .as_ref()
+        .is_some_and(|clause| !clause.ttl.is_empty());
+    let has_column_ttl = shape.def.columns.iter().any(|column| column.ttl.is_some());
+    if !has_table_ttl && !has_column_ttl {
         return Ok(false);
     }
     let seconds = unix_seconds();
@@ -1023,5 +1028,91 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["all_1_7_2"]
         );
+    }
+
+    #[test]
+    fn column_only_ttl_without_storage_clause_is_detected_as_due() {
+        struct DummyExpr;
+        impl coordinator_storage::RowExpr for DummyExpr {
+            fn reads(&self) -> &[usize] {
+                &[0]
+            }
+            fn eval(&self, row: &[Value]) -> Result<Value> {
+                Ok(row[0].clone())
+            }
+            fn holds(&self, _row: &[Value]) -> Result<bool> {
+                Ok(true)
+            }
+        }
+        struct DummyCompiler;
+        impl coordinator_storage::TtlCompiler for DummyCompiler {
+            fn compile_ttl(
+                &self,
+                _def: &coordinator_catalog::TableDef,
+                _database: &str,
+            ) -> Result<Arc<coordinator_storage::TtlProgram>> {
+                Ok(Arc::new(coordinator_storage::TtlProgram {
+                    current_database: Arc::from("default"),
+                    rules: Vec::new(),
+                    columns: vec![coordinator_storage::TtlColumnProgram {
+                        id: Arc::from("col_ttl_1"),
+                        position: 1,
+                        expr: Arc::new(DummyExpr),
+                        ty: coordinator_types::DataType::DateTime(None),
+                    }],
+                }))
+            }
+        }
+
+        let sql = "CREATE TABLE t(ts DateTime, secret String TTL ts + INTERVAL 1 SECOND)";
+        let Statement::CreateTable(stmt) = &parse(sql).unwrap().statements[0] else {
+            unreachable!()
+        };
+        let mut def = coordinator_catalog::table_def_from_ast(stmt, None).unwrap();
+        assert!(
+            def.storage.clause.is_none(),
+            "default engine table without ENGINE/ORDER BY/SETTINGS has storage.clause == None"
+        );
+        def.storage.table_id = 9;
+        def.storage.sorting_key = Some(coordinator_catalog::SortingKey {
+            columns: vec![0],
+            primary_len: 1,
+        });
+        let shape = TableShape::of(&def).unwrap();
+        let files = MemFiles::new();
+        files
+            .caches()
+            .get::<coordinator_storage::TtlCompilerSlot>()
+            .set(Arc::new(DummyCompiler));
+
+        let part = PartEntry {
+            name: PartName::new_block(1),
+            rows: 1,
+            key_stats: Default::default(),
+            deleted: 0,
+            bytes: 100,
+            marks: 1,
+            granularity: 8192,
+            granule_ends: None,
+            modified: 0,
+            ttl: crate::part::meta::PartTtl {
+                rules: Vec::new(),
+                columns: vec![crate::part::meta::TtlColumnRange {
+                    range: crate::part::meta::TtlRange {
+                        id: "col_ttl_1".to_string(),
+                        min: Some(1),
+                        max: Some(1),
+                    },
+                    column: "secret".to_string(),
+                    expired: false,
+                }],
+                ..crate::part::meta::PartTtl::default()
+            },
+            partition: crate::partition::PartPartitionMeta::default(),
+            min_key: Vec::new(),
+            max_key: Vec::new(),
+            references: Default::default(),
+        };
+        assert!(ttl_due(&files, &shape, &part).unwrap());
     }
 }

@@ -8,8 +8,9 @@ use coordinator_sql::{ExplainFormat, ExplainOptions, Select, SelectBody, SelectC
 use coordinator_types::Result;
 
 use crate::{
-    CtePlan, EmptyStatsProvider, ExplainAnalyzePlan, Plan, PlanCtx, PlanNode, PlanStatsProvider,
-    PlannerSettings, SortingKeyScan, StorageStatsProvider, compile_select, walk_plan_nodes,
+    CtePlan, EmptyStatsProvider, ExplainAnalyzePlan, KeyTerm, Plan, PlanCtx, PlanNode,
+    PlanStatsProvider, PlannerSettings, SortingKeyScan, StorageStatsProvider, compile_select,
+    walk_plan_nodes,
 };
 
 /**
@@ -43,10 +44,10 @@ pub(crate) fn compile_explain_with_options(
         root: relation.node,
         result_columns: relation.names.clone(),
         result_types: relation.types.clone(),
-        // Keep full CTE indexing so `CteScan { id }` resolves to the exact slot even when
-        // EXPLAIN is nested inside a query that already registered outer CTEs.
+        // Keep full CTE and subquery indexing so `CteScan { id }` and subquery expressions
+        // resolve to their exact slots even when EXPLAIN is nested inside an outer query.
         ctes: ctx.ctes.clone(),
-        subqueries: ctx.subqueries[first_subquery..].to_vec(),
+        subqueries: ctx.subqueries.clone(),
         mutates: false,
         generated: Vec::new(),
         triggers: Vec::new(),
@@ -72,6 +73,7 @@ pub(crate) fn compile_explain_with_options(
     if options.format == Some(ExplainFormat::Json) {
         let json = render_static_plan_json(
             &temp_plan,
+            first_subquery,
             ctx.catalog,
             stats_provider,
             ctx.settings.enable_cbo,
@@ -97,7 +99,7 @@ pub(crate) fn compile_explain_with_options(
         visited: HashSet::new(),
     };
     description.node(&temp_plan.root, &predicate);
-    for sub in &temp_plan.subqueries {
+    for sub in &temp_plan.subqueries[first_subquery..] {
         description.text.push_str("Subquery\n");
         description.node(&sub.plan, "expression");
     }
@@ -290,6 +292,7 @@ fn json_escape_into(out: &mut String, s: &str) {
 
 fn render_static_plan_json(
     plan: &Plan,
+    first_subquery: usize,
     catalog: &dyn coordinator_catalog::Catalog,
     stats: &dyn PlanStatsProvider,
     show_cbo_rows: bool,
@@ -314,9 +317,10 @@ fn render_static_plan_json(
         &plan.ctes,
         &mut visited,
     );
-    if !plan.subqueries.is_empty() {
+    let explain_subqueries = &plan.subqueries[first_subquery..];
+    if !explain_subqueries.is_empty() {
         out.push_str(",\"subqueries\":[");
-        for (idx, sub) in plan.subqueries.iter().enumerate() {
+        for (idx, sub) in explain_subqueries.iter().enumerate() {
             if idx > 0 {
                 out.push(',');
             }
@@ -528,12 +532,13 @@ impl Description<'_> {
                 }
                 self.write_estimated_rows(node);
                 self.write_scan_runtime_filters(scan.db, &scan.table, &scan.runtime_filters);
-                if !scan.indexes.is_empty()
+                if (!scan.indexes.is_empty()
                     || !scan.partition_filter.is_empty()
                     || scan.text.is_some()
                     || scan.qbit.is_some()
                     || !scan.projection_keys.is_empty()
-                    || scan.aggregate_projection.is_some()
+                    || scan.aggregate_projection.is_some())
+                    && scan_runs_anywhere(scan)
                 {
                     self.scans.push(scan.clone());
                 }
@@ -592,7 +597,9 @@ impl Description<'_> {
                 while let PlanNode::Filter { input, .. } | PlanNode::Project { input, .. } = leaf {
                     leaf = input;
                 }
-                if matches!(leaf, PlanNode::SortingKeyScan(scan) if scan.vector.is_some() || scan.text.is_some())
+                if let PlanNode::SortingKeyScan(scan) = leaf
+                    && (scan.vector.is_some() || scan.text.is_some())
+                    && scan_runs_anywhere(scan)
                     && super::parallel::is_parallel_top(node, self.catalog, &[])
                 {
                     self.probes.push(node.clone());
@@ -692,5 +699,253 @@ impl Description<'_> {
     fn unary(&mut self, name: &str, input: &PlanNode, predicate: &str) {
         writeln!(self.text, "{name}").unwrap();
         self.node(input, predicate);
+    }
+}
+
+/**
+ * Whether every expression inside `terms` is deterministic and free of subqueries, so it can
+ * be evaluated during `EXPLAIN` execution after `ctx.restore` discards inner subqueries.
+ */
+fn key_terms_run_anywhere(terms: &[KeyTerm]) -> bool {
+    terms.iter().all(|term| match term {
+        KeyTerm::Values(values) => values.iter().all(crate::runs_anywhere),
+        KeyTerm::Range { low, high } => low
+            .iter()
+            .chain(high)
+            .all(|bound| crate::runs_anywhere(&bound.value)),
+        KeyTerm::Union(branches) => branches.iter().all(|branch| key_terms_run_anywhere(branch)),
+    })
+}
+
+/**
+ * Whether every runtime-evaluated expression embedded in `scan` is deterministic and free of
+ * subqueries, so retaining `scan` in `PlanNode::Explain` cannot reference a discarded subquery.
+ */
+fn scan_runs_anywhere(scan: &SortingKeyScan) -> bool {
+    scan.prewhere.as_ref().is_none_or(crate::runs_anywhere)
+        && key_terms_run_anywhere(&scan.key)
+        && scan
+            .projection_keys
+            .iter()
+            .all(|(_, terms)| key_terms_run_anywhere(terms))
+        && scan
+            .vector
+            .as_ref()
+            .is_none_or(|probe| crate::runs_anywhere(&probe.reference))
+        && scan
+            .text
+            .as_ref()
+            .is_none_or(|probe| crate::runs_anywhere(&probe.query))
+        && scan
+            .qbit
+            .as_ref()
+            .is_none_or(|probe| crate::runs_anywhere(&probe.reference))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coordinator_catalog::{
+        Capability, CatalogSnapshot, ColumnDef, PartitionKey, SortingKey, StorageBinding, TableDef,
+    };
+    use coordinator_expr::EvalExpr;
+    use coordinator_sql::{Expr, parse};
+    use coordinator_types::{DataType, DatabaseId, Value, VectorMetric};
+
+    use crate::{Planner, QBitProbe, QueryPlanner, RangeBound, TextProbe, VectorProbe};
+
+    fn indexed_catalog() -> CatalogSnapshot {
+        let storage = StorageBinding {
+            capabilities: Capability::SortingKey
+                | Capability::DataSkippingIndex
+                | Capability::Partitioning
+                | Capability::ParallelScan,
+            sorting_key: Some(SortingKey {
+                columns: vec![0],
+                primary_len: 1,
+            }),
+            partition_key: Some(PartitionKey {
+                exprs: vec![Expr::Column {
+                    schema: None,
+                    table: None,
+                    name: "part".into(),
+                }],
+                data_types: vec![DataType::Int64],
+                columns: vec![1],
+            }),
+            ..StorageBinding::default()
+        };
+        CatalogSnapshot::single(
+            DatabaseId::DEFAULT,
+            vec![TableDef {
+                name: "t".into(),
+                columns: vec![
+                    ColumnDef::new("id", DataType::Int64),
+                    ColumnDef::new("part", DataType::Int64),
+                    ColumnDef::new("q", DataType::from_name("QBit(Float32, 4)").unwrap()),
+                ],
+                checks: Vec::new(),
+                constraints: Default::default(),
+                storage,
+            }],
+        )
+    }
+
+    fn plan_sql(catalog: &CatalogSnapshot, sql: &str) -> Plan {
+        let stmt = parse(sql).unwrap().statements.into_iter().next().unwrap();
+        QueryPlanner::new().plan(&stmt, catalog).unwrap()
+    }
+
+    fn empty_scan() -> SortingKeyScan {
+        SortingKeyScan {
+            table: "t".into(),
+            db: DatabaseId::DEFAULT,
+            column_count: 3,
+            columns: None,
+            prewhere: None,
+            null_maps: Vec::new(),
+            lengths: Vec::new(),
+            key: Vec::new(),
+            projection_keys: Vec::new(),
+            aggregate_projection: None,
+            indexes: Vec::new(),
+            partition_filter: Vec::new(),
+            text: None,
+            vector: None,
+            qbit: None,
+            source: None,
+            include_row_locator: false,
+            runtime_filters: Vec::new(),
+            final_merge: false,
+        }
+    }
+
+    #[test]
+    fn explain_omits_scans_that_reference_discarded_subqueries() {
+        let catalog = indexed_catalog();
+
+        let part_sub = plan_sql(&catalog, "EXPLAIN SELECT * FROM t WHERE part = (SELECT 10)");
+        assert!(part_sub.subqueries.is_empty());
+        let PlanNode::Explain { scans, probes, .. } = &part_sub.root else {
+            panic!("expected Explain root");
+        };
+        assert!(scans.is_empty());
+        assert!(probes.is_empty());
+
+        let qbit_sub = plan_sql(
+            &catalog,
+            "EXPLAIN SELECT id FROM t ORDER BY l2_distance_transposed(q, (SELECT [1.0, 2.0, 3.0, 4.0]), 4) LIMIT 5",
+        );
+        assert!(qbit_sub.subqueries.is_empty());
+        let PlanNode::Explain { scans, probes, .. } = &qbit_sub.root else {
+            panic!("expected Explain root");
+        };
+        assert!(scans.is_empty());
+        assert!(probes.is_empty());
+
+        // Control: literal predicates and probes without subqueries stay retained.
+        let part_lit = plan_sql(
+            &catalog,
+            "EXPLAIN SELECT * FROM t WHERE id = 1 AND part = 10",
+        );
+        let PlanNode::Explain { scans, .. } = &part_lit.root else {
+            panic!("expected Explain root");
+        };
+        assert_eq!(scans.len(), 1);
+
+        let qbit_lit = plan_sql(
+            &catalog,
+            "EXPLAIN SELECT id FROM t ORDER BY l2_distance_transposed(q, [1.0, 2.0, 3.0, 4.0], 4) LIMIT 5",
+        );
+        let PlanNode::Explain { scans, .. } = &qbit_lit.root else {
+            panic!("expected Explain root");
+        };
+        assert_eq!(scans.len(), 1);
+    }
+
+    #[test]
+    fn scan_runs_anywhere_rejects_subqueries_in_every_scan_expression() {
+        let base = empty_scan();
+        assert!(scan_runs_anywhere(&base));
+
+        let mut with_key = base.clone();
+        with_key.key = vec![KeyTerm::Values(vec![EvalExpr::ScalarSubquery(0)])];
+        assert!(!scan_runs_anywhere(&with_key));
+
+        let mut with_range = base.clone();
+        with_range.key = vec![KeyTerm::Range {
+            low: Some(RangeBound {
+                value: EvalExpr::ScalarSubquery(0),
+                inclusive: true,
+            }),
+            high: None,
+        }];
+        assert!(!scan_runs_anywhere(&with_range));
+
+        let mut with_union = base.clone();
+        with_union.key = vec![KeyTerm::Union(vec![vec![KeyTerm::Values(vec![
+            EvalExpr::ScalarSubquery(0),
+        ])]])];
+        assert!(!scan_runs_anywhere(&with_union));
+
+        let mut with_proj = base.clone();
+        with_proj.projection_keys =
+            vec![(1, vec![KeyTerm::Values(vec![EvalExpr::ScalarSubquery(0)])])];
+        assert!(!scan_runs_anywhere(&with_proj));
+
+        let mut with_prewhere = base.clone();
+        with_prewhere.prewhere = Some(EvalExpr::ScalarSubquery(0));
+        assert!(!scan_runs_anywhere(&with_prewhere));
+
+        let mut with_vector = base.clone();
+        with_vector.vector = Some(VectorProbe {
+            index: 1,
+            reference: EvalExpr::ScalarSubquery(0),
+            reference_type: DataType::array(DataType::Float32),
+            candidates: 5,
+        });
+        assert!(!scan_runs_anywhere(&with_vector));
+
+        let mut with_text = base.clone();
+        with_text.text = Some(TextProbe {
+            index: 1,
+            query: EvalExpr::ScalarSubquery(0),
+            candidates: 5,
+        });
+        assert!(!scan_runs_anywhere(&with_text));
+
+        let mut with_qbit = base.clone();
+        with_qbit.qbit = Some(QBitProbe {
+            column: 2,
+            reference: EvalExpr::ScalarSubquery(0),
+            metric: VectorMetric::L2Distance,
+            precision: 4,
+            used_dims: 4,
+            candidates: 5,
+        });
+        assert!(!scan_runs_anywhere(&with_qbit));
+
+        let mut with_literal = base;
+        with_literal.key = vec![KeyTerm::Values(vec![EvalExpr::Literal(Value::Int64(1))])];
+        assert!(scan_runs_anywhere(&with_literal));
+    }
+
+    #[test]
+    fn nested_explain_only_renders_its_own_subqueries() {
+        let catalog = indexed_catalog();
+        let plan = plan_sql(
+            &catalog,
+            "SELECT (SELECT 1), (SELECT count() FROM (EXPLAIN SELECT * FROM t WHERE id = (SELECT 2)))",
+        );
+        assert_eq!(plan.subqueries.len(), 2);
+        let explain_node = &plan.subqueries[1].plan;
+        let mut texts = Vec::new();
+        walk_plan_nodes(explain_node, &mut |n| {
+            if let PlanNode::Explain { text, .. } = n {
+                texts.push(text.clone());
+            }
+        });
+        assert_eq!(texts.len(), 1);
+        assert_eq!(texts[0].matches("Subquery\n").count(), 1);
     }
 }

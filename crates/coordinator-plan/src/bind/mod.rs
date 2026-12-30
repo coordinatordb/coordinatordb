@@ -25,5 +25,6 @@ pub use expr::{bind_expr, bind_typed, function_is_aggregate};
 pub use scope::{Coalesced, Grouping, ResolvedColumn, Scope, Source, Windowing};
 pub use typed::Bound;
 pub use user_function::{
-    called_user_function_names, find_dependent_user_functions, validate_user_function,
+    called_user_function_names, find_dependent_user_functions, select_called_function_names,
+    validate_user_function, validate_user_function_with_access,
 };

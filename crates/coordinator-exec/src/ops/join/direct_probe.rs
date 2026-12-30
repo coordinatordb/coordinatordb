@@ -579,7 +579,12 @@ fn probe_direct_block<C: EvalContext>(
     let keys = if let EvalExpr::Column(register) = &table.left_key {
         block.column(*register)?
     } else {
-        computed = eval_block(&table.left_key, &table.key_type, &block, ctx)?;
+        computed = eval_block(
+            &table.left_key,
+            &table.key_type.make_nullable_safe(),
+            &block,
+            ctx,
+        )?;
         &computed
     };
     if let DirectIndex::FloatInt {
@@ -1320,7 +1325,7 @@ fn probe_direct_float_int_block<C: EvalContext>(
     let float_keys = if let EvalExpr::Column(register) = float_expr {
         block.column(*register)?
     } else {
-        computed_float = eval_block(float_expr, float_ty, block, ctx)?;
+        computed_float = eval_block(float_expr, &float_ty.make_nullable_safe(), block, ctx)?;
         &computed_float
     };
     let int_native = int_keys.buffer().and_then(|(buffer, selection)| {
@@ -1579,7 +1584,7 @@ fn probe_direct_text_int_block<C: EvalContext>(
     let text_keys = if let EvalExpr::Column(register) = text_expr {
         block.column(*register)?
     } else {
-        computed_text = eval_block(text_expr, text_ty, block, ctx)?;
+        computed_text = eval_block(text_expr, &text_ty.make_nullable_safe(), block, ctx)?;
         &computed_text
     };
     let lookup_label = |bytes: &[u8]| -> u32 {

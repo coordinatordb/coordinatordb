@@ -8,7 +8,7 @@
  */
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::Path;
@@ -1114,4 +1114,159 @@ fn text_schema() -> (Schema, Field, Field) {
     );
     let text_field = compact_builder.add_text_field(TEXT_FIELD, compact_opts);
     (compact_builder.build(), row_field, text_field)
+}
+
+/**
+ * Compute exact BM25 corpus statistics over live documents of an unindexed segment using
+ * Tantivy's `"default"` tokenizer and [`QueryParser`] without allocating an [`IndexWriter`].
+ *
+ * # Errors
+ *
+ * Returns [`ErrorCode::InvalidArgument`] if `query_str` cannot be parsed.
+ */
+pub fn exact_term_stats_from_docs(docs: &[String], query_str: &str) -> Result<Bm25TermStats> {
+    let (schema, _row_field, text_field) = text_schema();
+    let index = Index::create_in_ram(schema);
+    let parser = QueryParser::for_index(&index, vec![text_field]);
+    let query = parser.parse_query(query_str).map_err(|e| {
+        Error::new(
+            ErrorCode::InvalidArgument,
+            format!("invalid full_text query '{query_str}': {e}"),
+        )
+    })?;
+    let mut wanted: HashSet<String> = HashSet::new();
+    query.query_terms(&mut |term: &Term, _| {
+        if term.field() == text_field
+            && let Some(text) = term.value().as_str()
+        {
+            wanted.insert(text.to_owned());
+        }
+    });
+    let mut stats = Bm25TermStats {
+        total_docs: docs.len() as u64,
+        total_field_tokens: 0,
+        term_doc_freqs: wanted.iter().map(|t| (t.clone(), 0u64)).collect(),
+    };
+    if docs.is_empty() {
+        return Ok(stats);
+    }
+    let mut analyzer = index
+        .tokenizers()
+        .get("default")
+        .ok_or_else(|| Error::internal("full_text default tokenizer is not registered"))?;
+    let mut seen_in_doc: HashSet<String> = HashSet::new();
+    for text in docs {
+        seen_in_doc.clear();
+        let mut stream = analyzer.token_stream(text);
+        while let Some(tok) = stream.next() {
+            stats.total_field_tokens = stats.total_field_tokens.saturating_add(1);
+            if wanted.contains(&tok.text)
+                && seen_in_doc.insert(tok.text.clone())
+                && let Some(df) = stats.term_doc_freqs.get_mut(&tok.text)
+            {
+                *df += 1;
+            }
+        }
+    }
+    Ok(stats)
+}
+
+/**
+ * Exact BM25 search fallback over an unindexed segment (for segments created before
+ * `ALTER TABLE ... ADD INDEX` or after `ALTER TABLE ... CLEAR INDEX`).
+ *
+ * Indexes all live `(doc_id, text)` pairs into an ephemeral in-memory Tantivy index so
+ * local document lengths, IDF, phrase queries, and boolean queries match disk-backed
+ * Tantivy segments identically.
+ *
+ * # Errors
+ *
+ * Returns [`ErrorCode::InvalidArgument`] if `query_str` cannot be parsed or
+ * [`ErrorCode::IoError`] if ephemeral index construction or search fails.
+ */
+pub fn exact_search_in_ram(
+    docs: &[(u32, String)],
+    query_str: &str,
+    limit: usize,
+    allowed: Option<&RoaringBitmap>,
+    global_stats: Option<&Bm25TermStats>,
+) -> Result<Vec<(u32, f64)>> {
+    if limit == 0 || query_str.trim().is_empty() || docs.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Some(bm) = allowed
+        && bm.is_empty()
+    {
+        return Ok(Vec::new());
+    }
+    if global_stats.is_some_and(|stats| stats.total_docs == 0) {
+        return Ok(Vec::new());
+    }
+    let (schema, row_field, text_field) = text_schema();
+    let index = Index::create_in_ram(schema);
+    let parser = QueryParser::for_index(&index, vec![text_field]);
+    let query = parser.parse_query(query_str).map_err(|e| {
+        Error::new(
+            ErrorCode::InvalidArgument,
+            format!("invalid full_text query '{query_str}': {e}"),
+        )
+    })?;
+    let mut writer: IndexWriter = index
+        .writer_with_num_threads(1, 16 << 20)
+        .map_err(|e| Error::io(format!("failed to create ephemeral text index writer: {e}")))?;
+    for (doc_id, text) in docs {
+        writer
+            .add_document(doc!(
+                row_field => u64::from(*doc_id),
+                text_field => text.as_str(),
+            ))
+            .map_err(|e| Error::io(format!("failed to index ephemeral document: {e}")))?;
+    }
+    writer
+        .commit()
+        .map_err(|e| Error::io(format!("failed to commit ephemeral text index: {e}")))?;
+    let reader = index
+        .reader_builder()
+        .reload_policy(ReloadPolicy::Manual)
+        .try_into()
+        .map_err(|e| Error::io(format!("failed to open ephemeral text index reader: {e}")))?;
+    let searcher = reader.searcher();
+    let global_provider = global_stats.map(|stats| GlobalBm25StatsProvider { stats });
+    let stats_provider: &dyn Bm25StatisticsProvider = match &global_provider {
+        Some(provider) => provider,
+        None => &searcher,
+    };
+    let mut hits: Vec<(u32, f64)> = if allowed.is_none() {
+        let top_docs = searcher
+            .search_with_statistics_provider(
+                query.as_ref(),
+                &TopDocs::with_limit(limit).order_by_score(),
+                stats_provider,
+            )
+            .map_err(|e| Error::io(format!("full_text fallback search failed: {e}")))?;
+        let mut out = Vec::with_capacity(top_docs.len());
+        for (score, addr) in top_docs {
+            let seg = searcher.segment_reader(addr.segment_ord);
+            let col = seg
+                .fast_fields()
+                .u64(ROW_FIELD)
+                .map_err(|e| Error::format(format!("missing row fast field: {e}")))?;
+            if let Some(row_u64) = col.first(addr.doc_id) {
+                out.push((row_u64 as u32, score as f64));
+            }
+        }
+        out
+    } else {
+        let collector = FilteredTopK {
+            limit,
+            row_field,
+            tombstones: Arc::new(RoaringBitmap::new()),
+            allowed: allowed.map(|bm| Arc::new(bm.clone())),
+        };
+        searcher
+            .search_with_statistics_provider(query.as_ref(), &collector, stats_provider)
+            .map_err(|e| Error::io(format!("full_text fallback search failed: {e}")))?
+    };
+    hits.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(hits)
 }

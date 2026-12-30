@@ -56,7 +56,7 @@ pub use access_path::{
 };
 pub use bind::{
     Bound, ColumnTypeBinder, Grouping, ResolvedColumn, Scope, Source, bind_expr, bind_typed,
-    called_user_function_names, function_is_aggregate,
+    called_user_function_names, function_is_aggregate, select_called_function_names,
 };
 pub use cbo::{
     ClusterStatsProvider, ColStat, EmptyStatsProvider, PlanCost, PlanStatsProvider, RelationStats,

@@ -23,7 +23,7 @@ use coordinator_fileformat::value_codec::{read_value_with_eof, write_value};
 use coordinator_memory::Reservation;
 use coordinator_types::{DataType, Error, ErrorCode, Result, Value, value_bytes};
 
-use crate::native::{align_values, reserve_values};
+use crate::native::{reserve_values, settle_values};
 use crate::{corrupt, read_u64_with_eof, take_with_eof};
 
 /** The key layout version a `LowCardinality` column starts with. */
@@ -205,7 +205,7 @@ pub(crate) fn read_data(
             for _ in 0..count {
                 state.keys.push(read_value_with_eof(inner, input, eof)?);
             }
-            align_values(count, &state.keys, state.memory)?;
+            settle_values(before, &state.keys, state.memory)?;
             if let Some(mem) = state.memory.as_deref() {
                 state.keys_bytes = mem.bytes().saturating_sub(before);
             }
@@ -316,7 +316,10 @@ fn read_granules_with_eof<K>(
             )));
         }
         let size = 1usize << width;
-        let indexes = take_with_eof(input, granule as usize * size, eof)?;
+        let index_bytes = (granule as usize)
+            .checked_mul(size)
+            .ok_or_else(|| corrupt("LowCardinality granule size overflows"))?;
+        let indexes = take_with_eof(input, index_bytes, eof)?;
         for raw in indexes.chunks_exact(size) {
             let mut wide = [0u8; 8];
             wide[..size].copy_from_slice(raw);

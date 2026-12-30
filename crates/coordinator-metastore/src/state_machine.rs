@@ -133,6 +133,7 @@ impl StateMachineInner {
 
             MetaCommand::ApplyDdl {
                 db,
+                session_db,
                 canonical_sql,
                 object_kind,
                 object_name,
@@ -142,10 +143,16 @@ impl StateMachineInner {
             } => {
                 let next_ver = self.state.catalog_version.saturating_add(1);
                 self.state.catalog_version = next_ver;
+                let effective_session_db = if session_db.is_empty() {
+                    db.clone()
+                } else {
+                    session_db
+                };
 
                 let entry = DdlLogEntry {
                     catalog_version: next_ver,
                     db: db.clone(),
+                    session_db: effective_session_db.clone(),
                     canonical_sql: canonical_sql.clone(),
                     object_kind,
                     object_name: object_name.clone(),
@@ -167,9 +174,17 @@ impl StateMachineInner {
                 }
 
                 // Update canonical catalog snapshot map for snapshot-based recovery.
+                // Persistent user-defined functions are cluster-global (not database-scoped),
+                // so key them under an empty database namespace while preserving `entry.db`
+                // for replay of any unqualified table references in UDTF bodies.
+                let key_db = if object_kind == DdlObjectKind::Function {
+                    String::new()
+                } else {
+                    db.to_ascii_lowercase()
+                };
                 let key = CatalogObjectKey {
                     kind: object_kind,
-                    db: db.to_ascii_lowercase(),
+                    db: key_db,
                     name: object_name.to_ascii_lowercase(),
                 };
                 match op {
@@ -181,6 +196,7 @@ impl StateMachineInner {
                             CanonicalObjectEntry {
                                 kind: object_kind,
                                 db,
+                                session_db: effective_session_db,
                                 name: object_name,
                                 create_sql: sql,
                                 catalog_version: next_ver,
@@ -196,6 +212,7 @@ impl StateMachineInner {
                             CanonicalObjectEntry {
                                 kind: object_kind,
                                 db,
+                                session_db: effective_session_db,
                                 name: object_name,
                                 create_sql: sql,
                                 catalog_version: next_ver,
@@ -211,6 +228,7 @@ impl StateMachineInner {
                                 CanonicalObjectEntry {
                                     kind: object_kind,
                                     db,
+                                    session_db: effective_session_db,
                                     name: object_name,
                                     create_sql: sql,
                                     catalog_version: next_ver,
@@ -229,7 +247,11 @@ impl StateMachineInner {
                         if object_kind == DdlObjectKind::Database {
                             let drop_db = object_name.to_ascii_lowercase();
                             self.state.canonical_objects.retain(|k, _| {
-                                !(k.db == drop_db && k.kind != DdlObjectKind::Database)
+                                !(k.db == drop_db
+                                    && !matches!(
+                                        k.kind,
+                                        DdlObjectKind::Database | DdlObjectKind::Function
+                                    ))
                             });
                         }
                     }
@@ -247,7 +269,8 @@ impl StateMachineInner {
                                 new_key,
                                 CanonicalObjectEntry {
                                     kind: object_kind,
-                                    db: new_db,
+                                    db: new_db.clone(),
+                                    session_db: new_db,
                                     name: new_name,
                                     create_sql: sql,
                                     catalog_version: next_ver,
@@ -480,7 +503,7 @@ impl StateMachineInner {
                         }
                     } else {
                         return MetaResponse::err(
-                            ErrorCode::TransactionConflict,
+                            ErrorCode::DistributedTxOutcomeUnknown,
                             "metastore distributed transaction decision log is full of unpruned committed decisions",
                         );
                     }
@@ -933,6 +956,60 @@ mod dtx_tests {
     }
 
     #[test]
+    fn dtx_decision_log_full_returns_outcome_unknown_not_conflict() {
+        let mut inner = StateMachineInner {
+            dir: PathBuf::new(),
+            last_applied_log: None,
+            last_membership: StoredMembershipOf::<MetaTypeConfig>::default(),
+            state: MetastoreState::default(),
+            snapshot_seq: 0,
+            current_snapshot: None,
+        };
+
+        for i in 1..=(MetastoreState::MAX_DTX_DECISIONS as u128) {
+            let resp = inner.apply_command(MetaCommand::RecordDistributedTxDecision {
+                gtx_id: i,
+                decision: DistributedTxDecision::Committed,
+                coordinator_node_id: "n1".to_owned(),
+                participant_shards: vec!["s1".to_owned()],
+                decided_at_ms: 1_000,
+            });
+            assert!(resp.into_result().is_ok());
+        }
+
+        // An unknown gtx_id rejected due to backpressure MUST NOT report TransactionConflict
+        // (which `resolve_dtx_decision_or_abort` interprets as `Committed`).
+        let unknown_gtx = (MetastoreState::MAX_DTX_DECISIONS as u128) + 1;
+        let full_err = inner
+            .apply_command(MetaCommand::RecordDistributedTxDecision {
+                gtx_id: unknown_gtx,
+                decision: DistributedTxDecision::Aborted,
+                coordinator_node_id: "n1".to_owned(),
+                participant_shards: vec!["s1".to_owned()],
+                decided_at_ms: 1_001,
+            })
+            .into_result()
+            .unwrap_err();
+        assert_eq!(
+            full_err.error_code(),
+            ErrorCode::DistributedTxOutcomeUnknown
+        );
+
+        // An already-committed gtx_id still reports TransactionConflict on an Aborted proposal.
+        let conflict_err = inner
+            .apply_command(MetaCommand::RecordDistributedTxDecision {
+                gtx_id: 1,
+                decision: DistributedTxDecision::Aborted,
+                coordinator_node_id: "n1".to_owned(),
+                participant_shards: vec!["s1".to_owned()],
+                decided_at_ms: 1_002,
+            })
+            .into_result()
+            .unwrap_err();
+        assert_eq!(conflict_err.error_code(), ErrorCode::TransactionConflict);
+    }
+
+    #[test]
     fn access_change_replication_dedup_and_snapshot_roundtrip() {
         use coordinator_catalog::access::{AccessMutation, hash_password};
 
@@ -1044,5 +1121,84 @@ mod dtx_tests {
         assert!(decoded.state.access_state.users.contains_key("admin"));
         assert!(decoded.state.access_state.roles.contains_key("analyst"));
         assert_eq!(decoded.state.access_state.grants.len(), 1);
+    }
+
+    #[test]
+    fn global_functions_survive_drop_database_and_cross_db_drop_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut inner = StateMachineInner::open(dir.path()).unwrap();
+
+        // Create database `analytics` and a global function while `USE analytics` is active.
+        inner.apply_command(MetaCommand::ApplyDdl {
+            db: "default".to_owned(),
+            session_db: "default".to_owned(),
+            canonical_sql: "CREATE DATABASE analytics".to_owned(),
+            object_kind: DdlObjectKind::Database,
+            object_name: "analytics".to_owned(),
+            op: DdlOp::Create,
+            snapshot_create_sql: Some("CREATE DATABASE analytics".to_owned()),
+            rename_to: None,
+        });
+        inner.apply_command(MetaCommand::ApplyDdl {
+            db: "analytics".to_owned(),
+            session_db: "analytics".to_owned(),
+            canonical_sql: "CREATE FUNCTION double_it AS (x) -> x * 2".to_owned(),
+            object_kind: DdlObjectKind::Function,
+            object_name: "double_it".to_owned(),
+            op: DdlOp::Create,
+            snapshot_create_sql: Some("CREATE FUNCTION double_it AS (x) -> x * 2".to_owned()),
+            rename_to: None,
+        });
+
+        // Dropping `analytics` must NOT remove the global function from canonical_objects.
+        inner.apply_command(MetaCommand::ApplyDdl {
+            db: "default".to_owned(),
+            session_db: "default".to_owned(),
+            canonical_sql: "DROP DATABASE analytics".to_owned(),
+            object_kind: DdlObjectKind::Database,
+            object_name: "analytics".to_owned(),
+            op: DdlOp::Drop,
+            snapshot_create_sql: None,
+            rename_to: None,
+        });
+        let fn_key = CatalogObjectKey {
+            kind: DdlObjectKind::Function,
+            db: String::new(),
+            name: "double_it".to_owned(),
+        };
+        assert!(inner.state.canonical_objects.contains_key(&fn_key));
+
+        // Replacing from `default` must overwrite the single entry instead of creating duplicates.
+        inner.apply_command(MetaCommand::ApplyDdl {
+            db: "default".to_owned(),
+            session_db: "default".to_owned(),
+            canonical_sql: "CREATE OR REPLACE FUNCTION double_it AS (x) -> x * 3".to_owned(),
+            object_kind: DdlObjectKind::Function,
+            object_name: "double_it".to_owned(),
+            op: DdlOp::CreateOrReplace,
+            snapshot_create_sql: Some(
+                "CREATE OR REPLACE FUNCTION double_it AS (x) -> x * 3".to_owned(),
+            ),
+            rename_to: None,
+        });
+        assert_eq!(inner.state.canonical_objects.len(), 1);
+        assert!(
+            inner.state.canonical_objects[&fn_key]
+                .create_sql
+                .contains("x * 3")
+        );
+
+        // Dropping from another database removes the canonical entry cleanly (no ghost on snapshot).
+        inner.apply_command(MetaCommand::ApplyDdl {
+            db: "other_db".to_owned(),
+            session_db: "other_db".to_owned(),
+            canonical_sql: "DROP FUNCTION double_it".to_owned(),
+            object_kind: DdlObjectKind::Function,
+            object_name: "double_it".to_owned(),
+            op: DdlOp::Drop,
+            snapshot_create_sql: None,
+            rename_to: None,
+        });
+        assert!(inner.state.canonical_objects.is_empty());
     }
 }

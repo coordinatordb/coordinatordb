@@ -1556,9 +1556,11 @@ fn decode_field(
                     let key_field = descriptor.field_by_number(1).ok_or_else(|| {
                         Error::new(ErrorCode::IncorrectData, "Protobuf map entry has no key")
                     })?;
-                    let key = key_field.get_singular(&*entry).ok_or_else(|| {
-                        Error::new(ErrorCode::IncorrectData, "Protobuf map entry has no key")
-                    })?;
+                    // Generated map entries use proto3 scalar fields where default keys
+                    // (`""`, `0`, `false`) are omitted on the wire and decode as absent.
+                    let key = key_field
+                        .get_singular(&*entry)
+                        .unwrap_or_else(|| key_field.singular_default_value());
                     let key = decode_runtime(key, &def.key, &[])?;
                     let child = binding
                         .children
@@ -1753,7 +1755,8 @@ fn encode_field(
                     .expect("generated map value binding");
                 let mut output = binding.field.mut_repeated(message);
                 for (key, value) in entries {
-                    if key.is_null() || value.is_null() {
+                    if key.is_null() || (value.is_null() && !def.value.is_nullable_or_lc_nullable())
+                    {
                         return Err(conversion(&binding.target, "NULL inside a Protobuf map"));
                     }
                     let mut entry = entry_descriptor.new_instance();
@@ -1761,7 +1764,9 @@ fn encode_field(
                         &mut *entry,
                         encode_runtime(key_field.singular_runtime_type(), &def.key, key, &[])?,
                     );
-                    encode_field(value_binding, value, &mut *entry)?;
+                    if !value.is_null() {
+                        encode_field(value_binding, value, &mut *entry)?;
+                    }
                     output.push(ReflectValueBox::Message(entry));
                 }
                 return Ok(());
@@ -3049,5 +3054,40 @@ mod tests {
             decoder.push(&[2, 0, 0], true).unwrap_err().error_code(),
             ErrorCode::FormatError
         );
+    }
+
+    #[test]
+    fn generated_maps_round_trip_default_keys_and_nullable_values() {
+        let columns = vec![
+            InputColumn::new(
+                "str_map",
+                DataType::from_name("Map(String, Nullable(Int32))").unwrap(),
+            ),
+            InputColumn::new(
+                "int_map",
+                DataType::map(DataType::Int32, DataType::String).unwrap(),
+            ),
+        ];
+        let schema = Schema::bind(&columns, InputConfig::default(), &options()).unwrap();
+        let row = vec![
+            Value::Map(
+                vec![
+                    (Value::string(""), Value::Int64(0)),
+                    (Value::string("absent"), Value::Null),
+                    (Value::string("non_zero"), Value::Int64(42)),
+                ]
+                .into(),
+            ),
+            Value::Map(
+                vec![
+                    (Value::Int64(0), Value::string("zero")),
+                    (Value::Int64(1), Value::string("")),
+                ]
+                .into(),
+            ),
+        ];
+        let bytes = schema.encode(&row).unwrap();
+        let mut decoder = Decoder::with_schema(schema, InputConfig::default());
+        assert_eq!(decoder.push(&bytes, true).unwrap(), [row]);
     }
 }

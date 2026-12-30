@@ -943,10 +943,11 @@ impl NodePool {
     }
 
     fn clear_database(&self, db: &str) {
+        // Database names are case-sensitive in the catalog; evict only exact matches.
         self.idle
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .retain(|conn| !conn.current_db.eq_ignore_ascii_case(db));
+            .retain(|conn| conn.current_db != db);
     }
 }
 
@@ -4133,7 +4134,10 @@ async fn read_next_stream_block(
             Ok(Some((block, frame_bytes)))
         }
         STATUS_STREAM_END => Ok(None),
-        STATUS_ERROR => Err((decode_status_error(body, label), true)),
+        STATUS_ERROR => {
+            let reusable = decode_error(body).is_some();
+            Err((decode_status_error(body, label), reusable))
+        }
         other => Err((
             Error::new(
                 ErrorCode::ProtocolError,
@@ -4418,12 +4422,21 @@ impl NativeNodeConn {
         })
     }
 
+    /** Decode a `STATUS_ERROR` frame body, marking the socket broken if the payload is malformed. */
+    fn unpack_stream_error(&mut self, body: &[u8], label: &str) -> Error {
+        if decode_error(body).is_none() {
+            self.last_transport_broken = true;
+        }
+        decode_status_error(body, label)
+    }
+
     async fn ensure_database_async(
         &mut self,
         db: &str,
         endpoint: &NodeEndpoint,
     ) -> Result<(), Error> {
-        if self.current_db.eq_ignore_ascii_case(db) {
+        // Database names are case-sensitive in the catalog; never treat `"app"` and `"App"` as equal.
+        if self.current_db == db {
             return Ok(());
         }
         let sql = format!("USE {}", quote_identifier(db));
@@ -4539,7 +4552,7 @@ impl NativeNodeConn {
                     ))
                 }
             },
-            STATUS_ERROR => Err(decode_status_error(body, &label)),
+            STATUS_ERROR => Err(self.unpack_stream_error(body, &label)),
             other => {
                 self.last_transport_broken = true;
                 Err(Error::new(
@@ -4805,7 +4818,7 @@ impl NativeNodeConn {
                     ))
                 }
             },
-            STATUS_ERROR => Err(decode_status_error(body, &label)),
+            STATUS_ERROR => Err(self.unpack_stream_error(body, &label)),
             other => {
                 self.last_transport_broken = true;
                 Err(Error::new(
@@ -4984,7 +4997,7 @@ impl NativeNodeConn {
                     ))
                 }
             },
-            STATUS_ERROR => Err(decode_status_error(body, &label)),
+            STATUS_ERROR => Err(self.unpack_stream_error(body, &label)),
             other => {
                 self.last_transport_broken = true;
                 Err(Error::new(
@@ -5417,7 +5430,7 @@ impl NativeNodeConn {
                 }
             },
             // Clean single-frame error (e.g. SEARCH_SNAPSHOT_EXPIRED 5014): connection stays healthy.
-            STATUS_ERROR => return Err(decode_status_error(body, &label)),
+            STATUS_ERROR => return Err(self.unpack_stream_error(body, &label)),
             other => {
                 self.last_transport_broken = true;
                 return Err(Error::new(
@@ -5631,4 +5644,153 @@ fn strip_exception_prefix(text: &str) -> &str {
         return message;
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{
+        Request, decode_request, error_response_with_limit, result_response_with_limit,
+        write_frame_with_limit_async,
+    };
+
+    async fn loopback_conn_pair(current_db: &str) -> (NativeNodeConn, tokio::net::TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client_res, server_res) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let client = client_res.unwrap();
+        let (server, _) = server_res.unwrap();
+        let conn = NativeNodeConn {
+            stream: AsyncClientStream::Plain(client),
+            max_message_size: crate::protocol::MAX_FRAME,
+            current_db: current_db.to_owned(),
+            last_transport_broken: false,
+            last_stale_retryable: false,
+            last_write_failed: false,
+        };
+        (conn, server)
+    }
+
+    #[test]
+    fn node_pool_clear_database_matches_exact_case() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let pool = NodePool::new();
+            let (conn_lower, _srv_lower) = loopback_conn_pair("app").await;
+            let (conn_upper, _srv_upper) = loopback_conn_pair("App").await;
+            pool.checkin(conn_lower);
+            pool.checkin(conn_upper);
+
+            pool.clear_database("app");
+
+            let remaining = pool.checkout().expect("case-distinct DB must stay pooled");
+            assert_eq!(remaining.current_db, "App");
+            assert!(pool.checkout().is_none());
+        });
+    }
+
+    #[test]
+    fn ensure_database_switches_for_case_distinct_names() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (mut conn, mut server) = loopback_conn_pair("app").await;
+            let endpoint = NodeEndpoint {
+                id: "shard-1".to_owned(),
+                address: "127.0.0.1:1".to_owned(),
+                auth: NodeAuth::Anonymous,
+                timeout_ms: 2_000,
+                weight: 100,
+                max_disk_usage_percent: 90,
+                tls: Default::default(),
+            };
+            let peer = tokio::spawn(async move {
+                let frame = read_frame_with_limit_async(&mut server, crate::protocol::MAX_FRAME)
+                    .await
+                    .unwrap()
+                    .expect("expected USE frame");
+                let req = decode_request(&frame).unwrap();
+                let Request::Query(sql) = req else {
+                    panic!("expected USE query, got {req:?}");
+                };
+                assert_eq!(sql, "USE App");
+                let ok = result_response_with_limit(
+                    &QueryResult {
+                        columns: Vec::new(),
+                        types: Vec::new(),
+                        rows: Vec::new(),
+                    },
+                    crate::protocol::MAX_FRAME,
+                )
+                .unwrap();
+                write_frame_with_limit_async(&mut server, &ok, crate::protocol::MAX_FRAME)
+                    .await
+                    .unwrap();
+            });
+
+            conn.ensure_database_async("App", &endpoint).await.unwrap();
+            assert_eq!(conn.current_db, "App");
+            peer.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn malformed_stream_error_marks_connection_non_reusable() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let schema = Arc::new(BlockSchema::new(vec![DataType::UInt64]));
+            let types = vec![DataType::UInt64];
+
+            // Well-formed STATUS_ERROR keeps the connection reusable.
+            let (mut conn_ok, mut server_ok) = loopback_conn_pair("default").await;
+            let valid_err = error_response_with_limit(
+                &Error::new(ErrorCode::UnknownTable, "Unknown table t"),
+                crate::protocol::MAX_FRAME,
+            );
+            write_frame_with_limit_async(&mut server_ok, &valid_err, crate::protocol::MAX_FRAME)
+                .await
+                .unwrap();
+            let (err, reusable) = read_next_stream_block(
+                &mut conn_ok,
+                &schema,
+                &types,
+                Duration::from_secs(2),
+                "peer",
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.error_code(), ErrorCode::UnknownTable);
+            assert!(reusable);
+
+            // Truncated STATUS_ERROR must not return the socket to the pool.
+            let (mut conn_bad, mut server_bad) = loopback_conn_pair("default").await;
+            write_frame_with_limit_async(
+                &mut server_bad,
+                &[STATUS_ERROR, 0x01],
+                crate::protocol::MAX_FRAME,
+            )
+            .await
+            .unwrap();
+            let (err, reusable) = read_next_stream_block(
+                &mut conn_bad,
+                &schema,
+                &types,
+                Duration::from_secs(2),
+                "peer",
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.error_code(), ErrorCode::ProtocolError);
+            assert!(!reusable);
+        });
+    }
 }

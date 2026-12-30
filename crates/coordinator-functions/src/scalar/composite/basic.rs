@@ -333,7 +333,9 @@ fn build(call: &Call, args: &[DataType], kind: Kind) -> Result<(Body, DataType)>
                     } else {
                         element.clone()
                     };
-                    Caster::new(source, &target, CastMode::Cast)
+                    // Use exact conversion so out-of-range or fractional values (e.g. `256`, `-1`, `1.5`
+                    // into `UInt8`) fail conversion and are filtered out rather than wrapping into fake matches.
+                    Caster::new(source, &target, CastMode::Accurate)
                 })
                 .collect::<Result<_>>()?;
             DataType::array(element.clone())
@@ -366,7 +368,9 @@ fn build(call: &Call, args: &[DataType], kind: Kind) -> Result<(Body, DataType)>
             target = if !first_element.holds_null() && args[1].is_only_null() {
                 None
             } else {
-                Some(Caster::new(&args[1], first_element, CastMode::Cast)?)
+                // Exact conversion prevents out-of-range, fractional, or overlong needles from
+                // wrapping/truncating into an existing element of `arrays[0]`.
+                Some(Caster::new(&args[1], first_element, CastMode::Accurate)?)
             };
             match kind {
                 Kind::Remove => args[0].clone(),
@@ -705,7 +709,9 @@ impl Plan {
                             let include = if value.is_null() {
                                 self.element.is_nullable() && null_in_all
                             } else {
-                                cast[1..].iter().all(|array| array.contains(value))
+                                cast[1..].iter().all(|array| {
+                                    array.iter().any(|candidate| self.equal(candidate, value))
+                                })
                             };
                             if include && seen.insert(value.clone()) {
                                 out.push(value.clone());
@@ -717,20 +723,37 @@ impl Plan {
                 Ok(Value::Array(out.into_boxed_slice()))
             }
             Kind::Remove | Kind::IndexOf | Kind::CountEqual | Kind::Has => {
+                let not_found = || match self.kind {
+                    Kind::Remove => Value::Array(arrays[0].to_vec().into_boxed_slice()),
+                    Kind::IndexOf | Kind::CountEqual | Kind::Has => Value::UInt64(0),
+                    _ => unreachable!(),
+                };
                 if values[1].is_null() && !self.element.holds_null() {
-                    return Ok(match self.kind {
-                        Kind::Remove => Value::Array(arrays[0].to_vec().into_boxed_slice()),
-                        Kind::IndexOf | Kind::CountEqual | Kind::Has => Value::UInt64(0),
-                        _ => unreachable!(),
-                    });
+                    return Ok(not_found());
                 }
                 let needle = if values[1].is_null() {
                     Value::Null
                 } else {
-                    self.target
+                    match self
+                        .target
                         .as_ref()
                         .expect("membership caster")
-                        .cast(values[1].clone())?
+                        .cast(values[1].clone())
+                    {
+                        Ok(value) => value,
+                        Err(err)
+                            if matches!(
+                                err.error_code(),
+                                ErrorCode::CannotConvertType
+                                    | ErrorCode::TooLargeStringSize
+                                    | ErrorCode::DecimalOverflow
+                                    | ErrorCode::UnknownElementOfEnum
+                            ) =>
+                        {
+                            return Ok(not_found());
+                        }
+                        Err(err) => return Err(err),
+                    }
                 };
                 let matches = arrays[0]
                     .iter()

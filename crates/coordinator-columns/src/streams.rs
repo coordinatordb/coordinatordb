@@ -334,6 +334,9 @@ pub(crate) fn read(
         Layout::Whole => {
             let input = inputs.next().ok_or_else(|| missing_stream(ty))?;
             if rows > 0 {
+                // Every non-empty column takes at least one byte per row; reject truncated
+                // streams before nested codecs (such as JSON) allocate per-row vectors.
+                check_count(ty, rows as u64, input.len())?;
                 crate::read_column(ty, rows, input, out)?;
             }
             Ok(())
@@ -372,6 +375,16 @@ pub(crate) fn read(
             Ok(())
         }
         Layout::Tuple(def) => {
+            let mut skip = 0;
+            for element in def.elements.iter() {
+                let n = count(element);
+                if inputs.as_slice().len() < skip + n {
+                    return Err(missing_stream(ty));
+                }
+                // Check every element's stream byte bound before allocating per-row storage.
+                check_count(element, rows as u64, bytes_left(inputs, skip, n))?;
+                skip += n;
+            }
             let mut columns = Vec::with_capacity(def.elements.len());
             for element in def.elements.iter() {
                 let mut column = Vec::with_capacity(rows);
@@ -404,5 +417,33 @@ pub(crate) fn read(
             Ok(())
         }
         Layout::As(storage) => read(&storage, rows, inputs, out),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use coordinator_types::{DataType, ErrorCode};
+
+    #[test]
+    fn tuple_and_json_streams_reject_oversized_row_count_before_allocating() {
+        let tuple_ty = DataType::from_name("Tuple(UInt8, String)").unwrap();
+        let mut inputs = [&[][..], &[][..]];
+        let mut out = Vec::new();
+        let err =
+            crate::read_streams(&tuple_ty, u32::MAX as usize, &mut inputs, &mut out).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::FormatError);
+        assert!(out.is_empty());
+
+        let json_ty = DataType::from_name("JSON").unwrap();
+        // Minimal valid JSON v3 prefix (version = 3, 0 dynamic paths, shared map = 0) with no row data.
+        let mut prefix = Vec::new();
+        prefix.extend_from_slice(&3u64.to_le_bytes());
+        prefix.push(0);
+        prefix.push(0);
+        let mut inputs = [prefix.as_slice()];
+        let err =
+            crate::read_streams(&json_ty, u32::MAX as usize, &mut inputs, &mut out).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::FormatError);
+        assert!(out.is_empty());
     }
 }

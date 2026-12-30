@@ -473,9 +473,9 @@ pub(crate) fn block_cte_scan<'e>(
             let Some(seed) = super::block::build(seed, env, NO_OUTER)? else {
                 return Ok(None);
             };
-            let schema = seed
-                .schema()
-                .ok_or_else(|| Error::internal("recursive CTE seed schema is unknown"))?;
+            let Some(schema) = seed.schema() else {
+                return Ok(None);
+            };
             let readers = (env.plan.subqueries.iter().enumerate())
                 .filter_map(|(id, sub)| sub.reads_working_table.then_some(id))
                 .collect();
@@ -653,16 +653,36 @@ impl BlockCursor for BlockRecursiveScan {
     }
 }
 
+/** Whether every bound expression inside `terms` is safe to reuse across CTE reads. */
+fn key_terms_safe(terms: &[coordinator_plan::KeyTerm]) -> bool {
+    use coordinator_plan::{KeyTerm, safe_to_defer};
+    terms.iter().all(|term| match term {
+        KeyTerm::Union(branches) => branches.iter().all(|branch| key_terms_safe(branch)),
+        KeyTerm::Values(exprs) => exprs.iter().all(safe_to_defer),
+        KeyTerm::Range { low, high } => {
+            low.as_ref().is_none_or(|b| safe_to_defer(&b.value))
+                && high.as_ref().is_none_or(|b| safe_to_defer(&b.value))
+        }
+    })
+}
+
 /** Limit reuse to snapshots of stored columns and expressions with stable results. */
 fn reusable_body(body: &PlanNode, env: Env<'_>) -> Result<bool> {
     use coordinator_plan::safe_to_defer;
     let (db, table) = match body {
-        PlanNode::SeqScan(scan) => (scan.db, &scan.table),
+        PlanNode::SeqScan(scan) if scan.runtime_filters.is_empty() => (scan.db, &scan.table),
         PlanNode::SortingKeyScan(scan)
             if scan.vector.is_none()
                 && scan.text.is_none()
                 && scan.qbit.is_none()
-                && scan.prewhere.as_ref().is_none_or(safe_to_defer) =>
+                && scan.aggregate_projection.is_none()
+                && scan.runtime_filters.is_empty()
+                && scan.prewhere.as_ref().is_none_or(safe_to_defer)
+                && key_terms_safe(&scan.key)
+                && scan
+                    .projection_keys
+                    .iter()
+                    .all(|(_, terms)| key_terms_safe(terms)) =>
         {
             (scan.db, &scan.table)
         }
@@ -836,5 +856,134 @@ mod tests {
             },
             ErrorCode::IllegalDivision,
         );
+    }
+
+    #[test]
+    fn block_cte_scan_falls_back_when_recursive_seed_schema_is_unknown() {
+        let catalog = CatalogSnapshot::single(DatabaseId::DEFAULT, vec![]);
+        let session = coordinator_storage::StorageSession::new(
+            Arc::new(coordinator_storage::EngineRegistry::new()),
+            Arc::new(coordinator_files::MemFiles::new()),
+        );
+        let plan = Plan {
+            root: PlanNode::CteScan {
+                id: 0,
+                column_count: 1,
+            },
+            result_columns: vec!["n".into()],
+            result_types: vec![DataType::Int64],
+            ctes: vec![CtePlan::Recursive {
+                name: "inner".into(),
+                column_count: 1,
+                seed: PlanNode::RecursiveScan { column_count: 1 },
+                step: PlanNode::RecursiveScan { column_count: 1 },
+                distinct: false,
+            }],
+            subqueries: vec![],
+            mutates: false,
+            generated: vec![],
+            triggers: vec![],
+        };
+        let env = Env::new(
+            &catalog,
+            coordinator_storage::StorageSet { session: &session }.view(),
+            &plan,
+        );
+        assert!(block_cte_scan(0, env).unwrap().is_none());
+    }
+
+    #[test]
+    fn reusable_body_rejects_scans_with_subquery_key_terms_or_runtime_filters() {
+        use coordinator_catalog::{ColumnDef, ConstraintDefs, StorageBinding, TableDef};
+        use coordinator_plan::{KeyTerm, RuntimeFilterConsumer, SeqScan, SortingKeyScan};
+
+        let table = TableDef {
+            name: "t".into(),
+            columns: vec![ColumnDef::new("id", DataType::Int64)],
+            checks: vec![],
+            constraints: ConstraintDefs::default(),
+            storage: StorageBinding::default(),
+        };
+        let catalog = CatalogSnapshot::single(DatabaseId::DEFAULT, vec![table]);
+        let session = coordinator_storage::StorageSession::new(
+            Arc::new(coordinator_storage::EngineRegistry::new()),
+            Arc::new(coordinator_files::MemFiles::new()),
+        );
+        let plan = Plan {
+            root: PlanNode::SingleRow,
+            result_columns: vec![],
+            result_types: vec![],
+            ctes: vec![],
+            subqueries: vec![],
+            mutates: false,
+            generated: vec![],
+            triggers: vec![],
+        };
+        let env = Env::new(
+            &catalog,
+            coordinator_storage::StorageSet { session: &session }.view(),
+            &plan,
+        );
+
+        let plain_key_scan = PlanNode::SortingKeyScan(SortingKeyScan {
+            table: "t".into(),
+            db: DatabaseId::DEFAULT,
+            column_count: 1,
+            columns: Some(vec![0]),
+            prewhere: None,
+            null_maps: vec![],
+            lengths: vec![],
+            key: vec![KeyTerm::Values(vec![EvalExpr::Literal(Value::Int64(1))])],
+            projection_keys: vec![],
+            aggregate_projection: None,
+            indexes: vec![],
+            partition_filter: vec![],
+            text: None,
+            vector: None,
+            qbit: None,
+            source: None,
+            include_row_locator: false,
+            runtime_filters: vec![],
+            final_merge: false,
+        });
+        assert!(reusable_body(&plain_key_scan, env).unwrap());
+
+        let subquery_key_scan = PlanNode::SortingKeyScan(SortingKeyScan {
+            table: "t".into(),
+            db: DatabaseId::DEFAULT,
+            column_count: 1,
+            columns: Some(vec![0]),
+            prewhere: None,
+            null_maps: vec![],
+            lengths: vec![],
+            key: vec![KeyTerm::Values(vec![EvalExpr::ScalarSubquery(0)])],
+            projection_keys: vec![],
+            aggregate_projection: None,
+            indexes: vec![],
+            partition_filter: vec![],
+            text: None,
+            vector: None,
+            qbit: None,
+            source: None,
+            include_row_locator: false,
+            runtime_filters: vec![],
+            final_merge: false,
+        });
+        assert!(!reusable_body(&subquery_key_scan, env).unwrap());
+
+        let filtered_seq_scan = PlanNode::SeqScan(SeqScan {
+            table: "t".into(),
+            db: DatabaseId::DEFAULT,
+            column_count: 1,
+            columns: Some(vec![0]),
+            source: None,
+            include_row_locator: false,
+            runtime_filters: vec![RuntimeFilterConsumer {
+                id: coordinator_plan::RuntimeFilterId(0),
+                column: 0,
+                key_type: DataType::Int64,
+            }],
+        });
+        assert!(!reusable_body(&filtered_seq_scan, env).unwrap());
     }
 }

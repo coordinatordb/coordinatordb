@@ -64,6 +64,12 @@ struct ReplicaReceiverMetrics {
 pub(crate) struct ReplicationService {
     shard_id: String,
     node_id: String,
+    /**
+     * Serializes role transitions (`promote_*` / `demote_to_replica`, write lock) against
+     * incoming replication application (`handle_request`, read lock) so an in-flight entry
+     * or bootstrap from an old primary can never publish after this node becomes primary.
+     */
+    role_apply_lock: RwLock<()>,
     role: RwLock<NodeRoleKind>,
     config: ReplicationConfig,
     data_dir: PathBuf,
@@ -216,6 +222,7 @@ impl ReplicationService {
         let service = Arc::new(Self {
             shard_id: shard_id.clone(),
             node_id,
+            role_apply_lock: RwLock::new(()),
             role: RwLock::new(effective_role),
             config: cluster_config.replication.clone(),
             data_dir: data_dir.to_path_buf(),
@@ -270,6 +277,10 @@ impl ReplicationService {
         target_epoch: u64,
         replicas: Vec<NodeEndpoint>,
     ) -> Result<(), Error> {
+        let _role_guard = self
+            .role_apply_lock
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         let already_primary = self.current_role() == NodeRoleKind::Primary;
         let (current_epoch, is_fenced) = self
             .primary_log
@@ -354,6 +365,10 @@ impl ReplicationService {
      * shard primary at `committed_epoch`.
      */
     pub(crate) fn demote_to_replica(&self, committed_epoch: u64) -> Result<(), Error> {
+        let _role_guard = self
+            .role_apply_lock
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         let was_primary = self.current_role() == NodeRoleKind::Primary;
 
         // 1. Stop any running sender generation from previous primary tenure.
@@ -585,12 +600,27 @@ impl ReplicationService {
         session: &mut ReplicationSessionState,
         req: Request<'_>,
     ) -> Result<Vec<u8>, Error> {
+        let _apply_guard = self
+            .role_apply_lock
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.current_role() == NodeRoleKind::Primary {
+            session.clear_all(&self.context);
+            return Err(Error::new(
+                ErrorCode::ReadOnly,
+                format!(
+                    "node '{}' was promoted to primary for shard '{}' and refuses incoming replication",
+                    self.node_id, self.shard_id
+                ),
+            ));
+        }
         let Some(store) = self
             .replica_state
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
         else {
+            session.clear_all(&self.context);
             return Err(Error::new(
                 ErrorCode::ReadOnly,
                 format!(
@@ -644,7 +674,7 @@ impl ReplicationService {
                 entry_bytes,
             } => {
                 let current = store.snapshot();
-                if epoch < current.epoch {
+                if current.promoted || epoch < current.epoch {
                     return Err(Error::new(
                         ErrorCode::ReadOnly,
                         format!("fenced stale epoch {epoch} < {}", current.epoch),
@@ -782,7 +812,7 @@ impl ReplicationService {
                 }
 
                 let current = store.snapshot();
-                if epoch < current.epoch {
+                if current.promoted || epoch < current.epoch {
                     cleanup_staged_dirs(self.context.files().as_ref(), &in_flight.staged_dirs);
                     return Err(Error::new(
                         ErrorCode::ReadOnly,
@@ -833,6 +863,7 @@ impl ReplicationService {
                 catalog_blob,
             } => {
                 store.accept_handshake(shard_id, epoch)?;
+                let catalog = decode_bootstrap_catalog(catalog_blob)?;
                 session.clear_all(&self.context);
                 {
                     let mut m = self
@@ -843,7 +874,10 @@ impl ReplicationService {
                     m.primary_head_lsn = snapshot_lsn;
                     m.last_error.clear();
                 }
-                let catalog = decode_bootstrap_catalog(catalog_blob)?;
+                // Durably zero `applied_lsn` BEFORE wiping local databases so any disconnect,
+                // crash, or checksum failure before `ReplBootstrapEnd` never leaves empty tables
+                // paired with a stale high `applied_lsn`.
+                store.reset_for_bootstrap(shard_id, epoch, 0)?;
                 self.context.clear_user_databases_for_bootstrap()?;
                 for db in &catalog.databases {
                     if !db.eq_ignore_ascii_case("default") {
@@ -1103,8 +1137,19 @@ impl ReplicationService {
                         "bootstrap snapshot SHA-256 mismatch",
                     ));
                 }
+                let current = store.snapshot();
+                if current.promoted || epoch < current.epoch {
+                    cleanup_bootstrap_dirs(self.context.files().as_ref(), &bs);
+                    return Err(Error::new(
+                        ErrorCode::ReadOnly,
+                        format!(
+                            "fenced stale epoch {epoch} < replica epoch {} on ReplBootstrapEnd",
+                            current.epoch
+                        ),
+                    ));
+                }
                 // Only publish staged parts and MemoryStore snapshots AFTER the full stream SHA-256
-                // has been verified so corrupted snapshots are never exposed on the replica.
+                // and epoch fencing have been verified so stale or corrupted snapshots are never exposed.
                 let ready_parts = std::mem::take(&mut bs.ready_parts);
                 let mut iter = ready_parts.into_iter();
                 while let Some((table_id, tmp_name, part_name, full_stage_dir)) = iter.next() {
@@ -1297,12 +1342,27 @@ impl ReplicationService {
             ));
         }
 
-        // Also bootstrap if replica has applied_lsn=0 and primary already had tables before log started.
-        let has_preexisting_tables = reply.applied_lsn == 0
-            && head_lsn == 0
-            && !self.context.export_bootstrap_catalog()?.tables.is_empty();
-        let mut cursor_lsn = if reply.needs_bootstrap || has_preexisting_tables {
-            if has_preexisting_tables && log.head().1 == 0 {
+        // Also bootstrap if replica has applied_lsn=0 and primary already had user catalog
+        // objects (tables, functions, sequences, views, non-default databases, etc.) before
+        // the replication log started.
+        let has_preexisting_catalog = if reply.applied_lsn == 0 && head_lsn == 0 {
+            let cat = self.context.export_bootstrap_catalog()?;
+            !cat.tables.is_empty()
+                || !cat.functions.is_empty()
+                || !cat.sequences.is_empty()
+                || !cat.views.is_empty()
+                || !cat.dictionaries.is_empty()
+                || !cat.triggers.is_empty()
+                || !cat.procedures.is_empty()
+                || cat
+                    .databases
+                    .iter()
+                    .any(|db| !db.eq_ignore_ascii_case("default"))
+        } else {
+            false
+        };
+        let mut cursor_lsn = if reply.needs_bootstrap || has_preexisting_catalog {
+            if has_preexisting_catalog && log.head().1 == 0 {
                 // Advance the primary replication log to LSN >= 1 with a no-op checkpoint record
                 // before taking the bootstrap snapshot. Otherwise the replica would persist
                 // `applied_lsn = 0` and every subsequent reconnect before a new write would
@@ -1757,6 +1817,10 @@ impl ReplicationAdmin for ReplicationService {
     }
 
     fn promote_replica(&self) -> Result<(), Error> {
+        let _role_guard = self
+            .role_apply_lock
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         let current_role = *self.role.read().unwrap_or_else(PoisonError::into_inner);
         if current_role == NodeRoleKind::Primary {
             return Err(Error::new(
@@ -2563,4 +2627,132 @@ fn unix_now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coordinator::ServerContext;
+    use coordinator_cluster::{ClusterConfig, NodeRoleKind, SelfNodeConfig};
+
+    fn make_replica_service(dir: &Path) -> (Arc<ServerContext>, Arc<ReplicationService>) {
+        let conn = coordinator::Connection::open(dir).unwrap();
+        let context = Arc::new(conn.server_context().unwrap());
+        drop(conn);
+        let cluster = ClusterConfig {
+            self_node: SelfNodeConfig {
+                id: "replica-1".to_owned(),
+                role: NodeRoleKind::Replica,
+                replica_of: Some("shard-1".to_owned()),
+                ..SelfNodeConfig::default()
+            },
+            ..ClusterConfig::default()
+        };
+        let service = ReplicationService::start(&cluster, dir, Arc::clone(&context)).unwrap();
+        (context, service)
+    }
+
+    #[test]
+    fn bootstrap_begin_zeros_applied_lsn_before_wipe_and_promotion_fences_bootstrap_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_ctx, svc) = make_replica_service(dir.path());
+        let mut session = ReplicationSessionState::default();
+
+        // Advance replica to epoch=1, applied_lsn=50.
+        let store = svc.replica_state.read().unwrap().as_ref().unwrap().clone();
+        store.accept_handshake("shard-1", 1).unwrap();
+        store.record_applied(1, 50, true).unwrap();
+        assert_eq!(store.snapshot().applied_lsn, 50);
+
+        // Malformed bootstrap catalog must fail BEFORE zeroing `applied_lsn`.
+        let bad = svc
+            .handle_request(
+                &mut session,
+                Request::ReplBootstrapBegin {
+                    shard_id: "shard-1",
+                    epoch: 1,
+                    snapshot_lsn: 100,
+                    catalog_blob: b"\xff\xff",
+                },
+            )
+            .unwrap_err();
+        assert_eq!(bad.error_code(), ErrorCode::FormatError);
+        assert_eq!(store.snapshot().applied_lsn, 50);
+
+        // Valid `ReplBootstrapBegin` resets persisted `applied_lsn` to 0 immediately upon wipe,
+        // so a disconnect or crash before `ReplBootstrapEnd` never leaves an empty replica
+        // claiming to be caught up to LSN 50.
+        let empty_catalog = encode_bootstrap_catalog(&BootstrapCatalogExport::default());
+        svc.handle_request(
+            &mut session,
+            Request::ReplBootstrapBegin {
+                shard_id: "shard-1",
+                epoch: 1,
+                snapshot_lsn: 100,
+                catalog_blob: &empty_catalog,
+            },
+        )
+        .unwrap();
+        assert_eq!(store.snapshot().applied_lsn, 0);
+
+        // Promoting the replica while a bootstrap is in flight must fence `ReplBootstrapEnd`,
+        // keeping `promoted = true`, the promoted epoch, and clearing any staged session state.
+        svc.promote_replica().unwrap();
+        let digest: [u8; 32] = Sha256::new().finalize().into();
+        let err = svc
+            .handle_request(
+                &mut session,
+                Request::ReplBootstrapEnd {
+                    epoch: 1,
+                    snapshot_lsn: 100,
+                    sha256: digest,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::ReadOnly);
+        assert!(session.in_flight_bootstrap.is_none());
+        let snap = store.snapshot();
+        assert!(snap.promoted);
+        assert_eq!(snap.epoch, 2);
+        assert_eq!(snap.applied_lsn, 0);
+    }
+
+    #[test]
+    fn bootstrap_end_rejects_stale_epoch_before_applying_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_ctx, svc) = make_replica_service(dir.path());
+        let mut session = ReplicationSessionState::default();
+
+        let empty_catalog = encode_bootstrap_catalog(&BootstrapCatalogExport::default());
+        svc.handle_request(
+            &mut session,
+            Request::ReplBootstrapBegin {
+                shard_id: "shard-1",
+                epoch: 1,
+                snapshot_lsn: 10,
+                catalog_blob: &empty_catalog,
+            },
+        )
+        .unwrap();
+
+        // A newer primary at epoch 2 handshakes with this replica before the stale epoch-1
+        // connection sends `ReplBootstrapEnd`.
+        let store = svc.replica_state.read().unwrap().as_ref().unwrap().clone();
+        store.accept_handshake("shard-1", 2).unwrap();
+
+        let digest: [u8; 32] = Sha256::new().finalize().into();
+        let err = svc
+            .handle_request(
+                &mut session,
+                Request::ReplBootstrapEnd {
+                    epoch: 1,
+                    snapshot_lsn: 10,
+                    sha256: digest,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::ReadOnly);
+        assert_eq!(store.snapshot().epoch, 2);
+        assert_eq!(store.snapshot().applied_lsn, 0);
+    }
 }

@@ -378,7 +378,10 @@ pub(crate) fn substring_block(
 }
 
 fn number_in_column(column: &coordinator_columns::Column, ty: &DataType, row: usize) -> i64 {
-    if matches!(ty, DataType::Float32 | DataType::Float64) {
+    if matches!(
+        ty,
+        DataType::Float16 | DataType::Float32 | DataType::Float64
+    ) {
         column.as_f64(row).expect("native float substring argument") as i64
     } else {
         column

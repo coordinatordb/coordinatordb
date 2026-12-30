@@ -2282,10 +2282,15 @@ fn compile_fill(
                         ));
                     }
                     let src_ty = b.ty.storage_type().remove_low_cardinality_recursive();
-                    if src_ty.remove_nullable() == &base && !src_ty.is_nullable() {
+                    if src_ty.remove_nullable() == &base {
                         Ok(b.expr)
                     } else {
-                        let caster = Caster::new(&src_ty, &base, CastMode::Cast)?;
+                        let target_ty = if src_ty.is_nullable() {
+                            base.make_nullable()
+                        } else {
+                            base.clone()
+                        };
+                        let caster = Caster::new(&src_ty, &target_ty, CastMode::Cast)?;
                         Ok(EvalExpr::Cast {
                             operand: Box::new(b.expr),
                             caster: Arc::new(caster),

@@ -509,3 +509,41 @@ fn remote_io_counters_track_cold_misses_and_warm_cache_hits() {
     assert_eq!(warm_delta.cache_hits, 3);
     assert_eq!(warm_delta.cache_misses, 0);
 }
+
+#[test]
+fn local_block_cache_invalidates_stale_chunks_when_block_size_changes() {
+    let tmp = TempDir::new().unwrap();
+    let mem = Arc::new(InMemory::new());
+    let meta_dir = tmp.path().join("meta");
+    let cache_dir = tmp.path().join("cache");
+    let payload: Vec<u8> = (0..(24 * 1024))
+        .map(|i| ((i * 17 + 3) % 251) as u8)
+        .collect();
+
+    // Populate the persistent cache with 4 KiB blocks.
+    let common_4k = make_common(&meta_dir, Some(&cache_dir), 4 * 1024, 16 * 1024 * 1024);
+    let store_4k = open_r2_mem("r2_resize", &common_4k, Arc::clone(&mem));
+    store_4k.create_dir("tbl").unwrap();
+    let writer = store_4k.create("tbl/part.bin").unwrap();
+    writer.write_all_at(&payload, 0).unwrap();
+    writer.sync().unwrap();
+    drop(store_4k);
+
+    // Reopen with a larger 8 KiB block_size: stale 4 KiB chunks must be purged instead of
+    // leaving tail bytes zeroed or returning chunks from the wrong offset.
+    let common_8k = make_common(&meta_dir, Some(&cache_dir), 8 * 1024, 16 * 1024 * 1024);
+    let store_8k = open_r2_mem("r2_resize", &common_8k, Arc::clone(&mem));
+    let reader_8k = store_8k.open_read("tbl/part.bin").unwrap();
+    let mut out_8k = vec![0xAAu8; payload.len()];
+    reader_8k.read_exact_at(&mut out_8k, 0).unwrap();
+    assert_eq!(out_8k, payload);
+    drop(reader_8k);
+    drop(store_8k);
+
+    // Reopen again with a smaller 4 KiB block_size and verify full byte-for-byte integrity.
+    let store_back = open_r2_mem("r2_resize", &common_4k, Arc::clone(&mem));
+    let reader_back = store_back.open_read("tbl/part.bin").unwrap();
+    let mut out_back = vec![0x55u8; payload.len()];
+    reader_back.read_exact_at(&mut out_back, 0).unwrap();
+    assert_eq!(out_back, payload);
+}

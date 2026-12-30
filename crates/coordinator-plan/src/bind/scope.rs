@@ -1600,16 +1600,20 @@ impl<'a> Scope<'a> {
     }
 
     /**
-     * The static type of the unqualified NATURAL/USING coalesced column `name`: the type
-     * of the chain's LAST step, whose key type already folds in every earlier step's, or
-     * `None` when `name` names no coalesced column.
+     * The static type and collation of the NATURAL/USING coalesced component `regs` for
+     * column `name`: taken from the LAST join step whose `left` belongs to `regs`, whose
+     * key type and collation already fold in every earlier step of that component.
      */
-    fn coalesced_type(&self, name: &str) -> Option<DataType> {
+    fn coalesced_meta_for_component(
+        &self,
+        regs: &[usize],
+        name: &str,
+    ) -> Option<(DataType, Collation)> {
         self.coalesced
             .iter()
             .rev()
-            .find(|c| c.name.eq_ignore_ascii_case(name))
-            .map(|c| c.data_type.clone())
+            .find(|c| c.name.eq_ignore_ascii_case(name) && regs.contains(&c.left))
+            .map(|c| (c.data_type.clone(), c.collation))
     }
 
     /**
@@ -1625,34 +1629,43 @@ impl<'a> Scope<'a> {
             .map(|c| &c.key_type)
     }
 
-    /** The component registers of an unqualified USING column, in left-to-right join order.*/
-    pub(crate) fn coalesced_regs(&self, name: &str) -> Option<Vec<usize>> {
-        let mut regs: Vec<usize> = Vec::new();
-        for c in self
-            .coalesced
-            .iter()
-            .filter(|c| c.name.eq_ignore_ascii_case(name))
-        {
-            for reg in [c.left, c.right] {
-                if !regs.contains(&reg) {
-                    regs.push(reg);
-                }
-            }
-        }
-        (!regs.is_empty()).then_some(regs)
-    }
-
     /**
-     * The component registers ([`Self::coalesced_regs`]) of the coalesced column whose
-     * SURVIVING unqualified-`*` copy is `reg` (its left copy — `expand_star` drops the
-     * right copies), or `None` if `reg` is not a coalesced left copy. The register-keyed
-     * entry the `*` value paths use: they hold the surviving register, not the
-     * name, and — since a same-named NON-coalesced column can also survive a star (an
-     * unrelated third table's copy) — the match MUST be by register, never by name.
+     * The component registers of the coalesced column whose SURVIVING unqualified-`*`
+     * copy is `reg` (its root left copy — `expand_star` drops every `right` copy), or
+     * `None` if `reg` is not a surviving coalesced root.
+     *
+     * Walks `left -> right` edges transitively within entries matching `reg`'s column
+     * name so both left-deep chains (`a JOIN b USING(k) JOIN c USING(k)`) and balanced
+     * parenthesized trees (`(a JOIN b USING(k)) JOIN (c JOIN d USING(k)) USING(k)`)
+     * collect their full component while separate joins sharing a column name
+     * (`(a JOIN b USING(k)) CROSS JOIN (c JOIN d USING(k))`) stay isolated.
      */
     pub(crate) fn coalesced_regs_by_left(&self, reg: usize) -> Option<Vec<usize>> {
-        let c = self.coalesced.iter().find(|c| c.left == reg)?;
-        self.coalesced_regs(&c.name)
+        let first = self.coalesced.iter().find(|c| c.left == reg)?;
+        if self
+            .coalesced
+            .iter()
+            .any(|c| c.right == reg && c.name.eq_ignore_ascii_case(&first.name))
+        {
+            return None;
+        }
+        let mut regs = vec![reg];
+        loop {
+            let before = regs.len();
+            for c in self
+                .coalesced
+                .iter()
+                .filter(|c| c.name.eq_ignore_ascii_case(&first.name))
+            {
+                if regs.contains(&c.left) && !regs.contains(&c.right) {
+                    regs.push(c.right);
+                }
+            }
+            if regs.len() == before {
+                break;
+            }
+        }
+        Some(regs)
     }
 
     /**
@@ -1727,41 +1740,67 @@ impl<'a> Scope<'a> {
 
     /** Resolve an unqualified name, rejecting multiple matching local columns.*/
     fn try_resolve_unqualified(&self, name: &str) -> Result<Option<ResolvedColumn>> {
-        // A NATURAL/USING coalesced column is a single logical column: it resolves to
-        // its LEFT copy's register/collation (the value coalesce is applied by
-        // `resolve_column_expr`) and is UNAMBIGUOUS even though the name physically
-        // appears in both joined sides. Checked first, so the count-based ambiguity
-        // rule below never fires on a shared join column.
-        if let Some(c) = self
+        // Each surviving NATURAL/USING coalesced component counts as one logical column
+        // (its `left` and `right` copies are folded into one `COALESCE(...)`). Multiple
+        // independent coalesced components of the same name — or a coalesced component
+        // alongside an uncoalesced table's same-named column — remain ambiguous.
+        let mut coalesced_root: Option<(&Coalesced, Vec<usize>)> = None;
+        let mut coalesced_count = 0usize;
+        for c in self
             .coalesced
             .iter()
-            .find(|c| c.name.eq_ignore_ascii_case(name))
+            .filter(|c| c.name.eq_ignore_ascii_case(name))
         {
-            return Ok(Some(ResolvedColumn {
-                reg: c.left,
-                collation: c.collation,
-                data_type: self
-                    .coalesced_type(name)
-                    .unwrap_or_else(|| c.data_type.clone()),
-                coalesced_regs: self.coalesced_regs(name),
-            }));
-        }
-        let mut found: Option<ResolvedColumn> = None;
-        let mut count = 0usize;
-        for src in self.sources {
-            if let Some(rc) = column_in_source(src, name)? {
-                count += 1;
-                found = Some(rc);
+            if coalesced_root
+                .as_ref()
+                .is_some_and(|(root, _)| root.left == c.left)
+            {
+                continue;
+            }
+            if let Some(regs) = self.coalesced_regs_by_left(c.left) {
+                coalesced_count += 1;
+                if coalesced_count > 1 {
+                    return Err(Error::new(
+                        ErrorCode::AmbiguousColumn,
+                        format!("ambiguous column name: {name}"),
+                    ));
+                }
+                coalesced_root = Some((c, regs));
             }
         }
-        if count == 1 {
-            return Ok(Some(found.expect("count==1 implies a value")));
+        let mut found: Option<ResolvedColumn> = None;
+        let mut uncoalesced_count = 0usize;
+        for src in self.sources {
+            if let Some(rc) = column_in_source(src, name)? {
+                let in_coalesced = self.coalesced.iter().any(|c| {
+                    c.name.eq_ignore_ascii_case(name) && (c.left == rc.reg || c.right == rc.reg)
+                });
+                if !in_coalesced {
+                    uncoalesced_count += 1;
+                    found = Some(rc);
+                }
+            }
         }
-        if count > 1 {
+        let total = coalesced_count + uncoalesced_count;
+        if total > 1 {
             return Err(Error::new(
                 ErrorCode::AmbiguousColumn,
                 format!("ambiguous column name: {name}"),
             ));
+        }
+        if let Some((c, regs)) = coalesced_root {
+            let (data_type, collation) = self
+                .coalesced_meta_for_component(&regs, name)
+                .unwrap_or_else(|| (c.data_type.clone(), c.collation));
+            return Ok(Some(ResolvedColumn {
+                reg: c.left,
+                collation,
+                data_type,
+                coalesced_regs: Some(regs),
+            }));
+        }
+        if uncoalesced_count == 1 {
+            return Ok(Some(found.expect("uncoalesced_count==1 implies a value")));
         }
         // No schema column has this name.
 
@@ -2055,19 +2094,18 @@ impl<'a> Scope<'a> {
         if self.coalesced.is_empty() {
             return Ok(cols);
         }
-        for (reg, _, _, ty) in &mut cols {
-            let coalesced = self.coalesced.iter().find(|c| c.left == *reg);
-            match (unqualified, coalesced) {
-                (true, Some(c)) => {
-                    *ty = self
-                        .coalesced_type(&c.name)
-                        .unwrap_or_else(|| c.data_type.clone())
-                }
-                _ => {
-                    if let Some(key) = self.using_key_type(*reg) {
-                        *ty = src.reference_type(key.clone());
-                    }
-                }
+        for (reg, _, coll, ty) in &mut cols {
+            if unqualified
+                && let Some(c) = self.coalesced.iter().find(|c| c.left == *reg)
+                && let Some(regs) = self.coalesced_regs_by_left(*reg)
+            {
+                let (data_type, collation) = self
+                    .coalesced_meta_for_component(&regs, &c.name)
+                    .unwrap_or_else(|| (c.data_type.clone(), c.collation));
+                *ty = data_type;
+                *coll = collation;
+            } else if let Some(key) = self.using_key_type(*reg) {
+                *ty = src.reference_type(key.clone());
             }
         }
         Ok(cols)
@@ -2645,5 +2683,169 @@ mod tests {
         assert_eq!(col_reg(&exprs[1].0), 1, "a is a plain column");
         assert_eq!(col_reg(&exprs[2].0), 3, "b is a plain column");
         assert_eq!(col_reg(&exprs[3].0), 5, "c is a plain column");
+    }
+
+    #[test]
+    fn separate_using_joins_stay_isolated_in_star_and_are_ambiguous_unqualified() {
+        // `(a(k String, va) FULL JOIN b(k String, vb) USING(k))
+        //   CROSS JOIN (c(k Int64, vc) JOIN d(k Int64, vd) USING(k))`
+        // produces two independent coalesced components named `k` with distinct roots (0 and 4).
+        let sources = [
+            Source::derived(
+                "a".to_string(),
+                vec![
+                    SynthCol {
+                        name: "k".to_string(),
+                        collation: Collation::Binary,
+                        data_type: DataType::String,
+                        hidden: false,
+                        register: None,
+                    },
+                    synth("va"),
+                ],
+                0,
+            ),
+            Source::derived(
+                "b".to_string(),
+                vec![
+                    SynthCol {
+                        name: "k".to_string(),
+                        collation: Collation::Binary,
+                        data_type: DataType::String,
+                        hidden: false,
+                        register: None,
+                    },
+                    synth("vb"),
+                ],
+                2,
+            ),
+            derived("c", &["k", "vc"], 4),
+            derived("d", &["k", "vd"], 6),
+        ];
+        let coalesced = [
+            Coalesced {
+                name: "k".to_string(),
+                left: 0,
+                right: 2,
+                collation: Collation::Binary,
+                data_type: DataType::String.make_nullable(),
+                key_type: DataType::String,
+            },
+            Coalesced {
+                name: "k".to_string(),
+                left: 4,
+                right: 6,
+                collation: Collation::Binary,
+                data_type: DataType::Int64,
+                key_type: DataType::Int64,
+            },
+        ];
+        let scope = coalesced_join_scope(&sources, &coalesced);
+
+        // Bare `k` is ambiguous across the two independent USING joins.
+        let err = scope.resolve_column(None, "k").unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::AmbiguousColumn);
+
+        // `SELECT *` keeps both surviving `k` columns, each coalescing ONLY its own join
+        // and preserving its own static type.
+        let exprs = scope.expand_star_exprs(None).unwrap();
+        let cols = scope.expand_star_cols(None).unwrap();
+        assert_eq!(
+            exprs.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
+            vec!["k", "va", "vb", "k", "vc", "vd"]
+        );
+        match &exprs[0].0 {
+            EvalExpr::Coalesce(items) => {
+                assert_eq!(items.iter().map(col_reg).collect::<Vec<_>>(), vec![0, 2]);
+            }
+            other => panic!("expected COALESCE(0, 2), got {other:?}"),
+        }
+        match &exprs[3].0 {
+            EvalExpr::Coalesce(items) => {
+                assert_eq!(items.iter().map(col_reg).collect::<Vec<_>>(), vec![4, 6]);
+            }
+            other => panic!("expected COALESCE(4, 6), got {other:?}"),
+        }
+        assert_eq!(cols[0].2, DataType::String.make_nullable());
+        assert_eq!(cols[3].2, DataType::Int64);
+    }
+
+    #[test]
+    fn coalesced_using_plus_uncoalesced_table_is_ambiguous_unqualified() {
+        // `(a(k, va) JOIN b(k, vb) USING(k)) CROSS JOIN c(k, vc)`: bare `k` is ambiguous
+        // between the coalesced `(a.k, b.k)` and the unrelated `c.k`.
+        let sources = [
+            derived("a", &["k", "va"], 0),
+            derived("b", &["k", "vb"], 2),
+            derived("c", &["k", "vc"], 4),
+        ];
+        let coalesced = [coalesced("k", 0, 2)];
+        let scope = coalesced_join_scope(&sources, &coalesced);
+
+        let err = scope.resolve_column(None, "k").unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::AmbiguousColumn);
+
+        // `SELECT *` emits COALESCE(0, 2) for the USING join and plain Column(4) for c.k.
+        let exprs = scope.expand_star_exprs(None).unwrap();
+        match &exprs[0].0 {
+            EvalExpr::Coalesce(items) => {
+                assert_eq!(items.iter().map(col_reg).collect::<Vec<_>>(), vec![0, 2]);
+            }
+            other => panic!("expected COALESCE(0, 2), got {other:?}"),
+        }
+        assert_eq!(col_reg(&exprs[3].0), 4);
+    }
+
+    #[test]
+    fn balanced_parenthesized_using_tree_folds_all_four_copies_into_one_column() {
+        // `(a JOIN b USING(k)) JOIN (c JOIN d USING(k)) USING(k)` records
+        // `{0, 2}`, `{4, 6}`, `{0, 4}`: one connected component rooted at 0.
+        let sources = [
+            derived("a", &["k", "va"], 0),
+            derived("b", &["k", "vb"], 2),
+            derived("c", &["k", "vc"], 4),
+            derived("d", &["k", "vd"], 6),
+        ];
+        let coalesced = [
+            coalesced("k", 0, 2),
+            coalesced("k", 4, 6),
+            Coalesced {
+                name: "k".to_string(),
+                left: 0,
+                right: 4,
+                collation: Collation::Binary,
+                data_type: DataType::Int64.make_nullable(),
+                key_type: DataType::Int64,
+            },
+        ];
+        let scope = coalesced_join_scope(&sources, &coalesced);
+
+        match scope.resolve_column_expr(None, "k").unwrap() {
+            EvalExpr::Coalesce(items) => {
+                assert_eq!(
+                    items.iter().map(col_reg).collect::<Vec<_>>(),
+                    vec![0, 2, 4, 6]
+                );
+            }
+            other => panic!("expected 4-way COALESCE, got {other:?}"),
+        }
+        assert_eq!(
+            scope.resolve_column(None, "k").unwrap().data_type,
+            DataType::Int64.make_nullable()
+        );
+        let exprs = scope.expand_star_exprs(None).unwrap();
+        assert_eq!(
+            exprs.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
+            vec!["k", "va", "vb", "vc", "vd"]
+        );
+        match &exprs[0].0 {
+            EvalExpr::Coalesce(items) => {
+                assert_eq!(
+                    items.iter().map(col_reg).collect::<Vec<_>>(),
+                    vec![0, 2, 4, 6]
+                );
+            }
+            other => panic!("expected 4-way COALESCE in `*`, got {other:?}"),
+        }
     }
 }

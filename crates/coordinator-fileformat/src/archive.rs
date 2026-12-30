@@ -679,7 +679,10 @@ fn produce_zip(
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let entry = archive.by_index(index).map_err(|error| {
+        // Inspect central-directory metadata without seeking to local headers or
+        // initializing decompressors for unmatched entries (which may be encrypted or
+        // use an unsupported compression method).
+        let entry = archive.by_index_data(index).map_err(|error| {
             Error::new(
                 ErrorCode::CannotDecompress,
                 format!(
@@ -688,7 +691,7 @@ fn produce_zip(
                 ),
             )
         })?;
-        if entry.is_dir() {
+        if !entry.is_file() {
             continue;
         }
         let raw_name = entry.name().map_err(|error| {
@@ -1140,5 +1143,58 @@ mod tests {
             .read_to_string(&mut body)
             .unwrap();
         assert_eq!(body, "ok\n");
+    }
+
+    #[test]
+    fn zip_scan_ignores_unmatched_unsupported_entries_and_symlinks() {
+        let mut zip_buf = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut zip_buf);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer.start_file("a/wanted.csv", opts).unwrap();
+            writer.write_all(b"id\n42\n").unwrap();
+            writer
+                .add_symlink("a/link.csv", "a/wanted.csv", opts)
+                .unwrap();
+            writer.start_file("b/unsupported.bin", opts).unwrap();
+            writer.write_all(b"opaque").unwrap();
+            writer.finish().unwrap();
+        }
+        let mut zip_bytes = zip_buf.into_inner();
+        {
+            // Patch the unmatched entry's compression method to BZip2 (12), which is not
+            // compiled into this crate; reading only `a/*.csv` must never try to open it.
+            let archive = zip::ZipArchive::new(Cursor::new(&zip_bytes)).unwrap();
+            let entry = archive.by_index_data(2).unwrap();
+            assert_eq!(entry.name().unwrap(), "b/unsupported.bin");
+            let local = entry.header_start() as usize;
+            let central = entry.central_header_start() as usize;
+            assert_eq!(&zip_bytes[local..local + 4], b"PK\x03\x04");
+            assert_eq!(&zip_bytes[central..central + 4], b"PK\x01\x02");
+            zip_bytes[local + 8..local + 10].copy_from_slice(&12u16.to_le_bytes());
+            zip_bytes[central + 10..central + 12].copy_from_slice(&12u16.to_le_bytes());
+        }
+
+        let spec = parse_archive_spec("bundle.zip :: a/*.csv")
+            .unwrap()
+            .unwrap();
+        let mut stream = ArchiveStream::open(
+            InputAccess::RandomAccess(Box::new(Cursor::new(zip_bytes))),
+            spec,
+            ArchiveOpenOptions::default(),
+        )
+        .unwrap();
+        let member = stream.next_member().unwrap().unwrap();
+        assert_eq!(member.name, "a/wanted.csv");
+        let mut body = String::new();
+        member
+            .access
+            .into_sequential()
+            .unwrap()
+            .read_to_string(&mut body)
+            .unwrap();
+        assert_eq!(body, "id\n42\n");
+        assert!(stream.next_member().unwrap().is_none());
     }
 }

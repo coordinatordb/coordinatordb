@@ -81,7 +81,8 @@ pub(crate) fn compute_next_due_ms(
         .offset
         .as_ref()
         .map(|o| i64::try_from(refresh_interval_ms(o)).unwrap_or(i64::MAX))
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .rem_euclid(period);
     match schedule.trigger {
         RefreshTrigger::After => now_ms.saturating_add(period),
         RefreshTrigger::Every => {
@@ -93,18 +94,17 @@ pub(crate) fn compute_next_due_ms(
                 }
                 let mut next = prev.saturating_add(period);
                 if next <= now_ms {
-                    let missed = (now_ms - next) / period + 1;
+                    let missed = (now_ms.saturating_sub(next)) / period + 1;
                     next = next.saturating_add(missed.saturating_mul(period));
                 }
                 next
             } else {
                 // First schedule: align to `k * period + offset` strictly after `now_ms`.
                 let base = now_ms.saturating_sub(offset);
-                let aligned = if base >= 0 {
-                    ((base / period) + 1).saturating_mul(period)
-                } else {
-                    0
-                };
+                let aligned = base
+                    .div_euclid(period)
+                    .saturating_add(1)
+                    .saturating_mul(period);
                 let candidate = aligned.saturating_add(offset);
                 if candidate <= now_ms {
                     now_ms.saturating_add(period)
@@ -304,7 +304,10 @@ impl MvRefreshRegistry {
         let now_ms = now_epoch_ms();
         let now_sec = now_ms / 1_000;
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        let entry = entries.entry(view_uuid).or_default();
+        // Do not resurrect runtime state if the view was dropped/replaced while refreshing.
+        let Some(entry) = entries.get_mut(&view_uuid) else {
+            return;
+        };
         entry.in_flight = false;
         entry.last_refresh_time = Some(now_sec);
         entry.last_refresh_duration_ms = duration_ms;
@@ -615,25 +618,58 @@ impl MaterializedViewScheduler {
         // Scheduled refreshes originate on a writable primary (replicas exited above via
         // `pause_background_maintenance`); keep replication guards active so writes replicate.
         engine.bypass_replication_guards = false;
-        for (db, name, uuid, sched) in due_mvs {
-            let Some(mv) = snap.materialized_view_in(db, &name).ok().flatten() else {
+        for (db, name, uuid, _sched) in due_mvs {
+            if ReplicationHookSlot::of(engine.session.files()).pause_background_maintenance()
+                || refresh_reg.is_globally_paused()
+            {
+                break;
+            }
+            engine.session.pin_snapshot();
+            engine.refresh_snapshot();
+            let Some(live_mv) = engine
+                .snapshot
+                .materialized_view_in(db, &name)
+                .ok()
+                .flatten()
+                .cloned()
+            else {
+                engine.session.unpin_snapshot();
                 continue;
             };
-            if !refresh_reg.try_claim_due(mv, &sched, now_epoch_ms()) {
+            let Some(live_sched) = live_mv.refresh_schedule().cloned() else {
+                engine.session.unpin_snapshot();
+                continue;
+            };
+            // Re-verify the live UUID so a dropped or `CREATE OR REPLACE`d MV is never
+            // resurrected in the registry or refreshed under a stale UUID claim.
+            if live_mv.uuid != uuid
+                || !refresh_reg.try_claim_due(&live_mv, &live_sched, now_epoch_ms())
+            {
+                engine.session.unpin_snapshot();
                 continue;
             }
             let mut guard = refresh_reg.claim_guard(uuid);
-            engine.session.pin_snapshot();
-            engine.refresh_snapshot();
             let started = std::time::Instant::now();
             match engine.refresh_materialized_view_claimed(db, &name, true, true) {
                 Ok(written_rows) => {
                     let elapsed = started.elapsed().as_millis() as u64;
-                    refresh_reg.finish_refresh(uuid, Some(&sched), elapsed, written_rows, None);
+                    refresh_reg.finish_refresh(
+                        uuid,
+                        Some(&live_sched),
+                        elapsed,
+                        written_rows,
+                        None,
+                    );
                 }
                 Err(err) => {
                     let elapsed = started.elapsed().as_millis() as u64;
-                    refresh_reg.finish_refresh(uuid, Some(&sched), elapsed, 0, Some(err.message()));
+                    refresh_reg.finish_refresh(
+                        uuid,
+                        Some(&live_sched),
+                        elapsed,
+                        0,
+                        Some(err.message()),
+                    );
                 }
             }
             guard.disarm();
@@ -642,5 +678,55 @@ impl MaterializedViewScheduler {
             engine.session.unpin_snapshot();
             let _ = engine.catalog.collect_dropped();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn every_schedule(secs: u64, offset_secs: Option<u64>) -> RefreshSchedule {
+        RefreshSchedule {
+            trigger: RefreshTrigger::Every,
+            interval: RefreshInterval {
+                value: secs,
+                unit: IntervalKind::Second,
+            },
+            offset: offset_secs.map(|value| RefreshInterval {
+                value,
+                unit: IntervalKind::Second,
+            }),
+            mode: RefreshMode::Replace,
+        }
+    }
+
+    #[test]
+    fn compute_next_due_normalizes_offset_larger_than_period() {
+        let sched = every_schedule(10, Some(25));
+        // 25s mod 10s == 5s -> ticks at 5s, 15s, 25s, ...
+        assert_eq!(compute_next_due_ms(&sched, 12_000, None), 15_000);
+        assert_eq!(compute_next_due_ms(&sched, 2_000, None), 5_000);
+        assert_eq!(compute_next_due_ms(&sched, 5_000, None), 15_000);
+    }
+
+    #[test]
+    fn compute_next_due_handles_negative_and_extreme_timestamps() {
+        let sched = every_schedule(10, Some(3));
+        assert_eq!(compute_next_due_ms(&sched, -8_000, None), -7_000);
+        assert_eq!(compute_next_due_ms(&sched, -7_000, None), 3_000);
+        let saturated = compute_next_due_ms(&sched, i64::MAX / 2, Some(i64::MIN / 2));
+        assert!(saturated > i64::MAX / 2);
+    }
+
+    #[test]
+    fn finish_refresh_does_not_resurrect_unregistered_mv() {
+        let reg = MvRefreshRegistry::default();
+        let uuid = 42u128;
+        let sched = every_schedule(10, None);
+        assert!(reg.try_begin_manual(uuid));
+        reg.unregister_mv(uuid);
+        reg.finish_refresh(uuid, Some(&sched), 5, 100, None);
+        let entries = reg.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(!entries.contains_key(&uuid));
     }
 }

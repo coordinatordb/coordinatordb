@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use coordinator_catalog::{ColumnCommandsPlan, TableDef};
-use coordinator_files::FileStore;
+use coordinator_files::{FileStore, TxCommitLog};
 use coordinator_storage::{OwnedLockGuard, PreparedEngineTx};
 use coordinator_types::{Error, ErrorCode, Result, table_data_path};
 
@@ -87,10 +87,11 @@ impl MemoryStoreTxState {
         self.lock_active().is_some()
     }
 
-    /** Begin an explicit transaction capturing a consistent snapshot of all `MemoryStore` tables. */
-    pub(crate) fn begin(&self, files: &dyn FileStore, _tx_id: u64) {
+    /** Begin an explicit transaction capturing a consistent snapshot of all `MemoryStore` tables at `snapshot_lsn`. */
+    pub(crate) fn begin(&self, files: &dyn FileStore, _tx_id: u64, snapshot_lsn: u64) {
         let store = files.caches().get::<MemoryStoreRegistry>();
-        let snapshot = store.snapshot();
+        store.bind_tx_log(TxCommitLog::of(files));
+        let snapshot = store.snapshot_map_at_lsn(snapshot_lsn);
         *self.lock_active() = Some(ActiveMemoryTx {
             snapshot,
             snapshot_indexes: BTreeMap::new(),
@@ -550,13 +551,14 @@ impl MemoryStoreTxState {
      * 1. Acquire `GateGuard` (if constrained) + sorted `MemTable::lock_tx_commit()` guards.
      * 2. Check First-Committer-Wins (`logical_seq`) with compaction rebase on untouched blocks.
      * 3. Re-validate cross-table FK write-skew under `Gate`.
-     * 4. Persist durable frames (`PreparedTx(tx_id)` when `multi_engine`, `CommittedGroup` otherwise).
+     * 4. Persist durable `PreparedTx(tx_id)` frames anchored on `tx_commit.log` so an aborted
+     *    or crashed Phase 2 never resurrects uncommitted writes on restart.
      */
     pub(crate) fn prepare_tx(
         &self,
         files: &dyn FileStore,
         tx_id: u64,
-        multi_engine: bool,
+        _multi_engine: bool,
         lock_timeout: Option<std::time::Duration>,
     ) -> Result<Option<Box<dyn PreparedEngineTx>>> {
         let borrow = self.lock_active();
@@ -865,11 +867,9 @@ impl MemoryStoreTxState {
                     repl_frames.push((*table_id, *commit, encoded));
                 }
             }
-            if multi_engine {
-                mgr.append_prepared_tx(files, tx_id, &journal_records)?;
-            } else {
-                mgr.append_committed_group(files, &journal_records)?;
-            }
+            // Always anchor transactional writes on `tx_commit.log` via `GROUP_KIND_PREPARED_TX`
+            // so a failed or crashed Phase-2 commit decision cannot resurrect aborted rows on restart.
+            mgr.append_prepared_tx(files, tx_id, &journal_records)?;
         }
 
         let created_defs: Vec<TableDef> = tx.created.values().map(|(d, _)| d.clone()).collect();

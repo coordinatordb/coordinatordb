@@ -511,6 +511,106 @@ impl LoadedTextIndex {
     }
 }
 
+/**
+ * Parse `query` using the default full-text analyzer and return its sorted unique terms
+ * alongside a matching analyzer handle for exact fallback BM25 corpus statistics.
+ *
+ * # Errors
+ *
+ * Returns `CANNOT_PARSE_TEXT` for an invalid query or `INTERNAL_ERROR` if the default
+ * analyzer cannot be initialized.
+ */
+pub(crate) fn prepare_exact_stats(
+    query: &str,
+) -> Result<(Vec<String>, tantivy::tokenizer::TextAnalyzer)> {
+    let mut schema = Schema::builder();
+    let text_field = schema.add_text_field(
+        TEXT_FIELD,
+        TextOptions::default().set_indexing_options(
+            TextFieldIndexing::default().set_index_option(IndexRecordOption::WithFreqsAndPositions),
+        ),
+    );
+    let index = Index::create(
+        RamDirectory::create(),
+        schema.build(),
+        IndexSettings::default(),
+    )
+    .map_err(index_error)?;
+    let parsed = QueryParser::for_index(&index, vec![text_field])
+        .parse_query(query)
+        .map_err(|error| {
+            Error::new(
+                ErrorCode::CannotParseText,
+                format!("cannot parse full-text query: {error}"),
+            )
+        })?;
+    let mut terms = BTreeSet::new();
+    parsed.query_terms(&mut |term: &Term, _| {
+        if term.field() == text_field
+            && let Some(text) = term.value().as_str()
+        {
+            terms.insert(text.to_owned());
+        }
+    });
+    let analyzer = index
+        .tokenizers()
+        .get("default")
+        .ok_or_else(|| Error::internal("full-text default analyzer is not registered"))?;
+    Ok((terms.into_iter().collect(), analyzer))
+}
+
+/**
+ * Accumulate exact document-level BM25 corpus statistics for one unindexed `String` value
+ * without constructing an inverted index writer.
+ *
+ * `query_terms` must be sorted in ascending lexicographical order (as returned by
+ * [`prepare_exact_stats`] or [`LoadedTextIndex::terms`]).
+ *
+ * # Errors
+ *
+ * Returns `ILLEGAL_TYPE_OF_ARGUMENT` for non-string values or `CANNOT_PARSE_TEXT` for
+ * invalid UTF-8 document text.
+ */
+pub(crate) fn add_exact_document_stats(
+    analyzer: &mut tantivy::tokenizer::TextAnalyzer,
+    value: &Value,
+    query_terms: &[String],
+    stats: &mut CorpusStats,
+) -> Result<()> {
+    let Value::String(bytes) = value else {
+        return Err(Error::new(
+            ErrorCode::IllegalTypeOfArgument,
+            "full_text requires String values",
+        ));
+    };
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        Error::new(
+            ErrorCode::CannotParseText,
+            "full_text requires valid UTF-8 document text",
+        )
+    })?;
+    let mut length = 0u64;
+    let mut matched = vec![false; query_terms.len()];
+    let mut stream = analyzer.token_stream(text);
+    while stream.advance() {
+        length = length
+            .checked_add(1)
+            .ok_or_else(|| Error::internal("document token count overflow"))?;
+        let tok = stream.token().text.as_str();
+        if let Ok(idx) = query_terms.binary_search_by(|t| t.as_str().cmp(tok)) {
+            matched[idx] = true;
+        }
+    }
+    stats.documents += 1;
+    stats.tokens = stats.tokens.saturating_add(length);
+    for (term, hit) in query_terms.iter().zip(matched) {
+        if hit {
+            *stats.frequencies.entry(term.clone()).or_default() += 1;
+        }
+    }
+    Ok(())
+}
+
 fn analyze(mut analyzer: tantivy::tokenizer::TextAnalyzer, text: &str) -> Result<DocumentStats> {
     let mut terms = BTreeMap::new();
     let mut length = 0u64;

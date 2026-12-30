@@ -25,6 +25,48 @@ const GROUP_ORDER: &[SortKey] = &[SortKey {
 }];
 const PAYLOAD: &[DataType] = &[DataType::String];
 
+/**
+ * Map value types to the types produced by [`row_key`] for external-sort key encoding.
+ *
+ * Under a non-binary collation, [`crate::keys::cell_key`] replaces every `Value::String`
+ * reached through `Nullable`, `LowCardinality`, `Array`, `Nested`, and `Tuple` with
+ * variable-length collation sort-key bytes. Any `FixedString(N)` reached along those paths
+ * therefore no longer has length `N` and must be encoded as length-prefixed `String`.
+ */
+pub(super) fn key_encoding_types(types: &[DataType], collations: &[Collation]) -> Vec<DataType> {
+    fn map_collated(ty: &DataType) -> DataType {
+        match ty {
+            DataType::FixedString(_) => DataType::String,
+            DataType::Nullable(inner) => DataType::Nullable(Arc::new(map_collated(inner))),
+            DataType::LowCardinality(inner) => {
+                DataType::LowCardinality(Arc::new(map_collated(inner)))
+            }
+            DataType::Array(inner) => DataType::Array(Arc::new(map_collated(inner))),
+            DataType::Tuple(def) => DataType::Tuple(Arc::new(coordinator_types::TupleDef {
+                elements: def.elements.iter().map(map_collated).collect(),
+                names: def.names.clone(),
+            })),
+            DataType::Nested(def) => DataType::Nested(Arc::new(coordinator_types::TupleDef {
+                elements: def.elements.iter().map(map_collated).collect(),
+                names: def.names.clone(),
+            })),
+            other => other.clone(),
+        }
+    }
+    types
+        .iter()
+        .enumerate()
+        .map(|(i, ty)| {
+            let collation = collations.get(i).copied().unwrap_or(Collation::Binary);
+            if collation.is_binary() {
+                ty.clone()
+            } else {
+                map_collated(ty)
+            }
+        })
+        .collect()
+}
+
 pub(crate) struct Runs {
     readers: SpillRuns,
     items: Vec<HeapItem<'static>>,
@@ -162,7 +204,8 @@ impl GroupWriter {
         let mut bytes = Vec::new();
         let key_types = a.output_key_types();
         let key_collations = a.output_key_collations();
-        write_values(&key_types, &row_key(key, &key_collations), &mut bytes)?;
+        let encoded_types = key_encoding_types(&key_types, &key_collations);
+        write_values(&encoded_types, &row_key(key, &key_collations), &mut bytes)?;
         self.runs.push(
             HeapItem {
                 keys: vec![Value::String(bytes.into())],
@@ -593,8 +636,9 @@ impl GroupWriter {
         let mut prefix = vec![0; 8];
         let key_types = a.output_key_types();
         let key_collations = a.output_key_collations();
+        let encoded_key_types = key_encoding_types(&key_types, &key_collations);
         write_values(
-            &key_types,
+            &encoded_key_types,
             &row_key(&record.key_vals, &key_collations),
             &mut prefix,
         )?;
@@ -613,8 +657,9 @@ impl GroupWriter {
             let mut key = prefix.clone();
             key.push(1);
             key.extend_from_slice(&(i as u64).to_le_bytes());
+            let encoded_arg_types = key_encoding_types(&call.arg_types, &call.arg_collations);
             write_values(
-                &call.arg_types,
+                &encoded_arg_types,
                 &row_key(&args, &call.arg_collations),
                 &mut key,
             )?;
@@ -872,5 +917,64 @@ impl ExternalGroups {
             }
         }
         Ok(group)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coordinator_types::{TextCollator, intern_collator};
+
+    struct TestExpandedCi;
+
+    impl TextCollator for TestExpandedCi {
+        fn name(&self) -> &str {
+            "test_external_agg_ci_expanded"
+        }
+
+        fn write_sort_key(&self, bytes: &[u8], out: &mut Vec<u8>) {
+            out.extend(bytes.iter().map(u8::to_ascii_lowercase));
+            out.push(0);
+        }
+    }
+
+    #[test]
+    fn collated_fixed_string_in_tuple_encodes_as_variable_sort_key() {
+        let ci = intern_collator("test_external_agg_ci_expanded", |_| {
+            Ok(Arc::new(TestExpandedCi))
+        })
+        .unwrap();
+        let tuple_ty = DataType::from_name("Tuple(String, FixedString(4))").unwrap();
+        let arr_ty = DataType::from_name("Array(Tuple(String, FixedString(4)))").unwrap();
+        let types = [tuple_ty.clone(), arr_ty.clone()];
+        let collations = [ci, ci];
+        let encoded_types = key_encoding_types(&types, &collations);
+
+        let v1 = [
+            Value::Tuple(Box::new([Value::string("Abc"), Value::string("XYZW")])),
+            Value::Array(Box::new([Value::Tuple(Box::new([
+                Value::string("Hi"),
+                Value::string("1234"),
+            ]))])),
+        ];
+        let v2 = [
+            Value::Tuple(Box::new([Value::string("abc"), Value::string("xyzw")])),
+            Value::Array(Box::new([Value::Tuple(Box::new([
+                Value::string("HI"),
+                Value::string("1234"),
+            ]))])),
+        ];
+
+        let mut bytes1 = Vec::new();
+        let mut bytes2 = Vec::new();
+        write_values(&encoded_types, &row_key(&v1, &collations), &mut bytes1).unwrap();
+        write_values(&encoded_types, &row_key(&v2, &collations), &mut bytes2).unwrap();
+        assert_eq!(bytes1, bytes2);
+
+        // Binary collation preserves FixedString(4) unchanged.
+        assert_eq!(
+            key_encoding_types(std::slice::from_ref(&tuple_ty), &[Collation::Binary]),
+            [tuple_ty]
+        );
     }
 }

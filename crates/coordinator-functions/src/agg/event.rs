@@ -19,7 +19,7 @@ use std::sync::Arc;
 use coordinator_expr::{
     AggregateAccumulator, AggregateFunction, AggregateKernel, BoundAggregate, FnContext,
 };
-use coordinator_types::time::{SECONDS_PER_DAY, ticks_per_second};
+use coordinator_types::time::SECONDS_PER_DAY;
 use coordinator_types::{
     AggregateParam, Collation, DataType, Error, ErrorCode, Result, Value, value_bytes,
 };
@@ -288,11 +288,17 @@ impl AggregateFunction for WindowFunnelAgg {
                 format!("aggregate function {name} requires at least 1 parameter (window)"),
             ));
         }
+        let ts_base = check_timestamp_type(name, &args[0])?;
+        let (ts_mult, threshold_exp) = time_scale_for_type(&ts_base);
+        let threshold_mult = 10_i128.pow(threshold_exp);
         let window: i128 = match &params[0] {
-            AggregateParam::UInt(n) => i128::from(*n),
-            AggregateParam::Int(n) if *n >= 0 => i128::from(*n),
-            AggregateParam::Float(n) if n.is_finite() && *n >= 0.0 => *n as i128,
-            AggregateParam::Bool(b) => i128::from(u8::from(*b)),
+            AggregateParam::UInt(n) => i128::from(*n).saturating_mul(threshold_mult),
+            AggregateParam::Int(n) if *n >= 0 => i128::from(*n).saturating_mul(threshold_mult),
+            AggregateParam::Float(n) if n.is_finite() && *n >= 0.0 => {
+                // `ts_diff * ts_mult` is always an integer, so `delta <= f * 10^p` is exact via `floor`.
+                ((*n) * (threshold_mult as f64)).floor() as i128
+            }
+            AggregateParam::Bool(b) => i128::from(u8::from(*b)).saturating_mul(threshold_mult),
             _ => {
                 return Err(Error::new(
                     ErrorCode::InvalidArgument,
@@ -323,7 +329,6 @@ impl AggregateFunction for WindowFunnelAgg {
                 }
             }
         }
-        let _ts_base = check_timestamp_type(name, &args[0])?;
         for (i, ty) in args[1..].iter().enumerate() {
             check_condition_type(name, i + 1, ty)?;
         }
@@ -331,6 +336,7 @@ impl AggregateFunction for WindowFunnelAgg {
             return_type: DataType::UInt32,
             kernel: Arc::new(WindowFunnelKernel {
                 window,
+                ts_mult,
                 modes,
                 num_conds: args.len() - 1,
             }),
@@ -341,6 +347,7 @@ impl AggregateFunction for WindowFunnelAgg {
 #[derive(Debug)]
 struct WindowFunnelKernel {
     window: i128,
+    ts_mult: i128,
     modes: FunnelModes,
     num_conds: usize,
 }
@@ -349,6 +356,7 @@ impl AggregateKernel for WindowFunnelKernel {
     fn new_accumulator(&self) -> Box<dyn AggregateAccumulator> {
         Box::new(WindowFunnelAcc {
             window: self.window,
+            ts_mult: self.ts_mult,
             modes: self.modes,
             num_conds: self.num_conds,
             events: Vec::new(),
@@ -359,6 +367,7 @@ impl AggregateKernel for WindowFunnelKernel {
 
 struct WindowFunnelAcc {
     window: i128,
+    ts_mult: i128,
     modes: FunnelModes,
     num_conds: usize,
     /** Rows where at least one condition held: `(timestamp, condition_bitmask)`. */
@@ -383,6 +392,7 @@ impl WindowFunnelAcc {
 
         let k = self.num_conds;
         let window = self.window;
+        let ts_mult = self.ts_mult;
         let modes = self.modes;
 
         // `reached[i]` holds `(chain_start_ts, step_ts)` for the latest active chain
@@ -399,7 +409,7 @@ impl WindowFunnelAcc {
             // Expire any stale prefix entries outside `window` before checking strict flags.
             for slot in &mut reached {
                 if let Some((start, _)) = *slot
-                    && ts.saturating_sub(start) > window
+                    && ts.saturating_sub(start).saturating_mul(ts_mult) > window
                 {
                     *slot = None;
                 }
@@ -414,6 +424,7 @@ impl WindowFunnelAcc {
                         ts,
                         step,
                         window,
+                        ts_mult,
                         modes,
                         &mut reached,
                         &mut max_level,
@@ -430,6 +441,7 @@ impl WindowFunnelAcc {
                         ts,
                         step,
                         window,
+                        ts_mult,
                         modes,
                         &mut reached,
                         &mut max_level,
@@ -453,6 +465,7 @@ impl WindowFunnelAcc {
         ts: i128,
         step: usize,
         window: i128,
+        ts_mult: i128,
         modes: FunnelModes,
         reached: &mut [Option<(i128, i128)>],
         max_level: &mut usize,
@@ -471,7 +484,9 @@ impl WindowFunnelAcc {
             return false;
         }
         if let Some((start, prev_ts)) = reached[step - 1] {
-            if ts.saturating_sub(start) <= window && (!modes.strict_increase || ts > prev_ts) {
+            if ts.saturating_sub(start).saturating_mul(ts_mult) <= window
+                && (!modes.strict_increase || ts > prev_ts)
+            {
                 reached[step] = Some((start, ts));
                 if *max_level < step + 1 {
                     *max_level = step + 1;
@@ -575,15 +590,42 @@ enum TimeCmp {
 
 impl TimeCmp {
     #[inline]
-    fn check(self, delta: i128, target: i128) -> bool {
+    fn check_ordering(self, ord: std::cmp::Ordering) -> bool {
+        use std::cmp::Ordering;
         match self {
-            TimeCmp::Eq => delta == target,
-            TimeCmp::Ne => delta != target,
-            TimeCmp::Lt => delta < target,
-            TimeCmp::Le => delta <= target,
-            TimeCmp::Gt => delta > target,
-            TimeCmp::Ge => delta >= target,
+            TimeCmp::Eq => ord == Ordering::Equal,
+            TimeCmp::Ne => ord != Ordering::Equal,
+            TimeCmp::Lt => ord == Ordering::Less,
+            TimeCmp::Le => matches!(ord, Ordering::Less | Ordering::Equal),
+            TimeCmp::Gt => ord == Ordering::Greater,
+            TimeCmp::Ge => matches!(ord, Ordering::Greater | Ordering::Equal),
         }
+    }
+}
+
+/** Exact rational time-delta check: compares `delta * denom` against `target`. */
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TimeCheck {
+    cmp: TimeCmp,
+    target: i128,
+    denom: i128,
+}
+
+impl TimeCheck {
+    #[inline]
+    fn matches(self, base_delta: i128) -> bool {
+        use std::cmp::Ordering;
+        let ord = match base_delta.checked_mul(self.denom) {
+            Some(lhs) => lhs.cmp(&self.target),
+            None => {
+                if base_delta > 0 {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                }
+            }
+        };
+        self.cmp.check_ordering(ord)
     }
 }
 
@@ -593,26 +635,85 @@ struct PatternStep {
     /** Whether `.*` preceded this step (allowing 0 or more arbitrary skipped events). */
     wildcard_before: bool,
     /** Time-delta constraints relative to the immediately preceding matched step. */
-    time_checks: Vec<(TimeCmp, i128)>,
+    time_checks: Vec<TimeCheck>,
     /** `Some(idx)` for 0-based condition `(?N)`, or `None` for `.` (any single event). */
     cond: Option<u8>,
 }
 
 /**
- * Multiplier converting a `(?t op X)` threshold in seconds into the physical timestamp
- * unit of `ts_type`. Integer timestamps are unscaled (`1`).
+ * Scaling pair `(ts_multiplier, threshold_pow10)` converting a second-based threshold into
+ * the physical timestamp unit of `ts_type`. Integer timestamps are unscaled (`(1, 0)`).
  */
-fn time_scale_for_type(ts_type: &DataType) -> (i128, i128) {
-    // Returns `(ts_multiplier, threshold_multiplier)` applied so both sides share one unit:
+fn time_scale_for_type(ts_type: &DataType) -> (i128, u32) {
     // - Date/Date32: `ts` is days -> multiply `ts` by 86_400 to compare in seconds.
-    // - DateTime: both in seconds -> `(1, 1)`.
+    // - DateTime: both in seconds -> `(1, 0)`.
     // - DateTime64(p): `ts` is 10^-p seconds -> multiply threshold seconds by 10^p.
-    // - Integer: raw units -> `(1, 1)`.
+    // - Integer: raw units -> `(1, 0)`.
     match ts_type {
-        DataType::Date | DataType::Date32 => (i128::from(SECONDS_PER_DAY), 1),
-        DataType::DateTime64(p, _) => (1, i128::from(ticks_per_second(*p))),
-        _ => (1, 1),
+        DataType::Date | DataType::Date32 => (i128::from(SECONDS_PER_DAY), 0),
+        DataType::DateTime64(p, _) => (1, u32::from(*p)),
+        _ => (1, 0),
     }
+}
+
+/** Parse a non-negative decimal time literal into an exact rational `target / denom` at `10^threshold_exp`. */
+fn parse_time_check(
+    name: &str,
+    cmp: TimeCmp,
+    num_text: &str,
+    threshold_exp: u32,
+) -> Result<TimeCheck> {
+    let invalid = || {
+        Error::new(
+            ErrorCode::InvalidArgument,
+            format!("{name}: invalid time value '{num_text}' in pattern"),
+        )
+    };
+    let (int_str, frac_str) = match num_text.split_once('.') {
+        Some((i, f)) => {
+            if f.contains('.') || (i.is_empty() && f.is_empty()) {
+                return Err(invalid());
+            }
+            (i, f.trim_end_matches('0'))
+        }
+        None => (num_text, ""),
+    };
+    let int_val: i128 = if int_str.is_empty() {
+        0
+    } else {
+        int_str.parse().map_err(|_| invalid())?
+    };
+    let frac_val: i128 = if frac_str.is_empty() {
+        0
+    } else {
+        frac_str.parse().map_err(|_| invalid())?
+    };
+    let frac_len = frac_str.len() as u32;
+    let (target, denom) = if frac_len <= threshold_exp {
+        let pow_int = 10_i128.checked_pow(threshold_exp).ok_or_else(invalid)?;
+        let pow_frac = 10_i128
+            .checked_pow(threshold_exp - frac_len)
+            .ok_or_else(invalid)?;
+        let target = int_val
+            .checked_mul(pow_int)
+            .and_then(|v| {
+                frac_val
+                    .checked_mul(pow_frac)
+                    .and_then(|f| v.checked_add(f))
+            })
+            .ok_or_else(invalid)?;
+        (target, 1)
+    } else {
+        let extra = frac_len - threshold_exp;
+        let denom = 10_i128.checked_pow(extra).ok_or_else(invalid)?;
+        let pow_total = 10_i128.checked_pow(frac_len).ok_or_else(invalid)?;
+        let target = int_val
+            .checked_mul(pow_total)
+            .and_then(|v| v.checked_add(frac_val))
+            .ok_or_else(invalid)?;
+        (target, denom)
+    };
+    Ok(TimeCheck { cmp, target, denom })
 }
 
 /**
@@ -634,13 +735,13 @@ fn compile_pattern(
     name: &str,
     pattern: &str,
     num_conds: usize,
-    threshold_mult: i128,
+    threshold_exp: u32,
 ) -> Result<Vec<PatternStep>> {
     let bytes = pattern.as_bytes();
     let mut pos = 0usize;
     let mut steps: Vec<PatternStep> = Vec::new();
     let mut pending_wildcard = false;
-    let mut pending_times: Vec<(TimeCmp, i128)> = Vec::new();
+    let mut pending_times: Vec<TimeCheck> = Vec::new();
 
     while pos < bytes.len() {
         match bytes[pos] {
@@ -710,31 +811,9 @@ fn compile_pattern(
                         ));
                     }
                     let num_text = &pattern[num_start..pos];
-                    let scaled = if num_text.contains('.') {
-                        let secs: f64 = num_text.parse().map_err(|_| {
-                            Error::new(
-                                ErrorCode::InvalidArgument,
-                                format!("{name}: invalid time value '{num_text}' in pattern"),
-                            )
-                        })?;
-                        if !secs.is_finite() || secs < 0.0 {
-                            return Err(Error::new(
-                                ErrorCode::InvalidArgument,
-                                format!("{name}: time constraint must be non-negative"),
-                            ));
-                        }
-                        (secs * threshold_mult as f64).round() as i128
-                    } else {
-                        let secs: i128 = num_text.parse().map_err(|_| {
-                            Error::new(
-                                ErrorCode::InvalidArgument,
-                                format!("{name}: invalid time value '{num_text}' in pattern"),
-                            )
-                        })?;
-                        secs.saturating_mul(threshold_mult)
-                    };
+                    let check = parse_time_check(name, cmp, num_text, threshold_exp)?;
                     pos += 1; // skip ')'
-                    pending_times.push((cmp, scaled));
+                    pending_times.push(check);
                 } else if bytes[pos].is_ascii_digit() {
                     let num_start = pos;
                     while pos < bytes.len() && bytes[pos].is_ascii_digit() {
@@ -896,9 +975,7 @@ fn step_matches_time(step: &PatternStep, prev_ts: i128, cur_ts: i128, ts_mult: i
         return true;
     }
     let delta = cur_ts.saturating_sub(prev_ts).saturating_mul(ts_mult);
-    step.time_checks
-        .iter()
-        .all(|&(cmp, target)| cmp.check(delta, target))
+    step.time_checks.iter().all(|check| check.matches(delta))
 }
 
 #[derive(Debug)]
@@ -935,8 +1012,8 @@ impl AggregateFunction for SequenceAgg {
         for (i, ty) in args[1..].iter().enumerate() {
             check_condition_type(name, i + 1, ty)?;
         }
-        let (ts_mult, threshold_mult) = time_scale_for_type(&ts_base);
-        let steps = Arc::new(compile_pattern(name, pattern, num_conds, threshold_mult)?);
+        let (ts_mult, threshold_exp) = time_scale_for_type(&ts_base);
+        let steps = Arc::new(compile_pattern(name, pattern, num_conds, threshold_exp)?);
         let return_type = if self.count {
             DataType::UInt64
         } else {
@@ -1397,5 +1474,163 @@ impl AggregateAccumulator for SequenceNextNodeAcc {
                 .iter()
                 .map(|(_, _, v)| value_bytes(v))
                 .sum::<usize>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::Ctx;
+
+    fn run_funnel(params: &[AggregateParam], ts_type: DataType, rows: &[(Value, &[bool])]) -> u64 {
+        let num_conds = rows.first().map_or(1, |(_, c)| c.len());
+        let mut arg_types = vec![ts_type];
+        arg_types.extend(std::iter::repeat_n(DataType::Bool, num_conds));
+        let bound = WindowFunnelAgg
+            .bind_with_params("window_funnel", params, &arg_types, Collation::Binary)
+            .unwrap();
+        let mut acc = bound.kernel.new_accumulator();
+        let mut ctx = Ctx::default();
+        for (ts, conds) in rows {
+            let mut args = Vec::with_capacity(1 + conds.len());
+            args.push(ts.clone());
+            args.extend(conds.iter().map(|&b| Value::UInt64(u64::from(b))));
+            acc.step(&args, &mut ctx).unwrap();
+        }
+        acc.finalize(&mut ctx).unwrap().as_u64().unwrap()
+    }
+
+    fn run_seq_match(pattern: &str, ts_type: DataType, rows: &[(Value, &[bool])]) -> u64 {
+        let num_conds = rows.first().map_or(1, |(_, c)| c.len());
+        let mut arg_types = vec![ts_type];
+        arg_types.extend(std::iter::repeat_n(DataType::Bool, num_conds));
+        let bound = SequenceAgg { count: false }
+            .bind_with_params(
+                "sequence_match",
+                &[AggregateParam::String(pattern.into())],
+                &arg_types,
+                Collation::Binary,
+            )
+            .unwrap();
+        let mut acc = bound.kernel.new_accumulator();
+        let mut ctx = Ctx::default();
+        for (ts, conds) in rows {
+            let mut args = Vec::with_capacity(1 + conds.len());
+            args.push(ts.clone());
+            args.extend(conds.iter().map(|&b| Value::UInt64(u64::from(b))));
+            acc.step(&args, &mut ctx).unwrap();
+        }
+        acc.finalize(&mut ctx).unwrap().as_u64().unwrap()
+    }
+
+    #[test]
+    fn window_funnel_scales_window_for_datetime64_and_date() {
+        let dt64_ms = DataType::DateTime64(3, None);
+        // 30-second window over millisecond DateTime64(3): 0ms -> 10_000ms -> 25_000ms fits.
+        assert_eq!(
+            run_funnel(
+                &[AggregateParam::UInt(30)],
+                dt64_ms.clone(),
+                &[
+                    (Value::Int64(0), &[true, false, false]),
+                    (Value::Int64(10_000), &[false, true, false]),
+                    (Value::Int64(25_000), &[false, false, true]),
+                ],
+            ),
+            3
+        );
+        // 35_000ms exceeds 30s window.
+        assert_eq!(
+            run_funnel(
+                &[AggregateParam::UInt(30)],
+                dt64_ms.clone(),
+                &[
+                    (Value::Int64(0), &[true, false, false]),
+                    (Value::Int64(10_000), &[false, true, false]),
+                    (Value::Int64(35_000), &[false, false, true]),
+                ],
+            ),
+            2
+        );
+        // Fractional 0.5-second window over DateTime64(3) = 500ms.
+        assert_eq!(
+            run_funnel(
+                &[AggregateParam::Float(0.5)],
+                dt64_ms.clone(),
+                &[
+                    (Value::Int64(0), &[true, false]),
+                    (Value::Int64(400), &[false, true]),
+                ],
+            ),
+            2
+        );
+        assert_eq!(
+            run_funnel(
+                &[AggregateParam::Float(0.5)],
+                dt64_ms,
+                &[
+                    (Value::Int64(0), &[true, false]),
+                    (Value::Int64(600), &[false, true]),
+                ],
+            ),
+            1
+        );
+        // Date timestamps are in days: 86_400 seconds covers 1 day, not 2 days.
+        assert_eq!(
+            run_funnel(
+                &[AggregateParam::UInt(86_400)],
+                DataType::Date,
+                &[
+                    (Value::UInt64(100), &[true, false, false]),
+                    (Value::UInt64(101), &[false, true, false]),
+                    (Value::UInt64(102), &[false, false, true]),
+                ],
+            ),
+            2
+        );
+    }
+
+    #[test]
+    fn sequence_match_fractional_time_constraints_are_exact() {
+        let dt = DataType::DateTime(None);
+        let delta_1: &[(Value, &[bool])] = &[
+            (Value::UInt64(10), &[true, false]),
+            (Value::UInt64(11), &[false, true]),
+        ];
+        let delta_2: &[(Value, &[bool])] = &[
+            (Value::UInt64(10), &[true, false]),
+            (Value::UInt64(12), &[false, true]),
+        ];
+        assert_eq!(run_seq_match("(?1)(?t==1.5)(?2)", dt.clone(), delta_2), 0);
+        assert_eq!(run_seq_match("(?1)(?t<=1.5)(?2)", dt.clone(), delta_1), 1);
+        assert_eq!(run_seq_match("(?1)(?t<=1.5)(?2)", dt.clone(), delta_2), 0);
+        assert_eq!(run_seq_match("(?1)(?t>1.5)(?2)", dt.clone(), delta_1), 0);
+        assert_eq!(run_seq_match("(?1)(?t>1.5)(?2)", dt.clone(), delta_2), 1);
+        assert_eq!(run_seq_match("(?1)(?t>=1.2)(?2)", dt.clone(), delta_1), 0);
+        assert_eq!(run_seq_match("(?1)(?t>=1.2)(?2)", dt, delta_2), 1);
+
+        let dt64_ms = DataType::DateTime64(3, None);
+        assert_eq!(
+            run_seq_match(
+                "(?1)(?t==1.0004)(?2)",
+                dt64_ms.clone(),
+                &[
+                    (Value::Int64(0), &[true, false]),
+                    (Value::Int64(1_000), &[false, true]),
+                ],
+            ),
+            0
+        );
+        assert_eq!(
+            run_seq_match(
+                "(?1)(?t==1.5)(?2)",
+                dt64_ms,
+                &[
+                    (Value::Int64(0), &[true, false]),
+                    (Value::Int64(1_500), &[false, true]),
+                ],
+            ),
+            1
+        );
     }
 }

@@ -8,6 +8,7 @@
  *   writes only its assigned slice without repeating remote directory listings or duplicating rows.
  */
 
+use coordinator_fileformat::archive::{ArchiveKind, parse_archive_spec};
 use coordinator_functions::ObjectStorageKind;
 use coordinator_sql::{
     Expr, Insert, InsertTarget, JoinTree, Layout, Literal, QualifiedName, Select, SelectBody,
@@ -186,20 +187,38 @@ pub(crate) fn rewrite_select_for_shard(
         if shard_keys.len() != 1 {
             return None;
         }
-        let rewritten_url = replace_inline_url_key(first, &shard_keys[0])?;
+        let archive_spec = parse_archive_spec(first).ok().flatten();
+        let outer_url = archive_spec
+            .as_ref()
+            .map_or(first, |spec| spec.outer.as_str());
+        let mut rewritten_url = replace_inline_url_key(outer_url, &shard_keys[0])?;
+        if let Some(member) = archive_spec
+            .as_ref()
+            .and_then(|spec| spec.member_pattern.as_deref())
+        {
+            rewritten_url.push_str("::");
+            rewritten_url.push_str(member);
+        }
         inner_args[0] = TableFunctionArg::Expr(Expr::Literal(Literal::Text(rewritten_url)));
     } else {
         // Named connection mode: replace arg[1] (key/glob) with `['k1', 'k2', ...]` (or `'k1'`).
         if inner_args.len() < 2 {
             return None;
         }
+        let member_pattern = extract_named_archive_member_pattern(&inner_args[1]);
+        let format_key = |k: &String| -> String {
+            match member_pattern.as_deref() {
+                Some(member) if ArchiveKind::from_path(k).is_some() => format!("{k}::{member}"),
+                _ => k.clone(),
+            }
+        };
         let replacement = if shard_keys.len() == 1 {
-            Expr::Literal(Literal::Text(shard_keys[0].clone()))
+            Expr::Literal(Literal::Text(format_key(&shard_keys[0])))
         } else {
             Expr::Array(
                 shard_keys
                     .iter()
-                    .map(|k| Expr::Literal(Literal::Text(k.clone())))
+                    .map(|k| Expr::Literal(Literal::Text(format_key(k))))
                     .collect(),
             )
         };
@@ -269,6 +288,21 @@ pub(crate) fn rewrite_insert_for_shard(
     })
 }
 
+fn extract_named_archive_member_pattern(arg: &TableFunctionArg) -> Option<String> {
+    match arg {
+        TableFunctionArg::Expr(Expr::Literal(Literal::Text(s))) => {
+            parse_archive_spec(s).ok().flatten()?.member_pattern
+        }
+        TableFunctionArg::Expr(Expr::Array(items)) => items.iter().find_map(|item| {
+            let Expr::Literal(Literal::Text(s)) = item else {
+                return None;
+            };
+            parse_archive_spec(s).ok().flatten()?.member_pattern
+        }),
+        _ => None,
+    }
+}
+
 fn replace_inline_url_key(url: &str, new_key: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
     let scheme_lower = scheme.to_ascii_lowercase();
@@ -276,10 +310,19 @@ fn replace_inline_url_key(url: &str, new_key: &str) -> Option<String> {
         let (bucket, _) = rest.split_once('/')?;
         return Some(format!("{scheme}://{bucket}/{new_key}"));
     }
-    // Virtual-hosted AWS S3 (`<bucket>.s3*.amazonaws.com/<key>`) vs path-style (`host/<bucket>/<key>`).
+    // Virtual-hosted AWS S3 (`<bucket>.s3[.<region>].amazonaws.com/<key>`) vs path-style (`host/<bucket>/<key>`).
     let (authority, path) = rest.split_once('/')?;
-    let host = authority.split(':').next().unwrap_or(authority);
-    if host.ends_with(".amazonaws.com") && !host.starts_with("s3.") {
+    let host = if authority.starts_with('[') {
+        authority
+            .split_once(']')
+            .map(|(h, _)| &h[1..])
+            .unwrap_or(authority)
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
+    if let Some(prefix) = host.strip_suffix(".amazonaws.com")
+        && (prefix.contains(".s3.") || prefix.ends_with(".s3"))
+    {
         return Some(format!("{scheme}://{authority}/{new_key}"));
     }
     let (bucket, _) = path.trim_start_matches('/').split_once('/')?;
@@ -343,6 +386,85 @@ mod tests {
         assert_eq!(
             apply_shard_suffix("exports/orders.csv.zst", "node1"),
             "exports/orders_node1.csv.zst"
+        );
+    }
+
+    fn parse_select_sql(sql: &str) -> Select {
+        let mut ast = coordinator_sql::parse(sql).unwrap();
+        match ast.statements.pop() {
+            Some(Statement::Select(sel)) => *sel,
+            other => panic!("expected SELECT, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rewrite_select_preserves_archive_member_pattern_inline_and_named() {
+        // Inline s3:// archive glob with ::member_pattern
+        let sel = parse_select_sql(
+            "SELECT * FROM s3Cluster('default', 's3://bkt/archives/*.zip::dir/*.csv')",
+        );
+        let rewritten = rewrite_select_for_shard(
+            &sel,
+            ObjectStorageKind::S3,
+            &["archives/part1.zip".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            format_shard_select(&rewritten),
+            "SELECT * FROM s3('s3://bkt/archives/part1.zip::dir/*.csv')"
+        );
+
+        // Inline virtual-hosted AWS S3 archive glob with whitespace around ::
+        let sel = parse_select_sql(
+            "SELECT * FROM s3Cluster('default', 'https://mybkt.s3.us-east-1.amazonaws.com/logs/*.tar.gz :: sub/*.jsonl')",
+        );
+        let rewritten = rewrite_select_for_shard(
+            &sel,
+            ObjectStorageKind::S3,
+            &["logs/day1.tar.gz".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            format_shard_select(&rewritten),
+            "SELECT * FROM s3('https://mybkt.s3.us-east-1.amazonaws.com/logs/day1.tar.gz::sub/*.jsonl')"
+        );
+
+        // Named connection glob with ::member_pattern (multiple shard keys)
+        let sel =
+            parse_select_sql("SELECT * FROM r2Cluster('default', 'conn', 'archives/*.zip::*.csv')");
+        let rewritten = rewrite_select_for_shard(
+            &sel,
+            ObjectStorageKind::R2,
+            &["archives/a.zip".to_string(), "archives/b.zip".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            format_shard_select(&rewritten),
+            "SELECT * FROM r2('conn', ['archives/a.zip::*.csv', 'archives/b.zip::*.csv'])"
+        );
+
+        // Named connection array of archive specs with ::member_pattern (single shard key)
+        let sel = parse_select_sql(
+            "SELECT * FROM s3Cluster('default', 'conn', ['a.zip::dir/*.csv', 'b.zip::dir/*.csv'])",
+        );
+        let rewritten =
+            rewrite_select_for_shard(&sel, ObjectStorageKind::S3, &["a.zip".to_string()]).unwrap();
+        assert_eq!(
+            format_shard_select(&rewritten),
+            "SELECT * FROM s3('conn', 'a.zip::dir/*.csv')"
+        );
+
+        // Plain non-archive glob stays untouched
+        let sel = parse_select_sql("SELECT * FROM s3Cluster('default', 'conn', 'data/*.parquet')");
+        let rewritten = rewrite_select_for_shard(
+            &sel,
+            ObjectStorageKind::S3,
+            &["data/p1.parquet".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            format_shard_select(&rewritten),
+            "SELECT * FROM s3('conn', 'data/p1.parquet')"
         );
     }
 }

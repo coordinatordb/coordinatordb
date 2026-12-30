@@ -380,13 +380,16 @@ fn render_writer(
     Ok(RenderSummary { rows })
 }
 
-/** Feed every source batch, including one empty batch for an empty result. */
+/** Feed every non-empty source batch, or one empty batch for an empty result. */
 fn each_batch(
     source: &mut dyn BatchSource,
     mut write: impl FnMut(OutputBatch<'_>) -> Result<()>,
 ) -> Result<()> {
     let mut saw_batch = false;
     while let Some(batch) = source.next_batch()? {
+        if batch.rows.is_empty() {
+            continue;
+        }
         saw_batch = true;
         let borrowed = OutputBatch::new(source.schema(), &batch.rows)?.at(batch.first_row);
         write(borrowed)?;
@@ -754,5 +757,49 @@ mod streaming_tests {
         )
         .unwrap();
         assert_ne!(out, finalized);
+    }
+
+    #[test]
+    fn leading_empty_batch_does_not_duplicate_headers() {
+        let names = vec!["id".to_owned(), "name".to_owned()];
+        let types = vec![DataType::UInt64, DataType::String];
+        let rows = vec![
+            vec![Value::UInt64(1), Value::String(b"a".as_slice().into())],
+            vec![Value::UInt64(2), Value::String(b"b".as_slice().into())],
+        ];
+        for format in [
+            Format::CSV_WITH_HEADER,
+            Format::CSV_WITH_TYPES,
+            Format::TSV_WITH_HEADER,
+            Format::TSV_WITH_TYPES,
+            Format::BINARY_ROWS_WITH_HEADER,
+            Format::BINARY_ROWS_WITH_TYPES,
+        ] {
+            let options = FormatOptions::default();
+            let mut replay = CollectedSource::new(schema(&names, &types), rows.clone());
+            let mut expected = Vec::new();
+            render(&mut replay, format, Style::Plain, &options, &mut expected).unwrap();
+
+            let mut batches = vec![
+                OwnedBatch {
+                    first_row: 0,
+                    rows: Vec::new(),
+                },
+                OwnedBatch {
+                    first_row: 0,
+                    rows: rows.clone(),
+                },
+                OwnedBatch {
+                    first_row: rows.len(),
+                    rows: Vec::new(),
+                },
+            ]
+            .into_iter();
+            let mut streamed =
+                FnBatchSource::new(schema(&names, &types), move || Ok(batches.next()));
+            let mut actual = Vec::new();
+            render(&mut streamed, format, Style::Plain, &options, &mut actual).unwrap();
+            assert_eq!(actual, expected, "{}", format.name());
+        }
     }
 }

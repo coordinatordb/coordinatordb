@@ -315,6 +315,10 @@ fn merged_column(old: &ColumnDef, new: &ColumnDef) -> ColumnDef {
         .constraints
         .iter()
         .any(|c| matches!(c.kind, ColumnConstraintKind::Collate(_)));
+    let new_codec = new
+        .constraints
+        .iter()
+        .any(|c| matches!(c.kind, ColumnConstraintKind::Codec(_)));
     let mut constraints: Vec<_> = old
         .constraints
         .iter()
@@ -323,6 +327,7 @@ fn merged_column(old: &ColumnDef, new: &ColumnDef) -> ColumnDef {
                 && !(new_nullability && nullability(&c.kind))
                 && !(new_ttl && matches!(c.kind, ColumnConstraintKind::Ttl(_)))
                 && !(new_collate && matches!(c.kind, ColumnConstraintKind::Collate(_)))
+                && !(new_codec && matches!(c.kind, ColumnConstraintKind::Codec(_)))
         })
         .cloned()
         .collect();
@@ -584,8 +589,34 @@ pub(crate) fn apply_commands(
                     ));
                 }
                 let text = format_column_def(def);
-                let texts =
-                    alter_rewrite::flatten_nested_column_def(&text)?.unwrap_or_else(|| vec![text]);
+                let texts = if let Some(flattened) =
+                    alter_rewrite::flatten_nested_column_def(&text)?
+                {
+                    let existing = def
+                        .type_name
+                        .as_deref()
+                        .and_then(|ty| DataType::from_name(ty).ok())
+                        .and_then(|dt| match dt {
+                            DataType::Nested(nested) => (0..nested.elements.len())
+                                .map(|i| format!("{}.{}", def.name, nested.element_name(i)))
+                                .find(|col_name| find(columns, col_name).is_some()),
+                            _ => None,
+                        });
+                    if let Some(conflict) = existing {
+                        if *if_not_exists {
+                            continue;
+                        }
+                        return Err(Error::new(
+                            ErrorCode::DuplicateColumn,
+                            format!(
+                                "Cannot add column `{conflict}`: column with this name already exists.",
+                            ),
+                        ));
+                    }
+                    flattened
+                } else {
+                    vec![text]
+                };
                 out.sql = splice(&out.sql, columns, &texts, position.as_ref())?;
                 out.columns_changed = true;
             }
@@ -1206,5 +1237,78 @@ mod tests {
             rendered.contains("arrayMap(val -> val + 1, arr)"),
             "lambda parameter must not be renamed: {rendered}"
         );
+    }
+
+    #[test]
+    fn modify_column_replaces_existing_codec_instead_of_duplicating_it() {
+        let sql =
+            "CREATE TABLE _ (id Int64, v Int64 CODEC(DELTA, LZ4)) ENGINE = ColumnStore ORDER BY id";
+        let ast = parse("ALTER TABLE t MODIFY COLUMN v Int64 CODEC(ZSTD)").unwrap();
+        let Statement::AlterTable(alter) = &ast.statements[0] else {
+            unreachable!();
+        };
+        let applied = apply_commands(
+            sql,
+            "t",
+            &["id".to_string()],
+            ColumnTypes { inference: None },
+            &alter.commands,
+        )
+        .unwrap();
+        let create = parse_create(&applied.sql).unwrap();
+        let CreateTableBody::Columns { columns, .. } = &create.body else {
+            unreachable!();
+        };
+        let v = columns.iter().find(|c| c.name == "v").unwrap();
+        let codecs: Vec<_> = v
+            .constraints
+            .iter()
+            .filter_map(|c| match &c.kind {
+                ColumnConstraintKind::Codec(specs) => Some(specs),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            codecs.len(),
+            1,
+            "old CODEC must be replaced: {}",
+            applied.sql
+        );
+        assert_eq!(codecs[0].len(), 1);
+        assert_eq!(codecs[0][0].name, "ZSTD");
+    }
+
+    #[test]
+    fn add_column_if_not_exists_for_existing_nested_column_is_a_noop() {
+        let sql = r#"CREATE TABLE _ (id Int64, "n.a" Array(Int64), "n.b" Array(String)) ENGINE = ColumnStore ORDER BY id"#;
+        let ast =
+            parse("ALTER TABLE t ADD COLUMN IF NOT EXISTS n Nested(a Int64, b String)").unwrap();
+        let Statement::AlterTable(alter) = &ast.statements[0] else {
+            unreachable!();
+        };
+        let applied = apply_commands(
+            sql,
+            "t",
+            &["id".to_string()],
+            ColumnTypes { inference: None },
+            &alter.commands,
+        )
+        .unwrap();
+        assert_eq!(applied.sql, sql);
+        assert!(!applied.columns_changed);
+
+        let ast_dup = parse("ALTER TABLE t ADD COLUMN n Nested(a Int64, b String)").unwrap();
+        let Statement::AlterTable(alter_dup) = &ast_dup.statements[0] else {
+            unreachable!();
+        };
+        let err = apply_commands(
+            sql,
+            "t",
+            &["id".to_string()],
+            ColumnTypes { inference: None },
+            &alter_dup.commands,
+        )
+        .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::DuplicateColumn);
     }
 }

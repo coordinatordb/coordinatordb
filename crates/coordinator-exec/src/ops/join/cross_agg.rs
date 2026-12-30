@@ -22,18 +22,24 @@ pub(super) fn projected_join_aggregate<'e>(
     env: Env<'e>,
 ) -> Result<Option<Box<dyn BlockCursor + 'e>>> {
     let mut required = vec![false; join.left_width + join.right_width];
-    for register in a
+    let exprs = a
         .group_by
         .iter()
-        .chain(
-            a.aggregates
+        .chain(a.aggregates.iter().flat_map(|call| {
+            call.args
                 .iter()
-                .flat_map(|call| call.args.iter().chain(call.filter.iter())),
-        )
-        .flat_map(coordinator_expr::column_refs)
-    {
-        if let Some(slot) = required.get_mut(register) {
-            *slot = true;
+                .chain(call.filter.iter())
+                .chain(call.order_by.iter().map(|key| &key.expr))
+        }));
+    for expr in exprs {
+        if crate::ops::block::has_correlated_subquery(expr, env) {
+            required.fill(true);
+            break;
+        }
+        for register in coordinator_expr::column_refs(expr) {
+            if let Some(slot) = required.get_mut(register) {
+                *slot = true;
+            }
         }
     }
     if matches!(join.join_type, JoinType::Cross)
@@ -42,18 +48,20 @@ pub(super) fn projected_join_aggregate<'e>(
             .iter()
             .all(|expr| matches!(expr, EvalExpr::Column(r) if *r >= join.left_width))
         && a.aggregates.iter().all(|call| {
-            call.func.merges_in_any_order_with_params(
-                &call.params,
-                &call.arg_types,
-                call.arg_collations
-                    .first()
-                    .copied()
-                    .unwrap_or(Collation::Binary),
-            ) && call
-                .args
-                .iter()
-                .chain(&call.filter)
-                .all(coordinator_plan::safe_to_defer)
+            call.order_by.is_empty()
+                && call.func.merges_in_any_order_with_params(
+                    &call.params,
+                    &call.arg_types,
+                    call.arg_collations
+                        .first()
+                        .copied()
+                        .unwrap_or(Collation::Binary),
+                )
+                && call
+                    .args
+                    .iter()
+                    .chain(&call.filter)
+                    .all(coordinator_plan::safe_to_defer)
         })
         && let Some(left) = crate::ops::block::build(&join.left, env, &[])?
         && let Some(right) = crate::ops::block::build(&join.right, env, &[])?

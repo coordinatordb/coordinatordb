@@ -28,6 +28,7 @@ impl ShortStrings {
     ) -> Option<Box<Self>> {
         let (group, value) = external::GroupWriter::string_distinct_columns(a)?;
         if a.having.is_some()
+            || a.key_limit.is_some()
             || a.group_types != [DataType::UInt8]
             || a.aggregates[0].arg_types != [DataType::String]
             || rows.unwrap_or_default() < 65536

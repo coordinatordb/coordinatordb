@@ -21,7 +21,7 @@ use arrow::error::ArrowError;
 use coordinator_fileformat::input::{InputColumn, InputSchema};
 use coordinator_types::{
     BitmapValue, CastMode, Caster, DataType, DecimalWidth, Error, ErrorCode, I256, IntervalKind,
-    MapDef, Result, Row, TupleDef, U256, Value, time::TimeZone,
+    MAX_DECIMAL_PRECISION, MapDef, Result, Row, TupleDef, U256, Value, time::TimeZone,
 };
 use half::f16;
 
@@ -251,7 +251,11 @@ fn from_arrow_type(ty: &ArrowType, field: &FieldRef, depth: usize) -> Result<Dat
         | ArrowType::Decimal64(precision, scale)
         | ArrowType::Decimal128(precision, scale)
         | ArrowType::Decimal256(precision, scale) => {
-            if *scale < 0 || *scale as u8 > *precision {
+            if *precision == 0
+                || *precision > MAX_DECIMAL_PRECISION
+                || *scale < 0
+                || *scale as u8 > *precision
+            {
                 return Err(unsupported(format!(
                     "Arrow decimal precision {precision} and scale {scale} are not supported"
                 )));
@@ -385,7 +389,200 @@ pub struct Binding {
 struct BoundColumn {
     source: Option<usize>,
     source_type: DataType,
-    caster: Option<Caster>,
+    converter: ColumnConverter,
+}
+
+enum ColumnConverter {
+    Identity,
+    Caster(Caster),
+    FixedBinary(FixedBinaryPlan),
+}
+
+#[derive(Clone, Copy)]
+enum FixedBinaryKind {
+    UuidOrIPv6,
+    UInt128,
+    Int128,
+    UInt256,
+    Int256,
+}
+
+enum TupleElemPlan {
+    From(usize, FixedBinaryPlan),
+    Default(Value),
+}
+
+enum FixedBinaryPlan {
+    Scalar {
+        kind: FixedBinaryKind,
+        nullable: bool,
+    },
+    Cast(Option<Caster>),
+    Array(Box<FixedBinaryPlan>),
+    Tuple(Vec<TupleElemPlan>),
+    Map {
+        key: Box<FixedBinaryPlan>,
+        value: Box<FixedBinaryPlan>,
+    },
+}
+
+fn fixed_binary_kind(source: &DataType, target: &DataType) -> Option<FixedBinaryKind> {
+    let DataType::FixedString(width) = source.base() else {
+        return None;
+    };
+    match (width, target.base()) {
+        (16, DataType::IPv6 | DataType::Uuid) => Some(FixedBinaryKind::UuidOrIPv6),
+        (16, DataType::UInt128) => Some(FixedBinaryKind::UInt128),
+        (16, DataType::Int128) => Some(FixedBinaryKind::Int128),
+        (32, DataType::UInt256) => Some(FixedBinaryKind::UInt256),
+        (32, DataType::Int256) => Some(FixedBinaryKind::Int256),
+        _ => None,
+    }
+}
+
+fn contains_fixed_binary_mapping(source: &DataType, target: &DataType) -> bool {
+    if fixed_binary_kind(source, target).is_some() {
+        return true;
+    }
+    match (source.storage_type().base(), target.storage_type().base()) {
+        (DataType::Array(s), DataType::Array(t)) => contains_fixed_binary_mapping(s, t),
+        (DataType::Map(s), DataType::Map(t)) => {
+            contains_fixed_binary_mapping(&s.key, &t.key)
+                || contains_fixed_binary_mapping(&s.value, &t.value)
+        }
+        (DataType::Tuple(s), DataType::Tuple(t)) => {
+            if let (Some(_), Some(to_names)) = (&s.names, &t.names) {
+                to_names.iter().zip(t.elements.iter()).any(|(name, to_el)| {
+                    s.position(name)
+                        .is_some_and(|i| contains_fixed_binary_mapping(&s.elements[i], to_el))
+                })
+            } else {
+                s.elements.len() == t.elements.len()
+                    && s.elements
+                        .iter()
+                        .zip(t.elements.iter())
+                        .any(|(se, te)| contains_fixed_binary_mapping(se, te))
+            }
+        }
+        _ => false,
+    }
+}
+
+impl FixedBinaryPlan {
+    fn plan(source: &DataType, target: &DataType) -> Result<Self> {
+        if let Some(kind) = fixed_binary_kind(source, target) {
+            return Ok(Self::Scalar {
+                kind,
+                nullable: target.holds_null(),
+            });
+        }
+        if !contains_fixed_binary_mapping(source, target) {
+            let caster = if source != target {
+                Some(Caster::new(source, target, CastMode::Cast)?)
+            } else {
+                None
+            };
+            return Ok(Self::Cast(caster));
+        }
+        match (source.storage_type().base(), target.storage_type().base()) {
+            (DataType::Array(s), DataType::Array(t)) => {
+                Ok(Self::Array(Box::new(Self::plan(s, t)?)))
+            }
+            (DataType::Map(s), DataType::Map(t)) => Ok(Self::Map {
+                key: Box::new(Self::plan(&s.key, &t.key)?),
+                value: Box::new(Self::plan(&s.value, &t.value)?),
+            }),
+            (DataType::Tuple(s), DataType::Tuple(t)) => {
+                let mut elems = Vec::with_capacity(t.elements.len());
+                if let (Some(_), Some(to_names)) = (&s.names, &t.names) {
+                    for (name, to_el) in to_names.iter().zip(t.elements.iter()) {
+                        match s.position(name) {
+                            Some(i) => {
+                                elems.push(TupleElemPlan::From(
+                                    i,
+                                    Self::plan(&s.elements[i], to_el)?,
+                                ));
+                            }
+                            None => elems.push(TupleElemPlan::Default(to_el.default_value())),
+                        }
+                    }
+                } else {
+                    for (i, (se, te)) in s.elements.iter().zip(t.elements.iter()).enumerate() {
+                        elems.push(TupleElemPlan::From(i, Self::plan(se, te)?));
+                    }
+                }
+                Ok(Self::Tuple(elems))
+            }
+            _ => Ok(Self::Cast(Some(Caster::new(
+                source,
+                target,
+                CastMode::Cast,
+            )?))),
+        }
+    }
+
+    fn convert(&self, value: Value) -> Result<Value> {
+        match self {
+            Self::Scalar { kind, nullable } => {
+                if value.is_null() {
+                    return if *nullable {
+                        Ok(Value::Null)
+                    } else {
+                        Err(Error::new(
+                            ErrorCode::CannotConvertType,
+                            "Cannot convert NULL to non-Nullable fixed-width target",
+                        ))
+                    };
+                }
+                let Value::String(bytes) = &value else {
+                    return Ok(value);
+                };
+                convert_fixed_binary_bytes(bytes, *kind)
+            }
+            Self::Cast(Some(caster)) => caster.cast(value),
+            Self::Cast(None) => Ok(value),
+            Self::Array(inner) => match value {
+                Value::Array(items) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items.into_vec() {
+                        out.push(inner.convert(item)?);
+                    }
+                    Ok(Value::Array(out.into()))
+                }
+                other => Ok(other),
+            },
+            Self::Tuple(elems) => match value {
+                Value::Tuple(items) => {
+                    let mut items = items.into_vec();
+                    let mut out = Vec::with_capacity(elems.len());
+                    for elem in elems {
+                        match elem {
+                            TupleElemPlan::Default(default) => out.push(default.clone()),
+                            TupleElemPlan::From(i, plan) => {
+                                let item = std::mem::replace(&mut items[*i], Value::Null);
+                                out.push(plan.convert(item)?);
+                            }
+                        }
+                    }
+                    Ok(Value::Tuple(out.into()))
+                }
+                other => Ok(other),
+            },
+            Self::Map {
+                key,
+                value: val_plan,
+            } => match value {
+                Value::Map(entries) => {
+                    let mut out = Vec::with_capacity(entries.len());
+                    for (k, v) in entries.into_vec() {
+                        out.push((key.convert(k)?, val_plan.convert(v)?));
+                    }
+                    Ok(Value::Map(out.into()))
+                }
+                other => Ok(other),
+            },
+        }
+    }
 }
 
 impl Binding {
@@ -440,19 +637,26 @@ impl Binding {
                 let source_type = source
                     .map(|index| inferred[index].data_type.clone())
                     .unwrap_or_else(|| target.data_type.clone());
-                let caster = if source.is_some() && source_type != target.data_type {
-                    Some(Caster::new(
-                        &source_type,
-                        &target.data_type,
-                        CastMode::Cast,
-                    )?)
+                let converter = if source.is_some() && source_type != target.data_type {
+                    if contains_fixed_binary_mapping(&source_type, &target.data_type) {
+                        ColumnConverter::FixedBinary(FixedBinaryPlan::plan(
+                            &source_type,
+                            &target.data_type,
+                        )?)
+                    } else {
+                        ColumnConverter::Caster(Caster::new(
+                            &source_type,
+                            &target.data_type,
+                            CastMode::Cast,
+                        )?)
+                    }
                 } else {
-                    None
+                    ColumnConverter::Identity
                 };
                 Ok(BoundColumn {
                     source,
                     source_type,
-                    caster,
+                    converter,
                 })
             })
             .collect::<Result<_>>()?;
@@ -481,14 +685,18 @@ impl Binding {
                 } else {
                     decode_value(array, index, &bound.source_type, 0)?
                 };
-                if let Some(converted) =
-                    convert_fixed_binary(&value, &bound.source_type, &target.data_type)?
-                {
-                    value = converted;
-                } else if let Some(caster) = &bound.caster {
-                    value = caster.cast(value).map_err(|error| {
-                        error.with_context(format!("Arrow column {}", target.name))
-                    })?;
+                match &bound.converter {
+                    ColumnConverter::Identity => {}
+                    ColumnConverter::Caster(caster) => {
+                        value = caster.cast(value).map_err(|error| {
+                            error.with_context(format!("Arrow column {}", target.name))
+                        })?;
+                    }
+                    ColumnConverter::FixedBinary(plan) => {
+                        value = plan.convert(value).map_err(|error| {
+                            error.with_context(format!("Arrow column {}", target.name))
+                        })?;
+                    }
                 }
                 row.push(value);
             }
@@ -497,17 +705,7 @@ impl Binding {
     }
 }
 
-fn convert_fixed_binary(
-    value: &Value,
-    source: &DataType,
-    target: &DataType,
-) -> Result<Option<Value>> {
-    if !matches!(source.base(), DataType::FixedString(_)) {
-        return Ok(None);
-    }
-    let Value::String(bytes) = value else {
-        return Ok(None);
-    };
+fn convert_fixed_binary_bytes(bytes: &[u8], kind: FixedBinaryKind) -> Result<Value> {
     let limbs = |bytes: &[u8]| {
         let mut limbs = [0_u64; 4];
         for (index, &chunk) in bytes.as_chunks::<8>().0.iter().enumerate() {
@@ -515,36 +713,33 @@ fn convert_fixed_binary(
         }
         limbs
     };
-    let unsigned128 = || {
-        (bytes.len() == 16).then(|| {
-            let limbs = limbs(bytes);
-            Value::from_u128(limbs[0] as u128 | (limbs[1] as u128) << 64)
-        })
-    };
-    let signed128 = || {
-        (bytes.len() == 16).then(|| {
-            let limbs = limbs(bytes);
-            Value::from_i128((limbs[0] as u128 | (limbs[1] as u128) << 64) as i128)
-        })
-    };
-    let unsigned256 = || (bytes.len() == 32).then(|| Value::UInt256(Box::new(U256(limbs(bytes)))));
-    let signed256 = || (bytes.len() == 32).then(|| Value::Int256(Box::new(I256(limbs(bytes)))));
-    let converted = match target.base() {
-        DataType::IPv6 | DataType::Uuid => (bytes.len() == 16).then(|| {
+    let converted = match kind {
+        FixedBinaryKind::UuidOrIPv6 => (bytes.len() == 16).then(|| {
             Value::from_u128(u128::from_be_bytes(
-                (&bytes[..]).try_into().expect("sixteen bytes"),
+                bytes.try_into().expect("sixteen bytes"),
             ))
         }),
-        DataType::UInt128 => unsigned128(),
-        DataType::Int128 => signed128(),
-        DataType::UInt256 => unsigned256(),
-        DataType::Int256 => signed256(),
-        _ => None,
+        FixedBinaryKind::UInt128 => (bytes.len() == 16).then(|| {
+            let limbs = limbs(bytes);
+            Value::from_u128(limbs[0] as u128 | (limbs[1] as u128) << 64)
+        }),
+        FixedBinaryKind::Int128 => (bytes.len() == 16).then(|| {
+            let limbs = limbs(bytes);
+            Value::from_i128((limbs[0] as u128 | (limbs[1] as u128) << 64) as i128)
+        }),
+        FixedBinaryKind::UInt256 => {
+            (bytes.len() == 32).then(|| Value::UInt256(Box::new(U256(limbs(bytes)))))
+        }
+        FixedBinaryKind::Int256 => {
+            (bytes.len() == 32).then(|| Value::Int256(Box::new(I256(limbs(bytes)))))
+        }
     };
-    if converted.is_some() {
-        return Ok(converted);
-    }
-    Ok(None)
+    converted.ok_or_else(|| {
+        Error::new(
+            ErrorCode::CannotConvertType,
+            format!("Unexpected fixed-size binary byte length {}", bytes.len()),
+        )
+    })
 }
 
 fn decode_value(array: &ArrayRef, index: usize, ty: &DataType, depth: usize) -> Result<Value> {
@@ -724,12 +919,15 @@ fn decode_value(array: &ArrayRef, index: usize, ty: &DataType, depth: usize) -> 
                     .value(index),
             };
             if matches!(ty.base(), DataType::DateTime(_)) {
-                u64::try_from(value).map(Value::UInt64).map_err(|_| {
-                    Error::new(
-                        ErrorCode::CannotConvertType,
-                        "Arrow timestamp precedes the DateTime epoch",
-                    )
-                })
+                u32::try_from(value)
+                    .map(u64::from)
+                    .map(Value::UInt64)
+                    .map_err(|_| {
+                        Error::new(
+                            ErrorCode::CannotConvertType,
+                            "Arrow timestamp is outside the DateTime range",
+                        )
+                    })
             } else {
                 Ok(Value::Int64(value))
             }
@@ -1514,6 +1712,67 @@ mod float16_tests {
                 Value::Null,
             ],
         ];
+        let batch = to_record_batch(&columns, &rows).unwrap();
+        let binding = Binding::new(&arrow_schema, Some(columns.clone()), None).unwrap();
+        let decoded = binding.rows(&batch).unwrap();
+        assert_eq!(decoded, rows);
+    }
+
+    #[test]
+    fn rejects_invalid_arrow_decimal_precision() {
+        for bad in [ArrowType::Decimal128(0, 0), ArrowType::Decimal256(77, 0)] {
+            let schema = Schema::new(vec![Field::new("d", bad, false)]);
+            let err = from_arrow_schema(&schema).unwrap_err();
+            assert_eq!(err.error_code(), ErrorCode::UnsupportedFeature);
+        }
+    }
+
+    #[test]
+    fn rejects_datetime_timestamp_above_u32_max() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "ts",
+            ArrowType::Timestamp(TimeUnit::Second, Some("UTC".into())),
+            false,
+        )]));
+        let array = Arc::new(
+            TimestampSecondArray::from_iter_values([i64::from(u32::MAX) + 1]).with_timezone("UTC"),
+        ) as ArrayRef;
+        let batch = arrow::record_batch::RecordBatch::try_new(schema.clone(), vec![array]).unwrap();
+        let binding = Binding::new(&schema, None, None).unwrap();
+        let err = binding.rows(&batch).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::CannotConvertType);
+    }
+
+    #[test]
+    fn nested_wide_integers_round_trip_through_arrow_binding() {
+        let columns = vec![
+            InputColumn::new("u128s", DataType::array(DataType::UInt128)),
+            InputColumn::new("i128s", DataType::array(DataType::Int128.make_nullable())),
+            InputColumn::new(
+                "pair",
+                DataType::from_name("Tuple(a UInt256, b String)").unwrap(),
+            ),
+            InputColumn::new("m", DataType::from_name("Map(String, Int256)").unwrap()),
+        ];
+        let arrow_schema = to_arrow_schema(&columns).unwrap();
+        let rows = vec![vec![
+            Value::Array(Box::new([
+                Value::from_u128(42),
+                Value::from_u128(u128::MAX - 5),
+            ])),
+            Value::Array(Box::new([
+                Value::from_i128(-999_999_999_999_999),
+                Value::Null,
+            ])),
+            Value::Tuple(Box::new([
+                Value::UInt256(Box::new(U256([1, 2, 3, 4]))),
+                Value::string("ok"),
+            ])),
+            Value::Map(Box::new([(
+                Value::string("k"),
+                Value::Int256(Box::new(I256::from_i128(-123456789))),
+            )])),
+        ]];
         let batch = to_record_batch(&columns, &rows).unwrap();
         let binding = Binding::new(&arrow_schema, Some(columns.clone()), None).unwrap();
         let decoded = binding.rows(&batch).unwrap();

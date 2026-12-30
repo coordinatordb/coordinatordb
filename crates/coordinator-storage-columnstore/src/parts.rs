@@ -690,6 +690,14 @@ pub struct PartSet {
     mutations_changed: Condvar,
 }
 
+/** A committed transactional `ALTER TABLE` column mutation published atomically in [`PartSet::swap_at_lsn`]. */
+pub(crate) struct TxColumnMutation {
+    pub version: u64,
+    pub create_time: u64,
+    pub commands: Vec<ColumnCommand>,
+    pub texts: Vec<String>,
+}
+
 /** A part ready to take its place: its temporary directory, and what its entry says. */
 pub struct NewPart {
     /** The directory in the table's directory where it was written. */
@@ -1072,6 +1080,7 @@ impl PartSet {
         replaced: &[PartName],
         lineage: Vec<((u64, u64, u32), LineageEvent)>,
         new_shape: Option<Arc<TableShape>>,
+        column_mutations: Vec<TxColumnMutation>,
         release_pins: &[PartName],
     ) {
         let now = unix_seconds();
@@ -1095,6 +1104,28 @@ impl PartSet {
         inner.outdated.extend(outdated);
         if let Some(shape) = new_shape {
             inner.shape = Some(shape);
+        }
+        let has_col_mutations = !column_mutations.is_empty();
+        for cm in column_mutations {
+            inner.mutations.insert(
+                cm.version,
+                MutationEntry {
+                    version: cm.version,
+                    create_time: cm.create_time,
+                    texts: cm.texts,
+                    current_database: String::new(),
+                    body: Body::Columns(cm.commands),
+                    committed: false,
+                    done: false,
+                    finish_time: 0,
+                    fail: None,
+                    before: None,
+                    before_shape: None,
+                },
+            );
+        }
+        if has_col_mutations {
+            inner.rebuild_pending();
         }
         for (key, event) in lineage {
             inner.lineage_log.entry(key).or_default().push(event);

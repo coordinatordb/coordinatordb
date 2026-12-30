@@ -637,6 +637,8 @@ impl RegrState {
             RegrKind::R2 => {
                 if self.m2_x == 0.0 {
                     Value::Null
+                } else if self.m2_x.is_nan() || self.c_xy.is_nan() {
+                    Value::Float64(f64::NAN)
                 } else if self.m2_y == 0.0 {
                     Value::Float64(1.0)
                 } else {
@@ -674,7 +676,29 @@ impl AggregateFunction for RegrAgg {
             ))
         };
         if self.kind == RegrKind::Count {
-            // `regr_count` returns 0 (never NULL) even when inputs are Nullable.
+            // `regr_count` always returns a non-nullable UInt64 count (0 when either input
+            // is NULL-typed), never NULL, while still validating the other argument's type.
+            let stripped: Vec<DataType> = args
+                .iter()
+                .map(|t| t.storage_type().remove_low_cardinality_recursive())
+                .collect();
+            if stripped.iter().any(DataType::is_only_null) {
+                for ty in &stripped {
+                    if !ty.is_only_null() {
+                        let inner = ty.remove_nullable();
+                        if !(inner.is_number() || inner.is_decimal()) {
+                            return Err(crate::signature::illegal_aggregate_argument(name, inner));
+                        }
+                    }
+                }
+                return Ok(BoundAggregate {
+                    return_type: DataType::UInt64,
+                    kernel: Arc::new(RegrKernel {
+                        kind: RegrKind::Count,
+                        scales: [None, None],
+                    }),
+                });
+            }
             super::bind_skipping_nulls_legacy(args, bind_inner)
         } else {
             super::bind_skipping_nulls(args, bind_inner)
@@ -965,6 +989,60 @@ mod tests {
                 - 1.0)
                 .abs()
                 < 1e-12
+        );
+    }
+
+    #[test]
+    fn regr_count_with_null_literal_returns_zero_uint64_and_validates_other_arg() {
+        let rows = vec![vec![Value::Null, Value::Int64(1)]];
+        let (val, ty) = aggregate("regr_count", &["Nullable(Nothing)", "Int64"], &rows).unwrap();
+        assert_eq!(ty, DataType::UInt64);
+        assert_eq!(val, Value::UInt64(0));
+
+        let err = aggregate("regr_count", &["Nullable(Nothing)", "String"], &[]).unwrap_err();
+        assert_eq!(
+            err.error_code(),
+            coordinator_types::ErrorCode::IllegalTypeOfArgument
+        );
+    }
+
+    #[test]
+    fn regr_r2_propagates_nan_instead_of_returning_one_for_constant_y() {
+        let horizontal = vec![
+            vec![Value::Float64(5.0), Value::Float64(1.0)],
+            vec![Value::Float64(5.0), Value::Float64(2.0)],
+        ];
+        assert_eq!(
+            aggregate("regr_r2", &["Float64", "Float64"], &horizontal)
+                .unwrap()
+                .0,
+            Value::Float64(1.0)
+        );
+
+        let with_nan = vec![
+            vec![Value::Float64(5.0), Value::Float64(1.0)],
+            vec![Value::Float64(5.0), Value::Float64(f64::NAN)],
+        ];
+        assert!(
+            aggregate("regr_r2", &["Float64", "Float64"], &with_nan)
+                .unwrap()
+                .0
+                .as_f64()
+                .unwrap()
+                .is_nan()
+        );
+
+        let with_inf = vec![
+            vec![Value::Float64(5.0), Value::Float64(1.0)],
+            vec![Value::Float64(5.0), Value::Float64(f64::INFINITY)],
+        ];
+        assert!(
+            aggregate("regr_r2", &["Float64", "Float64"], &with_inf)
+                .unwrap()
+                .0
+                .as_f64()
+                .unwrap()
+                .is_nan()
         );
     }
 }

@@ -393,11 +393,9 @@ impl NodeCoordinator {
             &plan.select_settings,
         );
         let eff = effective_search_settings(&merged_settings);
-        let deadline = if eff.max_query_time > 0 {
-            Some(Instant::now() + Duration::from_secs(eff.max_query_time))
-        } else {
-            None
-        };
+        let deadline = (eff.max_query_time > 0)
+            .then(|| Instant::now().checked_add(Duration::from_secs(eff.max_query_time)))
+            .flatten();
         let snapshot_ttl_ms = if eff.max_query_time > 0 {
             eff.max_query_time
                 .saturating_mul(1000)
@@ -694,6 +692,7 @@ impl NodeCoordinator {
         }
 
         let mut fatal_err: Option<Error> = None;
+        let mut any_shard_skipped = false;
         let mut requests = Vec::with_capacity(remote_shards.len());
         let mut shard_meta: Vec<StatsShardMeta<'_>> = Vec::with_capacity(remote_shards.len());
 
@@ -718,6 +717,7 @@ impl NodeCoordinator {
                 active_members.push(Arc::clone(member));
             }
             if active_endpoints.is_empty() {
+                any_shard_skipped = true;
                 if self.config.on_node_error == OnNodeError::Fail && fatal_err.is_none() {
                     fatal_err = Some(skipped_err.unwrap_or_else(|| {
                         Error::new(
@@ -757,33 +757,15 @@ impl NodeCoordinator {
         let remote_outcomes = pending.wait();
 
         check_deadline(deadline)?;
-        let local_stats = local_stats_res?;
 
         let mut merged_per_probe: Vec<Bm25TermStats> = vec![Bm25TermStats::default(); probe_count];
-        let mut all_shards_reported = vec![true; probe_count];
+        let mut all_shards_reported = vec![!any_shard_skipped; probe_count];
         let mut shard_metrics: Vec<ShardStageMetrics> = if telemetry.is_some() {
             Vec::with_capacity(1 + remote_outcomes.len())
         } else {
             Vec::new()
         };
-
-        let mut local_docs = 0u64;
-        for (idx, opt_stats) in local_stats.into_iter().enumerate().take(probe_count) {
-            if let Some(st) = opt_stats {
-                local_docs = local_docs.max(st.total_docs);
-                merged_per_probe[idx].merge_from(&st);
-            } else {
-                all_shards_reported[idx] = false;
-            }
-        }
-        if telemetry.is_some() {
-            shard_metrics.push(ShardStageMetrics {
-                shard_id: local_shard_id.to_owned(),
-                wall_ms: ns_to_ms(local_ns),
-                rows: local_docs,
-                wire_bytes: 0,
-            });
-        }
+        let mut any_remote_found = false;
 
         for (
             StatsShardMeta {
@@ -812,6 +794,7 @@ impl NodeCoordinator {
             }
             match outcome.result {
                 Ok(Some(resp)) => {
+                    any_remote_found = true;
                     if let Some(idx) = outcome.answered_index
                         && (idx > 0 || skipped_err.is_some())
                         && let Some(id) = &outcome.answered_id
@@ -856,6 +839,7 @@ impl NodeCoordinator {
                     }
                 }
                 Err(err) => {
+                    all_shards_reported.fill(false);
                     if (!is_transport_error(&err) || self.config.on_node_error == OnNodeError::Fail)
                         && fatal_err.is_none()
                     {
@@ -863,6 +847,47 @@ impl NodeCoordinator {
                     }
                 }
             }
+        }
+
+        // Mirror Step B's missing-object handling: if the local shard does not hold the table
+        // yet while remote shards do, treat local corpus contribution as 0 docs.
+        match local_stats_res {
+            Ok(local_stats) => {
+                let mut local_docs = 0u64;
+                for (idx, opt_stats) in local_stats.into_iter().enumerate().take(probe_count) {
+                    if let Some(st) = opt_stats {
+                        local_docs = local_docs.max(st.total_docs);
+                        merged_per_probe[idx].merge_from(&st);
+                    } else {
+                        all_shards_reported[idx] = false;
+                    }
+                }
+                if telemetry.is_some() {
+                    shard_metrics.insert(
+                        0,
+                        ShardStageMetrics {
+                            shard_id: local_shard_id.to_owned(),
+                            wall_ms: ns_to_ms(local_ns),
+                            rows: local_docs,
+                            wire_bytes: 0,
+                        },
+                    );
+                }
+            }
+            Err(err) if is_missing_object_error(&err) && any_remote_found => {
+                if telemetry.is_some() {
+                    shard_metrics.insert(
+                        0,
+                        ShardStageMetrics {
+                            shard_id: local_shard_id.to_owned(),
+                            wall_ms: ns_to_ms(local_ns),
+                            rows: 0,
+                            wire_bytes: 0,
+                        },
+                    );
+                }
+            }
+            Err(err) => return Err(err),
         }
 
         if let Some(err) = fatal_err {
@@ -1687,7 +1712,18 @@ fn merge_single_branch(
                         "search ORDER BY column '{name}' not found in Phase-1 schema"
                     ))
                 })?,
-            SearchSortTarget::Hidden(h) => visible_p1_cols + *h,
+            SearchSortTarget::Hidden(h) => {
+                let idx = visible_p1_cols + *h;
+                if idx >= expected_p1_cols {
+                    return Err(Error::new(
+                        ErrorCode::ProtocolError,
+                        format!(
+                            "search hidden sort column index {idx} out of bounds ({expected_p1_cols} columns)"
+                        ),
+                    ));
+                }
+                idx
+            }
         };
         sort_keys.push((idx, *order));
     }
@@ -3751,5 +3787,249 @@ mod tests {
                 .join("\n");
             assert!(text.contains(needle), "missing {needle} in:\n{text}");
         }
+    }
+
+    #[test]
+    fn huge_max_query_time_and_missing_local_table_with_bm25_global_idf_succeed() {
+        struct RemoteOnlyTransport;
+        impl NodeTransport for RemoteOnlyTransport {
+            fn probe_status(&self, _: &NodeEndpoint) -> Result<NodeStatusInfo, Error> {
+                Ok(NodeStatusInfo::default())
+            }
+            fn query(
+                &self,
+                _: &NodeEndpoint,
+                _: &str,
+                _: &str,
+                _: &[Setting],
+            ) -> Result<QueryResult, Error> {
+                unreachable!()
+            }
+            fn begin_insert(
+                &self,
+                _: &NodeEndpoint,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &[Setting],
+            ) -> Result<Box<dyn RemoteInsertStream>, Error> {
+                unreachable!()
+            }
+            fn supports_search_rpc(&self) -> bool {
+                true
+            }
+            fn search_term_stats(
+                &self,
+                _: &NodeEndpoint,
+                _: &SearchTermStatsRequest,
+            ) -> Result<SearchTermStatsResponse, Error> {
+                Ok(SearchTermStatsResponse {
+                    stats: vec![Some(Bm25TermStatsDto {
+                        total_docs: 3,
+                        total_field_tokens: 30,
+                        term_doc_freqs: BTreeMap::from([("rust".to_owned(), 2)]),
+                    })],
+                })
+            }
+            fn search_scatter(
+                &self,
+                _: &NodeEndpoint,
+                _: &SearchScatterRequest,
+            ) -> Result<SearchScatterResponse, Error> {
+                Ok(SearchScatterResponse {
+                    snapshot_token: 0,
+                    branches: vec![SearchScatterBranchResult {
+                        branch_id: 0,
+                        columns: vec!["id".to_owned(), "score".to_owned()],
+                        types: vec![DataType::UInt64, DataType::Float64],
+                        has_row_locator: false,
+                        blocks: vec![make_block(
+                            vec![DataType::UInt64, DataType::Float64],
+                            vec![vec![Value::UInt64(9), Value::Float64(4.2)]],
+                        )],
+                    }],
+                    wire_bytes: 32,
+                })
+            }
+        }
+
+        struct MissingLocalTable;
+        impl LocalExecutor for MissingLocalTable {
+            fn current_database(&self) -> &str {
+                "default"
+            }
+            fn has_temporary_object(&self, _: &str) -> bool {
+                false
+            }
+            fn table_def(&self, _: &str, _: &str) -> Option<TableDef> {
+                None
+            }
+            fn query_local(&mut self, _: &str, _: &[Setting]) -> Result<QueryResult, Error> {
+                unreachable!()
+            }
+            fn insert_local_tsv(&mut self, _: &str, _: &[u8], _: &[Setting]) -> Result<(), Error> {
+                unreachable!()
+            }
+            fn collect_bm25_term_stats(
+                &mut self,
+                _: &str,
+                table: &str,
+                _: &[(String, String)],
+            ) -> Result<Vec<Option<Bm25TermStats>>, Error> {
+                Err(Error::new(
+                    ErrorCode::UnknownTable,
+                    format!("Unknown table {table}"),
+                ))
+            }
+            fn execute_search_scatter(
+                &mut self,
+                _: &str,
+                table: &str,
+                _: &[SearchScatterBranch],
+                _: &[Setting],
+                _: Option<Arc<Bm25GlobalStats>>,
+                _: bool,
+                _: u64,
+            ) -> Result<SearchScatterResponse, Error> {
+                Err(Error::new(
+                    ErrorCode::UnknownTable,
+                    format!("Unknown table {table}"),
+                ))
+            }
+        }
+
+        let coord = NodeCoordinator::start(
+            test_config_with_remote(&["node-1"]),
+            "0.1.44",
+            Arc::new(RemoteOnlyTransport),
+            Arc::new(NoopDiskProbe),
+            Arc::new(|_, _| {}),
+        );
+        let mut local = MissingLocalTable;
+        // Huge `max_query_time` must not panic, and missing local table must succeed using remote shard.
+        let sql = "SELECT id, bm25(body, 'rust') AS score FROM docs ORDER BY score DESC LIMIT 5 SETTINGS bm25_global_idf = 1, distributed_search_two_phase = 0, max_query_time = 10000000000000";
+        let res = coord.execute_query(&mut local, sql, &[]).expect("search");
+        assert_eq!(res.rows.len(), 1);
+        assert_eq!(res.rows[0][0], Value::UInt64(9));
+    }
+
+    #[test]
+    fn skipped_remote_shard_in_step_a_does_not_short_circuit_empty_corpus() {
+        struct FailStatsServeScatterTransport {
+            scatter_calls: AtomicUsize,
+        }
+        impl NodeTransport for FailStatsServeScatterTransport {
+            fn probe_status(&self, _: &NodeEndpoint) -> Result<NodeStatusInfo, Error> {
+                Ok(NodeStatusInfo::default())
+            }
+            fn query(
+                &self,
+                _: &NodeEndpoint,
+                _: &str,
+                _: &str,
+                _: &[Setting],
+            ) -> Result<QueryResult, Error> {
+                unreachable!()
+            }
+            fn begin_insert(
+                &self,
+                _: &NodeEndpoint,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &[Setting],
+            ) -> Result<Box<dyn RemoteInsertStream>, Error> {
+                unreachable!()
+            }
+            fn supports_search_rpc(&self) -> bool {
+                true
+            }
+            fn search_term_stats(
+                &self,
+                _: &NodeEndpoint,
+                _: &SearchTermStatsRequest,
+            ) -> Result<SearchTermStatsResponse, Error> {
+                Err(Error::new(ErrorCode::IoError, "transient disconnect"))
+            }
+            fn search_scatter(
+                &self,
+                _: &NodeEndpoint,
+                _: &SearchScatterRequest,
+            ) -> Result<SearchScatterResponse, Error> {
+                self.scatter_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                Ok(SearchScatterResponse::default())
+            }
+        }
+
+        struct EmptyLocalShard {
+            scatter_calls: AtomicUsize,
+        }
+        impl LocalExecutor for EmptyLocalShard {
+            fn current_database(&self) -> &str {
+                "default"
+            }
+            fn has_temporary_object(&self, _: &str) -> bool {
+                false
+            }
+            fn table_def(&self, _: &str, _: &str) -> Option<TableDef> {
+                Some(docs_table_def())
+            }
+            fn query_local(&mut self, _: &str, _: &[Setting]) -> Result<QueryResult, Error> {
+                unreachable!()
+            }
+            fn insert_local_tsv(&mut self, _: &str, _: &[u8], _: &[Setting]) -> Result<(), Error> {
+                unreachable!()
+            }
+            fn collect_bm25_term_stats(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &[(String, String)],
+            ) -> Result<Vec<Option<Bm25TermStats>>, Error> {
+                Ok(vec![Some(Bm25TermStats::default())])
+            }
+            fn execute_search_scatter(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &[SearchScatterBranch],
+                _: &[Setting],
+                _: Option<Arc<Bm25GlobalStats>>,
+                _: bool,
+                _: u64,
+            ) -> Result<SearchScatterResponse, Error> {
+                self.scatter_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                Ok(SearchScatterResponse {
+                    snapshot_token: 0,
+                    branches: vec![SearchScatterBranchResult {
+                        branch_id: 0,
+                        columns: vec!["id".to_owned(), "score".to_owned()],
+                        types: vec![DataType::UInt64, DataType::Float64],
+                        has_row_locator: false,
+                        blocks: Vec::new(),
+                    }],
+                    wire_bytes: 0,
+                })
+            }
+        }
+
+        let transport = Arc::new(FailStatsServeScatterTransport {
+            scatter_calls: AtomicUsize::new(0),
+        });
+        let coord = NodeCoordinator::start(
+            test_config_with_remote(&["node-1"]),
+            "0.1.44",
+            Arc::clone(&transport) as Arc<dyn NodeTransport>,
+            Arc::new(NoopDiskProbe),
+            Arc::new(|_, _| {}),
+        );
+        let mut local = EmptyLocalShard {
+            scatter_calls: AtomicUsize::new(0),
+        };
+        let sql = "SELECT id, bm25(body, 'rust') AS score FROM docs ORDER BY score DESC LIMIT 5 SETTINGS bm25_global_idf = 1, distributed_search_two_phase = 0";
+        let res = coord.execute_query(&mut local, sql, &[]).expect("search");
+        assert!(res.rows.is_empty());
+        // Step B must still run because Step A did not receive stats from every shard.
+        assert_eq!(local.scatter_calls.load(AtomicOrdering::SeqCst), 1);
     }
 }

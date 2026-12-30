@@ -6015,5 +6015,101 @@ mod tests {
                 .unwrap_err();
             assert_eq!(cancelled.error_code(), ErrorCode::QueryWasCancelled);
         }
+
+        #[test]
+        fn bm25_term_stats_and_search_cover_unmaterialized_and_mixed_parts() {
+            use coordinator_storage::TextScan;
+
+            let engine = ColumnStoreEngine::new();
+            let memory = MemoryTracker::unlimited();
+            let files: Arc<dyn FileStore> = Arc::new(MemFiles::new());
+            files
+                .caches()
+                .get::<SkipCompilerSlot>()
+                .set(Arc::new(SimpleSkipCompiler));
+            let state = EngineState::new(Arc::clone(&files));
+
+            // Part 0 written before the full-text index existed (no materialized index blocks).
+            let def_before = parse_table(
+                "CREATE TABLE docs (id UInt64, body String) ENGINE = ColumnStore ORDER BY id SETTINGS index_step = 4",
+                401,
+                vec![0],
+            );
+            insert_part(
+                &engine,
+                &files,
+                &def_before,
+                vec![
+                    vec![Value::UInt64(1), Value::string("alpha beta")],
+                    vec![Value::UInt64(2), Value::string("alpha gamma")],
+                    vec![Value::UInt64(3), Value::string("delta")],
+                ],
+            );
+
+            // Simulate ALTER TABLE ADD INDEX before MATERIALIZE INDEX.
+            let def_after = parse_table(
+                "CREATE TABLE docs (id UInt64, body String, INDEX idx_txt body TYPE full_text('simple') GRANULARITY 4) ENGINE = ColumnStore ORDER BY id SETTINGS index_step = 4",
+                401,
+                vec![0],
+            );
+            let txt_id = def_after.skipping_indexes()[0].id;
+            let table_unmat = engine.open_table(&state, &def_after, &[]).unwrap();
+
+            let stats_unmat = table_unmat
+                .bm25_term_stats(ReadCtx::new(&files), txt_id, "alpha beta")
+                .unwrap()
+                .expect("bm25_term_stats must cover unmaterialized parts");
+            assert_eq!(stats_unmat.total_docs, 3);
+            assert_eq!(stats_unmat.total_field_tokens, 5);
+            assert_eq!(stats_unmat.term_doc_freqs.get("alpha"), Some(&2));
+            assert_eq!(stats_unmat.term_doc_freqs.get("beta"), Some(&1));
+
+            // Passing those global_stats back must return all 2 matches (never empty-corpus short-circuit).
+            let morsels = table_unmat
+                .parallel_vector_scan(
+                    ReadCtx::new(&files),
+                    &ScanRequest {
+                        text: Some(TextScan {
+                            index: txt_id,
+                            query: "alpha beta",
+                            candidates: 10,
+                            global_stats: Some(&stats_unmat),
+                        }),
+                        ..ScanRequest::default()
+                    },
+                    8,
+                )
+                .unwrap()
+                .unwrap();
+            let mut found = 0usize;
+            for m in 0..morsels.len() {
+                let mut cur = morsels.open_candidates(m, &[], &memory).unwrap();
+                while let Some(c) = cur.next_candidate().unwrap() {
+                    assert!(c.distance > 0.0);
+                    found += 1;
+                }
+            }
+            assert_eq!(found, 2);
+
+            // Insert Part 1 with materialized full-text index blocks; stats must combine both parts.
+            insert_part(
+                &engine,
+                &files,
+                &def_after,
+                vec![
+                    vec![Value::UInt64(4), Value::string("beta epsilon")],
+                    vec![Value::UInt64(5), Value::string("zeta")],
+                ],
+            );
+            let table_mixed = engine.open_table(&state, &def_after, &[]).unwrap();
+            let stats_mixed = table_mixed
+                .bm25_term_stats(ReadCtx::new(&files), txt_id, "alpha beta")
+                .unwrap()
+                .unwrap();
+            assert_eq!(stats_mixed.total_docs, 5);
+            assert_eq!(stats_mixed.total_field_tokens, 8);
+            assert_eq!(stats_mixed.term_doc_freqs.get("alpha"), Some(&2));
+            assert_eq!(stats_mixed.term_doc_freqs.get("beta"), Some(&2));
+        }
     }
 }

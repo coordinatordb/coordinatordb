@@ -467,7 +467,6 @@ impl PreparedFunction {
                     && let (ResolvedBound::Preceding(offset), ResolvedBound::CurrentRow) =
                         (&frame.start, &frame.end)
                     && let [key] = wf.order_by.as_slice()
-                    && let Some(offset) = frame::numeric_f64(offset)
                     && part.preceding_counts(offset, key.desc, &mut output)
                 {
                     continue;
@@ -1650,6 +1649,15 @@ pub(super) fn visit_unsigned_window_keys(
         }
         Ok(())
     }
+    if let Column::Constant { value, rows, .. } = column {
+        let key = value
+            .as_u64()
+            .ok_or_else(|| Error::internal("expected unsigned window key"))?;
+        for row in 0..*rows {
+            visit(row, key)?;
+        }
+        return Ok(());
+    }
     if let Some((buffer, selection)) = column.buffer() {
         match buffer.view().values {
             ColumnView::UInt8(values) => return walk(values, selection, &mut visit),
@@ -1660,9 +1668,64 @@ pub(super) fn visit_unsigned_window_keys(
         }
     }
     for row in 0..column.len() {
-        visit(row, column.as_u64(row).expect("unsigned window key"))?;
+        let key = column
+            .as_u64(row)
+            .ok_or_else(|| Error::internal("expected unsigned window key"))?;
+        visit(row, key)?;
     }
     Ok(())
+}
+
+/** Borrowed zero-copy view over a non-null `Float64` column (buffered or constant). */
+#[derive(Clone, Copy)]
+pub(super) enum Float64Column<'a> {
+    Contiguous(&'a [f64]),
+    Indexed(&'a [f64], &'a RowSelection),
+    Constant(f64),
+}
+
+impl<'a> Float64Column<'a> {
+    /**
+     * Extract a typed `Float64` reader from a buffered or constant column.
+     *
+     * # Errors
+     *
+     * Returns `INTERNAL_ERROR` if `column` does not hold non-null `Float64` values.
+     */
+    pub(super) fn from_column(column: &'a Column, label: &'static str) -> Result<Self> {
+        if let Some((buf, sel)) = column.buffer() {
+            let ColumnView::Float64(slice) = buf.view().values else {
+                return Err(Error::internal(format!("expected Float64 {label}")));
+            };
+            if let Some(contig) = sel.contiguous(slice) {
+                return Ok(Self::Contiguous(contig));
+            }
+            return Ok(Self::Indexed(slice, sel));
+        }
+        let Some(v) = column.as_f64(0) else {
+            return Err(Error::internal(format!("expected Float64 {label}")));
+        };
+        Ok(Self::Constant(v))
+    }
+
+    /** Contiguous dense slice when the column is buffered without indirection. */
+    #[inline]
+    pub(super) fn contiguous(&self) -> Option<&'a [f64]> {
+        match self {
+            Self::Contiguous(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /** Value at logical row `row`. */
+    #[inline]
+    pub(super) fn get(&self, row: usize) -> f64 {
+        match self {
+            Self::Contiguous(s) => s[row],
+            Self::Indexed(s, sel) => s[sel.source_row(row)],
+            Self::Constant(v) => *v,
+        }
+    }
 }
 
 #[inline]

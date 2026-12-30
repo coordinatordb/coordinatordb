@@ -62,8 +62,18 @@ pub(crate) fn build(greatest: bool, call: &Call, args: &[DataType]) -> Result<(B
         })
         .collect::<Result<_>>()?;
     let numbers = matches!(args, [a, b] if is_number(a) && is_number(b));
-    let body = if numbers {
-        two_numbers(greatest, args, casters, result.clone())
+    let exact_u64_i64 = matches!(
+        args,
+        [a, b]
+            if matches!(
+                (a.remove_nullable(), b.remove_nullable()),
+                (DataType::UInt64, DataType::Int64) | (DataType::Int64, DataType::UInt64)
+            )
+    );
+    let body = if exact_u64_i64 {
+        two_u64_i64(greatest, casters)
+    } else if numbers {
+        two_numbers(greatest, casters, result.clone())
     } else {
         generic(greatest, casters, result.clone(), call.collation)
     };
@@ -95,12 +105,13 @@ impl Conversion {
      * `from` to `to`.
      */
     fn new(from: &DataType, to: &DataType) -> Result<Conversion> {
-        match (from, to) {
+        let base_from = from.remove_nullable();
+        match (base_from, to.remove_nullable()) {
             (
                 DataType::UInt128 | DataType::UInt256 | DataType::Int128 | DataType::Int256,
                 DataType::Decimal { precision, scale },
             ) => {
-                let signed = matches!(from, DataType::Int128 | DataType::Int256);
+                let signed = matches!(base_from, DataType::Int128 | DataType::Int256);
                 Ok(Conversion::WideToDecimal {
                     signed,
                     width: DecimalWidth::of_precision(*precision),
@@ -128,6 +139,9 @@ impl Conversion {
                 scale,
             } => (*signed, *width, *scale),
         };
+        if v.is_null() {
+            return Ok(Value::Null);
+        }
         let n = if signed {
             v.as_i256()
         } else {
@@ -160,55 +174,67 @@ fn is_number(t: &DataType) -> bool {
 }
 
 /**
- * Two numbers, the engine's `GreatestBaseImpl`/`LeastBaseImpl`: both converted, then
- * `a > b ? a : b`; for `UInt64` with `Int64` (`GreatestSpecialImpl`), the exact
- * comparison of the values as they are.
+ * Two `UInt64`/`Int64` arguments (nullable or not): compare exact `i128` values before
+ * converting the winner so a negative `Int64` never wraps to `UInt64::MAX` under `greatest`,
+ * and a large `UInt64` never wraps negative under `least`.
  */
-fn two_numbers(
-    greatest: bool,
-    args: &[DataType],
-    casters: Vec<Option<Conversion>>,
-    result: DataType,
-) -> Body {
+fn two_u64_i64(greatest: bool, casters: Vec<Option<Conversion>>) -> Body {
+    let [Some(a), Some(b)] = <[Option<Conversion>; 2]>::try_from(casters)
+        .unwrap_or_else(|_| unreachable!("two arguments"))
+    else {
+        unreachable!("UInt64/Int64 arguments are never Nothing")
+    };
+    let want = if greatest {
+        Ordering::Greater
+    } else {
+        Ordering::Less
+    };
+    body(
+        move |values| match (values[0].is_null(), values[1].is_null()) {
+            (true, true) => Ok(Value::Null),
+            (true, false) => b.cast(values[1].clone()),
+            (false, true) => a.cast(values[0].clone()),
+            (false, false) => {
+                if wide(&values[0]).cmp(&wide(&values[1])) == want {
+                    a.cast(values[0].clone())
+                } else {
+                    b.cast(values[1].clone())
+                }
+            }
+        },
+    )
+}
+
+/**
+ * Two non-nullable numbers: both converted to the result type, then `a > b ? a : b`
+ * (or `<` for `least`).
+ */
+fn two_numbers(greatest: bool, casters: Vec<Option<Conversion>>, result: DataType) -> Body {
     let [Some(a), Some(b)] = <[Option<Conversion>; 2]>::try_from(casters)
         .unwrap_or_else(|_| unreachable!("two numbers"))
     else {
         unreachable!("a number is never NULL")
     };
-    let exact = matches!(
-        (&args[0], &args[1]),
-        (DataType::UInt64, DataType::Int64) | (DataType::Int64, DataType::UInt64)
-    );
     let want = if greatest {
         Ordering::Greater
     } else {
         Ordering::Less
     };
     body(move |values| {
-        let first_wins = if exact {
-            wide(&values[0]).cmp(&wide(&values[1])) == want
-        } else {
-            let (x, y) = (a.cast(values[0].clone())?, b.cast(values[1].clone())?);
-            match (&x, &y) {
-                // C++'s `>` and `<`: false when either side is NaN, so the right side
-                // wins then, and -0 equals 0.
-                (Value::Float64(x), Value::Float64(y)) => {
-                    if greatest {
-                        x > y
-                    } else {
-                        x < y
-                    }
-                }
-                _ => {
-                    compare_values(&result, &x, &y, NullOrder::Greatest, Collation::Binary) == want
+        let (x, y) = (a.cast(values[0].clone())?, b.cast(values[1].clone())?);
+        let first_wins = match (&x, &y) {
+            // IEEE `>` and `<`: false when either side is NaN, so the right side
+            // wins then, and -0 equals 0.
+            (Value::Float64(x), Value::Float64(y)) => {
+                if greatest {
+                    x > y
+                } else {
+                    x < y
                 }
             }
+            _ => compare_values(&result, &x, &y, NullOrder::Greatest, Collation::Binary) == want,
         };
-        if first_wins {
-            a.cast(values[0].clone())
-        } else {
-            b.cast(values[1].clone())
-        }
+        Ok(if first_wins { x } else { y })
     })
 }
 
@@ -255,4 +281,83 @@ fn generic(
         }
         Ok(best.unwrap_or(Value::Null))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use coordinator_types::{DataType, ErrorCode, Value};
+
+    use crate::testing::{call, column};
+
+    #[test]
+    fn nullable_u64_and_i64_compare_without_wrapping() {
+        let (v, ty) = call(
+            "greatest",
+            &[
+                column("UInt64", Value::UInt64(5)),
+                column("Int64", Value::Int64(-1)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(ty, DataType::UInt64);
+        assert_eq!(v, Value::UInt64(5));
+
+        let (v, ty) = call(
+            "least",
+            &[
+                column("UInt64", Value::UInt64(u64::MAX)),
+                column("Int64", Value::Int64(5)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(ty, DataType::Int64);
+        assert_eq!(v, Value::Int64(5));
+
+        // Nullable(UInt64) with Int64 has no strict least supertype per `extremum_result_type`.
+        let err = call(
+            "greatest",
+            &[
+                column("Nullable(UInt64)", Value::UInt64(5)),
+                column("Int64", Value::Int64(-1)),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::NoCommonType);
+    }
+
+    #[test]
+    fn nullable_wide_integer_and_decimal_convert_without_error() {
+        let (v, ty) = call(
+            "greatest",
+            &[
+                column("UInt128", Value::from_u128(10)),
+                column("Decimal(9, 2)", Value::Int64(150)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(ty, DataType::from_name("Decimal(9, 2)").unwrap());
+        assert_eq!(v, Value::Int64(1000));
+
+        let (v, ty) = call(
+            "greatest",
+            &[
+                column("Nullable(Int32)", Value::Null),
+                column("Decimal(9, 2)", Value::Int64(150)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(ty, DataType::from_name("Nullable(Decimal(18, 2))").unwrap());
+        assert_eq!(v, Value::Int64(150));
+
+        let (v, ty) = call(
+            "least",
+            &[
+                column("Nullable(Int32)", Value::Int64(-5)),
+                column("Nullable(Decimal(9, 2))", Value::Int64(-725)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(ty, DataType::from_name("Nullable(Decimal(18, 2))").unwrap());
+        assert_eq!(v, Value::Int64(-725));
+    }
 }

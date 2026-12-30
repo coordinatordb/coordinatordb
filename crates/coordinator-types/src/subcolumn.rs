@@ -105,8 +105,8 @@ enum Step {
     Member { discriminator: u8, default: Value },
     /** The value a `Dynamic` holds when it holds type `ty`, else `default`. */
     DynamicAs { ty: DataType, default: Value },
-    /** The value at a JSON path, NULL when the object has no value there. */
-    JsonPath(Box<str>),
+    /** The value at a JSON path, or `default` when the object has no value there. */
+    JsonPath { path: Box<str>, default: Value },
     /** The value of type `ty` at an undeclared JSON path, else `default`. */
     JsonPathAs {
         path: Box<str>,
@@ -114,7 +114,10 @@ enum Step {
         default: Value,
     },
     /** The paths under the JSON path prefix, with the prefix and its dot removed. */
-    JsonSubObject(Box<str>),
+    JsonSubObject {
+        prefix: Box<str>,
+        typed_defaults: Box<[(Box<str>, Value)]>,
+    },
 }
 
 impl Subcolumn {
@@ -163,7 +166,7 @@ impl Subcolumn {
      */
     pub fn json_leaf_path(&self) -> Option<(&str, Option<&DataType>)> {
         match self.steps.as_ref() {
-            [Step::JsonPath(path)] => Some((path.as_ref(), None)),
+            [Step::JsonPath { path, .. }] => Some((path.as_ref(), None)),
             [
                 Step::JsonPathAs {
                     path,
@@ -359,8 +362,20 @@ fn resolve_json(
             prefix.push('.');
             path_part(part, &mut prefix)?;
         }
-        let ty = DataType::Json(Arc::new(sub_object_def(def, &prefix)));
-        return Some((ty, vec![Step::JsonSubObject(prefix.into())]));
+        let sub_def = sub_object_def(def, &prefix);
+        let typed_defaults = sub_def
+            .typed_paths
+            .iter()
+            .map(|(path, ty)| (path.clone(), ty.default_value()))
+            .collect();
+        let ty = DataType::Json(Arc::new(sub_def));
+        return Some((
+            ty,
+            vec![Step::JsonSubObject {
+                prefix: prefix.into(),
+                typed_defaults,
+            }],
+        ));
     }
     let names = parts
         .iter()
@@ -384,9 +399,15 @@ fn resolve_json(
             let path = path_of(names)?;
             let rest = &parts[names + 1..];
             match declared_type(def, &path) {
-                Some(declared) if declared == *t => {
-                    then(declared.clone(), Step::JsonPath(path.into()), rest, level)
-                }
+                Some(declared) if declared == *t => then(
+                    declared.clone(),
+                    Step::JsonPath {
+                        path: path.into(),
+                        default: declared.default_value(),
+                    },
+                    rest,
+                    level,
+                ),
                 Some(_) => None,
                 None => {
                     let held = (*t).clone();
@@ -414,7 +435,10 @@ fn resolve_json(
                 };
                 if let Some(found) = then(
                     declared.clone(),
-                    Step::JsonPath(path.into()),
+                    Step::JsonPath {
+                        path: path.into(),
+                        default: declared.default_value(),
+                    },
                     &parts[k..],
                     level,
                 ) {
@@ -424,7 +448,13 @@ fn resolve_json(
             let ty = DataType::Dynamic {
                 max_types: def.max_dynamic_types,
             };
-            Some((ty, vec![Step::JsonPath(path_of(names)?.into())]))
+            Some((
+                ty,
+                vec![Step::JsonPath {
+                    path: path_of(names)?.into(),
+                    default: Value::Null,
+                }],
+            ))
         }
     }
 }
@@ -634,9 +664,9 @@ fn apply_step(step: &Step, value: Value) -> Value {
             Value::Dynamic(held) if held.0 == *ty => held.1,
             _ => default.clone(),
         },
-        Step::JsonPath(path) => match value {
-            Value::Json(object) => path_value(*object, path).unwrap_or(Value::Null),
-            _ => Value::Null,
+        Step::JsonPath { path, default } => match value {
+            Value::Json(object) => path_value(*object, path).unwrap_or_else(|| default.clone()),
+            _ => default.clone(),
         },
         Step::JsonPathAs { path, ty, default } => match value {
             Value::Json(object) => match path_value(*object, path) {
@@ -645,17 +675,34 @@ fn apply_step(step: &Step, value: Value) -> Value {
             },
             _ => default.clone(),
         },
-        Step::JsonSubObject(prefix) => match value {
+        Step::JsonSubObject {
+            prefix,
+            typed_defaults,
+        } => match value {
             Value::Json(object) => {
-                let paths = object
+                let mut paths: Vec<(Box<str>, Value)> = object
                     .paths
                     .into_vec()
                     .into_iter()
                     .filter_map(|(path, v)| sub_path(&path, prefix).map(|p| (Box::from(p), v)))
                     .collect();
-                Value::Json(Box::new(JsonObject { paths }))
+                let mut added = false;
+                for (path, default) in typed_defaults.iter() {
+                    if !paths.iter().any(|(existing, _)| existing == path) {
+                        paths.push((path.clone(), default.clone()));
+                        added = true;
+                    }
+                }
+                if added {
+                    paths.sort_by(|a, b| a.0.cmp(&b.0));
+                }
+                Value::Json(Box::new(JsonObject {
+                    paths: paths.into_boxed_slice(),
+                }))
             }
-            _ => Value::Json(Box::default()),
+            _ => Value::Json(Box::new(JsonObject {
+                paths: typed_defaults.clone(),
+            })),
         },
     }
 }
@@ -1097,5 +1144,30 @@ mod tests {
             "0"
         );
         assert_eq!(read(ty, text, &[Name("a"), Name("b"), Name("c")]), "NULL");
+    }
+
+    #[test]
+    fn declared_json_paths_fall_back_to_typed_defaults_when_missing() {
+        let ty = t("JSON(`a.b` UInt8, c String)");
+        let empty = Value::Json(Box::default());
+
+        let path = Subcolumn::resolve(&ty, &[Name("a"), Name("b")]).unwrap();
+        assert_eq!(path.data_type(), &DataType::UInt8);
+        assert_eq!(path.extract(empty.clone()), Value::UInt64(0));
+
+        let typed = Subcolumn::resolve(&ty, &[Name("c"), Typed(&DataType::String)]).unwrap();
+        assert_eq!(typed.data_type(), &DataType::String);
+        assert_eq!(typed.extract(empty.clone()), Value::string(""));
+
+        let sub = Subcolumn::resolve(&ty, &[SubObject("a")]).unwrap();
+        assert_eq!(
+            sub.extract(empty),
+            Value::Json(Box::new(JsonObject {
+                paths: Box::new([("b".into(), Value::UInt64(0))]),
+            }))
+        );
+
+        let undeclared = Subcolumn::resolve(&ty, &[Name("missing")]).unwrap();
+        assert_eq!(undeclared.extract(Value::Json(Box::default())), Value::Null);
     }
 }

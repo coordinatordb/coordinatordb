@@ -261,7 +261,11 @@ impl BinnedHeatmap {
         let base = (y_bin * self.x_count + x_bin) * self.series_count;
         self.cells
             .get(base..base + self.series_count)
-            .map_or(0.0, |slice| slice.iter().sum())
+            .map_or(0.0, |slice| {
+                slice
+                    .iter()
+                    .fold(0.0_f64, |acc, &weight| checked_add_bounded(acc, weight))
+            })
     }
 }
 
@@ -326,12 +330,14 @@ impl HeatmapChart {
             };
             let s_idx = sample.series_idx.min(series_count - 1);
             let offset = (yb * x_count + xb) * series_count + s_idx;
-            cells[offset] += sample.weight;
+            cells[offset] = checked_add_bounded(cells[offset], sample.weight);
         }
 
         let mut max_cell_total = 0.0_f64;
         for tile in cells.chunks_exact(series_count) {
-            let total: f64 = tile.iter().sum();
+            let total = tile
+                .iter()
+                .fold(0.0_f64, |acc, &weight| checked_add_bounded(acc, weight));
             if total > max_cell_total {
                 max_cell_total = total;
             }
@@ -3744,6 +3750,44 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err.error_code(), ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn heatmap_bin_bounds_large_weight_sums_without_overflow() {
+        let hm = HeatmapChart {
+            x_kind: XAxisKind::Numeric,
+            x_label: "x".to_owned(),
+            y_axis: HeatmapYAxis::SingleStripe,
+            value_label: String::new(),
+            series_names: vec!["a".to_owned(), "b".to_owned()],
+            samples: vec![
+                HeatmapSample {
+                    x: 1.0,
+                    y: HeatmapYVal::None,
+                    series_idx: 0,
+                    weight: MAX_MAGNITUDE,
+                },
+                HeatmapSample {
+                    x: 1.0,
+                    y: HeatmapYVal::None,
+                    series_idx: 0,
+                    weight: MAX_MAGNITUDE,
+                },
+                HeatmapSample {
+                    x: 1.0,
+                    y: HeatmapYVal::None,
+                    series_idx: 1,
+                    weight: MAX_MAGNITUDE,
+                },
+            ],
+        };
+        let binned = hm.bin(10, 10);
+        assert!(binned.max_cell_total.is_finite());
+        assert_eq!(binned.max_cell_total, MAX_MAGNITUDE);
+        let total = binned.cell_total(0, 0);
+        assert!(total.is_finite());
+        assert_eq!(total, MAX_MAGNITUDE);
+        assert_eq!(total / binned.max_cell_total, 1.0);
     }
 
     #[test]

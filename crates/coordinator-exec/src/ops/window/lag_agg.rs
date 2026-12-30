@@ -17,7 +17,7 @@ use crate::ops::parallel::WorkerCtx;
 use crate::pipeline::Processor;
 use crate::runtime::Runtime;
 
-use super::engine::{unsigned_window_key, visit_unsigned_window_keys};
+use super::engine::{Float64Column, unsigned_window_key, visit_unsigned_window_keys};
 use super::projected::{LagOrderSpec, LagPartition, ProjectedWindowOp, RowsFrameFunc};
 use super::{NO_OUTER, eval_const_f64, eval_const_usize};
 
@@ -974,13 +974,8 @@ impl<const HMAX: usize, const WMAX: usize> StreamLagWorker<HMAX, WMAX> {
 
         let pcol = block.column(part_col)?;
         let vcol = block.column(val_col)?;
-        let Some((vb, vsel)) = vcol.buffer() else {
-            return Err(Error::internal("expected buffered Float64 lag payload"));
-        };
-        let ColumnView::Float64(vslice) = vb.view().values else {
-            return Err(Error::internal("expected Float64 lag payload"));
-        };
-        let vcontig = vsel.contiguous(vslice);
+        let vals = Float64Column::from_column(vcol, "lag payload")?;
+        let vcontig = vals.contiguous();
 
         if h == 0 {
             let mut out = [0.0f64; 4];
@@ -996,7 +991,7 @@ impl<const HMAX: usize, const WMAX: usize> StreamLagWorker<HMAX, WMAX> {
                 }
             } else {
                 for row in 0..n {
-                    let v = vslice[vsel.source_row(row)];
+                    let v = vals.get(row);
                     out[..ops.len()].fill(v);
                     self.acc.step_row(agg_ops, &out[..ops.len()]);
                 }
@@ -1032,7 +1027,7 @@ impl<const HMAX: usize, const WMAX: usize> StreamLagWorker<HMAX, WMAX> {
             }
         } else {
             visit_unsigned_window_keys(pcol, |row, pk| {
-                let v = vcontig.map_or_else(|| vslice[vsel.source_row(row)], |c| c[row]);
+                let v = vals.get(row);
                 if pk < DENSE_LIMIT as u64 {
                     let idx = pk as usize;
                     if idx >= self.dense.len() {
@@ -1264,13 +1259,8 @@ impl BucketedLagWorker {
         let mask = self.buckets.len() - 1;
         let pcol = block.column(part_col)?;
         let vcol = block.column(val_col)?;
-        let Some((vb, vsel)) = vcol.buffer() else {
-            return Err(Error::internal("expected buffered Float64 lag payload"));
-        };
-        let ColumnView::Float64(vslice) = vb.view().values else {
-            return Err(Error::internal("expected Float64 lag payload"));
-        };
-        let vcontig = vsel.contiguous(vslice);
+        let vals = Float64Column::from_column(vcol, "lag payload")?;
+        let vcontig = vals.contiguous();
 
         let mut pkeys_buf = Vec::<u64>::new();
         let pkeys_slice: &[u64] = if let Some((pb, psel)) = pcol.buffer()
@@ -1309,8 +1299,7 @@ impl BucketedLagWorker {
                     let b = &mut self.buckets[(pk as usize) & mask];
                     b.push_part(pk);
                     b.k0_u32.push(k0s[row]);
-                    b.vals
-                        .push(vcontig.map_or_else(|| vslice[vsel.source_row(row)], |c| c[row]));
+                    b.vals.push(vals.get(row));
                 }
             }
             LagOrderSpec::OneU64 { col0, .. } => {
@@ -1334,8 +1323,7 @@ impl BucketedLagWorker {
                     let b = &mut self.buckets[(pk as usize) & mask];
                     b.push_part(pk);
                     b.push_k0_u64(k0s[row]);
-                    b.vals
-                        .push(vcontig.map_or_else(|| vslice[vsel.source_row(row)], |c| c[row]));
+                    b.vals.push(vals.get(row));
                 }
             }
             LagOrderSpec::U32ThenU64 { col0, col1, .. } => {
@@ -1385,7 +1373,7 @@ impl BucketedLagWorker {
                         b.push_part(pk);
                         b.k0_u32.push(k0s[row]);
                         b.push_k1_u64(k1s[row]);
-                        b.vals.push(vslice[vsel.source_row(row)]);
+                        b.vals.push(vals.get(row));
                     }
                 }
             }

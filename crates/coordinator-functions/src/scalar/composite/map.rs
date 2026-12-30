@@ -127,6 +127,14 @@ fn map_math(call: &Call, args: &[DataType], subtract: bool) -> Result<(Body, Dat
                     let next = match (&value, next) {
                         (DataType::UInt64, Value::Int64(value)) => Value::UInt64(value as u64),
                         (DataType::Int64, Value::UInt64(value)) => Value::Int64(value as i64),
+                        (DataType::UInt128, Value::Int128(limbs)) => Value::UInt128(limbs),
+                        (DataType::Int128, Value::UInt128(limbs)) => Value::Int128(limbs),
+                        (DataType::UInt256, Value::Int256(value)) => {
+                            Value::UInt256(Box::new(value.as_u256()))
+                        }
+                        (DataType::Int256, Value::UInt256(value)) => {
+                            Value::Int256(Box::new(value.as_i256()))
+                        }
                         (_, value) => value,
                     };
                     entries.insert(k, next);

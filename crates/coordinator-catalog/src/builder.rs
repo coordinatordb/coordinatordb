@@ -170,7 +170,22 @@ pub fn table_def_from_ast(
                     ),
                 ));
             }
-            // Validate data type and any identity sequence options immediately.
+            // Validate that the column's own declared type supports identity sequences and that
+            // any explicit `AS <type>` option does not override or widen the column type.
+            let _ = SequenceDef::type_bounds(&definition.data_type)?;
+            if let Some(option_type) = identity.options.data_type.as_deref() {
+                let parsed = SequenceDef::parse_data_type(option_type)?;
+                if parsed != definition.data_type {
+                    return Err(Error::new(
+                        ErrorCode::InvalidDefinition,
+                        format!(
+                            "Identity column {} sequence type {parsed} must match column type {}",
+                            column.name, definition.data_type
+                        ),
+                    ));
+                }
+            }
+            // Validate identity sequence bounds, increment, start, and cache immediately.
             let _ = SequenceDef::from_options(
                 0,
                 column.name.clone(),
@@ -1052,5 +1067,54 @@ fn supports_column_collation(ty: &DataType) -> bool {
         }
         DataType::Tuple(tuple) => tuple.elements.iter().any(supports_column_collation),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coordinator_sql::{Statement, parse};
+
+    fn build_table(sql: &str) -> Result<TableDef> {
+        let ast = parse(sql)?;
+        let [Statement::CreateTable(create)] = ast.statements.as_slice() else {
+            panic!("expected single CREATE TABLE");
+        };
+        table_def_from_ast(create, None)
+    }
+
+    #[test]
+    fn identity_column_rejects_mismatched_sequence_type_and_non_integer_column() {
+        let err = build_table("CREATE TABLE t (id String GENERATED ALWAYS AS IDENTITY (AS Int64))")
+            .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::InvalidDefinition);
+
+        let err = build_table(
+            "CREATE TABLE t (id Int16 GENERATED ALWAYS AS IDENTITY (AS Int64 START WITH 100000))",
+        )
+        .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::InvalidDefinition);
+
+        let matching = build_table(
+            "CREATE TABLE t (id Int64 GENERATED ALWAYS AS IDENTITY (AS Int64 START WITH 10))",
+        )
+        .unwrap();
+        assert_eq!(matching.columns[0].data_type, DataType::Int64);
+        assert!(matching.columns[0].identity.is_some());
+
+        let descending_u64 = build_table(
+            "CREATE TABLE t (id UInt64 GENERATED ALWAYS AS IDENTITY (INCREMENT BY -1 MAXVALUE 100))",
+        )
+        .unwrap();
+        assert_eq!(descending_u64.columns[0].data_type, DataType::UInt64);
+        assert_eq!(
+            descending_u64.columns[0]
+                .identity
+                .as_ref()
+                .unwrap()
+                .options
+                .increment,
+            Some(-1)
+        );
     }
 }

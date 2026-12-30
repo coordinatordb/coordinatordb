@@ -273,6 +273,20 @@ impl Shared {
         Ok(())
     }
 
+    /**
+     * Account physical source rows read by a worker and immediately enforce
+     * cancellation, timeout, `max_read_rows`, and live quota limits.
+     */
+    pub(super) fn record_read(&self, rows: u64, bytes: u64) -> Result<()> {
+        if rows > 0 {
+            self.statement_read_rows.fetch_add(rows, Atomic::Relaxed);
+        }
+        if let Some(process) = &self.process {
+            process.add_read(rows, bytes);
+        }
+        self.check_deadline()
+    }
+
     /** The exchange, locked; a thread that panicked holding it left nothing half done. */
     pub(super) fn lock(&self) -> MutexGuard<'_, Exchange> {
         self.exchange
@@ -328,9 +342,8 @@ impl Shared {
                 Ok(None) => return Ok(()),
                 Err(e) => return Err((i, e)),
             };
-            if let Some(process) = &self.process {
-                process.add_read(block.rows() as u64, block.estimated_bytes());
-            }
+            self.record_read(block.rows() as u64, block.estimated_bytes())
+                .map_err(|e| (i, e))?;
             let running =
                 Segment::apply_block(&self.segment.steps, block, ctx, &mut |ctx, block| {
                     let rows = block.rows() as u64;
@@ -642,5 +655,125 @@ pub(super) fn guarded(
         Ok(Ok(())) => None,
         Ok(Err(failed)) => Some(failed),
         Err(panic) => Some((0, panic_error(&panic))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    use coordinator_types::{DataType, Row, Value};
+
+    struct FixedRowsCursor {
+        rows: Vec<Row>,
+        next: usize,
+    }
+
+    impl coordinator_functions::TableFunctionCursor for FixedRowsCursor {
+        fn next_row(
+            &mut self,
+            _ctx: &mut dyn coordinator_functions::TableFunctionContext,
+        ) -> Result<Option<Row>> {
+            if self.next >= self.rows.len() {
+                return Ok(None);
+            }
+            let row = self.rows[self.next].clone();
+            self.next += 1;
+            Ok(Some(row))
+        }
+    }
+
+    struct SingleMorsel {
+        rows: Vec<Row>,
+        schema: Arc<BlockSchema>,
+    }
+
+    impl ParallelMorsels for SingleMorsel {
+        fn len(&self) -> usize {
+            1
+        }
+
+        fn open(&self, _morsel: usize) -> Result<MorselCursor<'_>> {
+            Ok(MorselCursor::Function(Box::new(FixedRowsCursor {
+                rows: self.rows.clone(),
+                next: 0,
+            })))
+        }
+
+        fn schema(&self) -> Option<&Arc<BlockSchema>> {
+            Some(&self.schema)
+        }
+    }
+
+    fn make_shared(row_count: usize, max_read_rows: u64) -> Shared {
+        let schema = Arc::new(BlockSchema::new(vec![DataType::Int64]));
+        let rows = (0..row_count)
+            .map(|i| vec![Value::Int64(i as i64)])
+            .collect();
+        let morsels: Arc<dyn ParallelMorsels> = Arc::new(SingleMorsel { rows, schema });
+        let rt = crate::Runtime::new();
+        Shared {
+            strings: None,
+            session: rt.worker_session(),
+            now_ns: 0,
+            segment: Segment {
+                steps: Vec::new(),
+                top: Top::Rows,
+            },
+            scalar_subqueries: None,
+            window: 2,
+            morsels: MorselSource::Rows(morsels),
+            candidate: None,
+            next: AtomicUsize::new(0),
+            cancel: AtomicBool::new(false),
+            failed_at: AtomicUsize::new(usize::MAX),
+            memory: MemoryTracker::unlimited(),
+            process: None,
+            profile_node: None,
+            total_rows: Some(row_count as u64),
+            deadline: None,
+            max_read_rows,
+            read_rows_baseline: 0,
+            statement_read_rows: Arc::new(AtomicU64::new(0)),
+            quota_budget: None,
+            spill: None,
+            worker_budget: 1,
+            ordered: false,
+            ordered_morsels: false,
+            routing: Default::default(),
+            exchange: Mutex::new(Exchange {
+                base: 0,
+                slots: VecDeque::new(),
+                fatal_error: None,
+            }),
+            space: Condvar::new(),
+            ready: Condvar::new(),
+        }
+    }
+
+    #[test]
+    fn each_block_accounts_statement_read_rows_and_enforces_max_read_rows_without_process() {
+        let shared = make_shared(5, 10);
+        let mut ctx = WorkerCtx::new(0);
+        let mut seen = 0usize;
+        shared
+            .each_block(0, &mut ctx, |_, _, block| {
+                seen += block.rows();
+                Ok(true)
+            })
+            .expect("scan under max_read_rows succeeds");
+        assert_eq!(seen, 5);
+        assert_eq!(shared.statement_read_rows.load(Atomic::Relaxed), 5);
+
+        // Even a single-block morsel that stops early (`Ok(false)`) must enforce `max_read_rows`
+        // when `process` is `None`.
+        let limited = make_shared(5, 3);
+        let mut ctx = WorkerCtx::new(0);
+        let err = limited
+            .each_block(0, &mut ctx, |_, _, _| Ok(false))
+            .expect_err("single block exceeding max_read_rows must fail");
+        assert_eq!(err.1.error_code(), ErrorCode::ReadRowsLimitExceeded);
+        assert_eq!(limited.statement_read_rows.load(Atomic::Relaxed), 5);
     }
 }

@@ -109,6 +109,20 @@ impl SqlEngine {
     ) -> Result<()> {
         let log_sql = format!("PREPARE {name} AS {sql}");
         let query_log = crate::query_log::PendingQueryLog::start_raw(self, &log_sql, "Prepare");
+        self.sync_system_user_scope();
+        if !self.access.is_unrestricted()
+            && let Err(error) = self.statement_access().check_account_active()
+        {
+            if let Some(log) = query_log {
+                log.finish(
+                    self.system_logs.as_ref(),
+                    &self.metrics,
+                    &self.rt,
+                    Err(&error),
+                );
+            }
+            return Err(error);
+        }
         let res = if self.tx.is_aborted() {
             Err(Error::new(
                 ErrorCode::InvalidTransactionState,
@@ -245,6 +259,13 @@ impl SqlEngine {
         name: &str,
         params: &QueryParams,
     ) -> Result<QueryResult> {
+        self.sync_system_user_scope();
+        if !self.access.is_unrestricted()
+            && let Err(error) = self.statement_access().check_account_active()
+        {
+            self.record_immediate_query_log_error(&format!("EXECUTE {name}"), "Execute", &error);
+            return Err(error);
+        }
         if self.tx.is_aborted() {
             let error = Error::new(
                 ErrorCode::InvalidTransactionState,
@@ -400,7 +421,13 @@ impl SqlEngine {
             let applied = crate::settings::with_settings(prev_settings.clone(), own_settings)?;
             let profile = self.effective_profile();
             crate::settings::validate_settings_against_profile(&profile, own_settings)?;
+            let new_mem = (applied.max_query_memory != prev_settings.max_query_memory)
+                .then_some(applied.max_query_memory);
+            let new_time = (applied.max_query_time != prev_settings.max_query_time)
+                .then_some(applied.max_query_time);
             self.rt.set_query_settings(applied);
+            let saved_limits = (new_mem.is_some() || new_time.is_some())
+                .then(|| self.rt.override_statement_limits(new_mem, new_time));
             let resources =
                 std::sync::Arc::new(coordinator_functions::TableFunctionBindResources {
                     format_options: self.statement_format_options(),
@@ -422,6 +449,9 @@ impl SqlEngine {
             let res = self.run_prepared_body(name, &statement, &source, has_params, cached, params);
             self.statement_input = prev_stmt_res;
             self.rt.set_table_function_resources(prev_rt_res);
+            if let Some((prev_memory, prev_deadline)) = saved_limits {
+                self.rt.restore_statement_limits(prev_memory, prev_deadline);
+            }
             self.rt.set_query_settings(prev_settings);
             return res;
         }
@@ -547,6 +577,10 @@ impl SqlEngine {
      * prepared AST, and return the concrete SQL string for distributed cluster routing.
      */
     pub(crate) fn expand_prepared_sql(&mut self, name: &str, args: &[Expr]) -> Result<String> {
+        self.sync_system_user_scope();
+        if !self.access.is_unrestricted() {
+            self.statement_access().check_account_active()?;
+        }
         let (expected, declared_types, statement, source) = {
             let prep = self.prepared.get(name).ok_or_else(|| {
                 Error::new(
@@ -643,10 +677,13 @@ impl SqlEngine {
     ) -> Result<Vec<(Value, DataType)>> {
         let mut evaluated = Vec::with_capacity(args.len());
         for arg in args {
-            if let Some(pair) = self
-                .planner
-                .eval_constant_arg(arg, &self.snapshot, outer_params)?
-            {
+            if let Some(pair) = self.planner.eval_constant_arg_with_access(
+                arg,
+                &self.snapshot,
+                outer_params,
+                self.statement_input_resources(),
+                self.statement_access(),
+            )? {
                 evaluated.push(pair);
             } else {
                 // Impure expression (e.g. `now()`, `current_database()`): evaluate once via SELECT.

@@ -141,7 +141,7 @@ impl AggregateFunction for Extremum {
         }
         let Some(t) = args.first() else { return false };
         match t.remove_low_cardinality_recursive().remove_nullable() {
-            DataType::String => collation == Collation::Binary,
+            DataType::String | DataType::FixedString(_) => collation == Collation::Binary,
             t => {
                 t.is_integer()
                     || t.is_decimal()
@@ -161,7 +161,6 @@ impl AggregateFunction for Extremum {
                             | DataType::IPv4
                             | DataType::IPv6
                             | DataType::Interval(_)
-                            | DataType::FixedString(_)
                     )
             }
         }
@@ -199,7 +198,7 @@ impl AggregateKernel for ExtremumKernel {
     }
 
     fn stored_extremum(&self) -> Option<bool> {
-        self.arbitrary.is_none().then_some(self.max)
+        (self.arbitrary.is_none() && self.collation == Collation::Binary).then_some(self.max)
     }
 
     fn supports_ordered_runs(&self) -> bool {
@@ -1361,5 +1360,23 @@ mod tests {
             let e = aggregate("min", &[ty], &[]).unwrap_err();
             assert_eq!(e.error_code(), ErrorCode::IllegalTypeOfArgument);
         }
+    }
+
+    #[test]
+    fn stored_extremum_requires_binary_collation() {
+        let registry = crate::FunctionRegistry::builtins();
+        let min = registry.resolve_aggregate("min", 1).unwrap();
+        let binary = min
+            .bind("min", &[DataType::String], Collation::Binary)
+            .unwrap();
+        assert_eq!(binary.kernel.stored_extremum(), Some(false));
+        let locale = min
+            .bind(
+                "min",
+                &[DataType::String],
+                Collation::Locale(std::num::NonZeroU32::new(1).unwrap()),
+            )
+            .unwrap();
+        assert_eq!(locale.kernel.stored_extremum(), None);
     }
 }

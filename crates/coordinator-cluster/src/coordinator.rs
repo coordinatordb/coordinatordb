@@ -1040,6 +1040,11 @@ impl NodeCoordinator {
         if self.topology.snapshot().remote_shards.is_empty() {
             return false;
         }
+        // Active distributed transactions must route through `execute_query_stream` so
+        // `dtx_manager` abort checks, transaction-scoped shard reads, and failure aborts apply.
+        if local.active_dtx_id().is_some() {
+            return false;
+        }
         let Ok(ast) = parse(sql) else {
             return false;
         };
@@ -1364,7 +1369,7 @@ impl NodeCoordinator {
                 Ok(res) => {
                     if is_local_route
                         && let Some(gtx) = active_gtx
-                        && statement_writes_dtx_state(stmt)
+                        && statement_may_write_local_dtx_state(stmt)
                     {
                         self.dtx_manager.mark_local_dirty(gtx);
                     }
@@ -1476,6 +1481,10 @@ impl NodeCoordinator {
             }
             return Err(err);
         }
+        let is_local_route = matches!(
+            route,
+            RoutePlan::LocalOnly | RoutePlan::LocalWithDistributedReads
+        );
         let stream_res = match route {
             RoutePlan::LocalOnly => local.query_local_stream(stmt_sql, settings),
             RoutePlan::SelectScatter(plan) => self.run_select_scatter_or_shuffle_stream(
@@ -1629,6 +1638,9 @@ impl NodeCoordinator {
         match stream_res {
             Ok(stream) => {
                 if let Some(gtx) = active_gtx {
+                    if is_local_route && statement_may_write_local_dtx_state(stmt) {
+                        self.dtx_manager.mark_local_dirty(gtx);
+                    }
                     Ok(Box::new(DtxGuardedStream {
                         inner: stream,
                         manager: Arc::clone(&self.dtx_manager),
@@ -1678,6 +1690,9 @@ impl NodeCoordinator {
         settings: &[Setting],
     ) -> Result<QueryResult, Error> {
         self.ensure_catalog_caught_up()?;
+        if params.is_empty() {
+            return self.execute_query(local, sql, settings);
+        }
         if (self.topology.snapshot().remote_shards.is_empty() && !self.has_metastore())
             || (local.active_dtx_id().is_none() && self.is_local_only_query(local, sql))
         {
@@ -1716,15 +1731,6 @@ impl NodeCoordinator {
             return Ok(StreamingInsertTarget::Local);
         }
         let current_db = local.current_database().to_owned();
-        let Some((stmt, target_db, table)) =
-            extract_streaming_insert_target(prefix, format, &current_db, |name| {
-                local.has_temporary_object(name)
-            })?
-        else {
-            return Ok(StreamingInsertTarget::Local);
-        };
-        // Enforce INSERT privilege before routing streaming data to a remote shard.
-        local.authorize_statement(&stmt)?;
         let active_gtx = local.active_dtx_id();
         if let Some(gtx) = active_gtx {
             let rec = self.dtx_manager.get(gtx).ok_or_else(|| {
@@ -1747,8 +1753,40 @@ impl NodeCoordinator {
                 ));
             }
         }
+        let target = match extract_streaming_insert_target(prefix, format, &current_db, |name| {
+            local.has_temporary_object(name)
+        }) {
+            Ok(target) => target,
+            Err(err) => {
+                if let Some(gtx) = active_gtx {
+                    self.mark_dtx_aborted(local, gtx);
+                }
+                return Err(err);
+            }
+        };
+        let Some((stmt, target_db, table)) = target else {
+            if let Some(gtx) = active_gtx {
+                self.dtx_manager.mark_local_dirty(gtx);
+            }
+            return Ok(StreamingInsertTarget::Local);
+        };
+        // Enforce INSERT privilege before routing streaming data to a remote shard.
+        if let Err(err) = local.authorize_statement(&stmt) {
+            if let Some(gtx) = active_gtx {
+                self.mark_dtx_aborted(local, gtx);
+            }
+            return Err(err);
+        }
 
-        let candidates = self.select_insert_targets()?;
+        let candidates = match self.select_insert_targets() {
+            Ok(candidates) => candidates,
+            Err(err) => {
+                if let Some(gtx) = active_gtx {
+                    self.mark_dtx_aborted(local, gtx);
+                }
+                return Err(err);
+            }
+        };
         let effective_settings = merge_insert_settings(local.session_insert_settings(), settings);
         let mut create_sql_cache: Option<String> = None;
         let mut last_err: Option<Error> = None;
@@ -4441,8 +4479,13 @@ impl NodeCoordinator {
         let dirty_count = rec.dirty_shard_count();
 
         // Fast-path 0: Read-only / no-op transaction (0PC).
+        // Commit the clean local session tx (zero locks/I/O) rather than aborting it so
+        // session-level `USE` / `SET` changes made inside the committed block are preserved.
         if dirty_count == 0 {
-            local.abort_prepared_tx();
+            let commit_res = local.query_local("COMMIT", &[]);
+            if commit_res.is_err() {
+                local.abort_prepared_tx();
+            }
             local.set_active_dtx_id(None);
             if !all_remote.is_empty() {
                 let _ = Arc::clone(&self.transport)
@@ -4450,7 +4493,7 @@ impl NodeCoordinator {
                     .wait();
             }
             self.dtx_manager.take(gtx_id);
-            return Ok(());
+            return commit_res.map(|_| ());
         }
 
         // Fast-path 1a: Only the local shard is dirty (1PC, zero Raft I/O).
@@ -4473,8 +4516,6 @@ impl NodeCoordinator {
         if dirty_count == 1 && !rec.local_dirty {
             let dirty_remote = rec.dirty_remote_endpoints();
             let clean_remote = rec.clean_remote_endpoints();
-            local.abort_prepared_tx();
-            local.set_active_dtx_id(None);
             let commit_res = if let Some(ep) = dirty_remote.first() {
                 let res = self.transport.tx_commit(ep, gtx_id);
                 if let Err(ref err) = res
@@ -4487,6 +4528,14 @@ impl NodeCoordinator {
             } else {
                 Ok(())
             };
+            if commit_res.is_ok() {
+                if local.query_local("COMMIT", &[]).is_err() {
+                    local.abort_prepared_tx();
+                }
+            } else {
+                local.abort_prepared_tx();
+            }
+            local.set_active_dtx_id(None);
             if !clean_remote.is_empty() {
                 let _ = Arc::clone(&self.transport)
                     .start_tx_abort_many(clean_remote, gtx_id)
@@ -4664,7 +4713,15 @@ impl NodeCoordinator {
                 local.detach_prepared_tx();
             }
             res
+        } else if !rec.local_dirty {
+            // Local shard had no storage writes; commit its clean session tx so `USE`/`SET`
+            // changes made during the 2PC block survive instead of being rolled back.
+            if local.query_local("COMMIT", &[]).is_err() {
+                local.abort_prepared_tx();
+            }
+            Ok(())
         } else {
+            // `prepare_external_tx` returned `Ok(false)` and already finalized the clean local tx.
             local.abort_prepared_tx();
             Ok(())
         };
@@ -5045,6 +5102,10 @@ fn is_forbidden_in_dtx(stmt: &Statement) -> bool {
         }),
         _ => false,
     }
+}
+
+fn statement_may_write_local_dtx_state(stmt: &Statement) -> bool {
+    statement_writes_dtx_state(stmt) || matches!(stmt, Statement::Call(_) | Statement::Do(_))
 }
 
 fn statement_writes_dtx_state(stmt: &Statement) -> bool {
@@ -6154,6 +6215,7 @@ mod tests {
         committed: usize,
         aborted: usize,
         local_sql: Vec<String>,
+        temp_objects: Vec<String>,
     }
 
     impl MockDtxLocal {
@@ -6164,6 +6226,7 @@ mod tests {
                 committed: 0,
                 aborted: 0,
                 local_sql: Vec::new(),
+                temp_objects: Vec::new(),
             }
         }
     }
@@ -6172,8 +6235,10 @@ mod tests {
         fn current_database(&self) -> &str {
             "default"
         }
-        fn has_temporary_object(&self, _name: &str) -> bool {
-            false
+        fn has_temporary_object(&self, name: &str) -> bool {
+            self.temp_objects
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(name))
         }
         fn in_transaction(&self) -> bool {
             self.active_dtx.is_some()
@@ -6753,6 +6818,112 @@ mod tests {
                 .iter()
                 .any(|(n, e)| n == "node-3" && e == "tx_abort")
         );
+    }
+
+    #[test]
+    fn distributed_tx_stream_local_write_marks_local_dirty_and_commits() {
+        let transport = MockDtxTransport::with_free_bytes(&[("node-2", 900), ("node-3", 400)]);
+        let meta = MockDtxMetastore::new(false);
+        let coord =
+            three_shard_dtx_coordinator(500, Arc::clone(&transport), Some(Arc::clone(&meta)));
+        let mut local = MockDtxLocal::new();
+        local.temp_objects.push("tmp".to_owned());
+
+        let _ = coord
+            .execute_query_stream(&mut local, "BEGIN", &[])
+            .unwrap();
+        let gtx = local.active_dtx.expect("active dtx after BEGIN");
+        {
+            let mut stream = coord
+                .execute_query_stream(&mut local, "INSERT INTO tmp VALUES (1)", &[])
+                .unwrap();
+            while stream.next_block().unwrap().is_some() {}
+        }
+        assert!(
+            coord.dtx_manager().get(gtx).unwrap().local_dirty,
+            "LocalOnly write via execute_query_stream must mark local_dirty"
+        );
+        // Mixing a local temp-table write with a remote shard write must enter 2PC rather than
+        // aborting the local transaction on 1PC-remote commit.
+        {
+            let mut stream = coord
+                .execute_query_stream(&mut local, "INSERT INTO items VALUES (2)", &[])
+                .unwrap();
+            while stream.next_block().unwrap().is_some() {}
+        }
+        let _ = coord
+            .execute_query_stream(&mut local, "COMMIT", &[])
+            .unwrap();
+        assert_eq!(local.committed, 1);
+        assert_eq!(local.aborted, 0);
+        assert_eq!(meta.record_calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn distributed_tx_streaming_insert_temp_table_enforces_state_and_marks_local_dirty() {
+        let transport = MockDtxTransport::with_free_bytes(&[("node-2", 900), ("node-3", 400)]);
+        let meta = MockDtxMetastore::new(false);
+        let coord =
+            three_shard_dtx_coordinator(500, Arc::clone(&transport), Some(Arc::clone(&meta)));
+        let mut local = MockDtxLocal::new();
+        local.temp_objects.push("tmp".to_owned());
+
+        coord.execute_query(&mut local, "BEGIN", &[]).unwrap();
+        let gtx = local.active_dtx.expect("active dtx");
+        let target = coord
+            .begin_streaming_insert(&mut local, "INSERT INTO tmp", "TSV", &[])
+            .unwrap();
+        assert!(matches!(target, StreamingInsertTarget::Local));
+        assert!(
+            coord.dtx_manager().get(gtx).unwrap().local_dirty,
+            "streaming INSERT into a temporary table must mark local_dirty"
+        );
+        coord.execute_query(&mut local, "COMMIT", &[]).unwrap();
+        assert_eq!(local.committed, 1);
+        assert_eq!(local.aborted, 0);
+
+        // In a READ ONLY transaction, streaming INSERT into a temporary table must fail with
+        // ReadOnly and transition the DTX to Aborted so subsequent inserts fail with
+        // InvalidTransactionState.
+        coord
+            .execute_query(&mut local, "BEGIN READ ONLY", &[])
+            .unwrap();
+        let ro_err = match coord.begin_streaming_insert(&mut local, "INSERT INTO tmp", "TSV", &[]) {
+            Ok(_) => panic!("streaming INSERT into temp table must fail in READ ONLY DTX"),
+            Err(err) => err,
+        };
+        assert_eq!(ro_err.error_code(), ErrorCode::ReadOnly);
+        let aborted_err =
+            match coord.begin_streaming_insert(&mut local, "INSERT INTO tmp", "TSV", &[]) {
+                Ok(_) => panic!("streaming INSERT into temp table must fail in Aborted DTX"),
+                Err(err) => err,
+            };
+        assert_eq!(aborted_err.error_code(), ErrorCode::InvalidTransactionState);
+        coord.execute_query(&mut local, "ROLLBACK", &[]).unwrap();
+    }
+
+    #[test]
+    fn distributed_tx_clean_local_commit_preserves_session_state() {
+        let transport = MockDtxTransport::with_free_bytes(&[("node-2", 900), ("node-3", 400)]);
+        let meta = MockDtxMetastore::new(false);
+        let coord =
+            three_shard_dtx_coordinator(500, Arc::clone(&transport), Some(Arc::clone(&meta)));
+        let mut local = MockDtxLocal::new();
+
+        // 0PC clean commit must commit the clean local session tx (not abort it) so USE/SET survive.
+        coord.execute_query(&mut local, "BEGIN", &[]).unwrap();
+        coord.execute_query(&mut local, "COMMIT", &[]).unwrap();
+        assert_eq!(local.committed, 1);
+        assert_eq!(local.aborted, 0);
+
+        // 1PC remote-only commit must also commit the clean local session tx when remote succeeds.
+        coord.execute_query(&mut local, "BEGIN", &[]).unwrap();
+        coord
+            .execute_query(&mut local, "INSERT INTO items VALUES (7)", &[])
+            .unwrap();
+        coord.execute_query(&mut local, "COMMIT", &[]).unwrap();
+        assert_eq!(local.committed, 2);
+        assert_eq!(local.aborted, 0);
     }
 
     #[test]
@@ -7798,6 +7969,177 @@ mod tests {
         assert!(
             !sent_sql.contains("broadcast-plaintext-secret"),
             "plaintext password leaked into remote shard broadcast: {sent_sql}"
+        );
+    }
+
+    #[test]
+    fn dtx_marks_local_dirty_for_streamed_local_writes_and_procedural_statements() {
+        let transport = MockDtxTransport::new();
+        let meta = MockDtxMetastore::new(false);
+        let coord = two_shard_dtx_coordinator(Arc::clone(&transport), Some(Arc::clone(&meta)));
+        let mut local = MockDtxLocal::new();
+
+        coord.execute_query(&mut local, "BEGIN", &[]).unwrap();
+        let stream = coord
+            .execute_query_stream(&mut local, "CREATE TEMPORARY TABLE tmp (id Int64)", &[])
+            .unwrap();
+        let _ = collect_local_stream(stream).unwrap();
+        coord.execute_query(&mut local, "COMMIT", &[]).unwrap();
+        assert_eq!(
+            local.aborted, 0,
+            "local write via execute_query_stream must not be aborted on COMMIT"
+        );
+        assert!(
+            local.local_sql.iter().any(|sql| sql == "COMMIT"),
+            "expected local COMMIT after streamed local write, got: {:?}",
+            local.local_sql
+        );
+
+        // Non-streamed local temporary DDL inside a DTX also marks local state dirty.
+        let mut local = MockDtxLocal::new();
+        coord.execute_query(&mut local, "BEGIN", &[]).unwrap();
+        coord
+            .execute_query(&mut local, "CREATE TEMPORARY TABLE tmp2 (id Int64)", &[])
+            .unwrap();
+        coord.execute_query(&mut local, "COMMIT", &[]).unwrap();
+        assert_eq!(
+            local.aborted, 0,
+            "local write via execute_query must not be aborted on COMMIT"
+        );
+        assert!(
+            local.local_sql.iter().any(|s| s == "COMMIT"),
+            "expected local COMMIT after local temporary DDL, got: {:?}",
+            local.local_sql
+        );
+
+        // Procedural statements are classified as potential local writers and are explicitly
+        // rejected in multi-shard cluster mode.
+        for (sql, use_stream) in [
+            ("CALL mutating_proc()", false),
+            ("DO $$ BEGIN SELECT 1; END $$", true),
+        ] {
+            let parsed = coordinator_sql::parse(sql).unwrap();
+            assert!(
+                statement_may_write_local_dtx_state(&parsed.statements[0]),
+                "`{sql}` must be classified as a potential local DTX writer"
+            );
+            let mut local = MockDtxLocal::new();
+            coord.execute_query(&mut local, "BEGIN", &[]).unwrap();
+            let err = if use_stream {
+                match coord.execute_query_stream(&mut local, sql, &[]) {
+                    Ok(_) => panic!("expected UnsupportedFeature for `{sql}`"),
+                    Err(e) => e,
+                }
+            } else {
+                coord.execute_query(&mut local, sql, &[]).unwrap_err()
+            };
+            assert_eq!(
+                err.error_code(),
+                ErrorCode::UnsupportedFeature,
+                "`{sql}` must be rejected in multi-shard cluster mode"
+            );
+        }
+
+        let mut local = MockDtxLocal::new();
+        let res = coord
+            .execute_query_with_params(
+                &mut local,
+                "SELECT id FROM items",
+                &coordinator_types::QueryParams::empty(),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(res.columns, vec!["id"]);
+    }
+
+    #[test]
+    fn is_distributed_stream_query_returns_false_inside_active_dtx() {
+        struct MockDtxStreamLocal {
+            active_gtx: Option<u128>,
+        }
+
+        impl LocalExecutor for MockDtxStreamLocal {
+            fn current_database(&self) -> &str {
+                "default"
+            }
+            fn has_temporary_object(&self, name: &str) -> bool {
+                name.eq_ignore_ascii_case("tmp_ids")
+            }
+            fn active_dtx_id(&self) -> Option<u128> {
+                self.active_gtx
+            }
+            fn query_local(
+                &mut self,
+                _sql: &str,
+                _settings: &[Setting],
+            ) -> Result<QueryResult, Error> {
+                Ok(QueryResult {
+                    columns: Vec::new(),
+                    types: Vec::new(),
+                    rows: Vec::new(),
+                })
+            }
+            fn insert_local_tsv(
+                &mut self,
+                _prefix: &str,
+                _tsv_bytes: &[u8],
+                _settings: &[Setting],
+            ) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        let cfg = ClusterConfig {
+            self_node: SelfNodeConfig {
+                id: "node-1".into(),
+                ..SelfNodeConfig::default()
+            },
+            health_interval_ms: 60_000,
+            remote_shards: vec![RemoteShardConfig {
+                id: "node-2".into(),
+                primary: endpoint("node-2", 90),
+                replicas: Vec::new(),
+            }],
+            ..ClusterConfig::default()
+        };
+        let transport = MockTransport::new(vec![(
+            "node-2",
+            MockNodeBehavior {
+                status: Ok(NodeStatusInfo {
+                    free_bytes: 800,
+                    total_bytes: 1000,
+                    readonly: false,
+                    node_id: "node-2".into(),
+                    server_version: "0.1.44".into(),
+                    ..NodeStatusInfo::default()
+                }),
+                query_rows: Ok(Vec::new()),
+            },
+        )]);
+        let coord = NodeCoordinator::start(
+            cfg,
+            "0.1.44",
+            Arc::clone(&transport) as Arc<dyn NodeTransport>,
+            Arc::new(MockDisk(DiskSpace {
+                free: 800,
+                total: 1000,
+            })),
+            noop_log(),
+        );
+
+        let sql = "SELECT a.id FROM events a JOIN tmp_ids b ON a.id = b.id";
+        let outside_tx = MockDtxStreamLocal { active_gtx: None };
+        assert!(
+            coord.is_distributed_stream_query(&outside_tx, sql, &[]),
+            "Level-2 join with temp table should use distributed stream outside a transaction"
+        );
+
+        let inside_tx = MockDtxStreamLocal {
+            active_gtx: Some(42),
+        };
+        assert!(
+            !coord.is_distributed_stream_query(&inside_tx, sql, &[]),
+            "active distributed transactions must never bypass NodeCoordinator via non-tx provider"
         );
     }
 }

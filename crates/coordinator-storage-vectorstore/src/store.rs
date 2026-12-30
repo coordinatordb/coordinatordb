@@ -126,9 +126,76 @@ impl Manifest {
     }
 }
 
+#[derive(Default)]
+struct FileLeaseState {
+    /** Reference count of live leased paths (segment directories and tombstone files). */
+    pins: HashMap<String, usize>,
+    /** Obsolete paths whose removal was deferred while leased (`path -> is_dir`). */
+    deferred: HashMap<String, bool>,
+}
+
+/**
+ * RAII lease keeping every segment directory and tombstone file referenced by a pinned
+ * [`Version`] alive on disk until all holders drop it.
+ */
+pub(crate) struct VersionLease {
+    files: Arc<dyn FileStore>,
+    leases: Arc<Mutex<FileLeaseState>>,
+    paths: Vec<String>,
+}
+
+impl Drop for VersionLease {
+    fn drop(&mut self) {
+        if self.paths.is_empty() {
+            return;
+        }
+        let (mut remove_files, mut remove_dirs) = (Vec::new(), Vec::new());
+        {
+            let mut state = self.leases.lock().unwrap_or_else(PoisonError::into_inner);
+            for path in self.paths.drain(..) {
+                let unpinned = match state.pins.get_mut(&path) {
+                    Some(count) if *count > 1 => {
+                        *count -= 1;
+                        false
+                    }
+                    Some(_) => {
+                        state.pins.remove(&path);
+                        true
+                    }
+                    None => false,
+                };
+                if unpinned && let Some(is_dir) = state.deferred.remove(&path) {
+                    if is_dir {
+                        remove_dirs.push(path);
+                    } else {
+                        remove_files.push(path);
+                    }
+                }
+            }
+        }
+        for file in remove_files {
+            let _ = self.files.remove_file(&file);
+        }
+        for dir in remove_dirs {
+            let _ = self.files.remove_dir(&dir);
+        }
+    }
+}
+
+fn version_leased_paths(version: &Version) -> Vec<String> {
+    let mut paths = Vec::with_capacity(version.segments.len() * 2);
+    for seg in &version.segments {
+        paths.push(seg.dir.clone());
+        if seg.tomb_rev > 0 {
+            paths.push(format!("{}/tomb_{:08}.roar", seg.dir, seg.tomb_rev));
+        }
+    }
+    paths
+}
+
 struct VersionState {
     current: Arc<Version>,
-    lsn_history: BTreeMap<u64, Arc<Version>>,
+    lsn_history: BTreeMap<u64, (Arc<Version>, VersionLease)>,
 }
 
 /** Shared live state for one `VectorStore` table. */
@@ -138,6 +205,8 @@ pub struct SharedTable {
     pub root_dir: String,
     /** Current snapshot and MVCC LSN history guarded together so snapshot reads never race `publish`. */
     versions: Mutex<VersionState>,
+    /** Per-path reference counts deferring deletion of leased segments and tombstones. */
+    file_leases: Arc<Mutex<FileLeaseState>>,
     /** Serializes manifest writes, segment creation IDs, deletes, and compaction publication. */
     pub write_lock: Mutex<()>,
     /** Whether background compaction is currently running on this table. */
@@ -157,10 +226,33 @@ impl SharedTable {
                 current: version,
                 lsn_history: BTreeMap::new(),
             }),
+            file_leases: Arc::new(Mutex::new(FileLeaseState::default())),
             write_lock: Mutex::new(()),
             compacting: AtomicBool::new(false),
             next_seg_id: AtomicU64::new(init_next),
             gone: AtomicBool::new(false),
+        }
+    }
+
+    /**
+     * Acquire an RAII [`VersionLease`] protecting every segment directory and tombstone file
+     * referenced by `version` against concurrent deletion.
+     */
+    fn acquire_lease(&self, files: &Arc<dyn FileStore>, version: &Version) -> VersionLease {
+        let paths = version_leased_paths(version);
+        if !paths.is_empty() {
+            let mut state = self
+                .file_leases
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for path in &paths {
+                *state.pins.entry(path.clone()).or_insert(0) += 1;
+            }
+        }
+        VersionLease {
+            files: Arc::clone(files),
+            leases: Arc::clone(&self.file_leases),
+            paths,
         }
     }
 
@@ -185,14 +277,65 @@ impl SharedTable {
     }
 
     /**
-     * Return the committed [`Version`] visible at `snapshot_lsn` without racing [`Self::publish`].
+     * Return the committed [`Version`] visible at `snapshot_lsn` together with an RAII
+     * [`VersionLease`] acquired under the versions lock so none of its segment directories or
+     * tombstone files can be deleted even after earlier snapshot pins are released.
      */
-    pub(crate) fn version_at_lsn(&self, snapshot_lsn: u64) -> Arc<Version> {
+    pub(crate) fn version_at_lsn_leased(
+        &self,
+        files: &Arc<dyn FileStore>,
+        snapshot_lsn: u64,
+    ) -> (Arc<Version>, VersionLease) {
         let state = self.versions.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, ver)) = state.lsn_history.range(..=snapshot_lsn).next_back() {
-            return Arc::clone(ver);
-        }
-        Arc::clone(&state.current)
+        let ver = if let Some((_, (ver, _))) = state.lsn_history.range(..=snapshot_lsn).next_back()
+        {
+            Arc::clone(ver)
+        } else {
+            Arc::clone(&state.current)
+        };
+        let lease = self.acquire_lease(files, &ver);
+        (ver, lease)
+    }
+
+    /**
+     * Prune MVCC `lsn_history` entries no longer needed by any active transaction snapshot
+     * and drop their [`VersionLease`]s outside the lock so deferred obsolete files are
+     * reclaimed promptly.
+     */
+    pub(crate) fn prune_lsn_history(&self, files: &dyn FileStore) {
+        let tx_log = TxCommitLog::of(files);
+        let dropped: Vec<(Arc<Version>, VersionLease)> = {
+            let mut state = self.versions.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.lsn_history.is_empty() {
+                return;
+            }
+            match tx_log.oldest_active_snapshot_lsn() {
+                None => std::mem::take(&mut state.lsn_history)
+                    .into_values()
+                    .collect(),
+                Some(oldest) => {
+                    let Some(&floor) = state
+                        .lsn_history
+                        .range(..=oldest)
+                        .next_back()
+                        .map(|(k, _)| k)
+                    else {
+                        return;
+                    };
+                    let stale_keys: Vec<u64> = state
+                        .lsn_history
+                        .keys()
+                        .copied()
+                        .take_while(|&k| k < floor)
+                        .collect();
+                    stale_keys
+                        .into_iter()
+                        .filter_map(|k| state.lsn_history.remove(&k))
+                        .collect()
+                }
+            }
+        };
+        drop(dropped);
     }
 
     pub fn is_gone(&self) -> bool {
@@ -236,7 +379,7 @@ impl SharedTable {
         }
         let tx_log = TxCommitLog::of(files.as_ref());
         let published = Arc::new(next);
-        let obsolete_tombs = {
+        let (obsolete_tombs, dropped_history) = {
             // Lock `versions` BEFORE inspecting `oldest_active_snapshot_lsn()` so a snapshot
             // pinned concurrently cannot miss `(0, prev)` seeding or observe a cleared history.
             let mut state = self.versions.lock().unwrap_or_else(PoisonError::into_inner);
@@ -256,14 +399,22 @@ impl SharedTable {
                 }
             }
             state.current = Arc::clone(&published);
+            let mut dropped_history: Vec<(Arc<Version>, VersionLease)> = Vec::new();
             if let Some(oldest) = oldest_active {
                 if state.lsn_history.range(..=oldest).next_back().is_none() {
-                    state.lsn_history.insert(0, prev);
+                    let prev_lease = self.acquire_lease(files, &prev);
+                    if let Some(old) = state.lsn_history.insert(0, (prev, prev_lease)) {
+                        dropped_history.push(old);
+                    }
                 }
                 if let Some(ref guard) = ram_guard {
-                    state
+                    let pub_lease = self.acquire_lease(files, &published);
+                    if let Some(old) = state
                         .lsn_history
-                        .insert(guard.commit_lsn(), Arc::clone(&published));
+                        .insert(guard.commit_lsn(), (Arc::clone(&published), pub_lease))
+                    {
+                        dropped_history.push(old);
+                    }
                 }
                 if let Some(&floor) = state
                     .lsn_history
@@ -271,24 +422,54 @@ impl SharedTable {
                     .next_back()
                     .map(|(k, _)| k)
                 {
-                    state.lsn_history.retain(|&k, _| k >= floor);
+                    let stale_keys: Vec<u64> = state
+                        .lsn_history
+                        .keys()
+                        .copied()
+                        .take_while(|&k| k < floor)
+                        .collect();
+                    for k in stale_keys {
+                        if let Some(old) = state.lsn_history.remove(&k) {
+                            dropped_history.push(old);
+                        }
+                    }
                 }
             } else if !state.lsn_history.is_empty() {
-                state.lsn_history.clear();
+                dropped_history.extend(std::mem::take(&mut state.lsn_history).into_values());
             }
             if let Some(guard) = ram_guard {
                 guard.publish();
             }
-            obsolete_tombs
+            (obsolete_tombs, dropped_history)
         };
+        drop(dropped_history);
 
         if !obsolete_dirs.is_empty() || !obsolete_tombs.is_empty() {
             let files_ref = Arc::clone(files);
+            let leases_ref = Arc::clone(&self.file_leases);
             files.snapshots().retire_after_readers(move || {
-                for tomb in obsolete_tombs {
+                let (mut remove_files, mut remove_dirs) = (Vec::new(), Vec::new());
+                {
+                    let mut state = leases_ref.lock().unwrap_or_else(PoisonError::into_inner);
+                    for tomb in obsolete_tombs {
+                        if state.pins.contains_key(&tomb) {
+                            state.deferred.insert(tomb, false);
+                        } else {
+                            remove_files.push(tomb);
+                        }
+                    }
+                    for dir in obsolete_dirs {
+                        if state.pins.contains_key(&dir) {
+                            state.deferred.insert(dir, true);
+                        } else {
+                            remove_dirs.push(dir);
+                        }
+                    }
+                }
+                for tomb in remove_files {
                     let _ = files_ref.remove_file(&tomb);
                 }
-                for dir in obsolete_dirs {
+                for dir in remove_dirs {
                     let _ = files_ref.remove_dir(&dir);
                 }
             });
@@ -414,11 +595,28 @@ impl VectorStoreRegistry {
             v
         };
         let shared = Arc::new(SharedTable::new(table_id, version));
-        self.tables
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(table_id, Arc::clone(&shared));
-        Ok(shared)
+        let mut guard = self.tables.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(Arc::clone(guard.entry(table_id).or_insert(shared)))
+    }
+
+    /**
+     * Return the already-loaded [`SharedTable`] for `table`, or recover it from `manifest.bin`
+     * when the table exists on disk but has not yet been loaded into this registry.
+     */
+    pub fn open_or_recover(
+        &self,
+        files: &Arc<dyn FileStore>,
+        table: &TableDef,
+    ) -> Result<Arc<SharedTable>> {
+        let table_id = table.storage.table_id;
+        if let Some(existing) = self.existing(table_id) {
+            return Ok(existing);
+        }
+        let manifest_path = format!("{}/manifest.bin", table_data_path(table_id));
+        if files.exists(&manifest_path)? {
+            return self.recover_table(files, table);
+        }
+        Ok(self.table(table_id))
     }
 
     pub fn existing(&self, table_id: u128) -> Option<Arc<SharedTable>> {

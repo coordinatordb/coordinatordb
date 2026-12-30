@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use coordinator_catalog::{ColumnChange, ColumnCommandsPlan, TableDef};
 use coordinator_files::{FileStore, TxCommitLog};
 use coordinator_storage::{
-    ColumnCommand, DataProgram, MutationBody, NewMutation, OwnedLockGuard, PreparedEngineTx,
+    ColumnCommand, DataProgram, MutationBody, OwnedLockGuard, PreparedEngineTx,
 };
 use coordinator_types::{Error, ErrorCode, Result};
 use roaring::RoaringTreemap;
@@ -22,14 +22,21 @@ use crate::mutate::{eval_tx_data_program, materialize_tx_part, write_empty_cover
 use crate::part::meta::PartMeta;
 use crate::part::{PartName, part_dir, table_dir};
 use crate::parts::{
-    LineageEvent, NewPart, PartEntry, PartSet, PartSets, PartVersion, TableShape, next_tmp,
+    LineageEvent, NewPart, PartEntry, PartSet, PartSets, PartVersion, TableShape, TxColumnMutation,
+    next_tmp, unix_seconds,
 };
 use crate::patch::Patch;
 use crate::tx_intent::{self, TxCommitPart};
 use crate::write::{TableWrite, TableWriter};
 
 /** Virtual mutation base used for uncommitted `ALTER TABLE` column commands during reads. */
-const VIRTUAL_ALTER_BASE: u64 = u64::MAX / 2;
+const VIRTUAL_ALTER_BASE: u64 = 1u64 << 62;
+/**
+ * Per-epoch spacing between virtual alter versions so staged parts written in epoch `e`
+ * receive synthetic data versions strictly above committed base mutations and strictly
+ * between alter `e` and alter `e + 1`.
+ */
+const VIRTUAL_EPOCH_STRIDE: u64 = 1u64 << 32;
 
 /**
  * Immutable per-part overlay attached to [`TxOverlay`] and shared across parallel scan workers.
@@ -61,9 +68,11 @@ pub(crate) struct TxOverlay {
 #[derive(Clone)]
 pub(crate) struct StagedPart {
     pub tmp_dir: String,
-    /** Entry with synthetic `PartName { min_block: 0, max_block: 0, level: 0, mutation: id }`. */
+    /** Entry with synthetic `PartName { min_block: 0, max_block: 0, level: 0, mutation: ... }`. */
     pub entry: PartEntry,
     pub meta: Arc<PartMeta>,
+    /** Schema epoch (`0..=table.schema_epoch`) at the moment this part's physical files were written. */
+    pub schema_epoch: u64,
 }
 
 #[derive(Clone, Default)]
@@ -75,10 +84,10 @@ pub(crate) struct StagedPatch {
 
 #[derive(Clone)]
 struct StagedColumnAlter {
+    epoch: u64,
     virtual_version: u64,
     commands: Vec<ColumnCommand>,
     texts: Vec<String>,
-    after_def: TableDef,
 }
 
 #[derive(Clone)]
@@ -86,6 +95,7 @@ struct TxTableSnapshot {
     truncated: bool,
     staged_start: usize,
     staged_len: usize,
+    staged_seq: u64,
     staged_masks: HashMap<PartName, Arc<RoaringTreemap>>,
     staged_patches: HashMap<PartName, StagedPatch>,
     staged_alters_len: usize,
@@ -122,6 +132,7 @@ struct TxTableState {
     truncated: bool,
     staged_start: usize,
     staged_parts: Vec<StagedPart>,
+    staged_seq: u64,
     staged_masks: HashMap<PartName, Arc<RoaringTreemap>>,
     staged_patches: HashMap<PartName, StagedPatch>,
     staged_alters: Vec<StagedColumnAlter>,
@@ -132,14 +143,33 @@ struct TxTableState {
 }
 
 impl TxTableState {
-    fn synthetic_name(partition: crate::partition::PartitionId, id: u64) -> PartName {
+    /**
+     * Build a synthetic `PartName` for an uncommitted staged part written at `schema_epoch`.
+     *
+     * Encoding `schema_epoch` into `mutation` ensures `data_version(name)` sorts strictly
+     * after every uncommitted alter with `epoch <= schema_epoch` and strictly before every
+     * uncommitted alter with `epoch > schema_epoch`.
+     */
+    fn synthetic_name(
+        partition: crate::partition::PartitionId,
+        schema_epoch: u64,
+        seq: u64,
+    ) -> PartName {
+        let mutation = VIRTUAL_ALTER_BASE
+            .saturating_add(schema_epoch.saturating_mul(VIRTUAL_EPOCH_STRIDE))
+            .saturating_add(seq);
         PartName {
             partition,
             min_block: 0,
             max_block: 0,
             level: 0,
-            mutation: id,
+            mutation,
         }
+    }
+
+    fn next_synthetic_name(&mut self, partition: crate::partition::PartitionId) -> PartName {
+        self.staged_seq += 1;
+        Self::synthetic_name(partition, self.schema_epoch, self.staged_seq)
     }
 
     fn is_staged_name(name: PartName) -> bool {
@@ -362,6 +392,7 @@ impl ColumnStoreTxState {
                     truncated: false,
                     staged_start: 0,
                     staged_parts: Vec::new(),
+                    staged_seq: 0,
                     staged_masks: HashMap::new(),
                     staged_patches: HashMap::new(),
                     staged_alters: Vec::new(),
@@ -398,6 +429,7 @@ impl ColumnStoreTxState {
                 truncated: false,
                 staged_start: 0,
                 staged_parts: Vec::new(),
+                staged_seq: 0,
                 staged_masks: HashMap::new(),
                 staged_patches: HashMap::new(),
                 staged_alters: Vec::new(),
@@ -452,17 +484,17 @@ impl ColumnStoreTxState {
         let table = Self::ensure_table(tx, files, &before_shape, &set)?;
         let after_shape = Arc::new(TableShape::of(&plan.def)?);
         table.schema_epoch += 1;
-        let virtual_version = VIRTUAL_ALTER_BASE + table.schema_epoch;
+        let virtual_version = VIRTUAL_ALTER_BASE + table.schema_epoch * VIRTUAL_EPOCH_STRIDE;
         let commands: Vec<ColumnCommand> = plan
             .changes
             .iter()
             .map(column_command_from_change)
             .collect();
         table.staged_alters.push(StagedColumnAlter {
+            epoch: table.schema_epoch,
             virtual_version,
             commands,
             texts: plan.texts.clone(),
-            after_def: plan.def.clone(),
         });
         table.shape = after_shape;
         table.dirty = true;
@@ -504,17 +536,18 @@ impl ColumnStoreTxState {
         };
         let table_id = shape.def.storage.table_id;
         let table = Self::ensure_table(tx, files, shape, set)?;
+        let schema_epoch = table.schema_epoch;
         for new_part in new_parts {
-            let id = next_tmp();
             let dir = part_dir(table_id, &new_part.tmp_dir);
             let meta = Arc::new(PartMeta::read(files, &dir)?);
-            let synth_name = TxTableState::synthetic_name(new_part.entry.name.partition, id);
+            let synth_name = table.next_synthetic_name(new_part.entry.name.partition);
             let mut entry = new_part.entry;
             entry.name = synth_name;
             table.staged_parts.push(StagedPart {
                 tmp_dir: new_part.tmp_dir,
                 entry,
                 meta,
+                schema_epoch,
             });
         }
         table.dirty = true;
@@ -582,7 +615,9 @@ impl ColumnStoreTxState {
 
         // Pre-read staged part metas BEFORE mutating `table` so any I/O error preserves
         // statement atomicity and cleans up the newly written temp directories.
+        let schema_epoch = table.schema_epoch;
         let mut prepared_parts: Vec<StagedPart> = Vec::with_capacity(extra_parts.len());
+        let mut next_seq = table.staged_seq;
         for (idx, new_part) in extra_parts.iter().enumerate() {
             let dir = part_dir(table_id, &new_part.tmp_dir);
             let meta = match PartMeta::read(files, &dir) {
@@ -597,16 +632,19 @@ impl ColumnStoreTxState {
                     return Err(err);
                 }
             };
-            let id = next_tmp();
-            let synth_name = TxTableState::synthetic_name(new_part.entry.name.partition, id);
+            next_seq += 1;
+            let synth_name =
+                TxTableState::synthetic_name(new_part.entry.name.partition, schema_epoch, next_seq);
             let mut entry = new_part.entry.clone();
             entry.name = synth_name;
             prepared_parts.push(StagedPart {
                 tmp_dir: new_part.tmp_dir.clone(),
                 entry,
                 meta,
+                schema_epoch,
             });
         }
+        table.staged_seq = next_seq;
 
         // Now apply all deltas infallibly into `table`.
         for (name, del_rows, delta_patch, touched_cols, touched_granules) in per_part {
@@ -665,10 +703,11 @@ impl ColumnStoreTxState {
 
         // Pre-read staged part metas before mutating `table` so failure leaves overlay untouched
         // and cleans up all newly staged temporary part directories.
+        let schema_epoch = table.schema_epoch;
         let mut prepared_parts: Vec<StagedPart> = Vec::with_capacity(extra_parts.len());
+        let mut next_seq = table.staged_seq;
         let mut iter = extra_parts.into_iter();
         while let Some(new_part) = iter.next() {
-            let id = next_tmp();
             let dir = part_dir(table_id, &new_part.tmp_dir);
             let meta = match PartMeta::read(files, &dir) {
                 Ok(meta) => Arc::new(meta),
@@ -683,15 +722,19 @@ impl ColumnStoreTxState {
                     return Err(err);
                 }
             };
-            let synth_name = TxTableState::synthetic_name(new_part.entry.name.partition, id);
+            next_seq += 1;
+            let synth_name =
+                TxTableState::synthetic_name(new_part.entry.name.partition, schema_epoch, next_seq);
             let mut entry = new_part.entry;
             entry.name = synth_name;
             prepared_parts.push(StagedPart {
                 tmp_dir: new_part.tmp_dir,
                 entry,
                 meta,
+                schema_epoch,
             });
         }
+        table.staged_seq = next_seq;
 
         for (name, del_rows, delta_patch, touched_cols, touched_granules) in per_part {
             if !del_rows.is_empty() {
@@ -774,6 +817,7 @@ impl ColumnStoreTxState {
                         truncated: t.truncated,
                         staged_start: t.staged_start,
                         staged_len: t.staged_parts.len(),
+                        staged_seq: t.staged_seq,
                         staged_masks: t.staged_masks.clone(),
                         staged_patches: t.staged_patches.clone(),
                         staged_alters_len: t.staged_alters.len(),
@@ -815,6 +859,7 @@ impl ColumnStoreTxState {
                     let _ = files.remove_dir(&part_dir(table_id, &part.tmp_dir));
                 }
                 table.staged_start = snap.staged_start.min(table.staged_parts.len());
+                table.staged_seq = snap.staged_seq;
                 table.truncated = snap.truncated;
                 table.staged_masks = snap.staged_masks.clone();
                 table.staged_patches = snap.staged_patches.clone();
@@ -1162,9 +1207,17 @@ impl ColumnStoreTxState {
                 return Err(err);
             }
 
-            // 2. Reserve block/mutation numbers for mutated base parts + active staged insert parts.
+            // 2. Reserve block and column-mutation version numbers in chronological epoch order:
+            //    mutated base parts (epoch 0) -> staged parts (epoch 0) -> alter 1 ->
+            //    staged parts (epoch 1) -> alter 2 -> ... so post-alter parts always get
+            //    `data_version > alter_ver` and never have earlier alters re-applied to them.
             let active_staged = &table.staged_parts[table.staged_start..];
-            let num_alloc = (mutated_base_specs.len() + active_staged.len()) as u64;
+            let num_alters = table
+                .staged_alters
+                .iter()
+                .filter(|a| !a.commands.is_empty())
+                .count();
+            let num_alloc = (mutated_base_specs.len() + active_staged.len() + num_alters) as u64;
             let mut next_num = if num_alloc > 0 {
                 table.set.reserve_blocks(num_alloc)
             } else {
@@ -1205,7 +1258,7 @@ impl ColumnStoreTxState {
                 replaced_names.extend(truncate_replaced);
             }
 
-            // 2b. Materialize mutated base parts.
+            // 2b. Materialize mutated base parts (always pre-alter epoch 0).
             for (_base_name, cur_name, tx_mask, tx_patch, my_rows) in mutated_base_specs {
                 let mut_ver = next_num;
                 next_num += 1;
@@ -1260,10 +1313,38 @@ impl ColumnStoreTxState {
                 repl_parts.push(crate::replication::part_ref(&final_name));
             }
 
-            // 2c. Finalize active staged insert parts (materializing masks/patches if updated inside same tx).
-            for staged in active_staged {
-                let block_num = next_num;
-                next_num += 1;
+            // 2c. Assign block numbers to active staged parts interleaved with reserved alter
+            //     mutation versions so `data_version(part)` respects every `ALTER TABLE` boundary.
+            let mut staged_block_nums: Vec<u64> = vec![0; active_staged.len()];
+            let mut reserved_alters: Vec<ReservedColumnAlter> = Vec::with_capacity(num_alters);
+            let alter_create_time = unix_seconds();
+            for (idx, staged) in active_staged.iter().enumerate() {
+                if staged.schema_epoch == 0 {
+                    staged_block_nums[idx] = next_num;
+                    next_num += 1;
+                }
+            }
+            for alter in &table.staged_alters {
+                if !alter.commands.is_empty() {
+                    let alter_ver = next_num;
+                    next_num += 1;
+                    reserved_alters.push(ReservedColumnAlter {
+                        version: alter_ver,
+                        create_time: alter_create_time,
+                        commands: alter.commands.clone(),
+                        texts: alter.texts.clone(),
+                    });
+                }
+                for (idx, staged) in active_staged.iter().enumerate() {
+                    if staged.schema_epoch == alter.epoch {
+                        staged_block_nums[idx] = next_num;
+                        next_num += 1;
+                    }
+                }
+            }
+
+            // Finalize active staged insert parts (materializing masks/patches if updated inside same tx).
+            for (staged, block_num) in active_staged.iter().zip(staged_block_nums) {
                 let final_name =
                     PartName::new_partition_block(staged.entry.name.partition, block_num);
                 let tx_mask = table.staged_masks.get(&staged.entry.name);
@@ -1332,7 +1413,6 @@ impl ColumnStoreTxState {
                         .map(|s| s.tmp_dir.clone()),
                 )
                 .collect();
-            let pending_alters = table.staged_alters.clone();
             let replace_range = replaced_names
                 .iter()
                 .map(|p| p.min_block)
@@ -1341,7 +1421,6 @@ impl ColumnStoreTxState {
 
             per_table_plans.push(PreparedMcTable {
                 table_id,
-                table_name: table.table_name.clone(),
                 set: Arc::clone(&table.set),
                 added_entries,
                 replaced_names,
@@ -1349,7 +1428,7 @@ impl ColumnStoreTxState {
                 new_shape,
                 release_pins,
                 staged_cleanup,
-                pending_alters,
+                reserved_alters,
                 truncated: table.truncated,
                 repl_parts,
                 replace_range,
@@ -1420,13 +1499,21 @@ impl ColumnStoreTxState {
             temp_dirs_created,
             per_table_plans,
             oldest_active,
+            sync,
         })))
     }
 }
 
+#[derive(Clone)]
+struct ReservedColumnAlter {
+    version: u64,
+    create_time: u64,
+    commands: Vec<ColumnCommand>,
+    texts: Vec<String>,
+}
+
 struct PreparedMcTable {
     table_id: u128,
-    table_name: String,
     set: Arc<PartSet>,
     added_entries: Vec<PartEntry>,
     replaced_names: Vec<PartName>,
@@ -1434,7 +1521,7 @@ struct PreparedMcTable {
     new_shape: Option<Arc<TableShape>>,
     release_pins: Vec<PartName>,
     staged_cleanup: Vec<String>,
-    pending_alters: Vec<StagedColumnAlter>,
+    reserved_alters: Vec<ReservedColumnAlter>,
     truncated: bool,
     repl_parts: Vec<coordinator_replication::PartRef>,
     replace_range: Option<(u64, u64)>,
@@ -1447,11 +1534,22 @@ struct PreparedColumnStoreTx {
     temp_dirs_created: Vec<(u128, String)>,
     per_table_plans: Vec<PreparedMcTable>,
     oldest_active: Option<u64>,
+    sync: bool,
 }
 
 impl PreparedEngineTx for PreparedColumnStoreTx {
     fn publish_ram(&mut self, commit_lsn: u64) {
         for plan in &mut self.per_table_plans {
+            let column_mutations: Vec<TxColumnMutation> = plan
+                .reserved_alters
+                .iter()
+                .map(|alter| TxColumnMutation {
+                    version: alter.version,
+                    create_time: alter.create_time,
+                    commands: alter.commands.clone(),
+                    texts: alter.texts.clone(),
+                })
+                .collect();
             plan.set.swap_at_lsn(
                 commit_lsn,
                 self.oldest_active,
@@ -1459,6 +1557,7 @@ impl PreparedEngineTx for PreparedColumnStoreTx {
                 &plan.replaced_names,
                 std::mem::take(&mut plan.lineage_events),
                 plan.new_shape.take(),
+                column_mutations,
                 &plan.release_pins,
             );
         }
@@ -1469,7 +1568,25 @@ impl PreparedEngineTx for PreparedColumnStoreTx {
         let repl = coordinator_replication::ReplicationHookSlot::of(files);
         let plans = self.per_table_plans;
         let intent_path = self.intent_path;
-        // Release commit locks BEFORE queueing deferred background column mutations (add_mutation takes commit()).
+        let sync = self.sync;
+        // Persist each pre-reserved column mutation file and mark it committed while commit
+        // locks are still held so background workers and restarts observe durable files in order.
+        for plan in &plans {
+            for alter in &plan.reserved_alters {
+                let body = MutationBody::Columns(alter.commands.clone());
+                let _ = crate::mutation::write_file(
+                    files,
+                    plan.table_id,
+                    alter.version,
+                    alter.create_time,
+                    &alter.texts,
+                    "",
+                    sync,
+                    Some(&body),
+                );
+                plan.set.commit_mutation(alter.version);
+            }
+        }
         drop(self._commit_guards);
 
         if let Some(path) = &intent_path {
@@ -1478,24 +1595,6 @@ impl PreparedEngineTx for PreparedColumnStoreTx {
         for plan in plans {
             for tmp in &plan.staged_cleanup {
                 let _ = files.remove_dir(&part_dir(plan.table_id, tmp));
-            }
-            // Enqueue background column mutations for any staged ALTER TABLE on pre-existing parts.
-            for alter in plan.pending_alters {
-                if alter.commands.is_empty() {
-                    continue;
-                }
-                let shape = TableShape::of(&alter.after_def).ok().map(Arc::new);
-                let mutation = NewMutation {
-                    body: MutationBody::Columns(alter.commands),
-                    commands: alter.texts,
-                    catalog_version: None,
-                };
-                if let Ok(ver) =
-                    plan.set
-                        .add_mutation(files, mutation, &plan.table_name, None, shape, false)
-                {
-                    plan.set.commit_mutation(ver);
-                }
             }
             if plan.truncated {
                 let _ = repl.emit_columnstore_truncate(plan.table_id);
@@ -1585,5 +1684,185 @@ fn column_command_from_change(change: &ColumnChange) -> ColumnCommand {
         },
         ColumnChange::DropIndex(id) => ColumnCommand::DropIndex(*id),
         ColumnChange::BuildIndex(id) => ColumnCommand::BuildIndex(*id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::columns::locate;
+    use coordinator_catalog::{ColumnDef, SortingKey, StorageBinding};
+    use coordinator_files::MemFiles;
+    use coordinator_types::{DataType, Value};
+
+    fn make_table_def(table_id: u128, cols: Vec<ColumnDef>, rev: u128) -> TableDef {
+        let storage = StorageBinding {
+            engine: crate::ENGINE_NAME.to_owned(),
+            table_id,
+            metadata_revision: rev,
+            sorting_key: Some(SortingKey {
+                columns: vec![0],
+                primary_len: 1,
+            }),
+            ..StorageBinding::default()
+        };
+        TableDef {
+            name: "t".to_string(),
+            columns: cols,
+            checks: Vec::new(),
+            constraints: Default::default(),
+            storage,
+        }
+    }
+
+    fn write_staged(
+        files: &dyn FileStore,
+        shape: &Arc<TableShape>,
+        set: &Arc<PartSet>,
+        rows: Vec<Vec<Value>>,
+    ) -> Vec<NewPart> {
+        let w = TableWriter::of(shape, None);
+        let mut tw = TableWrite::new(&w);
+        for row in rows {
+            tw.push(&w, files, set, row).unwrap();
+        }
+        tw.finish_staged(&w, files).unwrap()
+    }
+
+    #[test]
+    fn staged_and_committed_parts_preserve_alter_version_ordering() {
+        let files = MemFiles::new();
+        let table_id = 42u128;
+        let def_v0 = make_table_def(
+            table_id,
+            vec![
+                ColumnDef::new("id", DataType::Int64),
+                ColumnDef::new("b", DataType::Int64),
+            ],
+            1,
+        );
+        let def_v1 = make_table_def(table_id, vec![ColumnDef::new("id", DataType::Int64)], 2);
+        let def_v2 = make_table_def(
+            table_id,
+            vec![
+                ColumnDef::new("id", DataType::Int64),
+                ColumnDef::new("b", DataType::String),
+            ],
+            3,
+        );
+
+        let shape_v0 = Arc::new(TableShape::of(&def_v0).unwrap());
+        let shape_v2 = Arc::new(TableShape::of(&def_v2).unwrap());
+        let set = files.caches().get::<PartSets>().get(table_id);
+
+        let tx = ColumnStoreTxState::default();
+        tx.begin(1, 0);
+        tx.tx_created_table(&files, &def_v0).unwrap();
+
+        // Epoch 0: INSERT before DROP COLUMN b.
+        let p0 = write_staged(
+            &files,
+            &shape_v0,
+            &set,
+            vec![vec![Value::Int64(1), Value::Int64(100)]],
+        );
+        tx.stage_insert_parts(&files, &shape_v0, &set, p0).unwrap();
+
+        // Epoch 1: ALTER TABLE DROP COLUMN b.
+        tx.tx_altered_table(
+            &files,
+            &def_v0,
+            &ColumnCommandsPlan {
+                def: def_v1.clone(),
+                sql: "CREATE TABLE t (id Int64) ENGINE = ColumnStore ORDER BY id".to_string(),
+                changes: vec![ColumnChange::Drop("b".to_string())],
+                texts: vec!["DROP COLUMN b".to_string()],
+            },
+        )
+        .unwrap();
+
+        // Epoch 2: ALTER TABLE ADD COLUMN b String.
+        tx.tx_altered_table(
+            &files,
+            &def_v1,
+            &ColumnCommandsPlan {
+                def: def_v2.clone(),
+                sql: "CREATE TABLE t (id Int64, b String) ENGINE = ColumnStore ORDER BY id"
+                    .to_string(),
+                changes: Vec::new(),
+                texts: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        // Epoch 2: INSERT after re-adding b as String.
+        let p2 = write_staged(
+            &files,
+            &shape_v2,
+            &set,
+            vec![vec![Value::Int64(2), Value::string("hello")]],
+        );
+        tx.stage_insert_parts(&files, &shape_v2, &set, p2).unwrap();
+
+        // 1. Uncommitted read-your-own-writes: Drop("b") applies ONLY to epoch-0 part.
+        let (parts, pending, overlay) = tx.read_view(&files, &shape_v2, &set).unwrap().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(pending.len(), 1);
+        let overlay = overlay.unwrap();
+        let drop_ver = pending[0].version;
+        let v_pre = data_version(parts[0].name);
+        let v_post = data_version(parts[1].name);
+        assert!(v_pre < drop_ver, "pre-alter staged part must precede alter");
+        assert!(
+            v_post > drop_ver,
+            "post-alter staged part must follow alter"
+        );
+        let meta_pre = overlay.parts[&parts[0].name].staged_meta.as_ref().unwrap();
+        let meta_post = overlay.parts[&parts[1].name].staged_meta.as_ref().unwrap();
+        assert_eq!(locate(meta_pre, "b", &pending, v_pre, u64::MAX, 1), None);
+        assert_eq!(
+            locate(meta_post, "b", &pending, v_post, u64::MAX, 1),
+            Some(1)
+        );
+
+        // 2. Commit: versions on disk & in RAM must preserve pre < alter < post ordering.
+        let mut prepared = tx
+            .prepare_tx(&files, 1, false, false, None)
+            .unwrap()
+            .unwrap();
+        prepared.publish_ram(10);
+        prepared.finish_commit(&files).unwrap();
+
+        let committed_view = set.view_at(&files, 10).unwrap();
+        assert_eq!(committed_view.parts.len(), 2);
+        assert_eq!(committed_view.pending.len(), 1);
+        let committed_drop_ver = committed_view.pending[0].version;
+        let mut versions: Vec<u64> = committed_view
+            .parts
+            .iter()
+            .map(|p| data_version(p.name))
+            .collect();
+        versions.sort_unstable();
+        assert!(
+            versions[0] < committed_drop_ver,
+            "committed pre-alter part {} must precede alter {}",
+            versions[0],
+            committed_drop_ver
+        );
+        assert!(
+            versions[1] > committed_drop_ver,
+            "committed post-alter part {} must follow alter {}",
+            versions[1],
+            committed_drop_ver
+        );
+        assert!(
+            files
+                .exists(&part_dir(
+                    table_id,
+                    &crate::mutation::file_name(committed_drop_ver)
+                ))
+                .unwrap(),
+            "reserved column mutation file must be persisted at its reserved version"
+        );
     }
 }

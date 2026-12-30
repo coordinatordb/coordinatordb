@@ -574,12 +574,12 @@ fn sql_udaf_clauses_nulls_windows_grouping_parallel_spill_and_persistence() {
         let z_pos = export
             .functions
             .iter()
-            .position(|sql| sql.contains("CREATE FUNCTION z_base"))
+            .position(|sql| sql.contains("CREATE FUNCTION IF NOT EXISTS z_base"))
             .expect("z_base exported");
         let a_pos = export
             .functions
             .iter()
-            .position(|sql| sql.contains("CREATE FUNCTION a_caller"))
+            .position(|sql| sql.contains("CREATE FUNCTION IF NOT EXISTS a_caller"))
             .expect("a_caller exported");
         assert!(
             z_pos < a_pos,

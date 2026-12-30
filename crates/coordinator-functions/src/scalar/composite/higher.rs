@@ -230,6 +230,7 @@ fn search(
         SearchKind::First { or_null: true, .. } => element.make_nullable(),
         SearchKind::First { .. } => element.clone(),
     };
+    let nullable_output = output.holds_null();
     let name = call.name.clone();
     Ok((
         Box::new(move |values, lambdas, regs, ctx| {
@@ -273,9 +274,16 @@ fn search(
                 SearchKind::First { index: true, .. } => {
                     Value::UInt64(found.map_or(0, |index| index as u64 + 1))
                 }
-                SearchKind::First { or_null: true, .. } => {
-                    found.map_or(Value::Null, |index| first[index].clone())
-                }
+                SearchKind::First { or_null: true, .. } => found.map_or_else(
+                    || {
+                        if nullable_output {
+                            Value::Null
+                        } else {
+                            element.default_value()
+                        }
+                    },
+                    |index| first[index].clone(),
+                ),
                 SearchKind::First { .. } => {
                     found.map_or_else(|| element.default_value(), |index| first[index].clone())
                 }
@@ -493,5 +501,100 @@ fn element_of(ty: &DataType) -> Option<&DataType> {
         DataType::Array(element) => Some(element),
         DataType::Nullable(inner) | DataType::LowCardinality(inner) => element_of(inner),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use coordinator_expr::{
+        BoundLambda, EvalContext, EvalExpr, HigherOrderArg, LambdaBinder, SubqueryId,
+    };
+    use coordinator_types::{ArgType, Collation, DataType, Result, Value};
+
+    use super::{SearchKind, search};
+    use crate::builtin::Call;
+    use crate::testing::Ctx;
+
+    struct ConstFalseBinder;
+
+    impl LambdaBinder for ConstFalseBinder {
+        fn bind_lambda(&mut self, _index: usize, parameters: &[DataType]) -> Result<BoundLambda> {
+            Ok(BoundLambda {
+                body: EvalExpr::Literal(Value::UInt64(0)),
+                parameters: parameters.len(),
+                parameter_base: 0,
+                return_type: DataType::UInt8,
+                captures: false,
+                deterministic: true,
+            })
+        }
+    }
+
+    struct BareEvalCtx(Ctx);
+
+    impl coordinator_expr::FnContext for BareEvalCtx {
+        fn now_unix_millis(&self) -> i64 {
+            self.0.now_unix_millis()
+        }
+        fn random_i64(&mut self) -> i64 {
+            self.0.random_i64()
+        }
+        fn fill_random(&mut self, buf: &mut [u8]) {
+            self.0.fill_random(buf);
+        }
+    }
+
+    impl EvalContext for BareEvalCtx {
+        fn eval_scalar_subquery(&mut self, _: SubqueryId, _: &[Value]) -> Result<Value> {
+            unreachable!()
+        }
+        fn eval_exists(&mut self, _: SubqueryId, _: &[Value]) -> Result<bool> {
+            unreachable!()
+        }
+        fn eval_in_subquery(
+            &mut self,
+            _: SubqueryId,
+            _: &Value,
+            _: &[Value],
+        ) -> Result<Option<bool>> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn array_first_or_null_returns_default_when_element_cannot_be_nullable() {
+        let nested_array_ty = DataType::array(DataType::array(DataType::UInt8));
+        let call = Call {
+            name: "array_first_or_null".into(),
+            collation: Collation::Binary,
+            constants: Box::new([]),
+            constant: Box::new([]),
+        };
+        let mut binder = ConstFalseBinder;
+        let (body, out_ty) = search(
+            &call,
+            &[
+                HigherOrderArg::Lambda {
+                    index: 0,
+                    parameters: 1,
+                },
+                HigherOrderArg::Value(ArgType::column(&nested_array_ty)),
+            ],
+            &mut binder,
+            SearchKind::First {
+                last: false,
+                or_null: true,
+                index: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(out_ty, DataType::array(DataType::UInt8));
+        let lambda = binder
+            .bind_lambda(0, &[DataType::array(DataType::UInt8)])
+            .unwrap();
+        let input = Value::Array(Box::new([Value::Array(Box::new([Value::UInt64(1)]))]));
+        let mut ctx = BareEvalCtx(Ctx::default());
+        let result = body(&[input], &[lambda], &[], &mut ctx).unwrap();
+        assert_eq!(result, Value::Array(Box::new([])));
     }
 }

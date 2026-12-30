@@ -24,7 +24,9 @@ use coordinator_columns::{Block, BlockSchema, Column, ColumnBuffer, ColumnView};
 use coordinator_expr::{AggregateCall, EvalExpr};
 use coordinator_functions::TableFunctionContext;
 use coordinator_plan::{Aggregate, CtePlan, Join, JoinStrategy, JoinType, PlanNode};
-use coordinator_types::{ArithmeticOp, Collation, ComparisonOp, DataType, Error, Result, Value};
+use coordinator_types::{
+    ArithmeticOp, Collation, ComparisonOp, DataType, Error, IntervalKind, Result, Value,
+};
 
 use crate::env::Env;
 use crate::executor::BlockCursor;
@@ -211,11 +213,18 @@ fn is_nonnull_unsigned(ty: &DataType) -> bool {
     )
 }
 
-fn literal_i64(expr: &EvalExpr) -> Option<i64> {
+fn eval_const_value(expr: &EvalExpr) -> Option<Value> {
     match expr {
-        EvalExpr::Literal(Value::Int64(v)) => Some(*v),
-        EvalExpr::Literal(Value::UInt64(v)) => i64::try_from(*v).ok(),
-        EvalExpr::Cast { operand, .. } => literal_i64(operand),
+        EvalExpr::Literal(v) => Some(v.clone()),
+        EvalExpr::Cast { caster, operand } => caster.cast(eval_const_value(operand)?).ok(),
+        _ => None,
+    }
+}
+
+fn literal_i64(expr: &EvalExpr) -> Option<i64> {
+    match eval_const_value(expr)? {
+        Value::Int64(v) => Some(v),
+        Value::UInt64(v) => i64::try_from(v).ok(),
         _ => None,
     }
 }
@@ -245,21 +254,33 @@ fn extract_date_offset(expr: &EvalExpr, expected_col: usize) -> Option<i64> {
         }
         EvalExpr::Arith {
             op: op @ (ArithmeticOp::Plus | ArithmeticOp::Minus),
+            call,
             left,
             right,
-            ..
         } => {
             let EvalExpr::Column(c) = left.as_ref() else {
                 return None;
             };
-            if *c != expected_col {
+            if *c != expected_col || call.result_type() != &DataType::Date {
+                return None;
+            }
+            let [left_ty, right_ty] = call.arg_types() else {
+                return None;
+            };
+            if *left_ty != DataType::Date {
                 return None;
             }
             let raw = literal_i64(right)?;
+            let days = match right_ty {
+                DataType::Interval(IntervalKind::Day) => raw,
+                DataType::Interval(IntervalKind::Week) => raw.checked_mul(7)?,
+                ty if ty.is_integer() => raw,
+                _ => return None,
+            };
             if *op == ArithmeticOp::Plus {
-                Some(raw)
+                Some(days)
             } else {
-                raw.checked_neg()
+                days.checked_neg()
             }
         }
         _ => None,
@@ -269,7 +290,7 @@ fn extract_date_offset(expr: &EvalExpr, expected_col: usize) -> Option<i64> {
 fn unwrap_column_ref(expr: &EvalExpr) -> Option<usize> {
     match expr {
         EvalExpr::Column(r) => Some(*r),
-        EvalExpr::Cast { operand, .. } => unwrap_column_ref(operand),
+        EvalExpr::Cast { caster, operand } if caster.is_identity() => unwrap_column_ref(operand),
         _ => None,
     }
 }
@@ -874,5 +895,155 @@ impl BlockCursor for RetentionCursor<'_> {
             columns.push(Some(Column::new(Arc::new(buf))));
         }
         Ok(Some(Block::new(Arc::clone(&self.schema), columns, rows)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coordinator_types::{ArgType, ArithSource, CastMode, Caster, CompareSource};
+
+    fn date_arith(op: ArithmeticOp, rhs_ty: DataType, rhs_val: Value) -> EvalExpr {
+        let call = ArithSource::dispatch(
+            op,
+            ArgType::column(&DataType::Date),
+            ArgType::constant(&rhs_ty),
+        )
+        .unwrap();
+        EvalExpr::Arith {
+            op,
+            call: Arc::new(call),
+            left: Box::new(EvalExpr::Column(1)),
+            right: Box::new(EvalExpr::Literal(rhs_val)),
+        }
+    }
+
+    #[test]
+    fn extract_date_offset_respects_interval_units() {
+        assert_eq!(
+            extract_date_offset(
+                &date_arith(
+                    ArithmeticOp::Plus,
+                    DataType::Interval(IntervalKind::Day),
+                    Value::Int64(3)
+                ),
+                1
+            ),
+            Some(3)
+        );
+        assert_eq!(
+            extract_date_offset(
+                &date_arith(
+                    ArithmeticOp::Minus,
+                    DataType::Interval(IntervalKind::Day),
+                    Value::Int64(2)
+                ),
+                1
+            ),
+            Some(-2)
+        );
+        assert_eq!(
+            extract_date_offset(
+                &date_arith(
+                    ArithmeticOp::Plus,
+                    DataType::Interval(IntervalKind::Week),
+                    Value::Int64(1)
+                ),
+                1
+            ),
+            Some(7)
+        );
+        assert_eq!(
+            extract_date_offset(
+                &date_arith(
+                    ArithmeticOp::Minus,
+                    DataType::Interval(IntervalKind::Week),
+                    Value::Int64(2)
+                ),
+                1
+            ),
+            Some(-14)
+        );
+        assert_eq!(
+            extract_date_offset(
+                &date_arith(ArithmeticOp::Plus, DataType::Int32, Value::Int64(5)),
+                1
+            ),
+            Some(5)
+        );
+        for unit in [
+            IntervalKind::Month,
+            IntervalKind::Quarter,
+            IntervalKind::Year,
+        ] {
+            assert_eq!(
+                extract_date_offset(
+                    &date_arith(
+                        ArithmeticOp::Plus,
+                        DataType::Interval(unit),
+                        Value::Int64(1)
+                    ),
+                    1
+                ),
+                None,
+                "variable-length interval {unit:?} must not use a fixed day shift"
+            );
+        }
+    }
+
+    #[test]
+    fn literal_i64_and_predicate_classifier_respect_non_identity_casts() {
+        let narrow = Caster::new(&DataType::Int64, &DataType::UInt8, CastMode::Cast).unwrap();
+        let wrapped = EvalExpr::Cast {
+            caster: Arc::new(narrow),
+            operand: Box::new(EvalExpr::Literal(Value::Int64(256))),
+        };
+        assert_eq!(literal_i64(&wrapped), Some(0));
+
+        let nullable_u64 = DataType::UInt64.make_nullable();
+        let lossy_col = EvalExpr::Cast {
+            caster: Arc::new(
+                Caster::new(
+                    &nullable_u64,
+                    &DataType::UInt8.make_nullable(),
+                    CastMode::Cast,
+                )
+                .unwrap(),
+            ),
+            operand: Box::new(EvalExpr::Column(2)),
+        };
+        let cmp = EvalExpr::Compare {
+            op: ComparisonOp::Greater,
+            null_safe: false,
+            call: Arc::new(
+                CompareSource::dispatch(
+                    ComparisonOp::Greater,
+                    Collation::Binary,
+                    ArgType::column(&DataType::UInt8.make_nullable()),
+                    ArgType::constant(&DataType::UInt8),
+                )
+                .unwrap(),
+            ),
+            left: Box::new(lossy_col),
+            right: Box::new(EvalExpr::Literal(Value::UInt64(0))),
+        };
+        assert!(classify_right_match_predicate(&cmp, 2, 2).is_none());
+
+        let fallible_not_null = EvalExpr::NotNull(Box::new(EvalExpr::Cast {
+            caster: Arc::new(
+                Caster::new(&nullable_u64, &DataType::UInt8, CastMode::AccurateOrNull).unwrap(),
+            ),
+            operand: Box::new(EvalExpr::Column(2)),
+        }));
+        assert!(classify_right_match_predicate(&fallible_not_null, 2, 2).is_none());
+
+        let id_cast = EvalExpr::Cast {
+            caster: Arc::new(Caster::new(&nullable_u64, &nullable_u64, CastMode::Cast).unwrap()),
+            operand: Box::new(EvalExpr::Column(2)),
+        };
+        assert!(matches!(
+            classify_right_match_predicate(&EvalExpr::NotNull(Box::new(id_cast)), 2, 2),
+            Some(RetentionMetric::RetainedAll)
+        ));
     }
 }

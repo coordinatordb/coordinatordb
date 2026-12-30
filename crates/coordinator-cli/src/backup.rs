@@ -28,6 +28,8 @@ use coordinator_object_store::{
     open_connection_backend, open_object_backend, restore_object_disk,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -396,6 +398,13 @@ pub(crate) fn restore(
     }
 
     let created_database_dir = !database.exists();
+    let pre_existing_entries: HashSet<OsString> = if created_database_dir {
+        HashSet::new()
+    } else {
+        std::fs::read_dir(database)?
+            .map(|entry| entry.map(|e| e.file_name()))
+            .collect::<std::io::Result<HashSet<_>>>()?
+    };
     std::fs::create_dir_all(database)?;
     let restore_outcome = (|| -> CliResult<(u64, usize, usize, usize, bool)> {
         for disk in &mut storage.disks {
@@ -561,6 +570,8 @@ pub(crate) fn restore(
             Err(error) => {
                 if created_database_dir {
                     let _ = std::fs::remove_dir_all(database);
+                } else {
+                    cleanup_new_entries(database, &pre_existing_entries);
                 }
                 return Err(error);
             }
@@ -585,6 +596,24 @@ pub(crate) fn restore(
         );
     }
     Ok(())
+}
+
+/** Remove only entries created inside a pre-existing restore target directory on failure. */
+fn cleanup_new_entries(dir: &Path, pre_existing: &HashSet<OsString>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if pre_existing.contains(&entry.file_name()) {
+            continue;
+        }
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = std::fs::remove_dir_all(path);
+        } else {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 type OpenedStore = (Arc<DatabaseDir>, Vec<Arc<DatabaseDir>>, Arc<dyn FileStore>);
@@ -972,5 +1001,60 @@ mod tests {
         let mut conn = coordinator::Connection::open(&restored_db).unwrap();
         let result = conn.query("SELECT count() FROM items").unwrap();
         assert_eq!(result.rows.len(), 1);
+    }
+
+    #[test]
+    fn failed_restore_into_existing_dir_cleans_up_partial_state() {
+        let root = tempfile::tempdir().unwrap();
+        let src_db = root.path().join("src_db");
+        let backup_dir = root.path().join("backup_partial");
+        let restored_db = root.path().join("existing_target");
+        std::fs::create_dir_all(&restored_db).unwrap();
+        let sentinel = restored_db.join("keep.txt");
+        std::fs::write(&sentinel, b"preserve").unwrap();
+
+        {
+            let mut conn = coordinator::Connection::open(&src_db).unwrap();
+            conn.execute("CREATE TABLE items (id UInt64) ENGINE = ColumnStore ORDER BY id")
+                .unwrap();
+            conn.execute("INSERT INTO items VALUES (1)").unwrap();
+        }
+
+        backup(
+            &src_db,
+            &backup_dir,
+            &StorageConfig::default(),
+            &BackupOptions::default(),
+        )
+        .unwrap();
+
+        // Append a second disk entry whose backup subdirectory is missing so restore fails
+        // AFTER copying `disks/default` (including `system-head.cdb`) into `restored_db`.
+        let mut manifest = read_manifest(&backup_dir).unwrap();
+        manifest.disks.push(BackupDiskEntry::Local {
+            name: "cold".to_string(),
+        });
+        let manifest_path = backup_dir.join("manifest");
+        std::fs::remove_file(&manifest_path).unwrap();
+        write_manifest(&manifest_path, &manifest).unwrap();
+
+        let storage = StorageConfig {
+            disks: vec![DiskConfig::local("cold", root.path().join("unused_cold"))],
+            ..StorageConfig::default()
+        };
+
+        let err = restore(
+            &backup_dir,
+            &restored_db,
+            None,
+            None,
+            storage,
+            &RestoreOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::IoError);
+        assert!(!restored_db.join(PRIMARY_DB_FILE).exists());
+        assert!(!restored_db.join("disks").exists());
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"preserve");
     }
 }

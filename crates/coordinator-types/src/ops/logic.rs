@@ -90,8 +90,9 @@ fn combine(op: LogicalOp, values: &[Value]) -> Option<bool> {
 }
 
 /**
- * The truth of a value of a native number type, maybe `Nullable`: true when it is not
- * zero (NaN is true), `None` for NULL. A value of another type is true.
+ * The truth of a numeric value (including wide integers and decimals, optionally wrapped
+ * in `Variant` or `Dynamic`): true when it is not zero (NaN is true), `None` for NULL.
+ * A value of a non-numeric type is true.
  *
  * # Examples
  *
@@ -101,6 +102,7 @@ fn combine(op: LogicalOp, values: &[Value]) -> Option<bool> {
  * assert_eq!(truth(&Value::UInt64(2)), Some(true));
  * assert_eq!(truth(&Value::Float64(-0.0)), Some(false));
  * assert_eq!(truth(&Value::Float64(f64::NAN)), Some(true));
+ * assert_eq!(truth(&Value::from_i128(0)), Some(false));
  * assert_eq!(truth(&Value::Null), None);
  * ```
  */
@@ -110,6 +112,11 @@ pub fn truth(v: &Value) -> Option<bool> {
         Value::UInt64(n) => Some(*n != 0),
         Value::Int64(n) => Some(*n != 0),
         Value::Float64(x) => Some(*x != 0.0),
+        Value::UInt128(limbs) | Value::Int128(limbs) => Some(*limbs != [0, 0]),
+        Value::UInt256(n) => Some(!n.is_zero()),
+        Value::Int256(n) => Some(!n.is_zero()),
+        Value::Variant(boxed) => truth(&boxed.1),
+        Value::Dynamic(boxed) => truth(&boxed.1),
         _ => Some(true),
     }
 }

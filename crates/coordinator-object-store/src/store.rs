@@ -1027,15 +1027,25 @@ impl FileStore for ObjectFileStore {
                 format!("parent directory {parent:?} does not exist"),
             ));
         }
+        if self.inner.metadata.is_dir(path) {
+            return Err(Error::new(
+                ErrorCode::IoError,
+                format!("cannot create file {path:?}: a directory exists there"),
+            ));
+        }
         let staged = Arc::new(StagedFile::new(
             path.to_string(),
             self.inner.staging_dir.clone(),
         ));
-        self.inner
+        if let Some(prev) = self
+            .inner
             .staging
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(path.to_string(), Arc::clone(&staged));
+            .insert(path.to_string(), Arc::clone(&staged))
+        {
+            prev.abort();
+        }
         Ok(Box::new(ObjectWriteFile {
             inner: Arc::clone(&self.inner),
             staged,
@@ -1370,13 +1380,24 @@ impl FileStore for ObjectFileStore {
             return Ok(false);
         }
         validate_path(path, false)?;
-        self.inner.metadata.attach_external_blob(
+        let attached = self.inner.metadata.attach_external_blob(
             path,
             blob.blob_id,
             blob.remote_key.clone(),
             blob.size,
             blob.crc32c,
-        )
+        )?;
+        if attached
+            && let Some(stale) = self
+                .inner
+                .staging
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(path)
+        {
+            stale.abort();
+        }
+        Ok(attached)
     }
 
     fn copy_remote_blob(
@@ -1391,6 +1412,20 @@ impl FileStore for ObjectFileStore {
             return Ok(false);
         }
         validate_path(path, false)?;
+        if let Some((parent, _)) = path.rsplit_once('/')
+            && !self.inner.metadata.is_dir(parent)
+        {
+            return Err(Error::new(
+                ErrorCode::IoError,
+                format!("parent directory for {path:?} does not exist"),
+            ));
+        }
+        if self.inner.metadata.is_dir(path) {
+            return Err(Error::new(
+                ErrorCode::IoError,
+                format!("cannot create file {path:?}: a directory exists there"),
+            ));
+        }
         let Some(meta) = self.inner.backend.head(src_key)? else {
             return Err(Error::new(
                 ErrorCode::BackupCorrupted,
@@ -1409,9 +1444,23 @@ impl FileStore for ObjectFileStore {
         let blob_id = coordinator_types::new_uuid()?;
         let dst_key = self.inner.backend.blob_key(blob_id);
         self.inner.backend.copy_object(src_key, &dst_key)?;
-        self.inner
-            .metadata
-            .put_file(path, blob_id, dst_key, expected_size, crc32c)?;
+        if let Err(err) =
+            self.inner
+                .metadata
+                .put_file(path, blob_id, dst_key.clone(), expected_size, crc32c)
+        {
+            let _ = self.inner.backend.delete_batch(&[dst_key]);
+            return Err(err);
+        }
+        if let Some(stale) = self
+            .inner
+            .staging
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(path)
+        {
+            stale.abort();
+        }
         Ok(true)
     }
 
@@ -1465,5 +1514,122 @@ fn validate_path(path: &str, allow_root: bool) -> Result<()> {
         Err(Error::internal(format!(
             "invalid object store path: {path:?}"
         )))
+    }
+}
+
+#[cfg(test)]
+mod staging_safety_tests {
+    use super::*;
+    use coordinator_files::ObjectStoreKind;
+    use object_store::memory::InMemory;
+
+    fn test_store(shared_bucket: bool) -> (tempfile::TempDir, Arc<InMemory>, ObjectFileStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let mem = Arc::new(InMemory::new());
+        let rt = crate::shared_object_runtime().unwrap();
+        let backend = Arc::new(ObjectBackend::from_in_memory(
+            ObjectStoreKind::S3,
+            "s3:memory:test",
+            "s3://test/",
+            "",
+            Arc::clone(&mem),
+            rt,
+            5 * 1024 * 1024,
+            4,
+        ));
+        let common = ObjectStorageCommon {
+            bucket: "test".to_string(),
+            prefix: String::new(),
+            metadata_path: dir.path().join("meta"),
+            shared_bucket,
+            ..ObjectStorageCommon::default()
+        };
+        let store = ObjectFileStore::open(
+            "test",
+            backend,
+            &common,
+            SnapshotPins::new(),
+            Arc::new(StoreCaches::default()),
+        )
+        .unwrap();
+        (dir, mem, store)
+    }
+
+    #[test]
+    fn create_rejects_existing_dir_and_aborts_superseded_staged_file() {
+        let (_dir, _mem, store) = test_store(false);
+        store.create_dir("sub").unwrap();
+
+        let err = store.create("sub").err().unwrap();
+        assert_eq!(err.error_code(), ErrorCode::IoError);
+
+        let f1 = store.create("sub/a.bin").unwrap();
+        f1.write_all_at(b"stale", 0).unwrap();
+
+        // Re-creating the same path aborts the superseded staged handle so a late sync
+        // cannot overwrite the newer file.
+        let f2 = store.create("sub/a.bin").unwrap();
+        f2.write_all_at(b"fresh", 0).unwrap();
+        f2.sync().unwrap();
+
+        // Old handle was aborted; syncing it must not resurrect "stale".
+        f1.sync().unwrap();
+        let reader = store.open("sub/a.bin").unwrap();
+        let mut out = vec![0u8; 5];
+        reader.read_exact_at(&mut out, 0).unwrap();
+        assert_eq!(&out, b"fresh");
+    }
+
+    #[test]
+    fn copy_and_attach_remote_blob_clear_stale_staging_and_avoid_orphan_copies() {
+        let (_dir, _mem, store) = test_store(true);
+        store.create_dir("d").unwrap();
+
+        let src = store.create("d/src.bin").unwrap();
+        src.write_all_at(b"remote-ok", 0).unwrap();
+        src.sync().unwrap();
+        let blob_ref = store.remote_blob_ref("d/src.bin").unwrap().unwrap();
+
+        // Leave a dirty staged file at `d/dst.bin`, then copy_remote_blob over it.
+        let stale = store.create("d/dst.bin").unwrap();
+        stale.write_all_at(b"dirty-old", 0).unwrap();
+        let copied = store
+            .copy_remote_blob(
+                "d/dst.bin",
+                store.backend().bucket_root_identity(),
+                &blob_ref.remote_key,
+                blob_ref.size,
+                blob_ref.crc32c,
+            )
+            .unwrap();
+        assert!(copied);
+        let reader = store.open("d/dst.bin").unwrap();
+        let mut out = vec![0u8; blob_ref.size as usize];
+        reader.read_exact_at(&mut out, 0).unwrap();
+        assert_eq!(&out, b"remote-ok");
+
+        // Same for attach_remote_blob overwriting a dirty staged file.
+        let stale2 = store.create("d/att.bin").unwrap();
+        stale2.write_all_at(b"dirty-att", 0).unwrap();
+        assert!(store.attach_remote_blob("d/att.bin", &blob_ref).unwrap());
+        let reader2 = store.open("d/att.bin").unwrap();
+        let mut out2 = vec![0u8; blob_ref.size as usize];
+        reader2.read_exact_at(&mut out2, 0).unwrap();
+        assert_eq!(&out2, b"remote-ok");
+
+        // copy_remote_blob into a missing parent directory fails before copying any object.
+        let before = store.backend().list_prefix("blobs", 100).unwrap().len();
+        let err = store
+            .copy_remote_blob(
+                "missing_parent/x.bin",
+                store.backend().bucket_root_identity(),
+                &blob_ref.remote_key,
+                blob_ref.size,
+                blob_ref.crc32c,
+            )
+            .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::IoError);
+        let after = store.backend().list_prefix("blobs", 100).unwrap().len();
+        assert_eq!(before, after);
     }
 }

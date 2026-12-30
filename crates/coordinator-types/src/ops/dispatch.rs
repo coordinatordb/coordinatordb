@@ -335,10 +335,7 @@ impl<S: KernelSource> Dispatch<S> {
         if d.fixed || v.is_null() {
             return Ok(v);
         }
-        Ok(Value::Dynamic(Box::new((
-            result.remove_low_cardinality().remove_nullable().clone(),
-            v,
-        ))))
+        Ok(wrap_dynamic_result(result, v))
     }
 
     /** The plan of a `Dynamic` row whose arguments are of `types`: the last row's when they match. */
@@ -573,6 +570,32 @@ fn plan_variant<S: KernelSource>(
     ))
 }
 
+/**
+ * Wrap a non-NULL row result into `Value::Dynamic` while preserving the `Dynamic`
+ * invariant that its held type is never `Nullable`, `Variant`, `Dynamic`, or `Geometry`.
+ */
+fn wrap_dynamic_result(result: &DataType, v: Value) -> Value {
+    if v.is_null() {
+        return Value::Null;
+    }
+    if matches!(v, Value::Dynamic(_)) {
+        return v;
+    }
+    if let DataType::Variant(def) = result.storage_type()
+        && let Value::Variant(inner) = v
+    {
+        let (discriminator, value) = *inner;
+        if let Some(member) = def.members.get(discriminator as usize) {
+            return wrap_dynamic_result(member, value);
+        }
+        return Value::Null;
+    }
+    Value::Dynamic(Box::new((
+        result.remove_low_cardinality().remove_nullable().clone(),
+        v,
+    )))
+}
+
 /** True when a value of `t` can be NULL: `Nullable`, `LowCardinality(Nullable)`, `Variant`, `Dynamic`. */
 fn holds_null(t: &DataType) -> bool {
     t.is_nullable_or_lc_nullable()
@@ -581,4 +604,41 @@ fn holds_null(t: &DataType) -> bool {
             DataType::Variant(_) | DataType::Dynamic { .. }
         )
         || matches!(t, DataType::Geo(crate::GeoKind::Geometry))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ArithSource, ArithmeticOp};
+
+    #[test]
+    fn dynamic_dispatch_unwraps_variant_results_to_concrete_member_types() {
+        let dyn_ty = DataType::from_name("Dynamic").unwrap();
+        let var_ty = DataType::from_name("Variant(Float64, Int8)").unwrap();
+        let plus = ArithSource::dispatch(
+            ArithmeticOp::Plus,
+            ArgType::column(&dyn_ty),
+            ArgType::column(&var_ty),
+        )
+        .unwrap();
+        assert_eq!(plus.result_type(), &dyn_ty);
+
+        // Variant(Float64, Int8) sorts members alphabetically: 0 = Float64, 1 = Int8.
+        let lhs = Value::Dynamic(Box::new((DataType::Int8, Value::Int64(5))));
+        let rhs_float = Value::Variant(Box::new((0, Value::Float64(1.5))));
+        let got_float = plus.apply(&[lhs.clone(), rhs_float]).unwrap();
+        assert_eq!(
+            got_float,
+            Value::Dynamic(Box::new((DataType::Float64, Value::Float64(6.5))))
+        );
+
+        let rhs_int = Value::Variant(Box::new((1, Value::Int64(3))));
+        let got_int = plus.apply(&[lhs.clone(), rhs_int]).unwrap();
+        assert_eq!(
+            got_int,
+            Value::Dynamic(Box::new((DataType::Int16, Value::Int64(8))))
+        );
+
+        assert_eq!(plus.apply(&[lhs, Value::Null]).unwrap(), Value::Null);
+    }
 }

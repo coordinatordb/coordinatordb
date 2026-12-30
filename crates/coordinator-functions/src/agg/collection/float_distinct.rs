@@ -1083,9 +1083,15 @@ impl GroupAggregate for FloatGridGroups {
         {
             for &(from, to) in pairs {
                 let (from, to) = (from as usize, to as usize);
-                if from < src.groups && to < dest.groups {
-                    for (dst, &incoming) in dest.group_mut(to).iter_mut().zip(src.group(from)) {
-                        *dst |= incoming;
+                if from < src.groups {
+                    if to < dest.groups {
+                        for (dst, &incoming) in dest.group_mut(to).iter_mut().zip(src.group(from)) {
+                            *dst |= incoming;
+                        }
+                    } else {
+                        for key in src.keys(from) {
+                            self.spill.insert_key(to, key);
+                        }
                     }
                 }
             }
@@ -1591,5 +1597,65 @@ impl<K: FixedKey> GroupAggregate for FixedGroups<K> {
 
     fn heap_bytes(&self) -> usize {
         self.slots * (size_of::<K>() + 1) + self.sets.capacity() * size_of::<HashSet<K>>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::testing::Ctx;
+
+    #[test]
+    fn float_grid_merge_preserves_groups_added_after_destination_sampling() {
+        let mut ctx = Ctx::default();
+
+        // Destination samples an unmasked DecimalGrid (groups share values so
+        // `disjoint_masks` is None) when only 2 groups exist, then grows to 4 groups.
+        let mut dest = Width::Double.grouped(false);
+        dest.add_groups(2);
+        let dest_values: Vec<f64> = (0..2048).map(|i| ((i / 2) % 63) as f64 / 10.0).collect();
+        let dest_ids: Vec<u32> = (0..2048).map(|i| (i % 2) as u32).collect();
+        let dest_col = Column::new(Arc::new(ColumnBuffer::from_f64(dest_values)));
+        dest.step_groups_block(&dest_ids, &[dest_col], &mut ctx)
+            .unwrap();
+        dest.add_groups(2);
+
+        // Source samples an unmasked DecimalGrid with the same scale/base_word/stride
+        // covering all 4 groups, so groups 2 and 3 live in `source.grid` (not spill).
+        let mut src = Width::Double.grouped(false);
+        src.add_groups(4);
+        let src_values: Vec<f64> = (0..2048).map(|i| ((i / 4) % 63) as f64 / 10.0).collect();
+        let src_ids: Vec<u32> = (0..2048).map(|i| (i % 4) as u32).collect();
+        let src_col = Column::new(Arc::new(ColumnBuffer::from_f64(src_values)));
+        src.step_groups_block(&src_ids, &[src_col], &mut ctx)
+            .unwrap();
+
+        let dest_state = dest.as_any().downcast_ref::<FloatGridGroups>().unwrap();
+        let src_state = src.as_any().downcast_ref::<FloatGridGroups>().unwrap();
+        assert!(
+            dest_state
+                .grid
+                .as_ref()
+                .is_some_and(|g| g.masks.is_empty() && g.groups == 2)
+        );
+        assert!(
+            src_state
+                .grid
+                .as_ref()
+                .is_some_and(|g| g.masks.is_empty() && g.groups == 4)
+        );
+
+        dest.merge_from(src.as_ref(), &[(0, 0), (1, 1), (2, 2), (3, 3)])
+            .unwrap();
+
+        for group in 0..4 {
+            assert_eq!(
+                dest.finalize(group, &mut ctx).unwrap(),
+                Value::UInt64(63),
+                "group {group}"
+            );
+        }
     }
 }

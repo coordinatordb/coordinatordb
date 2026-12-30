@@ -1561,30 +1561,83 @@ struct ClientSession {
     wrote_history: bool,
 }
 
+impl ClientSession {
+    /**
+     * Whether this session is currently authorized to run inter-node cluster RPCs and apply
+     * forwarded shard [`coordinator::ExecutionIdentity`] contexts.
+     *
+     * Requires a `HELLO_FLAG_LOCAL_ONLY` (or replication) handshake plus either a verified
+     * `<self><secret>`, anonymous mode, or an active `ADMIN` account in the live [`AccessStore`].
+     */
+    fn is_authorized_inter_node(&self) -> bool {
+        is_authorized_inter_node(
+            self.local_only,
+            self.authenticated_as_node,
+            &self.user,
+            &self.access,
+        )
+    }
+}
+
 /**
- * RAII guard temporarily switching an authenticated inter-node shard [`Connection`] from
- * [`NodeAllowAllAccess`] (`__node__`) to the end-user's [`coordinator::ExecutionIdentity`]
- * so `ROW POLICY` and `SETTINGS PROFILE` rules apply identically across shards while
- * avoiding duplicate quota and concurrency accounting.
+ * Pure inter-node authorization check shared by [`ClientSession::is_authorized_inter_node`]
+ * and unit tests.
+ */
+fn is_authorized_inter_node(
+    local_only: bool,
+    authenticated_as_node: bool,
+    user: &str,
+    access: &coordinator::AccessStore,
+) -> bool {
+    local_only && (authenticated_as_node || access.is_anonymous_mode() || access.is_admin(user))
+}
+
+/** Original session access state restored when [`ScopedShardIdentity`] drops. */
+enum ShardRestorePolicy {
+    /** No identity switch was activated; leave the connection untouched on drop. */
+    Unchanged,
+    /** Restore unrestricted inter-node access (`NodeAllowAllAccess`) and prior session identity. */
+    NodeAllowAll {
+        user: String,
+        active_roles: coordinator::ActiveRoleSet,
+    },
+    /** Restore the session's live [`coordinator::AccessStore`] policy and prior session identity. */
+    SessionAccess {
+        access: Arc<coordinator::AccessStore>,
+        user: String,
+        active_roles: coordinator::ActiveRoleSet,
+    },
+}
+
+/**
+ * RAII guard temporarily switching an authorized inter-node shard [`Connection`] to the
+ * end-user's [`coordinator::ExecutionIdentity`] so `ROW POLICY`, RBAC, and `SETTINGS PROFILE`
+ * rules apply identically across shards while avoiding duplicate quota and concurrency accounting.
  */
 struct ScopedShardIdentity<'a> {
     db: &'a mut Connection,
-    active: bool,
+    restore: ShardRestorePolicy,
 }
 
 impl<'a> ScopedShardIdentity<'a> {
     /**
-     * Apply `identity` onto `db` when `authenticated_as_node` is true and `identity` names a
-     * real end-user; returns an RAII guard that restores `NodeAllowAllAccess` on drop.
+     * Apply `identity` onto `db` when `allow_identity_switch` is true and `identity` names a
+     * real end-user; returns an RAII guard that restores the connection's prior access policy,
+     * username, and active role set on drop.
+     *
+     * Set `restore_node_allow_all` to `true` when `db`'s baseline policy is unrestricted
+     * inter-node access (secret-authenticated node sessions and `ParticipantTxHub` connections),
+     * or `false` when `db` belongs to an admin/anonymous inter-node session backed by `access`.
      */
     fn enter(
         db: &'a mut Connection,
         identity: Option<&coordinator::ExecutionIdentity>,
-        authenticated_as_node: bool,
+        allow_identity_switch: bool,
+        restore_node_allow_all: bool,
         access: &Arc<coordinator::AccessStore>,
         metastore: Option<&Arc<MetastoreHost>>,
     ) -> Self {
-        if authenticated_as_node
+        if allow_identity_switch
             && let Some(id) = identity
             && !id.user.is_empty()
             && id.user != crate::cluster_transport::NODE_AUTH_USER
@@ -1594,23 +1647,54 @@ impl<'a> ScopedShardIdentity<'a> {
             {
                 let _ = host.sync_access_now();
             }
+            let prev_user = db.current_user().to_owned();
+            let prev_roles = db.active_roles();
+            let restore = if restore_node_allow_all {
+                ShardRestorePolicy::NodeAllowAll {
+                    user: prev_user,
+                    active_roles: prev_roles,
+                }
+            } else {
+                ShardRestorePolicy::SessionAccess {
+                    access: Arc::clone(access),
+                    user: prev_user,
+                    active_roles: prev_roles,
+                }
+            };
             db.set_select_access(Arc::clone(access) as Arc<dyn coordinator::SelectAccess>);
             db.set_user(&id.user);
             db.set_active_roles(id.active_roles.clone());
             db.set_skip_quota_and_concurrency(true);
-            return Self { db, active: true };
+            return Self { db, restore };
         }
-        Self { db, active: false }
+        Self {
+            db,
+            restore: ShardRestorePolicy::Unchanged,
+        }
     }
 }
 
 impl Drop for ScopedShardIdentity<'_> {
     fn drop(&mut self) {
-        if self.active {
-            self.db.set_skip_quota_and_concurrency(false);
-            self.db.set_select_access(Arc::new(NodeAllowAllAccess));
-            self.db.set_user(crate::cluster_transport::NODE_AUTH_USER);
-            self.db.set_active_roles(coordinator::ActiveRoleSet::All);
+        match &self.restore {
+            ShardRestorePolicy::Unchanged => {}
+            ShardRestorePolicy::NodeAllowAll { user, active_roles } => {
+                self.db.set_skip_quota_and_concurrency(false);
+                self.db.set_select_access(Arc::new(NodeAllowAllAccess));
+                self.db.set_user(user);
+                self.db.set_active_roles(active_roles.clone());
+            }
+            ShardRestorePolicy::SessionAccess {
+                access,
+                user,
+                active_roles,
+            } => {
+                self.db.set_skip_quota_and_concurrency(false);
+                self.db
+                    .set_select_access(Arc::clone(access) as Arc<dyn coordinator::SelectAccess>);
+                self.db.set_user(user);
+                self.db.set_active_roles(active_roles.clone());
+            }
         }
     }
 }
@@ -1619,10 +1703,10 @@ impl Drop for ScopedShardIdentity<'_> {
 fn process_client_for_identity(
     base: &ClientInfo,
     identity: Option<&coordinator::ExecutionIdentity>,
-    authenticated_as_node: bool,
+    allow_identity_switch: bool,
 ) -> ClientInfo {
     let mut out = base.clone();
-    if authenticated_as_node
+    if allow_identity_switch
         && let Some(id) = identity
         && !id.user.is_empty()
         && id.user != crate::cluster_transport::NODE_AUTH_USER
@@ -2046,6 +2130,7 @@ async fn dispatch_native_request(
             format: String,
             settings: Vec<coordinator_sql::Setting>,
             identity: Option<coordinator::ExecutionIdentity>,
+            shard_rpc: bool,
         },
         StreamTxInsert {
             gtx_id: u128,
@@ -2092,7 +2177,7 @@ async fn dispatch_native_request(
             RouteKind::FastResponse(payload)
         }
         Ok(Request::ShufflePrepare(req)) => {
-            let payload = if !client.local_only {
+            let payload = if !client.is_authorized_inter_node() {
                 refuse(
                     peer,
                     &Error::new(
@@ -2128,7 +2213,7 @@ async fn dispatch_native_request(
             input_idx,
             wire_bytes,
         }) => {
-            if !client.local_only {
+            if !client.is_authorized_inter_node() {
                 RouteKind::FastResponse(refuse(
                     peer,
                     &Error::new(
@@ -2159,7 +2244,7 @@ async fn dispatch_native_request(
             input_idx,
             sender_id,
         }) => {
-            let payload = if !client.local_only {
+            let payload = if !client.is_authorized_inter_node() {
                 refuse(
                     peer,
                     &Error::new(
@@ -2192,7 +2277,7 @@ async fn dispatch_native_request(
             exchange_id,
             reason,
         }) => {
-            let payload = if !client.local_only {
+            let payload = if !client.is_authorized_inter_node() {
                 refuse(
                     peer,
                     &Error::new(
@@ -2213,7 +2298,7 @@ async fn dispatch_native_request(
             RouteKind::FastResponse(payload)
         }
         Ok(Request::KillBackup { backup_id }) => {
-            let payload = if !client.local_only {
+            let payload = if !client.is_authorized_inter_node() {
                 refuse(
                     peer,
                     &Error::new(
@@ -2231,7 +2316,7 @@ async fn dispatch_native_request(
             RouteKind::FastResponse(payload)
         }
         Ok(Request::SearchReleaseSnapshot { snapshot_token }) => {
-            let payload = if !client.local_only {
+            let payload = if !client.is_authorized_inter_node() {
                 refuse(
                     peer,
                     &Error::new(
@@ -2269,7 +2354,7 @@ async fn dispatch_native_request(
             settings,
             identity,
         }) => {
-            if !client.local_only || !client.authenticated_as_node {
+            if !client.is_authorized_inter_node() {
                 RouteKind::FastResponse(refuse(
                     peer,
                     &Error::new(
@@ -2311,6 +2396,7 @@ async fn dispatch_native_request(
             format: format.to_owned(),
             settings,
             identity: None,
+            shard_rpc: false,
         },
         Ok(Request::ShardInsert {
             prefix,
@@ -2322,6 +2408,7 @@ async fn dispatch_native_request(
             format: format.to_owned(),
             settings,
             identity,
+            shard_rpc: true,
         },
         Ok(Request::TxInsert {
             gtx_id,
@@ -2507,7 +2594,7 @@ async fn dispatch_native_request(
             settings,
             identity,
         } => {
-            if !client.local_only {
+            if !client.is_authorized_inter_node() {
                 let payload = refuse(
                     peer,
                     &Error::new(
@@ -2627,7 +2714,7 @@ async fn dispatch_native_request(
             }
         }
         RouteKind::StreamDagStage(req) => {
-            if !client.local_only {
+            if !client.is_authorized_inter_node() {
                 let payload = refuse(
                     peer,
                     &Error::new(
@@ -2744,7 +2831,7 @@ async fn dispatch_native_request(
             }
         }
         RouteKind::StreamSearchScatter(req) => {
-            if !client.local_only {
+            if !client.is_authorized_inter_node() {
                 let payload = refuse(
                     peer,
                     &Error::new(
@@ -2861,7 +2948,7 @@ async fn dispatch_native_request(
             }
         }
         RouteKind::StreamFetchByLocator(req) => {
-            if !client.local_only {
+            if !client.is_authorized_inter_node() {
                 let payload = refuse(
                     peer,
                     &Error::new(
@@ -2982,8 +3069,9 @@ async fn dispatch_native_request(
             format,
             settings,
             identity,
+            shard_rpc,
         } => {
-            if identity.is_some() && !client.local_only {
+            if (shard_rpc || identity.is_some()) && !client.is_authorized_inter_node() {
                 if let Err(err) = drain_insert_async(stream, max_message_size).await {
                     return DispatchOutcome::Close {
                         client: Some(client),
@@ -3153,7 +3241,7 @@ async fn dispatch_native_request(
             settings,
             identity,
         } => {
-            if !client.local_only {
+            if !client.is_authorized_inter_node() {
                 if let Err(err) = drain_insert_async(stream, max_message_size).await {
                     return DispatchOutcome::Close {
                         client: Some(client),
@@ -3475,7 +3563,7 @@ fn execute_worker_request(
             settings,
             identity,
         }) => {
-            if !client.local_only || !client.authenticated_as_node {
+            if !client.is_authorized_inter_node() {
                 refuse(
                     peer,
                     &Error::new(
@@ -3747,7 +3835,7 @@ fn execute_worker_request(
             }
         }
         Ok(Request::TableStats { db, table }) => {
-            if !client.local_only {
+            if !client.is_authorized_inter_node() {
                 refuse(
                     peer,
                     &Error::new(
@@ -3764,7 +3852,7 @@ fn execute_worker_request(
             }
         }
         Ok(Request::DagStageScatter(req)) => {
-            if !client.local_only {
+            if !client.is_authorized_inter_node() {
                 refuse(
                     peer,
                     &Error::new(
@@ -3780,32 +3868,38 @@ fn execute_worker_request(
                     .connection
                     .as_ref()
                     .map(|connection| connection.start_query(id));
+                let allow_identity_switch = client.is_authorized_inter_node();
                 let req_client = process_client_for_identity(
                     &client.process_client,
                     req.identity.as_ref(),
-                    client.authenticated_as_node,
+                    allow_identity_switch,
                 );
-                client.db.begin_query(id, req_client, cancellation);
                 if let Err(error) = nodes.wait_for_catalog_version(req.catalog_version) {
                     return refuse(peer, &error, max_message_size);
                 }
                 let scatter_res = if let Some(gtx_id) = req.gtx_id {
                     let db_opt = (!req.current_db.is_empty()).then_some(req.current_db.as_str());
-                    let auth_node = client.authenticated_as_node;
                     let access = Arc::clone(&client.access);
                     let metastore = client.metastore.clone();
                     client.dtx_hub.with_active_conn(gtx_id, db_opt, |conn| {
                         let scoped = ScopedShardIdentity::enter(
                             conn,
                             req.identity.as_ref(),
-                            auth_node,
+                            allow_identity_switch,
+                            true,
                             &access,
                             metastore.as_ref(),
                         );
-                        let mut local_exec = ConnectionLocalExecutor::new(scoped.db);
-                        nodes.execute_local_dag_scatter(&mut local_exec, &req)
+                        scoped.db.begin_query(id, req_client, cancellation);
+                        let run = {
+                            let mut local_exec = ConnectionLocalExecutor::new(scoped.db);
+                            nodes.execute_local_dag_scatter(&mut local_exec, &req)
+                        };
+                        scoped.db.finish_query();
+                        run
                     })
                 } else {
+                    client.db.begin_query(id, req_client, cancellation);
                     if !req.current_db.is_empty()
                         && !client
                             .db
@@ -3821,6 +3915,7 @@ fn execute_worker_request(
                     let scoped = ScopedShardIdentity::enter(
                         &mut client.db,
                         req.identity.as_ref(),
+                        allow_identity_switch,
                         client.authenticated_as_node,
                         &client.access,
                         client.metastore.as_ref(),
@@ -3849,7 +3944,7 @@ fn execute_worker_request(
             current_db,
             idle_timeout_ms,
         }) => {
-            if !client.local_only {
+            if !client.is_authorized_inter_node() {
                 return refuse(
                     peer,
                     &Error::new(
@@ -3879,7 +3974,7 @@ fn execute_worker_request(
             settings,
             identity,
         }) => {
-            if !client.local_only {
+            if !client.is_authorized_inter_node() {
                 return refuse(
                     peer,
                     &Error::new(
@@ -3889,19 +3984,34 @@ fn execute_worker_request(
                     max_message_size,
                 );
             }
+            let id = QueryId::random();
+            let _error_query = ErrorQueryContext::enter(id.to_string());
+            let _activity = client
+                .connection
+                .as_ref()
+                .map(|connection| connection.start_query(id));
             let db_opt = (!current_db.is_empty()).then_some(current_db);
-            let auth_node = client.authenticated_as_node;
+            let allow_identity_switch = client.is_authorized_inter_node();
+            let req_client = process_client_for_identity(
+                &client.process_client,
+                identity.as_ref(),
+                allow_identity_switch,
+            );
             let access = Arc::clone(&client.access);
             let metastore = client.metastore.clone();
             match client.dtx_hub.with_active_conn(gtx_id, db_opt, |conn| {
                 let scoped = ScopedShardIdentity::enter(
                     conn,
                     identity.as_ref(),
-                    auth_node,
+                    allow_identity_switch,
+                    true,
                     &access,
                     metastore.as_ref(),
                 );
-                scoped.db.query_with_settings(sql, &settings)
+                scoped.db.begin_query(id, req_client, cancellation);
+                let run = scoped.db.query_with_settings(sql, &settings);
+                scoped.db.finish_query();
+                run
             }) {
                 Ok(res) => match result_response_with_limit(&res, max_message_size) {
                     Ok(payload) => payload,
@@ -3911,7 +4021,7 @@ fn execute_worker_request(
             }
         }
         Ok(Request::TxSavepoint { gtx_id, op, name }) => {
-            if !client.local_only {
+            if !client.is_authorized_inter_node() {
                 return refuse(
                     peer,
                     &Error::new(
@@ -3927,7 +4037,7 @@ fn execute_worker_request(
             }
         }
         Ok(Request::TxPrepare { gtx_id, timeout_ms }) => {
-            if !client.local_only {
+            if !client.is_authorized_inter_node() {
                 return refuse(
                     peer,
                     &Error::new(
@@ -3943,7 +4053,7 @@ fn execute_worker_request(
             }
         }
         Ok(Request::TxCommit { gtx_id }) => {
-            if !client.local_only {
+            if !client.is_authorized_inter_node() {
                 return refuse(
                     peer,
                     &Error::new(
@@ -3959,7 +4069,7 @@ fn execute_worker_request(
             }
         }
         Ok(Request::TxAbort { gtx_id }) => {
-            if !client.local_only {
+            if !client.is_authorized_inter_node() {
                 return refuse(
                     peer,
                     &Error::new(
@@ -3975,7 +4085,7 @@ fn execute_worker_request(
             }
         }
         Ok(Request::BackupShard(req)) => {
-            if !client.local_only {
+            if !client.is_authorized_inter_node() {
                 return refuse(
                     peer,
                     &Error::new(
@@ -4000,7 +4110,7 @@ fn execute_worker_request(
             }
         }
         Ok(Request::RestoreShard(req)) => {
-            if !client.local_only {
+            if !client.is_authorized_inter_node() {
                 return refuse(
                     peer,
                     &Error::new(
@@ -4025,7 +4135,7 @@ fn execute_worker_request(
             }
         }
         Ok(Request::SearchTermStats(req)) => {
-            if !client.local_only {
+            if !client.is_authorized_inter_node() {
                 return refuse(
                     peer,
                     &Error::new(
@@ -4162,6 +4272,7 @@ fn run_insert(
     _permit: Permit,
     cancellation: QueryCancellation,
 ) -> io::Result<Vec<u8>> {
+    let allow_identity_switch = client.is_authorized_inter_node();
     let ClientSession {
         db,
         nodes,
@@ -4179,10 +4290,11 @@ fn run_insert(
     let _activity = connection
         .as_ref()
         .map(|connection| connection.start_query(id));
-    let req_client = process_client_for_identity(process_client, identity, *authenticated_as_node);
+    let req_client = process_client_for_identity(process_client, identity, allow_identity_switch);
     let scoped = ScopedShardIdentity::enter(
         db,
         identity,
+        allow_identity_switch,
         *authenticated_as_node,
         access,
         metastore.as_ref(),
@@ -4339,6 +4451,9 @@ fn run_insert(
                 coord_gov = Some(gov);
             }
             Err(error) => {
+                if let Some(gtx) = db.active_dtx_id() {
+                    nodes.dtx_manager().mark_aborted(gtx);
+                }
                 db.finish_coordinator_governance(gov, 0, Some(error.error_code()));
                 drain_insert_channel(frames);
                 db.record_query_log_error(&insert_sql, "Insert", &error);
@@ -4617,6 +4732,7 @@ fn run_query(
     _permit: &Permit,
     cancellation: QueryCancellation,
 ) -> Vec<u8> {
+    let allow_identity_switch = client.is_authorized_inter_node();
     let ClientSession {
         db,
         nodes,
@@ -4634,10 +4750,11 @@ fn run_query(
     let _activity = connection
         .as_ref()
         .map(|connection| connection.start_query(id));
-    let req_client = process_client_for_identity(process_client, identity, *authenticated_as_node);
+    let req_client = process_client_for_identity(process_client, identity, allow_identity_switch);
     let scoped = ScopedShardIdentity::enter(
         db,
         identity,
+        allow_identity_switch,
         *authenticated_as_node,
         access,
         metastore.as_ref(),
@@ -4678,11 +4795,16 @@ fn run_query(
                     match db.begin_coordinator_governance(settings, Some(&ast.statements[0])) {
                         Ok(gov) => {
                             db.set_suppress_query_log(true);
-                            let res = {
+                            let mut res = {
                                 let mut local_exec = ConnectionLocalExecutor::new(db);
                                 nodes.execute_query(&mut local_exec, sql, settings)
                             };
                             db.set_suppress_query_log(false);
+                            if let Ok(ref qr) = res
+                                && let Err(err) = gov.check_result_rows(qr.rows.len() as u64)
+                            {
+                                res = Err(err);
+                            }
                             let result_rows = res.as_ref().map_or(0, |qr| qr.rows.len() as u64);
                             let err_code = res.as_ref().err().map(Error::error_code);
                             db.finish_coordinator_governance(gov, result_rows, err_code);
@@ -4833,7 +4955,7 @@ fn run_query_params(
                     match db.begin_coordinator_governance(settings, Some(&ast.statements[0])) {
                         Ok(gov) => {
                             db.set_suppress_query_log(true);
-                            let res = {
+                            let mut res = {
                                 let mut local_exec = ConnectionLocalExecutor::new(db);
                                 nodes.execute_query_with_params(
                                     &mut local_exec,
@@ -4843,6 +4965,11 @@ fn run_query_params(
                                 )
                             };
                             db.set_suppress_query_log(false);
+                            if let Ok(ref qr) = res
+                                && let Err(err) = gov.check_result_rows(qr.rows.len() as u64)
+                            {
+                                res = Err(err);
+                            }
                             let result_rows = res.as_ref().map_or(0, |qr| qr.rows.len() as u64);
                             let err_code = res.as_ref().err().map(Error::error_code);
                             db.finish_coordinator_governance(gov, result_rows, err_code);
@@ -5059,6 +5186,7 @@ fn run_query_stream(
     _permit: &Permit,
     cancellation: QueryCancellation,
 ) -> io::Result<()> {
+    let allow_identity_switch = client.is_authorized_inter_node();
     let ClientSession {
         db,
         user,
@@ -5076,10 +5204,11 @@ fn run_query_stream(
     let _activity = connection
         .as_ref()
         .map(|connection| connection.start_query(id));
-    let req_client = process_client_for_identity(process_client, identity, *authenticated_as_node);
+    let req_client = process_client_for_identity(process_client, identity, allow_identity_switch);
     let scoped = ScopedShardIdentity::enter(
         db,
         identity,
+        allow_identity_switch,
         *authenticated_as_node,
         access,
         metastore.as_ref(),
@@ -5156,7 +5285,9 @@ fn run_query_stream(
                         if block.rows() == 0 {
                             continue;
                         }
-                        total_rows = total_rows.saturating_add(block.rows());
+                        let next_total = total_rows.saturating_add(block.rows());
+                        gov.check_result_rows(next_total as u64)?;
+                        total_rows = next_total;
                         result_bytes = result_bytes.saturating_add(block.estimated_bytes());
                         emit_stream_block_frames(&block, compression, max_message_size, |frame| {
                             send_frame(frame.to_vec())
@@ -5270,6 +5401,7 @@ fn run_shuffle_stage(
     _permit: &Permit,
     cancellation: QueryCancellation,
 ) -> io::Result<()> {
+    let allow_identity_switch = client.is_authorized_inter_node();
     let ClientSession {
         db,
         user,
@@ -5287,12 +5419,8 @@ fn run_shuffle_stage(
     let _activity = connection
         .as_ref()
         .map(|connection| connection.start_query(id));
-    let req_client = process_client_for_identity(
-        process_client,
-        req.identity.as_ref(),
-        *authenticated_as_node,
-    );
-    db.begin_query(id, req_client, cancellation);
+    let req_client =
+        process_client_for_identity(process_client, req.identity.as_ref(), allow_identity_switch);
     let started = Instant::now();
 
     let mut client_disconnected = false;
@@ -5320,7 +5448,10 @@ fn run_shuffle_stage(
             Some(nodes.exchange_hub().exchange_source(req.exchange_id)?)
         };
         let res = {
-            let run_on = |conn: &mut Connection| -> Result<(), Error> {
+            let run_on = |conn: &mut Connection,
+                          restore_node_allow_all: bool,
+                          finish_on_return: bool|
+             -> Result<(), Error> {
                 if !req.current_db.is_empty()
                     && !conn
                         .current_database()
@@ -5333,40 +5464,49 @@ fn run_shuffle_stage(
                 let scoped = ScopedShardIdentity::enter(
                     conn,
                     req.identity.as_ref(),
-                    *authenticated_as_node,
+                    allow_identity_switch,
+                    restore_node_allow_all,
                     access,
                     metastore.as_ref(),
                 );
                 let conn = &mut *scoped.db;
-                let mut query = conn.execute_dag_stage_stream(
-                    &req.sql,
-                    &req.settings,
-                    &req.params,
-                    &req.cluster_stats,
-                    req.dag_config,
-                    req.stage_id,
-                    req.plan_fingerprint,
-                    exchange_source,
-                )?;
-                let meta = query.metadata().clone();
-                let header = stream_header_response(&meta.columns, &meta.types, max_message_size)?;
-                send_frame(header)?;
-                while let Some(batch) = query.next_block_batch()? {
-                    total_rows = total_rows.saturating_add(batch.block.rows());
-                    emit_stream_block_frames(
-                        &batch.block,
-                        compression,
-                        max_message_size,
-                        |frame| send_frame(frame.to_vec()),
+                conn.begin_query(id, req_client, cancellation);
+                let run = (|| -> Result<(), Error> {
+                    let mut query = conn.execute_dag_stage_stream(
+                        &req.sql,
+                        &req.settings,
+                        &req.params,
+                        &req.cluster_stats,
+                        req.dag_config,
+                        req.stage_id,
+                        req.plan_fingerprint,
+                        exchange_source,
                     )?;
+                    let meta = query.metadata().clone();
+                    let header =
+                        stream_header_response(&meta.columns, &meta.types, max_message_size)?;
+                    send_frame(header)?;
+                    while let Some(batch) = query.next_block_batch()? {
+                        total_rows = total_rows.saturating_add(batch.block.rows());
+                        emit_stream_block_frames(
+                            &batch.block,
+                            compression,
+                            max_message_size,
+                            |frame| send_frame(frame.to_vec()),
+                        )?;
+                    }
+                    Ok(())
+                })();
+                if finish_on_return {
+                    conn.finish_query();
                 }
-                Ok(())
+                run
             };
             if let Some(gtx_id) = req.gtx_id {
                 let db_opt = (!req.current_db.is_empty()).then_some(req.current_db.as_str());
-                dtx_hub.with_active_conn(gtx_id, db_opt, run_on)
+                dtx_hub.with_active_conn(gtx_id, db_opt, |conn| run_on(conn, true, true))
             } else {
-                run_on(db)
+                run_on(db, *authenticated_as_node, false)
             }
         };
         if !req.consumed_inputs.is_empty() {
@@ -5450,6 +5590,7 @@ fn run_search_scatter(
     _permit: &Permit,
     cancellation: QueryCancellation,
 ) -> io::Result<()> {
+    let allow_identity_switch = client.is_authorized_inter_node();
     let ClientSession {
         db,
         user,
@@ -5467,14 +5608,12 @@ fn run_search_scatter(
         .as_ref()
         .map(|connection| connection.start_query(id));
     let cancel_check = cancellation.clone();
-    let req_client = process_client_for_identity(
-        process_client,
-        req.identity.as_ref(),
-        *authenticated_as_node,
-    );
+    let req_client =
+        process_client_for_identity(process_client, req.identity.as_ref(), allow_identity_switch);
     let scoped = ScopedShardIdentity::enter(
         db,
         req.identity.as_ref(),
+        allow_identity_switch,
         *authenticated_as_node,
         access,
         metastore.as_ref(),
@@ -5817,12 +5956,12 @@ fn run_tx_query_stream(
     _permit: &Permit,
     cancellation: QueryCancellation,
 ) -> io::Result<()> {
+    let allow_identity_switch = client.is_authorized_inter_node();
     let ClientSession {
         nodes,
         dtx_hub,
         process_client,
         connection,
-        authenticated_as_node,
         access,
         metastore,
         ..
@@ -5845,12 +5984,13 @@ fn run_tx_query_stream(
         effective_shuffle_settings(settings, n.config().compression, 0).compression
     });
     let db_opt = (!current_db.is_empty()).then_some(current_db);
-    let req_client = process_client_for_identity(process_client, identity, *authenticated_as_node);
+    let req_client = process_client_for_identity(process_client, identity, allow_identity_switch);
     let outcome: Result<(), Error> = dtx_hub.with_active_conn(gtx_id, db_opt, |conn| {
         let scoped = ScopedShardIdentity::enter(
             conn,
             identity,
-            *authenticated_as_node,
+            allow_identity_switch,
+            true,
             access,
             metastore.as_ref(),
         );
@@ -5907,9 +6047,9 @@ fn run_tx_insert(
     _permit: Permit,
     cancellation: QueryCancellation,
 ) -> io::Result<Vec<u8>> {
+    let allow_identity_switch = client.is_authorized_inter_node();
     let ClientSession {
         dtx_hub,
-        authenticated_as_node,
         access,
         metastore,
         process_client,
@@ -5923,7 +6063,7 @@ fn run_tx_insert(
         .map(|connection| connection.start_query(id));
 
     let db_opt = (!current_db.is_empty()).then_some(current_db);
-    let req_client = process_client_for_identity(process_client, identity, *authenticated_as_node);
+    let req_client = process_client_for_identity(process_client, identity, allow_identity_switch);
     let mut eof_err: Option<io::Error> = None;
     let mut entered = false;
     let outcome = dtx_hub.with_active_conn(gtx_id, db_opt, |db| {
@@ -5931,7 +6071,8 @@ fn run_tx_insert(
         let scoped = ScopedShardIdentity::enter(
             db,
             identity,
-            *authenticated_as_node,
+            allow_identity_switch,
+            true,
             access,
             metastore.as_ref(),
         );
@@ -6261,5 +6402,144 @@ mod tests {
                 prometheus: 1,
             }
         );
+    }
+
+    #[test]
+    fn inter_node_authorization_accepts_secret_anonymous_and_active_admin_only() {
+        let mut db = Connection::open_in_memory().unwrap();
+        let access = db
+            .access_store()
+            .expect("in-memory connection exposes an AccessStore");
+
+        // Anonymous mode: any local_only inter-node session is authorized; non-local_only is not.
+        assert!(access.is_anonymous_mode());
+        assert!(is_authorized_inter_node(true, false, "default", &access));
+        assert!(is_authorized_inter_node(
+            true,
+            true,
+            crate::cluster_transport::NODE_AUTH_USER,
+            &access
+        ));
+        assert!(!is_authorized_inter_node(false, false, "default", &access));
+
+        // Enforced RBAC mode: secret sessions and active ADMIN accounts are authorized;
+        // regular users, non-local_only sessions, and demoted/dropped admins are denied.
+        db.execute("CREATE USER cluster_admin WITH PASSWORD 'pw' ADMIN")
+            .unwrap();
+        db.set_user("cluster_admin");
+        db.execute("CREATE USER alice WITH PASSWORD 'pw'").unwrap();
+        assert!(!access.is_anonymous_mode());
+        assert!(is_authorized_inter_node(
+            true,
+            true,
+            crate::cluster_transport::NODE_AUTH_USER,
+            &access
+        ));
+        assert!(is_authorized_inter_node(
+            true,
+            false,
+            "cluster_admin",
+            &access
+        ));
+        assert!(!is_authorized_inter_node(
+            false,
+            false,
+            "cluster_admin",
+            &access
+        ));
+        assert!(!is_authorized_inter_node(true, false, "alice", &access));
+        assert!(!is_authorized_inter_node(true, false, "default", &access));
+
+        // Revoking ADMIN immediately revokes inter-node authorization on existing pooled sessions.
+        db.execute("CREATE USER root_admin WITH PASSWORD 'pw' ADMIN")
+            .unwrap();
+        db.execute("ALTER USER cluster_admin NOADMIN").unwrap();
+        assert!(!is_authorized_inter_node(
+            true,
+            false,
+            "cluster_admin",
+            &access
+        ));
+        assert!(is_authorized_inter_node(true, false, "root_admin", &access));
+    }
+
+    #[test]
+    fn scoped_shard_identity_enforces_rls_for_admin_sessions_and_restores_original_policy() {
+        let mut db = Connection::open_in_memory().unwrap();
+        let access = db
+            .access_store()
+            .expect("in-memory connection exposes an AccessStore");
+        db.execute("CREATE USER cluster_admin WITH PASSWORD 'pw' ADMIN")
+            .unwrap();
+        db.set_user("cluster_admin");
+        db.execute("CREATE USER alice WITH PASSWORD 'pw'").unwrap();
+        db.execute("CREATE TABLE items (id UInt64, owner String) ENGINE = MemoryStore")
+            .unwrap();
+        db.execute("INSERT INTO items VALUES (1, 'alice'), (2, 'bob')")
+            .unwrap();
+        db.execute("GRANT SELECT ON default.items TO alice")
+            .unwrap();
+        db.execute(
+            "CREATE ROW POLICY alice_only ON default.items FOR SELECT USING owner = 'alice' TO alice",
+        )
+        .unwrap();
+
+        let alice_id = coordinator::ExecutionIdentity {
+            user: "alice".to_owned(),
+            active_roles: coordinator::ActiveRoleSet::All,
+            access_version: access.sql_version(),
+        };
+
+        // 1. Admin-authenticated inter-node session (NodeAuth::UserPassword, authenticated_as_node = false):
+        //    must switch to alice's RLS context and restore AccessStore + cluster_admin on drop
+        //    (never escalating the session to NodeAllowAllAccess / __node__).
+        db.set_select_access(Arc::clone(&access) as Arc<dyn coordinator::SelectAccess>);
+        db.set_user("cluster_admin");
+        {
+            let scoped =
+                ScopedShardIdentity::enter(&mut db, Some(&alice_id), true, false, &access, None);
+            assert_eq!(scoped.db.current_user(), "alice");
+            let res = scoped.db.query("SELECT id FROM items ORDER BY id").unwrap();
+            assert_eq!(res.rows.len(), 1);
+            assert_eq!(res.rows[0][0], coordinator::Value::UInt64(1));
+        }
+        assert_eq!(db.current_user(), "cluster_admin");
+        // Verify restored policy is the live AccessStore (demoting cluster_admin denies SELECT,
+        // whereas restoring NodeAllowAllAccess would have allowed it unconditionally).
+        db.execute("CREATE USER backup_admin WITH PASSWORD 'pw' ADMIN")
+            .unwrap();
+        db.execute("ALTER USER cluster_admin NOADMIN").unwrap();
+        let err = db.query("SELECT id FROM items").unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::AccessDenied);
+
+        // 2. Secret-authenticated node session (restore_node_allow_all = true):
+        //    switches to alice during the query and restores NodeAllowAllAccess + __node__ on drop.
+        db.set_select_access(Arc::new(NodeAllowAllAccess));
+        db.set_user(crate::cluster_transport::NODE_AUTH_USER);
+        {
+            let scoped =
+                ScopedShardIdentity::enter(&mut db, Some(&alice_id), true, true, &access, None);
+            let res = scoped.db.query("SELECT id FROM items ORDER BY id").unwrap();
+            assert_eq!(res.rows.len(), 1);
+        }
+        assert_eq!(db.current_user(), crate::cluster_transport::NODE_AUTH_USER);
+        let all = db.query("SELECT id FROM items ORDER BY id").unwrap();
+        assert_eq!(all.rows.len(), 2);
+
+        // 3. Unauthorized session (allow_identity_switch = false): identity is ignored.
+        db.set_select_access(Arc::clone(&access) as Arc<dyn coordinator::SelectAccess>);
+        db.set_user("alice");
+        {
+            let admin_id = coordinator::ExecutionIdentity {
+                user: "backup_admin".to_owned(),
+                active_roles: coordinator::ActiveRoleSet::All,
+                access_version: access.sql_version(),
+            };
+            let scoped =
+                ScopedShardIdentity::enter(&mut db, Some(&admin_id), false, false, &access, None);
+            assert_eq!(scoped.db.current_user(), "alice");
+            let res = scoped.db.query("SELECT id FROM items ORDER BY id").unwrap();
+            assert_eq!(res.rows.len(), 1);
+        }
     }
 }

@@ -742,7 +742,7 @@ impl AsyncInsertService {
         let wait_for = req.wait_for_async_insert;
         let wait_timeout_sec = req.wait_timeout_sec;
         let wait_deadline = if wait_for && wait_timeout_sec > 0 {
-            Some(Instant::now() + Duration::from_secs(wait_timeout_sec))
+            Instant::now().checked_add(Duration::from_secs(wait_timeout_sec))
         } else {
             None
         };
@@ -1635,6 +1635,17 @@ impl AsyncInsertService {
         engine.rt.start_statement_memory();
 
         let outcome = (|| -> Result<()> {
+            if !engine.bypass_replication_guards
+                && !db_name.eq_ignore_ascii_case("system")
+                && !db_name.eq_ignore_ascii_case("_temporary_and_external_tables")
+                && coordinator_replication::ReplicationHookSlot::of(engine.session.files())
+                    .reject_user_writes()
+            {
+                return Err(Error::new(
+                    ErrorCode::ReadOnly,
+                    "Server is a read-only replica or fenced primary and cannot accept writes",
+                ));
+            }
             let def = engine
                 .snapshot
                 .table_by_uuid(key.table_id)
@@ -1666,19 +1677,47 @@ impl AsyncInsertService {
                 ),
                 engine.planner_settings(),
             )?;
-            coordinator_exec::execute_async_insert_blocks(
-                key.db_id,
-                key.table_id,
-                key.metadata_revision,
-                blocks,
-                &engine.snapshot,
-                StorageSet {
-                    session: &engine.session,
-                },
-                mv_plan.as_ref(),
-                &mut engine.rt,
-            )?;
-            engine.session.finish_statement()
+            let has_mv_triggers = mv_plan.as_ref().is_some_and(|p| p.has_triggers());
+            if has_mv_triggers {
+                engine.exec_begin(None)?;
+                let tx_run = (|| -> Result<()> {
+                    coordinator_exec::execute_async_insert_blocks(
+                        key.db_id,
+                        key.table_id,
+                        key.metadata_revision,
+                        blocks,
+                        &engine.snapshot,
+                        StorageSet {
+                            session: &engine.session,
+                        },
+                        mv_plan.as_ref(),
+                        &mut engine.rt,
+                    )?;
+                    engine.session.finish_statement()
+                })();
+                match tx_run {
+                    Ok(()) => engine.exec_commit(),
+                    Err(err) => {
+                        engine.session.abort_statement();
+                        engine.rollback_active_tx();
+                        Err(err)
+                    }
+                }
+            } else {
+                coordinator_exec::execute_async_insert_blocks(
+                    key.db_id,
+                    key.table_id,
+                    key.metadata_revision,
+                    blocks,
+                    &engine.snapshot,
+                    StorageSet {
+                        session: &engine.session,
+                    },
+                    mv_plan.as_ref(),
+                    &mut engine.rt,
+                )?;
+                engine.session.finish_statement()
+            }
         })();
 
         if outcome.is_err() {
@@ -2102,6 +2141,165 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err.error_code(), ErrorCode::QueryWasCancelled);
+        assert_eq!(service.queue.memory.used(), 0);
+    }
+
+    #[test]
+    fn async_insert_bypasses_queue_when_mv_target_has_trigger_and_rolls_back_atomically() {
+        let mut db = SqlEngine::open_in_memory().unwrap();
+        db.run_program(
+            "CREATE TABLE src (id Int64) ENGINE = ColumnStore ORDER BY id;
+             CREATE TABLE dst (id Int64) ENGINE = ColumnStore ORDER BY id;
+             CREATE TABLE audit (id Int64) ENGINE = ColumnStore ORDER BY id;
+             CREATE MATERIALIZED VIEW mv TO dst AS SELECT id FROM src;
+             CREATE TRIGGER fail_on_two AFTER INSERT ON dst FOR EACH ROW BEGIN
+                 INSERT INTO audit VALUES (NEW.id);
+                 IF NEW.id = 2 THEN
+                     RAISE EXCEPTION 'boom';
+                 END IF;
+             END;
+             SET async_insert = 1, wait_for_async_insert = 1;",
+        )
+        .unwrap();
+
+        let err = db
+            .run_program("INSERT INTO src VALUES (1), (2)")
+            .expect_err("MV target trigger must fail the insert");
+        assert_eq!(err.error_code(), ErrorCode::FunctionThrowIfValueIsNonZero);
+
+        // Atomicity: neither `src`, `dst`, nor `audit` may retain partial committed rows.
+        for tbl in ["src", "dst", "audit"] {
+            let qr = db
+                .run_program(&format!("SELECT count() FROM {tbl}"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                qr.rows,
+                vec![vec![Value::UInt64(0)]],
+                "table `{tbl}` leaked uncommitted rows"
+            );
+        }
+    }
+
+    #[test]
+    fn async_insert_records_written_rows_once() {
+        let mut db = SqlEngine::open_in_memory().unwrap();
+        db.run_program(
+            "CREATE TABLE t (id Int64) ENGINE = ColumnStore ORDER BY id;
+             SET async_insert = 1, wait_for_async_insert = 1;",
+        )
+        .unwrap();
+        let stmt = coordinator_sql::parse("INSERT INTO t VALUES (1), (2), (3)")
+            .unwrap()
+            .statements
+            .remove(0);
+        let plan = db
+            .planner
+            .plan_for_snapshot(
+                &stmt,
+                &db.snapshot,
+                db.statement_input_resources(),
+                db.statement_access(),
+                None,
+            )
+            .unwrap();
+        let coordinator_plan::PlanNode::Insert(plan_ins) = &plan.root else {
+            panic!("expected Insert plan");
+        };
+        let proc = db
+            .rt
+            .begin_query(
+                "INSERT INTO t VALUES (1), (2), (3)".into(),
+                0,
+                "Insert",
+                Default::default(),
+            )
+            .map(|()| db.rt.query_status())
+            .unwrap()
+            .expect("active process");
+        let _blk = coordinator_exec::materialize_insert_block(
+            plan_ins,
+            &db.snapshot,
+            StorageSet {
+                session: &db.session,
+            }
+            .view(),
+            &plan,
+            &[],
+            &mut db.rt,
+        )
+        .unwrap()
+        .expect("non-empty block");
+        // `materialize_insert_block` must not pre-charge `written_rows`; callers charge once
+        // after async submission or direct write succeeds.
+        assert_eq!(proc.snapshot().written_rows, 0);
+        db.rt.finish_automatic_query();
+    }
+
+    #[test]
+    fn flush_rejects_buffered_async_insert_when_fenced_or_demoted_to_replica() {
+        let mut engine = SqlEngine::open_in_memory().unwrap();
+        engine
+            .run_program(
+                "CREATE TABLE fenced_t (id UInt64, v String) ENGINE = ColumnStore ORDER BY id",
+            )
+            .unwrap();
+
+        engine
+            .run_program(
+                "INSERT INTO fenced_t SETTINGS async_insert = 1, wait_for_async_insert = 0, \
+                 async_insert_busy_timeout_ms = 60000 VALUES (1, 'before-fence')",
+            )
+            .unwrap();
+
+        let slot = coordinator_replication::ReplicationHookSlot::of(engine.session.files());
+        slot.set_fenced_readonly(true);
+
+        let stats = engine
+            .flush_async_insert_queue_by_name(Some("fenced_t"))
+            .unwrap();
+        assert_eq!(stats.buckets, 1);
+        assert_eq!(stats.failed_buckets, 1);
+        assert_eq!(stats.rows, 0);
+
+        let rows = engine
+            .run_program("SELECT count() FROM fenced_t")
+            .unwrap()
+            .unwrap()
+            .rows;
+        assert_eq!(rows, vec![vec![Value::UInt64(0)]]);
+
+        let service = Arc::clone(engine.async_inserts.as_ref().expect("service installed"));
+        let history = service.queue.snapshot();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].status, "Failed");
+        assert_eq!(history[0].error_code, ErrorCode::ReadOnly as u16);
+        assert_eq!(service.queue.memory.used(), 0);
+
+        slot.set_fenced_readonly(false);
+    }
+
+    #[test]
+    fn async_insert_bypasses_queue_for_mv_target_with_constraints_or_triggers() {
+        let mut engine = SqlEngine::open_in_memory().unwrap();
+        engine
+            .run_program(
+                "CREATE TABLE mv_src (id UInt64, k Int64) ENGINE = ColumnStore ORDER BY id;
+                 CREATE TABLE mv_dst (k Int64, UNIQUE (k)) ENGINE = MemoryStore;
+                 CREATE MATERIALIZED VIEW mv_to_dst TO mv_dst AS SELECT k FROM mv_src;
+                 INSERT INTO mv_src VALUES (1, 10);",
+            )
+            .unwrap();
+
+        let err = engine
+            .run_program(
+                "INSERT INTO mv_src SETTINGS async_insert = 1, wait_for_async_insert = 0, \
+                 async_insert_busy_timeout_ms = 60000 VALUES (2, 10)",
+            )
+            .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::UniqueViolation);
+        let service = Arc::clone(engine.async_inserts.as_ref().expect("service installed"));
+        assert!(!service.has_pending());
         assert_eq!(service.queue.memory.used(), 0);
     }
 }

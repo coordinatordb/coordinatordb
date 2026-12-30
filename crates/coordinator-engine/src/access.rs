@@ -590,7 +590,9 @@ fn convert_quota_intervals(specs: &[QuotaIntervalSpec]) -> Result<Vec<QuotaInter
                                 }
                                 NumberValue::Float64(secs) if secs.is_finite() && secs >= 0.0 => {
                                     let scaled = (secs * 1000.0).round();
-                                    if !scaled.is_finite() || scaled > u64::MAX as f64 {
+                                    // `u64::MAX as f64` rounds up to 2^64, so `>=` rejects
+                                    // values that would otherwise saturate on cast.
+                                    if !scaled.is_finite() || scaled >= u64::MAX as f64 {
                                         return Err(Error::new(
                                             ErrorCode::InvalidAccessOperation,
                                             "Quota 'execution_time' limit overflow",
@@ -1239,7 +1241,9 @@ impl SqlEngine {
             _ => {}
         }
         let canonical_sql = format_replicated_access_sql(&mutation);
-        self.emit_or_stage_ddl("system", &canonical_sql)?;
+        // Emit under `"default"` rather than `"system"` because `ReplicationHookSlot::emit_ddl`
+        // skips `"system"` DDL; RBAC objects are server-wide and row policies are db-qualified.
+        self.emit_or_stage_ddl("default", &canonical_sql)?;
         for entry in self.prepared.values_mut() {
             entry.cached_plan = None;
         }
@@ -1686,5 +1690,88 @@ impl SqlEngine {
             ],
             rows,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use coordinator_replication::{ReplicationEntry, ReplicationHookSlot, ReplicationSink};
+    use coordinator_sql::{NumberLiteral, NumberValue, QuotaIntervalUnitSpec, QuotaLimitSpec};
+    use coordinator_types::{ErrorCode, Result};
+
+    use super::*;
+
+    struct RecordingSink {
+        entries: Mutex<Vec<ReplicationEntry>>,
+    }
+
+    impl ReplicationSink for RecordingSink {
+        fn append_entry(&self, entry: ReplicationEntry) -> Result<(u64, u64)> {
+            let mut entries = self.entries.lock().unwrap();
+            entries.push(entry);
+            Ok((1, entries.len() as u64))
+        }
+
+        fn head_lsn(&self) -> (u64, u64) {
+            (1, self.entries.lock().unwrap().len() as u64)
+        }
+
+        fn resolve_table_database(&self, _table_id: u128) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn rbac_ddl_is_emitted_to_replication_log() {
+        let mut engine = SqlEngine::open_in_memory().expect("open memory engine");
+        let sink = Arc::new(RecordingSink {
+            entries: Mutex::new(Vec::new()),
+        });
+        ReplicationHookSlot::of(engine.session.files()).set_sink(Some(sink.clone()));
+
+        engine
+            .run_program("CREATE USER admin WITH PASSWORD 'admin-secret' ADMIN;")
+            .expect("create admin");
+        engine.set_user("admin");
+        engine
+            .run_program(
+                "CREATE ROLE analyst; CREATE USER alice WITH PASSWORD 'secret'; GRANT analyst TO alice;",
+            )
+            .expect("RBAC statements succeed");
+
+        let entries = sink.entries.lock().unwrap();
+        assert_eq!(entries.len(), 4);
+        for entry in entries.iter() {
+            match entry {
+                ReplicationEntry::Ddl { db, sql } => {
+                    assert_eq!(db, "default");
+                    assert!(
+                        !sql.contains("secret"),
+                        "plaintext password must not replicate"
+                    );
+                }
+                other => panic!("expected ReplicationEntry::Ddl, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn float_execution_time_rejects_two_pow_64_ms() {
+        let specs = vec![QuotaIntervalSpec {
+            duration: 1,
+            unit: QuotaIntervalUnitSpec::Hour,
+            randomized: false,
+            mode: QuotaIntervalModeSpec::Max(vec![QuotaLimitSpec {
+                metric: QuotaLimitMetricSpec::ExecutionTime,
+                value: NumberLiteral {
+                    text: "18446744073709552.0".to_owned(),
+                    value: NumberValue::Float64(18_446_744_073_709_552.0),
+                },
+            }]),
+        }];
+        let err = convert_quota_intervals(&specs).expect_err("2^64 ms must overflow");
+        assert_eq!(err.error_code(), ErrorCode::InvalidAccessOperation);
     }
 }

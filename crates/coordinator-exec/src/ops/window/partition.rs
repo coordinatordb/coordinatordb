@@ -41,7 +41,6 @@ use std::sync::Arc;
 
 use coordinator_columns::{Column, ColumnView};
 use coordinator_expr::SortKey;
-#[cfg(test)]
 use coordinator_types::Value;
 
 #[cfg(test)]
@@ -634,7 +633,7 @@ impl Partition {
         Peers::Runs { starts, group_of }
     }
 
-    pub(super) fn numeric_order(&self, pos: usize) -> Option<f64> {
+    pub(super) fn range_order(&self, pos: usize) -> Option<super::frame::RangeValue> {
         if let Some(column) = &self.first_numeric {
             // Offset RANGE frames use the SQL value, including its original sign and scale.
             let row = self.ordered[pos] as usize;
@@ -642,34 +641,44 @@ impl Partition {
                 return None;
             }
             match column.data_type().remove_nullable() {
-                coordinator_types::DataType::Float64 => column.as_f64(row).filter(|v| !v.is_nan()),
-                coordinator_types::DataType::Int64 => column.as_i64(row).map(|v| v as f64),
-                _ => column.as_u64(row).map(|v| v as f64),
+                coordinator_types::DataType::Float64 => column
+                    .as_f64(row)
+                    .filter(|v| !v.is_nan())
+                    .map(super::frame::RangeValue::Float),
+                coordinator_types::DataType::Int64 => column
+                    .as_i64(row)
+                    .map(|v| super::frame::RangeValue::Int(i128::from(v))),
+                _ => column
+                    .as_u64(row)
+                    .map(|v| super::frame::RangeValue::Int(i128::from(v))),
             }
         } else {
             self.order_vals
                 .get(pos)?
                 .first()
-                .and_then(super::frame::numeric_key)
+                .and_then(super::frame::range_key)
         }
     }
 
     /** Both endpoints of an integer RANGE ending at the current peer group move
-     * only forward. Compute all counts with a single sweep through the partition. */
-    pub(super) fn preceding_counts(&self, offset: f64, desc: bool, counts: &mut [u64]) -> bool {
+     * only forward. Compute all counts with a single exact `i128` sweep through the partition. */
+    pub(super) fn preceding_counts(&self, offset: &Value, desc: bool, counts: &mut [u64]) -> bool {
         let Some((buffer, selection)) = self.first_numeric.as_ref().and_then(|c| c.buffer()) else {
             return false;
         };
         let view = buffer.view();
-        if view.nulls.is_some() || !offset.is_finite() {
+        if view.nulls.is_some() {
             return false;
         }
+        let Some(offset) = super::frame::preceding_offset_i128(offset) else {
+            return false;
+        };
         fn sweep(
             part: &Partition,
-            offset: f64,
+            offset: i128,
             desc: bool,
             counts: &mut [u64],
-            read: impl Fn(usize) -> f64,
+            read: impl Fn(usize) -> i128,
         ) {
             let Some(&first) = part.ordered.first() else {
                 return;
@@ -678,7 +687,11 @@ impl Partition {
             let mut lower = read(first as usize);
             let mut group = |start: usize, end: usize| {
                 let value = read(part.ordered[start] as usize);
-                let threshold = if desc { value + offset } else { value - offset };
+                let threshold = if desc {
+                    value.saturating_add(offset)
+                } else {
+                    value.saturating_sub(offset)
+                };
                 while lo < start
                     && (if desc {
                         lower > threshold
@@ -710,10 +723,10 @@ impl Partition {
         macro_rules! count {
             ($values:expr) => {
                 if let Some(values) = selection.contiguous($values) {
-                    sweep(self, offset, desc, counts, |row| values[row] as f64);
+                    sweep(self, offset, desc, counts, |row| i128::from(values[row]));
                 } else {
                     sweep(self, offset, desc, counts, |row| {
-                        $values[selection.source_row(row)] as f64
+                        i128::from($values[selection.source_row(row)])
                     });
                 }
             };
@@ -986,5 +999,28 @@ mod tests {
         let p = Partition::new(rows, &[asc()]);
         assert!(matches!(p.order_key(0), [BlockKey::Signed(10)]));
         assert!(matches!(p.order_key(1), [BlockKey::Signed(30)]));
+    }
+
+    #[test]
+    fn preceding_counts_stays_exact_above_2_pow_53() {
+        use coordinator_columns::ColumnBuffer;
+        let col = Arc::new(Column::new(Arc::new(ColumnBuffer::from_i64(vec![
+            9_007_199_254_740_992,
+            9_007_199_254_740_993,
+            9_007_199_254_740_994,
+        ]))));
+        let p = Partition::from_numeric(
+            vec![0, 1, 2],
+            &[(NumericKeySource::Int64(col.as_ref().clone()), false)],
+            true,
+            false,
+            PeerMode::Full,
+            Some(col),
+        );
+        let mut counts = vec![0u64; 3];
+        assert!(p.preceding_counts(&Value::Int64(1), false, &mut counts));
+        assert_eq!(counts, vec![1, 2, 2]);
+        assert!(p.preceding_counts(&Value::Int64(0), false, &mut counts));
+        assert_eq!(counts, vec![1, 1, 1]);
     }
 }

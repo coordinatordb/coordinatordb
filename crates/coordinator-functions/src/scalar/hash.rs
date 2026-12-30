@@ -60,10 +60,11 @@ fn hash_any(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
         Box::new(move |values, _| {
             let mut combined: Option<Vec<u8>> = None;
             for (ty, value) in types.iter().zip(values) {
-                let bytes = if matches!(kind, HashKind::City) && is_integer_input(ty) {
-                    scalar_integer_hash(ty, value).to_le_bytes().to_vec()
+                let base = ty.base();
+                let bytes = if matches!(kind, HashKind::City) && is_integer_input(base) {
+                    scalar_integer_hash(base, value).to_le_bytes().to_vec()
                 } else {
-                    hash_bytes(kind, &native_bytes(ty, value)?)
+                    hash_bytes(kind, &native_bytes(base, value)?)
                 };
                 combined = Some(match combined {
                     None => bytes,
@@ -101,7 +102,7 @@ fn digest(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
     ))
 }
 
-fn is_integer_input(ty: &DataType) -> bool {
+pub(crate) fn is_integer_input(ty: &DataType) -> bool {
     ty.is_number()
         || ty.is_decimal()
         || ty.is_enum()
@@ -204,6 +205,17 @@ fn combine_hash(kind: HashKind, left: &[u8], right: &[u8]) -> Vec<u8> {
 }
 
 pub(crate) fn native_bytes(ty: &DataType, value: &Value) -> Result<Vec<u8>> {
+    match ty {
+        DataType::Nullable(inner) => {
+            if value.is_null() {
+                return Ok(vec![1]);
+            }
+            return native_bytes(inner, value);
+        }
+        DataType::LowCardinality(inner) => return native_bytes(inner, value),
+        DataType::SimpleAggregateFunction(sig) => return native_bytes(&sig.args[0], value),
+        _ => {}
+    }
     if matches!(ty, DataType::String | DataType::FixedString(_)) {
         return Ok(value.as_bytes().unwrap_or_default().to_vec());
     }
@@ -225,8 +237,11 @@ pub(crate) fn native_bytes(ty: &DataType, value: &Value) -> Result<Vec<u8>> {
             out.extend_from_slice(&value.as_u128().unwrap_or_default().to_le_bytes())
         }
         DataType::Array(_)
+        | DataType::Nested(_)
+        | DataType::QBit(_)
         | DataType::Tuple(_)
         | DataType::Map(_)
+        | DataType::Geo(_)
         | DataType::Variant(_)
         | DataType::Dynamic { .. }
         | DataType::Json(_)
@@ -245,6 +260,7 @@ pub(crate) fn native_bytes(ty: &DataType, value: &Value) -> Result<Vec<u8>> {
                     | DataType::Int256
                     | DataType::Date32
                     | DataType::DateTime64(..)
+                    | DataType::Time
                     | DataType::Time64(_)
                     | DataType::Interval(_)
                     | DataType::Decimal { .. }
@@ -263,11 +279,11 @@ pub(crate) fn native_bytes(ty: &DataType, value: &Value) -> Result<Vec<u8>> {
                 | DataType::Int32
                 | DataType::Date32
                 | DataType::DateTime(_)
+                | DataType::Time
                 | DataType::IPv4 => 4,
                 DataType::UInt64
                 | DataType::Int64
                 | DataType::DateTime64(..)
-                | DataType::Time
                 | DataType::Time64(_)
                 | DataType::Interval(_) => 8,
                 DataType::UInt128 | DataType::Int128 => 16,
@@ -291,6 +307,7 @@ pub(crate) fn native_bytes(ty: &DataType, value: &Value) -> Result<Vec<u8>> {
 mod tests {
     use coordinator_types::{DataType, Value};
 
+    use super::native_bytes;
     use crate::testing::{call, column, s, text, value};
 
     fn hex_of(_name: &str, value: Value) -> String {
@@ -356,6 +373,64 @@ mod tests {
         assert_ne!(
             value("cityhash64", &[column("Date32", Value::Int64(10))]),
             value("cityhash64", &[column("Date32", Value::Int64(-10))])
+        );
+
+        // Negative Time values must not collapse with 00:00:00 in native_bytes/siphash64.
+        assert_ne!(
+            value("siphash64", &[column("Time", Value::Int64(-3600))]),
+            value("siphash64", &[column("Time", Value::Int64(0))])
+        );
+        assert_ne!(
+            value("siphash64", &[column("Time", Value::Int64(-3600))]),
+            value("siphash64", &[column("Time", Value::Int64(-7200))])
+        );
+
+        // Geo and wrapped types must hash their actual payload instead of empty bytes.
+        let p1 = Value::Tuple(Box::new([Value::Float64(1.0), Value::Float64(2.0)]));
+        let p2 = Value::Tuple(Box::new([Value::Float64(3.0), Value::Float64(4.0)]));
+        assert_ne!(
+            value("cityhash64", &[column("Point", p1)]),
+            value("cityhash64", &[column("Point", p2)])
+        );
+    }
+
+    #[test]
+    fn native_bytes_distinguishes_time_qbit_nested_and_geo_values() {
+        let time_pos = column("Time", Value::Int64(3600));
+        let time_neg = column("Time", Value::Int64(-3600));
+        assert_eq!(
+            native_bytes(&time_pos.ty, &time_pos.value).unwrap().len(),
+            4
+        );
+        assert_ne!(
+            value("siphash64", &[time_pos]),
+            value("siphash64", &[time_neg])
+        );
+
+        let qbit_a = column(
+            "QBit(Float32, 2)",
+            Value::Array(Box::new([Value::Float64(1.0), Value::Float64(2.0)])),
+        );
+        let qbit_b = column(
+            "QBit(Float32, 2)",
+            Value::Array(Box::new([Value::Float64(3.0), Value::Float64(4.0)])),
+        );
+        assert_ne!(
+            value("cityhash64", &[qbit_a]),
+            value("cityhash64", &[qbit_b])
+        );
+
+        let nested_a = column(
+            "Nested(k UInt32)",
+            Value::Array(Box::new([Value::Tuple(Box::new([Value::UInt64(1)]))])),
+        );
+        let nested_b = column(
+            "Nested(k UInt32)",
+            Value::Array(Box::new([Value::Tuple(Box::new([Value::UInt64(2)]))])),
+        );
+        assert_ne!(
+            value("xxhash64", &[nested_a]),
+            value("xxhash64", &[nested_b])
         );
     }
 }

@@ -561,6 +561,7 @@ pub(in crate::ops) fn compute_sorted_rows_window(
     if let WindowFuncKind::Aggregate(call) = &wf.kind
         && !call.distinct
         && call.filter.is_none()
+        && wf.frame.units == coordinator_plan::FrameUnits::Rows
         && wf.frame.exclude == coordinator_plan::FrameExclude::NoOthers
         && let [EvalExpr::Column(part_col)] = wf.partition_by.as_slice()
         && wf.partition_collations == [coordinator_types::Collation::Binary]
@@ -642,10 +643,19 @@ pub(in crate::ops) fn compute_sorted_rows_window(
                 }
                 spans.push((p_start, n));
             } else {
+                let part_ty = &wf.partition_types[0];
                 let mut prev = part_column.value(0)?;
                 for row in 1..n {
                     let cur = part_column.value(row)?;
-                    if cur != prev {
+                    if !coordinator_types::compare_values(
+                        part_ty,
+                        &prev,
+                        &cur,
+                        coordinator_types::NullOrder::Greatest,
+                        coordinator_types::Collation::Binary,
+                    )
+                    .is_eq()
+                    {
                         spans.push((p_start, row));
                         p_start = row;
                         prev = cur;
@@ -799,4 +809,101 @@ fn window_runs_anywhere(function: &WindowFunc) -> bool {
         && function.order_by.iter().all(|key| runs_anywhere(&key.expr))
         && frame
         && kind
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coordinator_catalog::{CatalogSnapshot, table_def_from_ast};
+    use coordinator_plan::{Plan, Planner, QueryPlanner};
+    use coordinator_sql::{Statement, parse};
+    use coordinator_types::{DataType, DatabaseId};
+
+    fn extract_window_func(node: &PlanNode) -> &WindowFunc {
+        match node {
+            PlanNode::Window(w) => &w.functions[0],
+            PlanNode::Project { input, .. }
+            | PlanNode::Filter { input, .. }
+            | PlanNode::Sort { input, .. }
+            | PlanNode::Limit { input, .. }
+            | PlanNode::Parallel { input } => extract_window_func(input),
+            other => panic!("expected Window node, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sorted_rows_window_groups_equivalent_float_partition_keys() {
+        let Statement::CreateTable(create) =
+            parse("CREATE TABLE t (p Float64, o Int64, v Float64)")
+                .unwrap()
+                .statements
+                .remove(0)
+        else {
+            panic!("expected CREATE TABLE");
+        };
+        let table = table_def_from_ast(&create, None).unwrap();
+        let catalog = CatalogSnapshot::single(DatabaseId::DEFAULT, vec![table]);
+        let planner = QueryPlanner::new();
+        let session = coordinator_storage::StorageSession::new(
+            Arc::new(coordinator_storage::EngineRegistry::new()),
+            Arc::new(coordinator_files::MemFiles::new()),
+        );
+
+        let schema = Arc::new(BlockSchema::new(vec![
+            DataType::Float64,
+            DataType::Int64,
+            DataType::Float64,
+        ]));
+        let mut p_col = ColumnBuffer::new(&DataType::Float64);
+        let mut o_col = ColumnBuffer::new(&DataType::Int64);
+        let mut v_col = ColumnBuffer::new(&DataType::Float64);
+        for (p, o, v) in [
+            (0.0_f64, 1_i64, 10.0_f64),
+            (-0.0_f64, 2_i64, 20.0_f64),
+            (f64::NAN, 1_i64, 100.0_f64),
+            (-f64::NAN, 2_i64, 200.0_f64),
+        ] {
+            p_col.push(Value::Float64(p)).unwrap();
+            o_col.push(Value::Int64(o)).unwrap();
+            v_col.push(Value::Float64(v)).unwrap();
+        }
+        let block = Block::new(
+            schema,
+            vec![
+                Some(Column::new(Arc::new(p_col))),
+                Some(Column::new(Arc::new(o_col))),
+                Some(Column::new(Arc::new(v_col))),
+            ],
+            4,
+        )
+        .unwrap();
+
+        let run_sql = |sql: &str| -> Vec<f64> {
+            let stmt = parse(sql).unwrap().statements.remove(0);
+            let plan: Plan = planner.plan(&stmt, &catalog).unwrap();
+            let wf = extract_window_func(&plan.root);
+            let env = Env::new(
+                &catalog,
+                coordinator_storage::StorageSet { session: &session }.view(),
+                &plan,
+            );
+            let mut rt = Runtime::new();
+            let mut held = Reservation::new(rt.memory());
+            let col = compute_sorted_rows_window(wf, &block, 4, env, &mut rt, &mut held).unwrap();
+            (0..col.len()).map(|i| col.as_f64(i).unwrap()).collect()
+        };
+
+        assert_eq!(
+            run_sql(
+                "SELECT sum(v) OVER (PARTITION BY p ORDER BY o ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t"
+            ),
+            vec![10.0, 30.0, 100.0, 300.0]
+        );
+        assert_eq!(
+            run_sql(
+                "SELECT avg(v) OVER (PARTITION BY p ORDER BY o ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t"
+            ),
+            vec![10.0, 15.0, 100.0, 150.0]
+        );
+    }
 }

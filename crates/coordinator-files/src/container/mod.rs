@@ -376,10 +376,10 @@ impl WalState {
 struct ContainerState {
     generation: u64,
     /**
-     * Minimum generation for the next checkpoint superblock. Advanced past any
-     * superblock generation whose `write_all_at` succeeded before `fsync` failed,
-     * ensuring the next checkpoint uses the alternating superblock slot instead
-     * of overwriting an uncertain page-cache slot in place.
+     * Minimum generation for the next checkpoint superblock. Advanced by `+2` past any
+     * superblock generation whose write or `fsync` failed so retries strictly supersede
+     * the uncertain attempt while staying on the inactive superblock slot rather than
+     * overwriting the only guaranteed-durable committed slot in place.
      */
     min_next_checkpoint_gen: u64,
     tree: FsTree,
@@ -647,7 +647,8 @@ impl ContainerInner {
             let wal_size = state.wal.extent_size;
             let wal_ext = state.allocator.allocate_head_contiguous(wal_size);
 
-            let new_gen = (state.generation + 1).max(state.min_next_checkpoint_gen);
+            let new_gen =
+                next_checkpoint_generation(state.generation, state.min_next_checkpoint_gen);
             let sb = Superblock {
                 db_uuid: self.db_uuid,
                 generation: new_gen,
@@ -719,7 +720,8 @@ impl ContainerInner {
         let sb_page = superblock.encode()?;
         let slot_offset = if new_gen % 2 == 0 { 0 } else { HEADER_SIZE };
         guard.superblock_written = true;
-        self.pool
+        if let Err(err) = self
+            .pool
             .head
             .write_all_at(&sb_page, slot_offset)
             .map_err(|e| {
@@ -728,11 +730,19 @@ impl ContainerInner {
                     &self.pool.segment_path(HEAD_SEGMENT_ID),
                     e,
                 )
-            })?;
+            })
+        {
+            let mut state = self.state_write();
+            let next_min = new_gen.saturating_add(2);
+            if state.min_next_checkpoint_gen < next_min {
+                state.min_next_checkpoint_gen = next_min;
+            }
+            return Err(err);
+        }
         self.pool.mark_dirty(HEAD_SEGMENT_ID);
         if let Err(err) = self.pool.sync_segment(HEAD_SEGMENT_ID) {
             let mut state = self.state_write();
-            let next_min = new_gen.saturating_add(1);
+            let next_min = new_gen.saturating_add(2);
             if state.min_next_checkpoint_gen < next_min {
                 state.min_next_checkpoint_gen = next_min;
             }
@@ -2120,6 +2130,13 @@ impl StoreFile for ContainerWriteFile {
                             for ext in phys_exts {
                                 state.allocator.free(ext);
                             }
+                            let rollback_floor = new_segs[0];
+                            let removed = state
+                                .allocator
+                                .prune_trailing_empty_segments_from(rollback_floor);
+                            for seg_id in removed {
+                                self.inner.pool.remove_segment(seg_id);
+                            }
                             return Err(err);
                         }
                         phys_exts
@@ -2550,6 +2567,19 @@ fn zero_range(file: &File, mut phys_offset: u64, mut remaining: u64, path: &str)
         remaining -= take as u64;
     }
     Ok(())
+}
+
+/**
+ * Choose the next checkpoint generation strictly above `committed` and at least `min_next`
+ * while keeping opposite parity from `committed` so the write always targets the inactive
+ * superblock slot rather than overwriting the last durably committed slot in place.
+ */
+pub(super) fn next_checkpoint_generation(committed: u64, min_next: u64) -> u64 {
+    let mut candidate = committed.saturating_add(1).max(min_next);
+    if candidate % 2 == committed % 2 {
+        candidate = candidate.saturating_add(1);
+    }
+    candidate
 }
 
 fn sync_os_dir(dir: &Path) -> Result<()> {

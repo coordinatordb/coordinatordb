@@ -13,6 +13,23 @@ use crate::ast_stmt::Statement;
 use crate::format::{Layout, Writer, back_quote, format_statement, quote_identifier};
 use crate::keyword::Keyword;
 
+/**
+ * Procedural contextual keywords that the parser treats specially in declaration,
+ * `SELECT ... INTO`, parameter, or loop-jump positions unless quoted.
+ */
+const CONTEXTUAL_PROC_KEYWORDS: &[&str] = &[
+    "in",
+    "out",
+    "inout",
+    "declare",
+    "begin",
+    "end",
+    "elsif",
+    "elseif",
+    "exception",
+    "strict",
+];
+
 /** Format a procedural parameter, variable, or label identifier so it always round-trips through `parse_ident`. */
 fn format_proc_ident(name: &str) -> String {
     let bytes = name.as_bytes();
@@ -22,9 +39,9 @@ fn format_proc_ident(name: &str) -> String {
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
     let reserved = Keyword::lookup(name).is_some_and(|kw| !kw.can_be_identifier())
-        || name.eq_ignore_ascii_case("in")
-        || name.eq_ignore_ascii_case("out")
-        || name.eq_ignore_ascii_case("inout");
+        || CONTEXTUAL_PROC_KEYWORDS
+            .iter()
+            .any(|kw| name.eq_ignore_ascii_case(kw));
     if well_formed && !reserved {
         name.to_owned()
     } else {
@@ -446,4 +463,27 @@ pub fn format_do(stmt: &DoStatement, layout: Layout) -> String {
     let mut w = Writer::new(layout);
     w.do_stmt(stmt);
     w.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse;
+
+    #[test]
+    fn contextual_procedural_keyword_identifiers_round_trip() {
+        let cases = [
+            "CREATE PROCEDURE p() AS DECLARE `begin` Int64 = 1; `declare` Int64 = 2; `strict` Int64 = 0; BEGIN SELECT 1 INTO `strict`; RETURN; END",
+            "CREATE PROCEDURE p_labels() AS BEGIN <<`end`>> LOOP EXIT `end`; END LOOP; <<`elsif`>> LOOP CONTINUE `elsif`; END LOOP; <<`elseif`>> LOOP EXIT `elseif`; END LOOP; <<`exception`>> LOOP EXIT `exception`; END LOOP; END",
+        ];
+
+        for sql in cases {
+            let ast = parse(sql).unwrap_or_else(|e| panic!("initial parse failed for {sql}: {e}"));
+            let formatted = format_statement(&ast.statements[0], Layout::OneLine)
+                .expect("procedure statement formats");
+            let reparsed = parse(&formatted)
+                .unwrap_or_else(|e| panic!("re-parse failed for {formatted}: {e}"));
+            assert_eq!(reparsed.statements[0], ast.statements[0], "{formatted}");
+        }
+    }
 }

@@ -165,6 +165,11 @@ impl RuntimeKey {
     }
 }
 
+/** Whether a key value cannot be stepped from or stepped towards (`NULL`, `NaN`, or `±Inf`). */
+fn is_non_fillable(val: &Value) -> bool {
+    val.is_null() || matches!(val, Value::Float64(f) if !f.is_finite())
+}
+
 /** Sign classification of a numeric or interval delta value. */
 fn delta_sign(val: &Value) -> Result<Ordering> {
     match val {
@@ -314,19 +319,37 @@ fn eval_fill_spec(
     let mut ctx = EvalCtx { rt, env, outer };
     let from = match &spec.from {
         Some(expr) => {
-            let v = eval(expr, &[], &mut ctx)?;
-            if v.is_null() { None } else { Some(v) }
+            let v = eval(expr, outer, &mut ctx)?;
+            if v.is_null() {
+                None
+            } else if matches!(v, Value::Float64(f) if !f.is_finite()) {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "WITH FILL FROM must be finite",
+                ));
+            } else {
+                Some(v)
+            }
         }
         None => None,
     };
     let to = match &spec.to {
         Some(expr) => {
-            let v = eval(expr, &[], &mut ctx)?;
-            if v.is_null() { None } else { Some(v) }
+            let v = eval(expr, outer, &mut ctx)?;
+            if v.is_null() {
+                None
+            } else if matches!(v, Value::Float64(f) if !f.is_finite()) {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "WITH FILL TO must be finite",
+                ));
+            } else {
+                Some(v)
+            }
         }
         None => None,
     };
-    let step = eval(&spec.step, &[], &mut ctx)?;
+    let step = eval(&spec.step, outer, &mut ctx)?;
     let sign = delta_sign(&step)?;
     match (desc, sign) {
         (_, Ordering::Equal) => {
@@ -353,7 +376,7 @@ fn eval_fill_spec(
 
     let staleness = match (&spec.staleness, &spec.staleness_type) {
         (Some(expr), Some(st_ty)) => {
-            let raw_val = eval(expr, &[], &mut ctx)?;
+            let raw_val = eval(expr, outer, &mut ctx)?;
             let st_sign = delta_sign(&raw_val)?;
             let (delta_val, delta_ty) = match (desc, st_sign) {
                 (_, Ordering::Equal) => {
@@ -621,7 +644,7 @@ impl<'e> FillMachine<'e> {
                 continue;
             }
             let prev_val = &prev_keys[level];
-            if prev_val.is_null() {
+            if is_non_fillable(prev_val) {
                 continue;
             }
             if let Some(next_val) = self.keys[level].advance(prev_val)? {
@@ -655,7 +678,7 @@ impl<'e> FillMachine<'e> {
                 continue;
             };
             let target = &new_keys[level];
-            if target.is_null() {
+            if is_non_fillable(target) {
                 continue;
             }
             let before = self.gap_queue.len();
@@ -706,10 +729,13 @@ impl<'e> FillMachine<'e> {
                         }
                     }
                     // 2. Fill gap at `d` between `prev_keys[d]` and `new_keys[d]`
-                    //    (including closing tail before NULL under NULLS LAST, and leading
-                    //    fill after NULL under NULLS FIRST).
+                    //    (treating NULL and non-finite floats identically: close tail to `TO`
+                    //    before them and start leading fill from `FROM` after them).
                     if let Some(spec) = &self.keys[d].fill {
-                        match (prev_keys[d].is_null(), new_keys[d].is_null()) {
+                        match (
+                            is_non_fillable(&prev_keys[d]),
+                            is_non_fillable(&new_keys[d]),
+                        ) {
                             (false, false) => {
                                 if let Some(next_val) = self.keys[d].advance(&prev_keys[d])? {
                                     let staleness_base = self.last_real_at_level[d].clone();
@@ -884,7 +910,7 @@ impl<'e> FillMachine<'e> {
         }
         let new_keys: Vec<Value> = self.keys.iter().map(|k| row[k.column].clone()).collect();
         for (i, kv) in new_keys.iter().enumerate() {
-            if !kv.is_null() {
+            if !is_non_fillable(kv) {
                 self.last_real_at_level[i] = Some(kv.clone());
             }
         }

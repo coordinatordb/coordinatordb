@@ -26,11 +26,25 @@ use coordinator_storage::{
 use coordinator_types::{Error, ErrorCode, Result, Row};
 
 use crate::ENGINE_NAME;
-use crate::compaction::{CompactTask, compact_all, rewrite_all_for_schema};
+use crate::compaction::{CompactTask, compact_all, mutate_index_all, rewrite_all_for_schema};
 use crate::scan::{CandidateProbe, SearchMorsels, SegmentRangeMorsels, SegmentsCursor};
 use crate::segment::build_segment;
 use crate::settings::Settings;
 use crate::store::{SharedTable, VectorStoreRegistry, Version};
+
+/** Staged schema or index rewrite queued by `add_mutation` and applied in `commit_mutation`. */
+enum StagedSchemaMutation {
+    Columns {
+        before: Box<TableDef>,
+        after: Box<TableDef>,
+        commands: Vec<ColumnCommand>,
+    },
+    Index {
+        table: Box<TableDef>,
+        id: u128,
+        materialize: bool,
+    },
+}
 
 /** Statement-scoped handle to one `VectorStore` table. */
 pub struct VectorStoreTable {
@@ -51,8 +65,8 @@ pub struct VectorStoreTable {
     staged_truncate: Cell<bool>,
     /** Pending mutation program staged via `add_mutation` / `commit_mutation`. */
     staged_mutation: RefCell<Option<Arc<DataProgram>>>,
-    /** Pending schema/index rewrite `(before_def, after_def, cmds)` staged via `add_mutation`. */
-    staged_schema_mutation: RefCell<Option<(TableDef, TableDef, Vec<ColumnCommand>)>>,
+    /** Pending schema or index rewrite staged via `add_mutation`. */
+    staged_schema_mutation: RefCell<Option<StagedSchemaMutation>>,
 }
 
 impl VectorStoreTable {
@@ -650,9 +664,8 @@ impl StorageTable for VectorStoreTable {
         index: u128,
         query: &str,
     ) -> Result<Option<Bm25TermStats>> {
-        let has_index = self
-            .def
-            .borrow()
+        let table = self.def.borrow().clone();
+        let has_index = table
             .skipping_indexes()
             .iter()
             .any(|idx| idx.id == index && matches!(idx.kind, SkippingIndexKind::FullText(_)));
@@ -662,7 +675,7 @@ impl StorageTable for VectorStoreTable {
         let version = self.pinned();
         let mut stats = Bm25TermStats::default();
         for seg in &version.segments {
-            if let Some(seg_stats) = seg.text_term_stats(index, query)? {
+            if let Some(seg_stats) = seg.text_term_stats(&table, index, query)? {
                 stats.merge_from(&seg_stats);
             }
         }
@@ -953,16 +966,23 @@ impl StorageTable for VectorStoreTable {
                 Ok(next_ver)
             }
             MutationBody::Columns(cmds) => {
-                let before_def = self.def.borrow().clone();
-                let target_def = after.cloned().unwrap_or_else(|| before_def.clone());
-                *self.staged_schema_mutation.borrow_mut() = Some((before_def, target_def, cmds));
+                let before = self.def.borrow().clone();
+                let after = after.cloned().unwrap_or_else(|| before.clone());
+                *self.staged_schema_mutation.borrow_mut() = Some(StagedSchemaMutation::Columns {
+                    before: Box::new(before),
+                    after: Box::new(after),
+                    commands: cmds,
+                });
                 Ok(next_ver)
             }
-            MutationBody::Index { .. } => {
-                let before_def = self.def.borrow().clone();
-                let target_def = after.cloned().unwrap_or_else(|| before_def.clone());
-                *self.staged_schema_mutation.borrow_mut() =
-                    Some((before_def, target_def, Vec::new()));
+            MutationBody::Index { id, materialize } => {
+                let before = self.def.borrow().clone();
+                let table = after.cloned().unwrap_or(before);
+                *self.staged_schema_mutation.borrow_mut() = Some(StagedSchemaMutation::Index {
+                    table: Box::new(table),
+                    id,
+                    materialize,
+                });
                 Ok(next_ver)
             }
             MutationBody::Ttl(_) => Err(Error::new(
@@ -977,17 +997,39 @@ impl StorageTable for VectorStoreTable {
             let mut wctx = WriteCtx::new(ctx.shared_files());
             self.commit_staged(&mut wctx)?;
         }
-        if let Some((before_def, after_def, cmds)) = self.staged_schema_mutation.borrow_mut().take()
-        {
-            let _ = rewrite_all_for_schema(
-                ctx.shared_files(),
-                &self.shared,
-                &before_def,
-                &after_def,
-                &cmds,
-                self.settings.get(),
-            )?;
-            *self.def.borrow_mut() = after_def;
+        if let Some(staged) = self.staged_schema_mutation.borrow_mut().take() {
+            match staged {
+                StagedSchemaMutation::Columns {
+                    before,
+                    after,
+                    commands,
+                } => {
+                    let _ = rewrite_all_for_schema(
+                        ctx.shared_files(),
+                        &self.shared,
+                        &before,
+                        &after,
+                        &commands,
+                        self.settings.get(),
+                    )?;
+                    *self.def.borrow_mut() = *after;
+                }
+                StagedSchemaMutation::Index {
+                    table,
+                    id,
+                    materialize,
+                } => {
+                    let _ = mutate_index_all(
+                        ctx.shared_files(),
+                        &self.shared,
+                        &table,
+                        id,
+                        materialize,
+                        self.settings.get(),
+                    )?;
+                    *self.def.borrow_mut() = *table;
+                }
+            }
             *self.snapshot.borrow_mut() = Some(self.shared.current());
         }
         Ok(())
@@ -1859,5 +1901,485 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(cancelled.error_code(), ErrorCode::QueryWasCancelled);
+    }
+
+    #[test]
+    fn unindexed_segment_exact_fallback_and_clear_realize_index() {
+        use coordinator_expr::EvalExpr;
+        use coordinator_storage::{
+            MutationBody, NewMutation, ScanRequest, StorageTable, TextScan, VectorScan,
+        };
+        use coordinator_types::{ArgType, Collation, CompareSource, ComparisonOp};
+
+        struct TestInference;
+        impl coordinator_catalog::ColumnTypeInference for TestInference {
+            fn expression_type(
+                &self,
+                table: &TableDef,
+                _untyped: &[usize],
+                expr: coordinator_catalog::ColumnExpression<'_>,
+            ) -> coordinator_types::Result<Option<DataType>> {
+                let inner = match expr {
+                    coordinator_catalog::ColumnExpression::Default(e)
+                    | coordinator_catalog::ColumnExpression::Generated(e)
+                    | coordinator_catalog::ColumnExpression::IndexKey(e) => e,
+                };
+                if let coordinator_sql::Expr::Column { name, .. } = inner {
+                    Ok(table
+                        .columns
+                        .iter()
+                        .find(|c| c.name == *name)
+                        .map(|c| c.data_type.clone()))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn default_value(
+                &self,
+                _table: &TableDef,
+                _expr: &coordinator_sql::Expr,
+                _ty: &DataType,
+            ) -> coordinator_types::Result<Option<Value>> {
+                Ok(None)
+            }
+            fn check_aggregate_states(&self, _ty: &DataType) -> coordinator_types::Result<()> {
+                Ok(())
+            }
+        }
+
+        let parse_def = |sql: &str, table_id: u128, rev: u128| {
+            let ast = coordinator_sql::parse(sql).unwrap();
+            let coordinator_sql::Statement::CreateTable(create) =
+                ast.statements.into_iter().next().unwrap()
+            else {
+                panic!("expected CreateTable");
+            };
+            let mut def =
+                coordinator_catalog::table_def_from_ast(&create, Some(&TestInference)).unwrap();
+            def.storage.table_id = table_id;
+            def.storage.metadata_revision = rev;
+            def.storage.clause = create.storage.clone();
+            def
+        };
+
+        let files: Arc<dyn FileStore> = Arc::new(MemFiles::new());
+        let engine = VectorStoreEngine::new();
+        let state = EngineState::new(Arc::clone(&files));
+        let rctx = ReadCtx::new(&files);
+        let memory = MemoryTracker::unlimited();
+
+        // 1. Insert segment 1 BEFORE any vector or full-text index exists (`emb` stored as VarCodec).
+        let base_def = parse_def(
+            "CREATE TABLE items ( \
+                id UInt64, \
+                cat UInt64, \
+                body String, \
+                emb Array(Float32) \
+            ) ENGINE = VectorStore",
+            301,
+            1,
+        );
+        {
+            let t = engine.open_table(&state, &base_def, &[]).unwrap();
+            t.append(
+                rctx,
+                vec![
+                    Value::UInt64(1),
+                    Value::UInt64(10),
+                    Value::string("rust vector database"),
+                    Value::Array(
+                        vec![
+                            Value::Float64(1.0),
+                            Value::Float64(0.0),
+                            Value::Float64(0.0),
+                            Value::Float64(0.0),
+                        ]
+                        .into(),
+                    ),
+                ],
+            )
+            .unwrap();
+            t.append(
+                rctx,
+                vec![
+                    Value::UInt64(2),
+                    Value::UInt64(20),
+                    Value::string("other filler row"),
+                    Value::Array(
+                        vec![
+                            Value::Float64(0.0),
+                            Value::Float64(1.0),
+                            Value::Float64(0.0),
+                            Value::Float64(0.0),
+                        ]
+                        .into(),
+                    ),
+                ],
+            )
+            .unwrap();
+            let mut wctx = WriteCtx::new(&files);
+            t.prepare_statement(&mut wctx).unwrap();
+            t.finish_statement(&mut wctx).unwrap();
+        }
+
+        // 2. Simulate `ALTER TABLE ADD INDEX` (metadata-only): insert segment 2 with indexed def.
+        let indexed_def = parse_def(
+            "CREATE TABLE items ( \
+                id UInt64, \
+                cat UInt64, \
+                body String, \
+                emb Array(Float32), \
+                INDEX idx_vec emb TYPE vector_similarity('hnsw', 'l2_distance', 4), \
+                INDEX idx_txt body TYPE full_text('simple') \
+            ) ENGINE = VectorStore",
+            301,
+            2,
+        );
+        let vec_id = indexed_def
+            .skipping_indexes()
+            .iter()
+            .find(|i| i.name == "idx_vec")
+            .unwrap()
+            .id;
+        let txt_id = indexed_def
+            .skipping_indexes()
+            .iter()
+            .find(|i| i.name == "idx_txt")
+            .unwrap()
+            .id;
+        {
+            let t = engine.open_table(&state, &indexed_def, &[]).unwrap();
+            t.append(
+                rctx,
+                vec![
+                    Value::UInt64(3),
+                    Value::UInt64(10),
+                    Value::string("vector search engine"),
+                    Value::Array(
+                        vec![
+                            Value::Float64(0.9),
+                            Value::Float64(0.1),
+                            Value::Float64(0.0),
+                            Value::Float64(0.0),
+                        ]
+                        .into(),
+                    ),
+                ],
+            )
+            .unwrap();
+            let mut wctx = WriteCtx::new(&files);
+            t.prepare_statement(&mut wctx).unwrap();
+            t.finish_statement(&mut wctx).unwrap();
+        }
+
+        let query_vec = Value::Array(
+            vec![
+                Value::Float64(1.0),
+                Value::Float64(0.0),
+                Value::Float64(0.0),
+                Value::Float64(0.0),
+            ]
+            .into(),
+        );
+        let query_ty = DataType::Array(Arc::new(DataType::Float32));
+        let eq_call = Arc::new(
+            CompareSource::dispatch(
+                ComparisonOp::Equals,
+                Collation::Binary,
+                ArgType::column(&DataType::UInt64),
+                ArgType::constant(&DataType::UInt64),
+            )
+            .unwrap(),
+        );
+        let cat10 = EvalExpr::Compare {
+            op: ComparisonOp::Equals,
+            null_safe: false,
+            call: eq_call,
+            left: Box::new(EvalExpr::Column(1)),
+            right: Box::new(EvalExpr::Literal(Value::UInt64(10))),
+        };
+
+        let run_vec = |table: &dyn StorageTable, prewhere: Option<&EvalExpr>| -> Vec<u64> {
+            let morsels = table
+                .parallel_vector_scan(
+                    rctx,
+                    &ScanRequest {
+                        prewhere,
+                        vector: Some(VectorScan {
+                            index: vec_id,
+                            reference: &query_vec,
+                            reference_type: &query_ty,
+                            candidates: 10,
+                            expansion_search: 16,
+                            exact: false,
+                        }),
+                        ..ScanRequest::default()
+                    },
+                    100,
+                )
+                .unwrap()
+                .unwrap();
+            let mut hits = Vec::new();
+            for m in 0..morsels.len() {
+                let mut cur = morsels.open_candidates(m, &[], &memory).unwrap();
+                while let Some(c) = cur.next_candidate().unwrap() {
+                    hits.push((c.address, c.distance));
+                }
+            }
+            hits.sort_by(|a, b| a.1.total_cmp(&b.1));
+            let addrs: Vec<_> = hits.iter().map(|(a, _)| *a).collect();
+            let mut mat = morsels.materialize(&addrs, &[0], &memory).unwrap();
+            let mut ids = Vec::new();
+            while let Some((_, row)) = mat.next_addressed_row().unwrap() {
+                ids.push(row[0].as_u64().unwrap());
+            }
+            ids
+        };
+
+        let run_txt = |table: &dyn StorageTable| -> Vec<u64> {
+            let morsels = table
+                .parallel_vector_scan(
+                    rctx,
+                    &ScanRequest {
+                        text: Some(TextScan {
+                            index: txt_id,
+                            query: "vector",
+                            candidates: 10,
+                            global_stats: None,
+                        }),
+                        ..ScanRequest::default()
+                    },
+                    100,
+                )
+                .unwrap()
+                .unwrap();
+            let mut addrs = Vec::new();
+            for m in 0..morsels.len() {
+                let mut cur = morsels.open_candidates(m, &[], &memory).unwrap();
+                while let Some(c) = cur.next_candidate().unwrap() {
+                    addrs.push(c.address);
+                }
+            }
+            let mut mat = morsels.materialize(&addrs, &[0], &memory).unwrap();
+            let mut ids = Vec::new();
+            while let Some((_, row)) = mat.next_addressed_row().unwrap() {
+                ids.push(row[0].as_u64().unwrap());
+            }
+            ids.sort_unstable();
+            ids
+        };
+
+        // Mixed unindexed seg1 + indexed seg2: exact fallback must include seg1 rows.
+        let table = engine.open_table(&state, &indexed_def, &[]).unwrap();
+        assert_eq!(run_vec(table.as_ref(), None), vec![1, 3, 2]);
+        assert_eq!(run_vec(table.as_ref(), Some(&cat10)), vec![1, 3]);
+        assert_eq!(run_txt(table.as_ref()), vec![1, 3]);
+        let stats = table
+            .bm25_term_stats(rctx, txt_id, "vector")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stats.total_docs, 3);
+        assert_eq!(stats.term_doc_freqs.get("vector"), Some(&2));
+
+        // 3. `CLEAR INDEX idx_vec` removes idx_vec from disk while keeping idx_txt materialized.
+        let v1 = table
+            .add_mutation(
+                rctx,
+                NewMutation {
+                    commands: vec!["CLEAR INDEX idx_vec".to_owned()],
+                    body: MutationBody::Index {
+                        id: vec_id,
+                        materialize: false,
+                    },
+                    catalog_version: None,
+                },
+                None,
+            )
+            .unwrap();
+        table.commit_mutation(rctx, v1).unwrap();
+        let shared = files
+            .caches()
+            .get::<crate::store::VectorStoreRegistry>()
+            .table(301);
+        let cur = shared.current();
+        assert_eq!(cur.segments.len(), 1);
+        assert!(!cur.segments[0].meta.vector_index_ids.contains(&vec_id));
+        assert!(cur.segments[0].meta.text_index_ids.contains(&txt_id));
+        assert_eq!(run_vec(table.as_ref(), None), vec![1, 3, 2]);
+        assert_eq!(run_txt(table.as_ref()), vec![1, 3]);
+
+        // 4. `CLEAR INDEX idx_txt` leaves both indexes cleared while searches still work exactly.
+        let v2 = table
+            .add_mutation(
+                rctx,
+                NewMutation {
+                    commands: vec!["CLEAR INDEX idx_txt".to_owned()],
+                    body: MutationBody::Index {
+                        id: txt_id,
+                        materialize: false,
+                    },
+                    catalog_version: None,
+                },
+                None,
+            )
+            .unwrap();
+        table.commit_mutation(rctx, v2).unwrap();
+        let cur = shared.current();
+        assert_eq!(cur.segments.len(), 1);
+        assert!(!cur.segments[0].meta.vector_index_ids.contains(&vec_id));
+        assert!(!cur.segments[0].meta.text_index_ids.contains(&txt_id));
+        assert_eq!(run_vec(table.as_ref(), None), vec![1, 3, 2]);
+        assert_eq!(run_txt(table.as_ref()), vec![1, 3]);
+
+        // 5. `REALIZE INDEX idx_vec` materializes ONLY idx_vec, keeping idx_txt cleared.
+        let v3 = table
+            .add_mutation(
+                rctx,
+                NewMutation {
+                    commands: vec!["REALIZE INDEX idx_vec".to_owned()],
+                    body: MutationBody::Index {
+                        id: vec_id,
+                        materialize: true,
+                    },
+                    catalog_version: None,
+                },
+                None,
+            )
+            .unwrap();
+        table.commit_mutation(rctx, v3).unwrap();
+        let cur = shared.current();
+        assert_eq!(cur.segments.len(), 1);
+        assert!(cur.segments[0].meta.vector_index_ids.contains(&vec_id));
+        assert!(!cur.segments[0].meta.text_index_ids.contains(&txt_id));
+        assert_eq!(run_vec(table.as_ref(), None), vec![1, 3, 2]);
+        assert_eq!(run_txt(table.as_ref()), vec![1, 3]);
+    }
+
+    #[test]
+    fn schema_rewrite_preserves_concurrent_after_def_segments() {
+        use coordinator_storage::{ColumnCommand, MutationBody, NewMutation, ScanRequest};
+
+        let files: Arc<dyn FileStore> = Arc::new(MemFiles::new());
+        let engine = VectorStoreEngine::new();
+        let state = EngineState::new(Arc::clone(&files));
+        let rctx = ReadCtx::new(&files);
+
+        let before_def = TableDef {
+            name: "vs_alter".to_owned(),
+            columns: vec![
+                ColumnDef::new("id", DataType::UInt64),
+                ColumnDef::new("a", DataType::String),
+                ColumnDef::new("score", DataType::Int64),
+            ],
+            checks: Vec::new(),
+            constraints: ConstraintDefs::default(),
+            storage: StorageBinding {
+                engine: crate::ENGINE_NAME.to_owned(),
+                table_id: 302,
+                metadata_revision: 0xFFFF_0001,
+                ..StorageBinding::default()
+            },
+        };
+        let after_def = TableDef {
+            name: "vs_alter".to_owned(),
+            columns: vec![
+                ColumnDef::new("id", DataType::UInt64),
+                ColumnDef::new("b", DataType::String),
+                ColumnDef::new("score", DataType::String),
+            ],
+            checks: Vec::new(),
+            constraints: ConstraintDefs::default(),
+            storage: StorageBinding {
+                engine: crate::ENGINE_NAME.to_owned(),
+                table_id: 302,
+                metadata_revision: 0x0000_0002,
+                ..StorageBinding::default()
+            },
+        };
+
+        // Segment 1 written under `before_def` (rev = 1).
+        {
+            let t = engine.open_table(&state, &before_def, &[]).unwrap();
+            t.append(
+                rctx,
+                vec![Value::UInt64(1), Value::string("old_a"), Value::Int64(42)],
+            )
+            .unwrap();
+            let mut wctx = WriteCtx::new(&files);
+            t.prepare_statement(&mut wctx).unwrap();
+            t.finish_statement(&mut wctx).unwrap();
+        }
+
+        // Stage `RENAME COLUMN a TO b, MODIFY COLUMN score String` on `before_def`.
+        let alter_handle = engine.open_table(&state, &before_def, &[]).unwrap();
+        let ver = alter_handle
+            .add_mutation(
+                rctx,
+                NewMutation {
+                    commands: vec![
+                        "RENAME COLUMN a TO b".to_owned(),
+                        "MODIFY COLUMN score String".to_owned(),
+                    ],
+                    body: MutationBody::Columns(vec![
+                        ColumnCommand::Rename {
+                            from: "a".to_owned(),
+                            to: "b".to_owned(),
+                        },
+                        ColumnCommand::Modify {
+                            name: "score".to_owned(),
+                            ty: DataType::String,
+                        },
+                    ]),
+                    catalog_version: Some((0xFFFF_0001, 0x0000_0002)),
+                },
+                Some(&after_def),
+            )
+            .unwrap();
+
+        // Simulate a concurrent INSERT opening `after_def` (rev = 2) right after catalog commit,
+        // before `commit_mutation` runs `rewrite_all_for_schema`.
+        {
+            let concurrent = engine.open_table(&state, &after_def, &[]).unwrap();
+            concurrent
+                .append(
+                    rctx,
+                    vec![
+                        Value::UInt64(2),
+                        Value::string("new_b"),
+                        Value::string("not_an_int"),
+                    ],
+                )
+                .unwrap();
+            let mut wctx = WriteCtx::new(&files);
+            concurrent.prepare_statement(&mut wctx).unwrap();
+            concurrent.finish_statement(&mut wctx).unwrap();
+        }
+
+        // Now commit the schema rewrite: seg 1 is transformed, seg 2 is preserved untouched.
+        alter_handle.schema_changed(&after_def, &[]).unwrap();
+        alter_handle.commit_mutation(rctx, ver).unwrap();
+
+        let reader = engine.open_table(&state, &after_def, &[]).unwrap();
+        let mut cur = reader.scan(rctx, &ScanRequest::default()).unwrap();
+        let mut rows = Vec::new();
+        while let Some(row) = cur.next_row().unwrap() {
+            rows.push(row);
+        }
+        rows.sort_by_key(|r| r[0].as_u64().unwrap());
+        assert_eq!(
+            rows,
+            vec![
+                vec![
+                    Value::UInt64(1),
+                    Value::string("old_a"),
+                    Value::string("42"),
+                ],
+                vec![
+                    Value::UInt64(2),
+                    Value::string("new_b"),
+                    Value::string("not_an_int"),
+                ],
+            ]
+        );
     }
 }

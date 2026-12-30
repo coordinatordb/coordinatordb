@@ -121,6 +121,7 @@ pub(crate) fn compile_ttl(ctx: &mut PlanCtx, def: &TableDef) -> Result<PlannedTt
     }
 
     let key = def.storage.sorting_key.as_ref();
+    let partition_key = def.storage.partition_key.as_ref();
     let mut columns = Vec::new();
     let mut seen = HashSet::new();
     for (position, column) in def.columns.iter().enumerate() {
@@ -142,6 +143,12 @@ pub(crate) fn compile_ttl(ctx: &mut PlanCtx, def: &TableDef) -> Result<PlannedTt
         if key.is_some_and(|key| key.columns.contains(&position)) {
             return Err(invalid(format!(
                 "sorting key column {} cannot have TTL",
+                column.name
+            )));
+        }
+        if partition_key.is_some_and(|key| key.columns.contains(&position)) {
+            return Err(invalid(format!(
+                "partition key column {} cannot have TTL",
                 column.name
             )));
         }
@@ -305,6 +312,12 @@ fn rollup_assignments(
         .as_ref()
         .map(|key| key.columns.as_slice())
         .unwrap_or(&[]);
+    let partition_key = def
+        .storage
+        .partition_key
+        .as_ref()
+        .map(|key| key.columns.as_slice())
+        .unwrap_or(&[]);
     let mut seen = HashSet::new();
     let mut out = Vec::with_capacity(assignments.len());
     for (name, expr) in assignments {
@@ -326,6 +339,11 @@ fn rollup_assignments(
         if sorting_key.contains(&position) {
             return Err(invalid(format!(
                 "TTL SET cannot assign sorting key column {name}"
+            )));
+        }
+        if partition_key.contains(&position) {
+            return Err(invalid(format!(
+                "TTL SET cannot assign partition key column {name}"
             )));
         }
         if !def.stores_column(position) {
@@ -384,4 +402,70 @@ fn validate_codec(codec: &CodecSpec) -> Result<()> {
 /** Construct an invalid lifecycle definition error. */
 fn invalid(message: impl Into<String>) -> Error {
     Error::new(ErrorCode::InvalidDefinition, message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use coordinator_catalog::{
+        CatalogSnapshot, PartitionKey, SortingKey, TableDef, table_def_from_ast,
+    };
+    use coordinator_functions::FunctionRegistry;
+    use coordinator_sql::{Expr, Statement, parse};
+    use coordinator_types::{DataType, DatabaseId, ErrorCode};
+
+    use crate::compile::ttl::compile_ttl;
+    use crate::plan_ctx::PlanCtx;
+
+    fn table_with_partition(ddl: &str) -> TableDef {
+        let Statement::CreateTable(create) = parse(ddl).unwrap().statements.remove(0) else {
+            panic!("expected CREATE TABLE");
+        };
+        let mut def = table_def_from_ast(&create, None).unwrap();
+        def.storage.clause = create.storage;
+        def.storage.sorting_key = Some(SortingKey {
+            columns: vec![0],
+            primary_len: 1,
+        });
+        def.storage.partition_key = Some(PartitionKey {
+            exprs: vec![Expr::Column {
+                schema: None,
+                table: None,
+                name: "p".to_owned(),
+            }],
+            data_types: vec![DataType::UInt32],
+            columns: vec![1],
+        });
+        def
+    }
+
+    #[test]
+    fn ttl_rejects_column_expiration_and_rollup_set_on_partition_key_columns() {
+        let catalog = CatalogSnapshot::single(DatabaseId::DEFAULT, vec![]);
+        let registry = FunctionRegistry::builtins();
+
+        // Column TTL on partition key `p` would reset `p` to default inside an existing part.
+        let col_ttl_def = table_with_partition(
+            "CREATE TABLE t (id UInt64, p UInt32 TTL ts + INTERVAL 1 DAY, ts DateTime, v Int64) ENGINE = ColumnStore PARTITION BY p ORDER BY id",
+        );
+        let mut ctx = PlanCtx::new(&registry, &catalog);
+        let err = compile_ttl(&mut ctx, &col_ttl_def)
+            .expect_err("column TTL on partition key must be rejected");
+        assert_eq!(err.error_code(), ErrorCode::InvalidDefinition);
+
+        // TTL GROUP BY SET on partition key `p` would rewrite `p` without re-partitioning.
+        let rollup_def = table_with_partition(
+            "CREATE TABLE t (id UInt64, p UInt32, ts DateTime, v Int64) ENGINE = ColumnStore PARTITION BY p ORDER BY id TTL ts + INTERVAL 1 DAY GROUP BY id SET p = max(p)",
+        );
+        let mut ctx = PlanCtx::new(&registry, &catalog);
+        let err = compile_ttl(&mut ctx, &rollup_def)
+            .expect_err("TTL GROUP BY SET on partition key must be rejected");
+        assert_eq!(err.error_code(), ErrorCode::InvalidDefinition);
+
+        // Non-key columns remain allowed in both column TTL and TTL GROUP BY SET.
+        let valid_def = table_with_partition(
+            "CREATE TABLE t (id UInt64, p UInt32, ts DateTime, v Int64 TTL ts + INTERVAL 1 DAY) ENGINE = ColumnStore PARTITION BY p ORDER BY id TTL ts + INTERVAL 2 DAY GROUP BY id SET v = sum(v)",
+        );
+        let mut ctx = PlanCtx::new(&registry, &catalog);
+        compile_ttl(&mut ctx, &valid_def).expect("non-key TTL rules must remain valid");
+    }
 }

@@ -818,6 +818,19 @@ impl SqlEngine {
                     || !self.temporary.contains_object(&create.table.name)
                 {
                     check(Privilege::Create, &create.table)?;
+                    let db_name = target_database(&self.current_name, &create.table);
+                    if self
+                        .statement_access()
+                        .has_row_policies(db_name, &create.table.name)
+                    {
+                        return Err(Error::new(
+                            ErrorCode::RowPolicyViolation,
+                            format!(
+                                "CREATE TRIGGER is not permitted on table '{db_name}.{}' while row-level security policies apply",
+                                create.table.name
+                            ),
+                        ));
+                    }
                 }
             }
             Statement::CreateProcedure(create) => self.statement_access().check_procedure(
@@ -881,17 +894,29 @@ impl SqlEngine {
             Statement::RenameTable { from, to } => {
                 check(Privilege::Alter, from)?;
                 check(Privilege::Create, to)?;
+                if from.schema.is_some() || !self.temporary.contains_object(&from.name) {
+                    let from_db = target_database(&self.current_name, from);
+                    if self
+                        .statement_access()
+                        .has_row_policies(from_db, &from.name)
+                    {
+                        return Err(Error::new(
+                            ErrorCode::RowPolicyViolation,
+                            format!(
+                                "RENAME TABLE is not permitted on table '{}' while row-level security policies apply",
+                                from.name
+                            ),
+                        ));
+                    }
+                }
             }
             Statement::AlterTable(alter) => {
                 check(Privilege::Alter, &alter.name)?;
-                let has_row_mutation = alter.commands.iter().any(|cmd| {
-                    matches!(
-                        cmd,
-                        coordinator_sql::AlterCommand::Delete { .. }
-                            | coordinator_sql::AlterCommand::Update { .. }
-                    )
-                });
-                if has_row_mutation
+                let bypasses_rls = alter
+                    .commands
+                    .iter()
+                    .any(crate::alter::alter_command_bypasses_rls);
+                if bypasses_rls
                     && (alter.name.schema.is_some()
                         || !self.temporary.contains_object(&alter.name.name))
                 {
@@ -903,7 +928,7 @@ impl SqlEngine {
                         return Err(Error::new(
                             ErrorCode::RowPolicyViolation,
                             format!(
-                                "ALTER TABLE row mutations are not permitted on table '{}' while row-level security policies apply; use UPDATE or DELETE instead",
+                                "ALTER TABLE data, partition, TTL, or column mutations are not permitted on table '{}' while row-level security policies apply",
                                 alter.name.name
                             ),
                         ));
@@ -968,14 +993,62 @@ impl SqlEngine {
             Statement::Backup(backup) => {
                 match &backup.target {
                     coordinator_sql::BackupTarget::Table { name, .. } => {
-                        check(Privilege::Backup, name)?
+                        check(Privilege::Backup, name)?;
+                        if name.schema.is_some() || !self.temporary.contains_object(&name.name) {
+                            let db_name = target_database(&self.current_name, name);
+                            if self
+                                .statement_access()
+                                .has_row_policies(db_name, &name.name)
+                            {
+                                return Err(Error::new(
+                                    ErrorCode::RowPolicyViolation,
+                                    format!(
+                                        "BACKUP TABLE is not permitted on table '{db_name}.{}' while row-level security policies apply",
+                                        name.name
+                                    ),
+                                ));
+                            }
+                        }
                     }
-                    coordinator_sql::BackupTarget::Database { name } => self
-                        .statement_access()
-                        .check_statement(Privilege::Backup, name, "*")?,
+                    coordinator_sql::BackupTarget::Database { name } => {
+                        self.statement_access()
+                            .check_statement(Privilege::Backup, name, "*")?;
+                        if !self.access.is_unrestricted() {
+                            let snap = self.access_store.snapshot();
+                            if let Some(policy) = snap.row_policies.values().find(|p| {
+                                p.database == *name
+                                    && self
+                                        .statement_access()
+                                        .has_row_policies(&p.database, &p.table)
+                            }) {
+                                return Err(Error::new(
+                                    ErrorCode::RowPolicyViolation,
+                                    format!(
+                                        "BACKUP DATABASE is not permitted on database '{name}' while row-level security policies apply to table '{}.{}'",
+                                        policy.database, policy.table
+                                    ),
+                                ));
+                            }
+                        }
+                    }
                     coordinator_sql::BackupTarget::All => {
                         self.statement_access()
-                            .check_statement(Privilege::Backup, "*", "*")?
+                            .check_statement(Privilege::Backup, "*", "*")?;
+                        if !self.access.is_unrestricted() {
+                            let snap = self.access_store.snapshot();
+                            if let Some(policy) = snap.row_policies.values().find(|p| {
+                                self.statement_access()
+                                    .has_row_policies(&p.database, &p.table)
+                            }) {
+                                return Err(Error::new(
+                                    ErrorCode::RowPolicyViolation,
+                                    format!(
+                                        "BACKUP ALL is not permitted while row-level security policies apply to table '{}.{}'",
+                                        policy.database, policy.table
+                                    ),
+                                ));
+                            }
+                        }
                     }
                 }
                 match &backup.destination {
@@ -987,22 +1060,87 @@ impl SqlEngine {
                         .check_statement(Privilege::System, "external", "r2")?,
                     _ => {}
                 }
+                for setting in &backup.settings {
+                    if setting.name.eq_ignore_ascii_case("base_backup")
+                        && let coordinator_sql::Literal::Text(raw) = &setting.value
+                        && let Ok(parsed) =
+                            coordinator_sql::parse_backup_destination_text(raw.trim())
+                    {
+                        match parsed {
+                            coordinator_sql::BackupDestination::S3Inline { .. } => self
+                                .statement_access()
+                                .check_statement(Privilege::System, "external", "s3")?,
+                            coordinator_sql::BackupDestination::R2Inline { .. } => self
+                                .statement_access()
+                                .check_statement(Privilege::System, "external", "r2")?,
+                            _ => {}
+                        }
+                    }
+                }
             }
             Statement::Restore(restore) => {
                 match &restore.target {
                     coordinator_sql::RestoreTarget::Table { name, target, .. } => {
-                        check(Privilege::Restore, target.as_ref().unwrap_or(name))?
+                        let effective = target.as_ref().unwrap_or(name);
+                        check(Privilege::Restore, effective)?;
+                        let db_name = target_database(&self.current_name, effective);
+                        if self
+                            .statement_access()
+                            .has_row_policies(db_name, &effective.name)
+                        {
+                            return Err(Error::new(
+                                ErrorCode::RowPolicyViolation,
+                                format!(
+                                    "RESTORE TABLE is not permitted on table '{db_name}.{}' while row-level security policies apply",
+                                    effective.name
+                                ),
+                            ));
+                        }
                     }
                     coordinator_sql::RestoreTarget::Database { name, target } => {
+                        let effective_db = target.as_deref().unwrap_or(name);
                         self.statement_access().check_statement(
                             Privilege::Restore,
-                            target.as_deref().unwrap_or(name),
+                            effective_db,
                             "*",
-                        )?
+                        )?;
+                        if !self.access.is_unrestricted() {
+                            let snap = self.access_store.snapshot();
+                            if let Some(policy) = snap.row_policies.values().find(|p| {
+                                p.database == effective_db
+                                    && self
+                                        .statement_access()
+                                        .has_row_policies(&p.database, &p.table)
+                            }) {
+                                return Err(Error::new(
+                                    ErrorCode::RowPolicyViolation,
+                                    format!(
+                                        "RESTORE DATABASE is not permitted on database '{effective_db}' while row-level security policies apply to table '{}.{}'",
+                                        policy.database, policy.table
+                                    ),
+                                ));
+                            }
+                        }
                     }
-                    coordinator_sql::RestoreTarget::All => self
-                        .statement_access()
-                        .check_statement(Privilege::Restore, "*", "*")?,
+                    coordinator_sql::RestoreTarget::All => {
+                        self.statement_access()
+                            .check_statement(Privilege::Restore, "*", "*")?;
+                        if !self.access.is_unrestricted() {
+                            let snap = self.access_store.snapshot();
+                            if let Some(policy) = snap.row_policies.values().find(|p| {
+                                self.statement_access()
+                                    .has_row_policies(&p.database, &p.table)
+                            }) {
+                                return Err(Error::new(
+                                    ErrorCode::RowPolicyViolation,
+                                    format!(
+                                        "RESTORE ALL is not permitted while row-level security policies apply to table '{}.{}'",
+                                        policy.database, policy.table
+                                    ),
+                                ));
+                            }
+                        }
+                    }
                 }
                 match &restore.destination {
                     coordinator_sql::BackupDestination::S3Inline { .. } => self
@@ -1355,6 +1493,7 @@ impl SqlEngine {
     pub(crate) fn is_async_insert_eligible(
         &self,
         insert: &coordinator_sql::Insert,
+        plan: &coordinator_plan::Plan,
         plan_insert: &coordinator_plan::Insert,
     ) -> Option<AsyncInsertTarget> {
         if !self.rt.query_settings().async_insert || self.async_inserts.is_none() {
@@ -1378,8 +1517,21 @@ impl SqlEngine {
         if insert.returning.is_some() || plan_insert.returning.is_some() {
             return None;
         }
-        if !plan_insert.triggers.is_empty() || plan_insert.rls_check.is_some() {
+        if plan.has_triggers()
+            || !plan_insert.triggers.is_empty()
+            || plan_insert.rls_check.is_some()
+        {
             return None;
+        }
+        if !plan_insert.mv_plans.is_empty() {
+            // Background async-insert flushes re-plan incremental MVs on an internal unrestricted
+            // session (`StatementAccess::allow_all`), so restricted sessions or MVs targeting
+            // tables with triggers, row policies, or relational constraints must run synchronously.
+            if !self.access.is_unrestricted()
+                || self.has_ineligible_mv_target(&plan_insert.mv_plans)
+            {
+                return None;
+            }
         }
         let db_id = plan_insert.db;
         if db_id == DatabaseId::TEMPORARY || db_id == DatabaseId::SYSTEM {
@@ -1413,6 +1565,42 @@ impl SqlEngine {
         })
     }
 
+    /** Whether any downstream incremental MV target has triggers, RLS, or relational constraints. */
+    fn has_ineligible_mv_target(
+        &self,
+        mv_plans: &[coordinator_plan::MaterializedViewPlan],
+    ) -> bool {
+        for mv in mv_plans {
+            let ins = mv.insert.as_ref();
+            if !ins.triggers.is_empty() || ins.rls_check.is_some() {
+                return true;
+            }
+            if ins.db == DatabaseId::TEMPORARY || ins.db == DatabaseId::SYSTEM {
+                return true;
+            }
+            let Ok(Some(def)) = self.snapshot.table_in(ins.db, &ins.table) else {
+                return true;
+            };
+            let db_name = self
+                .snapshot
+                .database(ins.db)
+                .map(|d| d.name.as_str())
+                .unwrap_or(&self.current_name);
+            if self.statement_access().has_row_policies(db_name, &def.name) {
+                return true;
+            }
+            if def.storage.relational_constraints
+                && (!def.constraints.uniques.is_empty() || !def.constraints.foreign_keys.is_empty())
+            {
+                return true;
+            }
+            if self.has_ineligible_mv_target(&ins.mv_plans) {
+                return true;
+            }
+        }
+        false
+    }
+
     /**
      * Execute a compiled [`Plan`], routing eligible `INSERT` statements through
      * [`AsyncInsertService`] and all other statements through synchronous trigger-safe execution.
@@ -1428,7 +1616,7 @@ impl SqlEngine {
             && !self.session.has_participants()
             && let (Statement::Insert(insert), PlanNode::Insert(plan_insert)) =
                 (statement, &plan.root)
-            && let Some(target) = self.is_async_insert_eligible(insert, plan_insert)
+            && let Some(target) = self.is_async_insert_eligible(insert, plan, plan_insert)
         {
             self.sync_sequence_write_guard(false);
             let block = coordinator_exec::materialize_insert_block(

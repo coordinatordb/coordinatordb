@@ -5,14 +5,81 @@ use crate::text_index::{CorpusStats, LoadedTextIndex, TextBuilder};
 use coordinator_storage::{Bm25TermStats, OwnedTextScan};
 
 /**
- * Collect lightweight corpus-level BM25 term statistics across all active parts in `parts`
- * without scanning raw column data or posting lists.
+ * Accumulate exact BM25 corpus statistics over unmaterialized or transaction-invalidated
+ * granules of `part` by scanning only `text_column` through `PartsCursor` (honoring delete
+ * masks, transaction patches, and missing-column defaults).
+ */
+#[allow(clippy::too_many_arguments)]
+fn accumulate_exact_block_stats(
+    files: &dyn FileStore,
+    table_id: u128,
+    overlay: Option<Arc<TxOverlay>>,
+    schema: &Arc<ReadSchema>,
+    part: &Arc<PartEntry>,
+    text_column: usize,
+    granules: Range<u64>,
+    query: &str,
+    terms: &mut Option<Vec<String>>,
+    analyzer: &mut Option<tantivy::tokenizer::TextAnalyzer>,
+    stats: &mut CorpusStats,
+) -> Result<()> {
+    if granules.start >= granules.end {
+        return Ok(());
+    }
+    if analyzer.is_none() {
+        let (parsed_terms, default_analyzer) = crate::text_index::prepare_exact_stats(query)?;
+        if terms.is_none() {
+            *terms = Some(parsed_terms);
+        }
+        *analyzer = Some(default_analyzer);
+    }
+    let query_terms = terms.as_deref().expect("query terms initialized");
+    let analyzer = analyzer.as_mut().expect("analyzer initialized");
+    let mut cursor = PartsCursor {
+        source: PartSource::with_overlay(files, table_id, overlay),
+        shared_files: None,
+        probe_read_ahead: false,
+        block_schema: table_block_schema(schema),
+        schema: Arc::clone(schema),
+        observer: None,
+        read: vec![text_column],
+        ranges: Vec::new(),
+        indexes: Arc::from([]),
+        prewhere: None,
+        runtime_filters: Arc::from([]),
+        parts: vec![(Arc::clone(part), PartSelection::Granules(Some(granules)))].into_iter(),
+        current: None,
+        emitted_row: None,
+        sorted: None,
+        include_row_locator: false,
+        part_indices: std::collections::HashMap::new(),
+        metrics: None,
+        part_tracker: None,
+        granules_precounted: true,
+    };
+    while let Some(row) = cursor.next_row()? {
+        crate::text_index::add_exact_document_stats(
+            analyzer,
+            &row[text_column],
+            query_terms,
+            stats,
+        )?;
+    }
+    Ok(())
+}
+
+/**
+ * Collect corpus-level BM25 term statistics across all active parts in `parts`.
+ *
+ * Uses materialized full-text index blocks directly when available, and falls back to exact
+ * single-column scans for unmaterialized or transaction-invalidated blocks so distributed
+ * `bm25_global_idf` queries never treat unindexed live documents as an empty corpus.
  */
 pub(crate) fn collect_bm25_term_stats(
     files: &dyn FileStore,
     table_id: u128,
     overlay: Option<Arc<TxOverlay>>,
-    schema: &ReadSchema,
+    schema: &Arc<ReadSchema>,
     parts: &[Arc<PartEntry>],
     index_id: u128,
     query: &str,
@@ -26,29 +93,68 @@ pub(crate) fn collect_bm25_term_stats(
     else {
         return Ok(None);
     };
-    let source = PartSource::with_overlay(files, table_id, overlay);
+    let Some(&text_column) = index.dependencies.first() else {
+        return Ok(None);
+    };
+    let source = PartSource::with_overlay(files, table_id, overlay.clone());
     let gran = (index.granularity as u64).max(1);
     let mut terms: Option<Vec<String>> = None;
+    let mut analyzer: Option<tantivy::tokenizer::TextAnalyzer> = None;
     let mut stats = CorpusStats::default();
     for part in parts {
+        if part.marks == 0 {
+            continue;
+        }
         let reader = source.open(part.name, &schema.shape.def, &schema.shape.key)?;
         let block_count = part.marks.div_ceil(gran);
+        let mut exact_start: Option<u64> = None;
         for ordinal in 0..block_count {
-            let Some(block) = crate::part::skipping::load_text(
+            if let Some(block) = crate::part::skipping::load_text(
                 &reader,
                 index,
                 ordinal,
                 schema.shape.def.storage.metadata_revision,
-            )?
-            else {
-                continue;
-            };
-            if terms.is_none() {
-                terms = Some(block.terms(query)?);
+            )? {
+                if let Some(start) = exact_start.take() {
+                    let end = (ordinal * gran).min(part.marks);
+                    accumulate_exact_block_stats(
+                        files,
+                        table_id,
+                        overlay.clone(),
+                        schema,
+                        part,
+                        text_column,
+                        start..end,
+                        query,
+                        &mut terms,
+                        &mut analyzer,
+                        &mut stats,
+                    )?;
+                }
+                if terms.is_none() {
+                    terms = Some(block.terms(query)?);
+                }
+                if let Some(terms) = &terms {
+                    block.add_stats(terms, &mut stats);
+                }
+            } else if exact_start.is_none() {
+                exact_start = Some(ordinal * gran);
             }
-            if let Some(terms) = &terms {
-                block.add_stats(terms, &mut stats);
-            }
+        }
+        if let Some(start) = exact_start {
+            accumulate_exact_block_stats(
+                files,
+                table_id,
+                overlay.clone(),
+                schema,
+                part,
+                text_column,
+                start..part.marks,
+                query,
+                &mut terms,
+                &mut analyzer,
+                &mut stats,
+            )?;
         }
     }
     let mut out = Bm25TermStats {
@@ -143,6 +249,7 @@ impl TextMorsels {
             .with_metrics(metrics.clone());
         let mut tasks = Vec::new();
         let mut terms = None;
+        let mut analyzer: Option<tantivy::tokenizer::TextAnalyzer> = None;
         let has_global_stats = probe.global_stats.is_some();
         let mut stats = if let Some(global) = &probe.global_stats {
             let mut clamped = (**global).clone();
@@ -205,9 +312,25 @@ impl TextMorsels {
                 } else {
                     let block_start = ordinal * gran;
                     let block_end = ((ordinal + 1) * gran).min(part.marks);
+                    let text_column = index.dependencies[0];
                     for range in &selected {
                         let start = range.start.max(block_start);
                         let end = range.end.min(block_end);
+                        if !has_global_stats && start < end {
+                            accumulate_exact_block_stats(
+                                &*files,
+                                table_id,
+                                overlay.clone(),
+                                &schema,
+                                part,
+                                text_column,
+                                start..end,
+                                &probe.query,
+                                &mut terms,
+                                &mut analyzer,
+                                &mut stats,
+                            )?;
+                        }
                         let mut first = start;
                         while first < end {
                             let chunk_end = (first + step).min(end);

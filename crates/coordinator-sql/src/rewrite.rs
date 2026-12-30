@@ -5,7 +5,11 @@
 
 use std::collections::HashSet;
 
-use crate::ast_ddl::{CreateTableBody, TableConstraintKind, TriggerAction};
+use crate::ast_ddl::{
+    AlterCommand, ColumnConstraintKind, ColumnDef, CreateFunctionBody, CreateTableBody,
+    DefaultValue, IndexDeclaration, IndexedColumn, IndexedColumnTarget, PartitionTarget,
+    StorageClause, TableConstraintKind, TriggerAction, TtlAction, TtlRule,
+};
 use crate::ast_dml::{
     ConflictAction, Delete, Insert, InsertSource, InsertTarget, Merge, MergeAction, Update,
 };
@@ -616,72 +620,322 @@ fn rewrite_proc_stmts_database(stmts: &mut [ProcStmt], src_db: &str, dst_db: &st
                 }
             }
             ProcStmt::Assign { value, .. } => rewrite_expr_database(value, src_db, dst_db),
-            ProcStmt::Sql(sql_stmt) => match sql_stmt.as_mut() {
-                Statement::Select(sel) => rewrite_select_database(sel, src_db, dst_db),
-                Statement::Insert(ins) => rewrite_insert_database(ins, src_db, dst_db),
-                Statement::Update(upd) => rewrite_update_database(upd, src_db, dst_db),
-                Statement::Delete(del) => rewrite_delete_database(del, src_db, dst_db),
-                Statement::Merge(merge) => rewrite_merge_database(merge, src_db, dst_db),
-                Statement::Truncate { table, .. } | Statement::Optimize { table, .. } => {
-                    rewrite_qname_database(table, src_db, dst_db);
-                }
-                Statement::CreateTable(ct) => {
-                    if !ct.temp {
-                        rewrite_qname_database(&mut ct.name, src_db, dst_db);
-                    }
-                    match &mut ct.body {
-                        CreateTableBody::AsSelect(sel) => {
-                            rewrite_select_database(sel, src_db, dst_db);
-                        }
-                        CreateTableBody::Columns { constraints, .. } => {
-                            for tc in constraints {
-                                if let TableConstraintKind::ForeignKey(fk) = &mut tc.kind {
-                                    rewrite_qname_database(&mut fk.references, src_db, dst_db);
-                                }
-                            }
-                        }
-                    }
-                }
-                Statement::CreateView(cv) => {
-                    if !cv.temp {
-                        rewrite_qname_database(&mut cv.name, src_db, dst_db);
-                    }
-                    rewrite_select_database(&mut cv.select, src_db, dst_db);
-                }
-                Statement::CreateMaterializedView(cmv) => {
-                    rewrite_qname_database(&mut cmv.name, src_db, dst_db);
-                    if let Some(to) = &mut cmv.to {
-                        rewrite_qname_database(to, src_db, dst_db);
-                    }
-                    rewrite_select_database(&mut cmv.select, src_db, dst_db);
-                }
-                Statement::RefreshMaterializedView(rmv) => {
-                    rewrite_qname_database(&mut rmv.name, src_db, dst_db);
-                }
-                Statement::Drop(drop) => {
-                    if !drop.temporary {
-                        rewrite_qname_database(&mut drop.name, src_db, dst_db);
-                    }
-                    if let Some(table) = &mut drop.table {
-                        rewrite_qname_database(table, src_db, dst_db);
-                    }
-                }
-                Statement::RenameTable { from, to } => {
-                    rewrite_qname_database(from, src_db, dst_db);
-                    rewrite_qname_database(to, src_db, dst_db);
-                }
-                Statement::AlterTable(at) => {
-                    rewrite_qname_database(&mut at.name, src_db, dst_db);
-                }
-                Statement::Execute { args, .. } => {
-                    for arg in args {
-                        rewrite_expr_database(arg, src_db, dst_db);
-                    }
-                }
-                _ => {}
-            },
+            ProcStmt::Sql(sql_stmt) => rewrite_statement_database(sql_stmt, src_db, dst_db),
             ProcStmt::Return => {}
         }
+    }
+}
+
+fn rewrite_partition_target_database(target: &mut PartitionTarget, src_db: &str, dst_db: &str) {
+    if let PartitionTarget::Expr(expr) = target {
+        rewrite_expr_database(expr, src_db, dst_db);
+    }
+}
+
+fn rewrite_indexed_columns_database(columns: &mut [IndexedColumn], src_db: &str, dst_db: &str) {
+    for col in columns {
+        if let IndexedColumnTarget::Expr(expr) = &mut col.target {
+            rewrite_expr_database(expr, src_db, dst_db);
+        }
+    }
+}
+
+fn rewrite_index_decl_database(index: &mut IndexDeclaration, src_db: &str, dst_db: &str) {
+    rewrite_expr_database(&mut index.expr, src_db, dst_db);
+    for arg in &mut index.kind.args {
+        rewrite_expr_database(arg, src_db, dst_db);
+    }
+}
+
+fn rewrite_ttl_rules_database(rules: &mut [TtlRule], src_db: &str, dst_db: &str) {
+    for rule in rules {
+        rewrite_expr_database(&mut rule.expr, src_db, dst_db);
+        match &mut rule.action {
+            TtlAction::Delete {
+                predicate: Some(pred),
+            } => rewrite_expr_database(pred, src_db, dst_db),
+            TtlAction::Rollup { group_by, set } => {
+                for expr in group_by {
+                    rewrite_expr_database(expr, src_db, dst_db);
+                }
+                for (_, expr) in set {
+                    rewrite_expr_database(expr, src_db, dst_db);
+                }
+            }
+            TtlAction::Delete { predicate: None }
+            | TtlAction::MoveDisk(_)
+            | TtlAction::MoveVolume(_)
+            | TtlAction::Recompress(_) => {}
+        }
+    }
+}
+
+fn rewrite_storage_clause_database(storage: &mut StorageClause, src_db: &str, dst_db: &str) {
+    if let Some(engine) = &mut storage.engine {
+        for arg in &mut engine.args {
+            rewrite_expr_database(arg, src_db, dst_db);
+        }
+    }
+    if let Some(key) = &mut storage.partition_by {
+        for expr in &mut key.elements {
+            rewrite_expr_database(expr, src_db, dst_db);
+        }
+    }
+    if let Some(key) = &mut storage.primary_key {
+        for expr in &mut key.elements {
+            rewrite_expr_database(expr, src_db, dst_db);
+        }
+    }
+    if let Some(key) = &mut storage.order_by {
+        for expr in &mut key.elements {
+            rewrite_expr_database(expr, src_db, dst_db);
+        }
+    }
+    if let Some(sample) = &mut storage.sample_by {
+        rewrite_expr_database(sample, src_db, dst_db);
+    }
+    rewrite_ttl_rules_database(&mut storage.ttl, src_db, dst_db);
+}
+
+fn rewrite_column_def_database(col: &mut ColumnDef, src_db: &str, dst_db: &str) {
+    for constraint in &mut col.constraints {
+        match &mut constraint.kind {
+            ColumnConstraintKind::Default(DefaultValue::Expr { expr, sql }) => {
+                rewrite_expr_database(expr, src_db, dst_db);
+                *sql = crate::format_expr(expr);
+            }
+            ColumnConstraintKind::Generated { expr, .. } | ColumnConstraintKind::Ttl(expr) => {
+                rewrite_expr_database(expr, src_db, dst_db);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn rewrite_alter_command_database(cmd: &mut AlterCommand, src_db: &str, dst_db: &str) {
+    match cmd {
+        AlterCommand::AddColumn { def, .. } | AlterCommand::ModifyColumn { def, .. } => {
+            rewrite_column_def_database(def, src_db, dst_db);
+        }
+        AlterCommand::AddIndex { index, .. } => {
+            rewrite_index_decl_database(index, src_db, dst_db);
+        }
+        AlterCommand::Delete { selection } => {
+            rewrite_expr_database(selection, src_db, dst_db);
+        }
+        AlterCommand::Update {
+            assignments,
+            selection,
+            ..
+        } => {
+            for (_, expr) in assignments {
+                rewrite_expr_database(expr, src_db, dst_db);
+            }
+            rewrite_expr_database(selection, src_db, dst_db);
+        }
+        AlterCommand::ModifyTtl(rules) => {
+            rewrite_ttl_rules_database(rules, src_db, dst_db);
+        }
+        AlterCommand::DropPartition { partition }
+        | AlterCommand::DetachPartition { partition }
+        | AlterCommand::AttachPartition { partition }
+        | AlterCommand::MovePartition { partition, .. } => {
+            rewrite_partition_target_database(partition, src_db, dst_db);
+        }
+        _ => {}
+    }
+}
+
+fn rewrite_statement_database(sql_stmt: &mut Statement, src_db: &str, dst_db: &str) {
+    match sql_stmt {
+        Statement::Select(sel) => rewrite_select_database(sel, src_db, dst_db),
+        Statement::Insert(ins) => rewrite_insert_database(ins, src_db, dst_db),
+        Statement::Update(upd) => rewrite_update_database(upd, src_db, dst_db),
+        Statement::Delete(del) => rewrite_delete_database(del, src_db, dst_db),
+        Statement::Merge(merge) => rewrite_merge_database(merge, src_db, dst_db),
+        Statement::Truncate { table, .. } => {
+            rewrite_qname_database(table, src_db, dst_db);
+        }
+        Statement::Optimize {
+            table, partition, ..
+        } => {
+            rewrite_qname_database(table, src_db, dst_db);
+            if let Some(target) = partition {
+                rewrite_partition_target_database(target, src_db, dst_db);
+            }
+        }
+        Statement::System {
+            table: Some(table), ..
+        } => {
+            rewrite_qname_database(table, src_db, dst_db);
+        }
+        Statement::UseDatabase(db) => {
+            if db.eq_ignore_ascii_case(src_db) {
+                *db = dst_db.to_owned();
+            }
+        }
+        Statement::CreateTable(ct) => {
+            if !ct.temp {
+                rewrite_qname_database(&mut ct.name, src_db, dst_db);
+            }
+            match &mut ct.body {
+                CreateTableBody::AsSelect(sel) => {
+                    rewrite_select_database(sel, src_db, dst_db);
+                }
+                CreateTableBody::Columns {
+                    columns,
+                    constraints,
+                } => {
+                    for col in columns {
+                        rewrite_column_def_database(col, src_db, dst_db);
+                    }
+                    for tc in constraints {
+                        match &mut tc.kind {
+                            TableConstraintKind::ForeignKey(fk) => {
+                                rewrite_qname_database(&mut fk.references, src_db, dst_db);
+                            }
+                            TableConstraintKind::Check(expr) => {
+                                rewrite_expr_database(expr, src_db, dst_db);
+                            }
+                            TableConstraintKind::Index(index) => {
+                                rewrite_index_decl_database(index, src_db, dst_db);
+                            }
+                            TableConstraintKind::PrimaryKey { columns }
+                            | TableConstraintKind::Unique { columns } => {
+                                rewrite_indexed_columns_database(columns, src_db, dst_db);
+                            }
+                            TableConstraintKind::Projection(_) => {}
+                        }
+                    }
+                }
+            }
+            if let Some(storage) = &mut ct.storage {
+                rewrite_storage_clause_database(storage, src_db, dst_db);
+            }
+        }
+        Statement::CreateIndex(ci) => {
+            rewrite_qname_database(&mut ci.name, src_db, dst_db);
+            rewrite_qname_database(&mut ci.table, src_db, dst_db);
+            rewrite_indexed_columns_database(&mut ci.columns, src_db, dst_db);
+            if let Some(kind) = &mut ci.kind {
+                for arg in &mut kind.args {
+                    rewrite_expr_database(arg, src_db, dst_db);
+                }
+            }
+            if let Some(w) = &mut ci.where_clause {
+                rewrite_expr_database(w, src_db, dst_db);
+            }
+        }
+        Statement::CreateView(cv) => {
+            if !cv.temp {
+                rewrite_qname_database(&mut cv.name, src_db, dst_db);
+            }
+            rewrite_select_database(&mut cv.select, src_db, dst_db);
+        }
+        Statement::CreateMaterializedView(cmv) => {
+            rewrite_qname_database(&mut cmv.name, src_db, dst_db);
+            if let Some(to) = &mut cmv.to {
+                rewrite_qname_database(to, src_db, dst_db);
+            }
+            if let Some(columns) = &mut cmv.columns {
+                for col in columns {
+                    rewrite_column_def_database(col, src_db, dst_db);
+                }
+            }
+            if let Some(storage) = &mut cmv.storage {
+                rewrite_storage_clause_database(storage, src_db, dst_db);
+            }
+            rewrite_select_database(&mut cmv.select, src_db, dst_db);
+        }
+        Statement::RefreshMaterializedView(rmv) => {
+            rewrite_qname_database(&mut rmv.name, src_db, dst_db);
+        }
+        Statement::CreateDictionary(cd) => {
+            rewrite_qname_database(&mut cd.name, src_db, dst_db);
+            rewrite_qname_database(&mut cd.source, src_db, dst_db);
+        }
+        Statement::CreateFunction(cf) => match &mut cf.body {
+            CreateFunctionBody::Scalar { body, .. } => {
+                rewrite_expr_database(body, src_db, dst_db);
+            }
+            CreateFunctionBody::Table { body, .. } => {
+                rewrite_select_database(body, src_db, dst_db);
+            }
+            CreateFunctionBody::Aggregate {
+                init,
+                step,
+                merge,
+                finalize,
+                ..
+            } => {
+                rewrite_expr_database(init, src_db, dst_db);
+                rewrite_expr_database(step, src_db, dst_db);
+                rewrite_expr_database(merge, src_db, dst_db);
+                if let Some(fin) = finalize {
+                    rewrite_expr_database(fin, src_db, dst_db);
+                }
+            }
+        },
+        Statement::CreateSequence(cs) => {
+            if !cs.temp {
+                rewrite_qname_database(&mut cs.name, src_db, dst_db);
+            }
+        }
+        Statement::AlterSequence(as_) => {
+            rewrite_qname_database(&mut as_.name, src_db, dst_db);
+        }
+        Statement::CreateTrigger(ct) => {
+            rewrite_qname_database(&mut ct.table, src_db, dst_db);
+            if let Some(when) = &mut ct.when {
+                rewrite_expr_database(when, src_db, dst_db);
+            }
+            rewrite_trigger_actions_database(&mut ct.body, src_db, dst_db);
+        }
+        Statement::CreateProcedure(cp) => {
+            rewrite_qname_database(&mut cp.name, src_db, dst_db);
+            for param in &mut cp.params {
+                if let Some(default) = &mut param.default {
+                    rewrite_expr_database(default, src_db, dst_db);
+                }
+            }
+            rewrite_proc_block_database(&mut cp.body, src_db, dst_db);
+        }
+        Statement::Call(call) => {
+            rewrite_qname_database(&mut call.name, src_db, dst_db);
+            for arg in &mut call.args {
+                rewrite_expr_database(arg, src_db, dst_db);
+            }
+        }
+        Statement::Do(do_stmt) => {
+            rewrite_proc_block_database(&mut do_stmt.body, src_db, dst_db);
+        }
+        Statement::Drop(drop) => {
+            if !drop.temporary {
+                rewrite_qname_database(&mut drop.name, src_db, dst_db);
+            }
+            if let Some(table) = &mut drop.table {
+                rewrite_qname_database(table, src_db, dst_db);
+            }
+        }
+        Statement::RenameTable { from, to } => {
+            rewrite_qname_database(from, src_db, dst_db);
+            rewrite_qname_database(to, src_db, dst_db);
+        }
+        Statement::AlterTable(at) => {
+            rewrite_qname_database(&mut at.name, src_db, dst_db);
+            for cmd in &mut at.commands {
+                rewrite_alter_command_database(cmd, src_db, dst_db);
+            }
+        }
+        Statement::Explain { statement, .. } => {
+            rewrite_statement_database(statement, src_db, dst_db);
+        }
+        Statement::Execute { args, .. } => {
+            for arg in args {
+                rewrite_expr_database(arg, src_db, dst_db);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1088,5 +1342,74 @@ fn collect_expr_refs(
             collect_expr_refs(index, default_db, cte_names, out);
         }
         Expr::Literal(_) | Expr::Param(_) | Expr::Default | Expr::Column { .. } => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Layout, format_create_procedure, parse};
+
+    #[test]
+    fn rewrites_alter_commands_sequences_dictionaries_triggers_and_use_in_proc_block() {
+        let sql = "\
+CREATE PROCEDURE src_db.maint() AS BEGIN
+    USE src_db;
+    ALTER SEQUENCE src_db.order_seq RESTART WITH 10;
+    CREATE SEQUENCE IF NOT EXISTS src_db.extra_seq START WITH 1;
+    CREATE DICTIONARY IF NOT EXISTS src_db.dict_items SOURCE src_db.items KEY (id);
+    ALTER TABLE src_db.orders UPDATE total = (SELECT max(v) FROM src_db.prices) WHERE id IN (SELECT id FROM src_db.dirty);
+    ALTER TABLE src_db.orders DELETE WHERE id IN (SELECT id FROM src_db.stale);
+    CREATE TRIGGER trg_sync AFTER INSERT ON src_db.orders FOR EACH ROW EXECUTE INSERT INTO src_db.audit VALUES (NEW.id);
+    DO BEGIN INSERT INTO src_db.log VALUES (1); END;
+    SYSTEM FLUSH ASYNC INSERT QUEUE src_db.orders;
+END";
+        let ast = parse(sql).expect("procedure SQL must parse");
+        let [Statement::CreateProcedure(cp)] = ast.statements.as_slice() else {
+            panic!("expected CREATE PROCEDURE");
+        };
+        let mut cp = (**cp).clone();
+        rewrite_qname_database(&mut cp.name, "src_db", "dst_db");
+        rewrite_proc_block_database(&mut cp.body, "src_db", "dst_db");
+
+        let rendered = format_create_procedure(&cp, Layout::OneLine);
+        assert!(
+            !rendered.contains("src_db"),
+            "rewritten procedure must not retain src_db references: {rendered}"
+        );
+        assert!(rendered.contains("USE dst_db"), "rendered={rendered}");
+        assert!(
+            rendered.contains("ALTER SEQUENCE dst_db.order_seq"),
+            "rendered={rendered}"
+        );
+        assert!(
+            rendered.contains("CREATE SEQUENCE IF NOT EXISTS dst_db.extra_seq"),
+            "rendered={rendered}"
+        );
+        assert!(
+            rendered
+                .contains("CREATE DICTIONARY IF NOT EXISTS dst_db.dict_items SOURCE dst_db.items"),
+            "rendered={rendered}"
+        );
+        assert!(
+            rendered.contains("FROM dst_db.prices")
+                && rendered.contains("FROM dst_db.dirty")
+                && rendered.contains("FROM dst_db.stale"),
+            "rendered={rendered}"
+        );
+        assert!(
+            rendered.contains("ON dst_db.orders")
+                && rendered.contains("INSERT INTO dst_db.audit")
+                && rendered.contains("INSERT INTO dst_db.log"),
+            "rendered={rendered}"
+        );
+        assert!(
+            rendered.contains("SYSTEM FLUSH ASYNC INSERT QUEUE dst_db.orders"),
+            "rendered={rendered}"
+        );
+        assert!(
+            parse(&rendered).is_ok(),
+            "rewritten procedure SQL must round-trip cleanly: {rendered}"
+        );
     }
 }

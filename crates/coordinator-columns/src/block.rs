@@ -346,25 +346,136 @@ impl Column {
 
     /** Borrow a string accessor for a whole block, returning `None` for NULL or non-string rows. */
     pub fn string_reader<'a>(&'a self) -> impl Fn(usize) -> Option<&'a [u8]> + 'a {
-        let native = self.buffer().and_then(|(buffer, selection)| {
+        enum Reader<'a> {
+            Strings {
+                ends: crate::OffsetsView<'a>,
+                bytes: &'a [u8],
+                nulls: Option<&'a [u8]>,
+                selection: &'a RowSelection,
+            },
+            Fixed {
+                width: usize,
+                bytes: &'a [u8],
+                nulls: Option<&'a [u8]>,
+                selection: &'a RowSelection,
+            },
+            DictStrings {
+                ends: crate::OffsetsView<'a>,
+                bytes: &'a [u8],
+                codes: crate::CodesView<'a>,
+                nullable: bool,
+                selection: &'a RowSelection,
+            },
+            DictFixed {
+                width: usize,
+                bytes: &'a [u8],
+                codes: crate::CodesView<'a>,
+                nullable: bool,
+                selection: &'a RowSelection,
+            },
+            Constant(Option<&'a [u8]>),
+            None,
+        }
+
+        let reader = if !self.data_type().base().is_string_or_fixed_string() {
+            Reader::None
+        } else if let Some((buffer, selection)) = self.buffer() {
             let view = buffer.view();
-            let crate::ColumnView::Strings { ends, bytes } = view.values else {
-                return None;
-            };
-            Some((ends, bytes, view.nulls, selection))
-        });
-        let constant = self.constant_value().and_then(Value::as_bytes);
-        move |row| {
-            if let Some((ends, bytes, nulls, selection)) = native {
+            match view.values {
+                crate::ColumnView::Strings { ends, bytes } => Reader::Strings {
+                    ends,
+                    bytes,
+                    nulls: view.nulls,
+                    selection,
+                },
+                crate::ColumnView::Fixed { width, bytes, .. } => Reader::Fixed {
+                    width,
+                    bytes,
+                    nulls: view.nulls,
+                    selection,
+                },
+                crate::ColumnView::Dictionary {
+                    keys,
+                    codes,
+                    nullable,
+                } => match *keys {
+                    crate::ColumnView::Strings { ends, bytes } => Reader::DictStrings {
+                        ends,
+                        bytes,
+                        codes,
+                        nullable,
+                        selection,
+                    },
+                    crate::ColumnView::Fixed { width, bytes, .. } => Reader::DictFixed {
+                        width,
+                        bytes,
+                        codes,
+                        nullable,
+                        selection,
+                    },
+                    _ => Reader::None,
+                },
+                _ => Reader::None,
+            }
+        } else {
+            Reader::Constant(self.constant_value().and_then(Value::as_bytes))
+        };
+
+        move |row| match reader {
+            Reader::Strings {
+                ends,
+                bytes,
+                nulls,
+                selection,
+            } => {
                 let i = selection.source_row(row);
                 if nulls.is_some_and(|n| n[i] != 0) {
                     return None;
                 }
                 let lo = if i == 0 { 0 } else { ends.end(i - 1) };
                 Some(&bytes[lo..ends.end(i)])
-            } else {
-                constant.or_else(|| self.as_bytes(row))
             }
+            Reader::Fixed {
+                width,
+                bytes,
+                nulls,
+                selection,
+            } => {
+                let i = selection.source_row(row);
+                if nulls.is_some_and(|n| n[i] != 0) {
+                    return None;
+                }
+                Some(&bytes[i * width..(i + 1) * width])
+            }
+            Reader::DictStrings {
+                ends,
+                bytes,
+                codes,
+                nullable,
+                selection,
+            } => {
+                let code = codes.get(selection.source_row(row));
+                if nullable && code == 0 {
+                    return None;
+                }
+                let lo = if code == 0 { 0 } else { ends.end(code - 1) };
+                Some(&bytes[lo..ends.end(code)])
+            }
+            Reader::DictFixed {
+                width,
+                bytes,
+                codes,
+                nullable,
+                selection,
+            } => {
+                let code = codes.get(selection.source_row(row));
+                if nullable && code == 0 {
+                    return None;
+                }
+                Some(&bytes[code * width..(code + 1) * width])
+            }
+            Reader::Constant(value) => value,
+            Reader::None => None,
         }
     }
 
@@ -1340,5 +1451,98 @@ mod tests {
         let mut row = vec![Value::UInt64(1), Value::string("old")];
         block.fill_row(1, &mut row).unwrap();
         assert_eq!(row, vec![Value::Null, Value::string("x")]);
+    }
+
+    #[test]
+    fn typed_accessors_return_none_for_null_rows() {
+        let u64_ty = DataType::from_name("Nullable(UInt64)").unwrap();
+        let mut u64_buf = ColumnBuffer::new(&u64_ty);
+        u64_buf.push(Value::Null).unwrap();
+        u64_buf.push(Value::UInt64(42)).unwrap();
+        let u64_col = Column::new(Arc::new(u64_buf));
+        assert_eq!(u64_col.as_u64(0), None);
+        assert_eq!(u64_col.as_u64(1), Some(42));
+
+        let lc_u64_ty = DataType::from_name("LowCardinality(Nullable(UInt64))").unwrap();
+        let mut lc_u64_buf = ColumnBuffer::new(&lc_u64_ty);
+        lc_u64_buf.push(Value::Null).unwrap();
+        lc_u64_buf.push(Value::UInt64(7)).unwrap();
+        let lc_u64_col = Column::new(Arc::new(lc_u64_buf));
+        assert_eq!(lc_u64_col.as_u64(0), None);
+        assert_eq!(lc_u64_col.as_u64(1), Some(7));
+
+        let i64_ty = DataType::from_name("Nullable(Int64)").unwrap();
+        let mut i64_buf = ColumnBuffer::new(&i64_ty);
+        i64_buf.push(Value::Null).unwrap();
+        i64_buf.push(Value::Int64(-9)).unwrap();
+        let i64_col = Column::new(Arc::new(i64_buf));
+        assert_eq!(i64_col.as_i64(0), None);
+        assert_eq!(i64_col.as_i64(1), Some(-9));
+
+        let f64_ty = DataType::from_name("Nullable(Float64)").unwrap();
+        let mut f64_buf = ColumnBuffer::new(&f64_ty);
+        f64_buf.push(Value::Null).unwrap();
+        f64_buf.push(Value::Float64(1.5)).unwrap();
+        let f64_col = Column::new(Arc::new(f64_buf));
+        assert_eq!(f64_col.as_f64(0), None);
+        assert_eq!(f64_col.as_f64(1), Some(1.5));
+    }
+
+    #[test]
+    fn string_reader_handles_nullable_dictionary_fixed_string_and_non_string() {
+        for (ty_name, non_null, expected) in [
+            ("Nullable(String)", Value::string("hi"), b"hi".as_slice()),
+            (
+                "LowCardinality(Nullable(String))",
+                Value::string("hi"),
+                b"hi".as_slice(),
+            ),
+            (
+                "Nullable(FixedString(4))",
+                Value::String(b"hi\0\0".as_slice().into()),
+                b"hi\0\0".as_slice(),
+            ),
+            (
+                "LowCardinality(Nullable(FixedString(4)))",
+                Value::String(b"hi\0\0".as_slice().into()),
+                b"hi\0\0".as_slice(),
+            ),
+        ] {
+            let ty = DataType::from_name(ty_name).unwrap();
+            let mut buf = ColumnBuffer::new(&ty);
+            buf.push(Value::Null).unwrap();
+            buf.push(non_null).unwrap();
+            let col = Column::new(Arc::new(buf));
+            assert_eq!(col.as_bytes(0), None, "as_bytes NULL for {ty_name}");
+            assert_eq!(
+                col.as_bytes(1),
+                Some(expected),
+                "as_bytes non-NULL for {ty_name}"
+            );
+
+            let read = col.string_reader();
+            assert_eq!(read(0), None, "string_reader NULL for {ty_name}");
+            assert_eq!(
+                read(1),
+                Some(expected),
+                "string_reader non-NULL for {ty_name}"
+            );
+        }
+
+        // Non-string columns must return None from string_reader.
+        let mut int_buf = ColumnBuffer::new(&DataType::Int64);
+        int_buf.push(Value::Int64(123)).unwrap();
+        let int_col = Column::new(Arc::new(int_buf));
+        let int_read = int_col.string_reader();
+        assert_eq!(int_read(0), None);
+
+        // Constant NULL string must also return None.
+        let null_const = Column::constant(
+            DataType::from_name("Nullable(String)").unwrap(),
+            Value::Null,
+            2,
+        );
+        let null_read = null_const.string_reader();
+        assert_eq!(null_read(0), None);
     }
 }

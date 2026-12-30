@@ -186,6 +186,27 @@ fn output_format_clause(sql: &str) -> Result<Option<(usize, String)>> {
     {
         return Ok(None);
     }
+    // Do not mistake an identifier named `format` followed by a bare alias
+    // (e.g. `SELECT * FROM format f`, `SELECT * FROM db.format f`, `SELECT format f`)
+    // for a trailing `FORMAT <name>` output clause.
+    if significant.len() >= 3
+        && matches!(
+            significant[significant.len() - 3].kind,
+            TokenKind::Keyword(
+                Keyword::From
+                    | Keyword::Join
+                    | Keyword::Select
+                    | Keyword::Into
+                    | Keyword::Table
+                    | Keyword::View
+                    | Keyword::Update
+                    | Keyword::As
+            ) | TokenKind::Comma
+                | TokenKind::Dot
+        )
+    {
+        return Ok(None);
+    }
     Ok(Some((keyword.start, name.text(sql).to_owned())))
 }
 

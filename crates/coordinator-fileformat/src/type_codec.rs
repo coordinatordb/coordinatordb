@@ -468,6 +468,9 @@ fn read_other(byte: u8, input: &mut &[u8], depth: usize, eof: ErrorCode) -> Resu
         }
         index::UNNAMED_TUPLE | index::NAMED_TUPLE | index::NESTED => {
             let count = read_count(input, eof)?;
+            if byte == index::NESTED && count == 0 {
+                return Err(corrupt("Nested cannot be empty"));
+            }
             let named = byte != index::UNNAMED_TUPLE;
             let mut elements = Vec::with_capacity(count.min(input.len()));
             let mut names = Vec::with_capacity(if named { count.min(input.len()) } else { 0 });
@@ -534,14 +537,23 @@ fn read_other(byte: u8, input: &mut &[u8], depth: usize, eof: ErrorCode) -> Resu
             let mut typed = Vec::with_capacity(count.min(input.len()));
             for _ in 0..count {
                 let path = read_string(input, eof)?;
-                typed.push((path, child(input)?));
+                let path_type = child(input)?;
+                check_json_typed_path_type(&path_type)?;
+                typed.push((path, path_type));
             }
             typed.sort_by(|a, b| a.0.cmp(&b.0));
             if typed.windows(2).any(|pair| pair[0].0 == pair[1].0) {
                 return Err(corrupt("JSON type repeats a typed path"));
             }
-            def.typed_paths = typed.into();
             def.skip_paths = read_strings(input, eof)?;
+            for (path, path_type) in &typed {
+                if let Some(skip) = def.skip_paths.iter().find(|s| is_path_prefix(s, path)) {
+                    return Err(corrupt(format!(
+                        "JSON typed path '{path}' ({path_type}) conflicts with SKIP path '{skip}'"
+                    )));
+                }
+            }
+            def.typed_paths = typed.into();
             // The patterns compiled when the type was declared; one that does not compile now
             // was not written by this engine. Bound both pattern count and cumulative pattern
             // bytes so untrusted `Dynamic` payloads cannot trigger OOM via regex compilation.
@@ -721,6 +733,44 @@ fn corrupt(what: impl std::fmt::Display) -> Error {
     )
 }
 
+/** Whether `prefix` is the JSON path `path` or one of its ancestor objects. */
+fn is_path_prefix(prefix: &str, path: &str) -> bool {
+    path.strip_prefix(prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
+/**
+ * Refuse types disallowed inside a `JSON` typed path, mirroring `DataType::from_name` so
+ * untrusted binary encodings cannot smuggle types that violate JSON extraction invariants.
+ */
+fn check_json_typed_path_type(ty: &DataType) -> Result<()> {
+    match ty {
+        DataType::Nothing
+        | DataType::BFloat16
+        | DataType::Interval(_)
+        | DataType::QBit(_)
+        | DataType::Bitmap
+        | DataType::AggregateFunction(_) => {
+            return Err(corrupt(format!(
+                "JSON typed path cannot have unsupported type {ty}"
+            )));
+        }
+        DataType::Map(def) if !matches!(def.key.remove_low_cardinality(), DataType::String) => {
+            return Err(corrupt(format!(
+                "JSON typed path cannot have {ty} with non-String key"
+            )));
+        }
+        _ => {}
+    }
+    let mut result = Ok(());
+    ty.for_each_child(&mut |child| {
+        if result.is_ok() {
+            result = check_json_typed_path_type(child);
+        }
+    });
+    result
+}
+
 /** A constructor's rejection of decoded parameters: the bytes are corrupt. */
 fn invalid(e: Error) -> Error {
     corrupt(e.message())
@@ -821,6 +871,65 @@ mod tests {
                 b'a',
                 index::STRING,
                 0,
+                0,
+            ],
+            // Empty Nested type.
+            &[index::NESTED, 0],
+            // JSON typed path with unsupported scalar/composite types.
+            &[
+                index::JSON,
+                JSON_VERSION,
+                0,
+                0,
+                1,
+                1,
+                b'a',
+                index::NOTHING,
+                0,
+                0,
+            ],
+            &[
+                index::JSON,
+                JSON_VERSION,
+                0,
+                0,
+                1,
+                1,
+                b'a',
+                index::ARRAY,
+                index::BITMAP,
+                0,
+                0,
+            ],
+            &[
+                index::JSON,
+                JSON_VERSION,
+                0,
+                0,
+                1,
+                1,
+                b'a',
+                index::MAP,
+                index::UINT64,
+                index::STRING,
+                0,
+                0,
+            ],
+            // JSON typed path `a.b` conflicting with SKIP path `a`.
+            &[
+                index::JSON,
+                JSON_VERSION,
+                0,
+                0,
+                1,
+                3,
+                b'a',
+                b'.',
+                b'b',
+                index::UINT8,
+                1,
+                1,
+                b'a',
                 0,
             ],
             &deep,

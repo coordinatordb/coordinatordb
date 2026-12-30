@@ -7,7 +7,7 @@ use coordinator_plan::{
     runs_anywhere,
 };
 use coordinator_system::QueryStatus;
-use coordinator_types::{Collation, DataType, Result, Row, Value};
+use coordinator_types::{Collation, DataType, Error, Result, Row, Value};
 
 use crate::BlockCursor;
 use crate::context::EvalCtx;
@@ -183,6 +183,14 @@ pub(in crate::ops) fn try_block_window_range_count_aggregate<'e>(
             .all(|r| win_out_slots.contains(&r))
     });
     if !all_win_only {
+        return Ok(None);
+    }
+    // `plan_schema` succeeds for nodes such as `Project` even when a nested leaf
+    // (e.g. `TableFunctionScan`, `Values`, `CteScan`) has no block cursor. Verify a
+    // serial block cursor exists before committing to this fast path so `execute`
+    // can never silently drop all input rows when `run_scan_workers` declines.
+    let serial_input = strip_parallel(&window.input);
+    if crate::ops::block::build(serial_input, env, &[])?.is_none() {
         return Ok(None);
     }
     Ok(Some(Box::new(ParallelRangeCountAggCursor {
@@ -438,16 +446,17 @@ impl<'e> ParallelRangeCountAggCursor<'e> {
                 PlanNode::Parallel { input } => input.as_ref(),
                 other => other,
             };
-            if let Some(mut cursor) = crate::ops::block::build(serial, self.env, &[])? {
-                while let Some(block) = cursor.next_block(rt)? {
-                    rt.check_deadline()?;
-                    let mut eval_ctx = EvalCtx {
-                        rt,
-                        env: self.env,
-                        outer: NO_OUTER,
-                    };
-                    state.ingest_block(&block, part_col, group_col, &order_expr, &mut eval_ctx)?;
-                }
+            let mut cursor = crate::ops::block::build(serial, self.env, &[])?.ok_or_else(|| {
+                Error::internal("range-count aggregate input does not support block execution")
+            })?;
+            while let Some(block) = cursor.next_block(rt)? {
+                rt.check_deadline()?;
+                let mut eval_ctx = EvalCtx {
+                    rt,
+                    env: self.env,
+                    outer: NO_OUTER,
+                };
+                state.ingest_block(&block, part_col, group_col, &order_expr, &mut eval_ctx)?;
             }
             vec![state]
         };
@@ -808,5 +817,113 @@ impl BlockCursor for ParallelRangeCountAggCursor<'_> {
             self.done = true;
         }
         Ok(block)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use coordinator_catalog::CatalogSnapshot;
+    use coordinator_files::MemFiles;
+    use coordinator_plan::{Aggregate, PlanNode, Planner, QueryPlanner};
+    use coordinator_sql::parse;
+    use coordinator_storage::{EngineRegistry, StorageSession, StorageSet};
+    use coordinator_storage_memorystore::MemoryStoreEngine;
+    use coordinator_types::{DatabaseId, Value};
+
+    use super::try_block_window_range_count_aggregate;
+    use crate::env::Env;
+    use crate::{Executor, Runtime, StreamingExecutor};
+
+    fn find_aggregate(node: &PlanNode) -> &Aggregate {
+        match node {
+            PlanNode::Aggregate(a) => a,
+            PlanNode::Sort { input, .. }
+            | PlanNode::Project { input, .. }
+            | PlanNode::Parallel { input } => find_aggregate(input),
+            other => panic!("unexpected plan shape: {other:?}"),
+        }
+    }
+
+    fn run_query(sql: &str) -> (bool, Vec<Vec<Value>>) {
+        let memory = Arc::new(MemoryStoreEngine::new());
+        let mut registry = EngineRegistry::new();
+        registry.register(memory).unwrap();
+        registry.set_default("MemoryStore").unwrap();
+        let mut session = StorageSession::new(Arc::new(registry), Arc::new(MemFiles::new()));
+        let catalog = CatalogSnapshot::single(DatabaseId::DEFAULT, Vec::new());
+        let stmt = parse(sql).unwrap().statements.pop().unwrap();
+        let plan = QueryPlanner::new().plan(&stmt, &catalog).unwrap();
+        session.pin_snapshot();
+        let accepted = {
+            let storage = StorageSet { session: &session };
+            let env = Env::new(&catalog, storage.view(), &plan);
+            let agg = find_aggregate(&plan.root);
+            try_block_window_range_count_aggregate(agg, env)
+                .unwrap()
+                .is_some()
+        };
+        let mut rt = Runtime::new();
+        let mut executor = StreamingExecutor;
+        let mut cursor = executor
+            .execute(&plan, &catalog, StorageSet { session: &session })
+            .unwrap();
+        let mut rows = Vec::new();
+        while let Some(row) = cursor.next_row(&mut rt).unwrap() {
+            rows.push(row);
+        }
+        drop(cursor);
+        session.unpin_snapshot();
+        session.end_statement();
+        (accepted, rows)
+    }
+
+    #[test]
+    fn declines_non_block_window_input_instead_of_returning_empty_result() {
+        let (accepted_grouped, rows_grouped) = run_query(
+            "SELECT grp, sum(c) \
+             FROM ( \
+                 SELECT grp, count() OVER (PARTITION BY p ORDER BY k RANGE BETWEEN 2 PRECEDING AND 2 FOLLOWING) AS c \
+                 FROM ( \
+                     SELECT \
+                         CAST(number % 2 AS UInt64) AS p, \
+                         CAST(number AS UInt64) AS k, \
+                         if(number % 2 = 0, 'even', 'odd') AS grp \
+                     FROM numbers(6) \
+                 ) \
+             ) \
+             GROUP BY grp \
+             ORDER BY grp",
+        );
+        assert!(
+            !accepted_grouped,
+            "fast path must decline inputs without a block cursor"
+        );
+        assert_eq!(
+            rows_grouped,
+            vec![
+                vec![Value::String(Box::from(*b"even")), Value::UInt64(7)],
+                vec![Value::String(Box::from(*b"odd")), Value::UInt64(7)],
+            ]
+        );
+
+        let (accepted_ungrouped, rows_ungrouped) = run_query(
+            "SELECT sum(c) \
+             FROM ( \
+                 SELECT count() OVER (PARTITION BY p ORDER BY k RANGE BETWEEN 2 PRECEDING AND 2 FOLLOWING) AS c \
+                 FROM ( \
+                     SELECT \
+                         CAST(number % 2 AS UInt64) AS p, \
+                         CAST(number AS UInt64) AS k \
+                     FROM numbers(6) \
+                 ) \
+             )",
+        );
+        assert!(
+            !accepted_ungrouped,
+            "fast path must decline ungrouped inputs without a block cursor"
+        );
+        assert_eq!(rows_ungrouped, vec![vec![Value::UInt64(14)]]);
     }
 }

@@ -191,3 +191,39 @@ fn unsigned_groups_return_each_evaluated_key_once() {
         }
     }
 }
+
+#[test]
+fn parallel_short_strings_distinct_count_matches_serial_with_and_without_having() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute(
+        "CREATE TABLE ss(id UInt64, g UInt8, s String) ENGINE = ColumnStore ORDER BY id; \
+         INSERT INTO ss \
+         SELECT \
+             number, \
+             CAST(number % 10 AS UInt8), \
+             CASE WHEN number % 100 < 80 \
+                 THEN concat('s', CAST((number / 10) % 90 AS String)) \
+                 ELSE concat('long_value_', CAST((number / 10) % 25 AS String)) \
+             END \
+         FROM numbers(66000)",
+    )
+    .unwrap();
+    let queries = [
+        "SELECT g, count(DISTINCT s) FROM ss GROUP BY g ORDER BY g",
+        "SELECT g, count(DISTINCT s) FROM ss GROUP BY g HAVING count(DISTINCT s) > 75 ORDER BY g",
+    ];
+    db.execute("SET max_workers = 1, max_group_by_memory = 0")
+        .unwrap();
+    let expected: Vec<_> = queries.iter().map(|sql| rows(&mut db, sql).rows).collect();
+    assert_eq!(expected[0].len(), 10);
+    assert_eq!(expected[1], expected[0]);
+    for budget in [0, 65536] {
+        db.execute(&format!(
+            "SET max_workers = 4, merge_min_rows_per_task = 8192, max_group_by_memory = {budget}"
+        ))
+        .unwrap();
+        for (sql, want) in queries.iter().zip(&expected) {
+            assert_eq!(&rows(&mut db, sql).rows, want, "budget={budget}, sql={sql}");
+        }
+    }
+}

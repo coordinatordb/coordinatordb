@@ -530,20 +530,79 @@ impl BackupDestinationIO {
         match &self.inner {
             DestinationBackend::Local {
                 root_dir,
+                allowed_roots,
                 created_root,
-                ..
             } => {
-                let existed = root_dir.exists();
-                if !existed {
-                    fs::create_dir_all(root_dir).map_err(|e| {
-                        Error::io(format!(
-                            "cannot create backup directory {}: {e}",
+                match fs::symlink_metadata(root_dir) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(Error::new(
+                                ErrorCode::BackupDestinationNotAllowed,
+                                format!(
+                                    "Backup destination {} is a symbolic link and will not be followed",
+                                    root_dir.display()
+                                ),
+                            ));
+                        }
+                        if !meta.is_dir() {
+                            return Err(Error::new(
+                                ErrorCode::BackupDestinationNotAllowed,
+                                format!(
+                                    "Backup destination {} exists and is not a directory",
+                                    root_dir.display()
+                                ),
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        fs::create_dir_all(root_dir).map_err(|e| {
+                            Error::io(format!(
+                                "cannot create backup directory {}: {e}",
+                                root_dir.display()
+                            ))
+                        })?;
+                        created_root.store(true, Ordering::Release);
+                    }
+                    Err(e) => {
+                        return Err(Error::io(format!(
+                            "cannot inspect backup directory {}: {e}",
                             root_dir.display()
-                        ))
-                    })?;
-                    created_root.store(true, Ordering::Release);
+                        )));
+                    }
                 }
-                let lock_path = root_dir.join(BACKUP_LOCK_FILE);
+                let canonical_root = fs::canonicalize(root_dir).map_err(|e| {
+                    Error::io(format!(
+                        "cannot canonicalize backup directory {}: {e}",
+                        root_dir.display()
+                    ))
+                })?;
+                if !allowed_roots
+                    .iter()
+                    .any(|root| canonical_root.starts_with(root))
+                {
+                    if created_root.load(Ordering::Acquire) {
+                        let _ = fs::remove_dir_all(root_dir);
+                    }
+                    return Err(Error::new(
+                        ErrorCode::BackupDestinationNotAllowed,
+                        format!(
+                            "Backup destination {} escapes configured allowed backup roots",
+                            canonical_root.display()
+                        ),
+                    ));
+                }
+                let lock_path = canonical_root.join(BACKUP_LOCK_FILE);
+                if let Ok(meta) = fs::symlink_metadata(&lock_path)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(Error::new(
+                        ErrorCode::BackupDestinationNotAllowed,
+                        format!(
+                            "Backup lock path {} is a symbolic link and will not be followed",
+                            lock_path.display()
+                        ),
+                    ));
+                }
                 match OpenOptions::new()
                     .write(true)
                     .create_new(true)
@@ -682,29 +741,34 @@ impl BackupDestinationIO {
     pub(crate) fn publish_manifest_atomic(&self, rel_path: &str, bytes: &[u8]) -> Result<()> {
         match &self.inner {
             DestinationBackend::Local { root_dir, .. } => {
-                let final_path = root_dir.join(rel_path);
-                if let Some(parent) = final_path.parent() {
-                    fs::create_dir_all(parent).map_err(|e| {
-                        Error::io(format!(
-                            "cannot create manifest parent dir {}: {e}",
-                            parent.display()
-                        ))
-                    })?;
-                }
-                if final_path.exists() {
+                let final_path = prepare_local_write_path(root_dir, rel_path, true)?;
+                if fs::symlink_metadata(&final_path).is_ok() {
                     return Err(Error::new(
                         ErrorCode::BackupAlreadyExists,
                         format!("Manifest already exists at {}", self.redacted),
                     ));
                 }
-                let tmp_path = root_dir.join(format!("{rel_path}.tmp.{}", std::process::id()));
+                let unique = NEXT_TMP_FILE.fetch_add(1, Ordering::Relaxed);
+                let tmp_name = format!(
+                    ".{}.tmp.{}.{unique}",
+                    final_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("manifest"),
+                    std::process::id()
+                );
+                let tmp_path = final_path.with_file_name(tmp_name);
                 let result = (|| -> Result<()> {
-                    let mut file = File::create(&tmp_path).map_err(|e| {
-                        Error::io(format!(
-                            "cannot create temporary manifest {}: {e}",
-                            tmp_path.display()
-                        ))
-                    })?;
+                    let mut file = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&tmp_path)
+                        .map_err(|e| {
+                            Error::io(format!(
+                                "cannot create temporary manifest {}: {e}",
+                                tmp_path.display()
+                            ))
+                        })?;
                     file.write_all(bytes).map_err(|e| {
                         Error::io(format!(
                             "failed writing temporary manifest {}: {e}",
@@ -757,15 +821,7 @@ impl BackupDestinationIO {
     pub(crate) fn open_writer(&self, rel_path: &str) -> Result<DestinationFileWriter> {
         match &self.inner {
             DestinationBackend::Local { root_dir, .. } => {
-                let final_path = root_dir.join(rel_path);
-                if let Some(parent) = final_path.parent() {
-                    fs::create_dir_all(parent).map_err(|e| {
-                        Error::io(format!(
-                            "cannot create backup parent directory {}: {e}",
-                            parent.display()
-                        ))
-                    })?;
-                }
+                let final_path = prepare_local_write_path(root_dir, rel_path, true)?;
                 let unique = NEXT_TMP_FILE.fetch_add(1, Ordering::Relaxed);
                 let tmp_name = format!(
                     ".{}.tmp.{unique}",
@@ -775,12 +831,16 @@ impl BackupDestinationIO {
                         .unwrap_or("part")
                 );
                 let tmp_path = final_path.with_file_name(tmp_name);
-                let file = File::create(&tmp_path).map_err(|e| {
-                    Error::io(format!(
-                        "cannot create temporary backup file {}: {e}",
-                        tmp_path.display()
-                    ))
-                })?;
+                let file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_path)
+                    .map_err(|e| {
+                        Error::io(format!(
+                            "cannot create temporary backup file {}: {e}",
+                            tmp_path.display()
+                        ))
+                    })?;
                 self.created
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -859,7 +919,9 @@ impl BackupDestinationIO {
                         "Reference file entry is missing origin_location",
                     )
                 })?;
-                let resolved = resolve_and_check_local_path(Path::new(raw), allowed_roots)?;
+                let raw_path = Path::new(raw);
+                let resolved = resolve_and_check_local_path(raw_path, allowed_roots)?;
+                ensure_local_reference_not_symlink(raw_path, allowed_roots)?;
                 open_local_file_checked(&resolved, allowed_roots)
             }
             DestinationBackend::Remote { backend, .. } => {
@@ -905,7 +967,9 @@ impl BackupDestinationIO {
                         "Reference file entry is missing origin_location",
                     )
                 })?;
-                let resolved = resolve_and_check_local_path(Path::new(raw), allowed_roots)?;
+                let raw_path = Path::new(raw);
+                let resolved = resolve_and_check_local_path(raw_path, allowed_roots)?;
+                ensure_local_reference_not_symlink(raw_path, allowed_roots)?;
                 let meta = fs::symlink_metadata(&resolved).map_err(|e| {
                     Error::new(
                         ErrorCode::BackupCorrupted,
@@ -1027,15 +1091,7 @@ impl BackupDestinationIO {
         let DestinationBackend::Local { root_dir, .. } = &self.inner else {
             return Ok(false);
         };
-        let final_path = root_dir.join(rel_path);
-        if let Some(parent) = final_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                Error::io(format!(
-                    "cannot create backup parent directory {}: {e}",
-                    parent.display()
-                ))
-            })?;
-        }
+        let final_path = prepare_local_write_path(root_dir, rel_path, true)?;
         match fs::hard_link(base_abs, &final_path) {
             Ok(()) => {
                 self.created
@@ -1098,9 +1154,67 @@ impl BackupDestinationIO {
         let norm = normalize_subpath(trimmed)?;
         match &self.inner {
             DestinationBackend::Local { root_dir, .. } => {
-                let target = root_dir.join(&norm);
-                if target.exists() {
-                    let _ = fs::remove_dir_all(&target);
+                let canonical_root = match fs::canonicalize(root_dir) {
+                    Ok(p) => p,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                    Err(e) => {
+                        return Err(Error::io(format!(
+                            "cannot canonicalize backup root {}: {e}",
+                            root_dir.display()
+                        )));
+                    }
+                };
+                // Walk every component without following symlinks so an intermediate or leaf
+                // symlink under `root_dir` can never redirect recursive deletion outside the root.
+                let mut cursor = canonical_root.clone();
+                for comp in Path::new(&norm).components() {
+                    let Component::Normal(seg) = comp else {
+                        continue;
+                    };
+                    cursor.push(seg);
+                    match fs::symlink_metadata(&cursor) {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() {
+                                return Err(Error::new(
+                                    ErrorCode::BackupDestinationNotAllowed,
+                                    format!(
+                                        "Backup prefix {} traverses a symbolic link and will not be removed",
+                                        cursor.display()
+                                    ),
+                                ));
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                        Err(e) => {
+                            return Err(Error::io(format!(
+                                "failed inspecting backup prefix {}: {e}",
+                                cursor.display()
+                            )));
+                        }
+                    }
+                }
+                let canonical_target = fs::canonicalize(&cursor).map_err(|e| {
+                    Error::io(format!(
+                        "cannot canonicalize backup prefix {}: {e}",
+                        cursor.display()
+                    ))
+                })?;
+                if !canonical_target.starts_with(&canonical_root)
+                    || canonical_target == canonical_root
+                {
+                    return Err(Error::new(
+                        ErrorCode::BackupDestinationNotAllowed,
+                        format!(
+                            "Backup prefix {} escapes backup root {}",
+                            canonical_target.display(),
+                            canonical_root.display()
+                        ),
+                    ));
+                }
+                if canonical_target.is_dir() {
+                    let _ = fs::remove_dir_all(&canonical_target);
+                } else {
+                    let _ = fs::remove_file(&canonical_target);
                 }
                 Ok(())
             }
@@ -1347,8 +1461,192 @@ fn canonicalize_allowed_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
 }
 
 /**
+ * Validate `rel_path` under `root_dir` for local backup writes (streaming file output,
+ * hardlinks, atomic manifest publication), rejecting traversal segments and any symlink in
+ * intermediate directories or at the leaf, optionally creating missing parent directories
+ * one component at a time.
+ *
+ * # Errors
+ *
+ * Returns `BACKUP_DESTINATION_NOT_ALLOWED` on unsafe paths or symbolic links, or `IO_ERROR`
+ * on filesystem failures.
+ */
+fn prepare_local_write_path(
+    root_dir: &Path,
+    rel_path: &str,
+    create_parents: bool,
+) -> Result<PathBuf> {
+    if rel_path.is_empty()
+        || rel_path.contains('\0')
+        || rel_path.contains('\\')
+        || Path::new(rel_path).is_absolute()
+        || Path::new(rel_path).components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(Error::new(
+            ErrorCode::BackupDestinationNotAllowed,
+            format!("Invalid backup relative path {rel_path:?}"),
+        ));
+    }
+
+    let canonical_root = fs::canonicalize(root_dir).map_err(|e| {
+        Error::io(format!(
+            "cannot canonicalize backup root {}: {e}",
+            root_dir.display()
+        ))
+    })?;
+
+    let mut cursor = canonical_root.clone();
+    let mut components = Path::new(rel_path).components().peekable();
+    let mut saw_component = false;
+    while let Some(comp) = components.next() {
+        let Component::Normal(seg) = comp else {
+            continue;
+        };
+        saw_component = true;
+        cursor.push(seg);
+        let is_leaf = components.peek().is_none();
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(Error::new(
+                        ErrorCode::BackupDestinationNotAllowed,
+                        format!(
+                            "Backup write path {} traverses a symbolic link and will not be followed",
+                            cursor.display()
+                        ),
+                    ));
+                }
+                if !is_leaf && !meta.is_dir() {
+                    return Err(Error::io(format!(
+                        "cannot create backup parent directory {}: non-directory exists",
+                        cursor.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if !is_leaf && create_parents {
+                    match fs::create_dir(&cursor) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                            let meta = fs::symlink_metadata(&cursor).map_err(|inspect_err| {
+                                Error::io(format!(
+                                    "failed inspecting backup directory {}: {inspect_err}",
+                                    cursor.display()
+                                ))
+                            })?;
+                            if meta.file_type().is_symlink() {
+                                return Err(Error::new(
+                                    ErrorCode::BackupDestinationNotAllowed,
+                                    format!(
+                                        "Backup write path {} traverses a symbolic link and will not be followed",
+                                        cursor.display()
+                                    ),
+                                ));
+                            }
+                            if !meta.is_dir() {
+                                return Err(Error::io(format!(
+                                    "cannot create backup parent directory {}: non-directory exists",
+                                    cursor.display()
+                                )));
+                            }
+                        }
+                        Err(err) => {
+                            return Err(Error::io(format!(
+                                "cannot create backup parent directory {}: {err}",
+                                cursor.display()
+                            )));
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                return Err(Error::io(format!(
+                    "failed inspecting backup write path {}: {e}",
+                    cursor.display()
+                )));
+            }
+        }
+    }
+
+    if !saw_component {
+        return Err(Error::new(
+            ErrorCode::BackupDestinationNotAllowed,
+            format!("Invalid backup relative path {rel_path:?}"),
+        ));
+    }
+
+    if let Some(parent) = cursor.parent() {
+        let canonical_parent = fs::canonicalize(parent).map_err(|e| {
+            Error::io(format!(
+                "cannot canonicalize backup parent directory {}: {e}",
+                parent.display()
+            ))
+        })?;
+        if !canonical_parent.starts_with(&canonical_root) {
+            return Err(Error::new(
+                ErrorCode::BackupDestinationNotAllowed,
+                format!(
+                    "Backup write path {} escapes backup root {}",
+                    canonical_parent.display(),
+                    canonical_root.display()
+                ),
+            ));
+        }
+    }
+
+    Ok(cursor)
+}
+
+/** Reject a local reference path if the leaf or any path segment inside an allowed root is a symlink. */
+fn ensure_local_reference_not_symlink(raw_path: &Path, allowed_roots: &[PathBuf]) -> Result<()> {
+    match fs::symlink_metadata(raw_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(Error::new(
+                ErrorCode::BackupDestinationNotAllowed,
+                format!(
+                    "Referenced backup file {} is a symbolic link and will not be followed",
+                    raw_path.display()
+                ),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(Error::new(
+                ErrorCode::BackupCorrupted,
+                format!(
+                    "Referenced base backup file {} is missing: {e}",
+                    raw_path.display()
+                ),
+            ));
+        }
+        Err(e) => {
+            return Err(Error::io(format!(
+                "failed inspecting referenced backup file {}: {e}",
+                raw_path.display()
+            )));
+        }
+    }
+    for root in allowed_roots {
+        if let Ok(rel) = raw_path.strip_prefix(root)
+            && let Some(rel_str) = rel.to_str()
+            && !rel_str.is_empty()
+        {
+            let _ = resolve_local_file_within_root(root, rel_str, true)?;
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/**
  * Normalize `path` by canonicalizing its deepest existing ancestor and lexically resolving
- * the remaining suffix (rejecting `..` that climbs above the ancestor).
+ * the remaining suffix, explicitly rejecting dangling symbolic links rather than treating
+ * them as nonexistent paths.
  */
 fn resolve_canonical_existing_or_ancestor(path: &Path) -> Result<PathBuf> {
     let abs = if path.is_absolute() {
@@ -1360,22 +1658,49 @@ fn resolve_canonical_existing_or_ancestor(path: &Path) -> Result<PathBuf> {
     };
     let mut existing = abs.clone();
     let mut suffix = Vec::new();
-    while !existing.exists() {
-        let Some(name) = existing.file_name() else {
-            break;
-        };
-        suffix.push(name.to_os_string());
-        if !existing.pop() {
-            break;
+    let mut existing_meta = None;
+    loop {
+        match fs::symlink_metadata(&existing) {
+            Ok(meta) => {
+                existing_meta = Some(meta);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let Some(name) = existing.file_name() else {
+                    break;
+                };
+                suffix.push(name.to_os_string());
+                if !existing.pop() {
+                    break;
+                }
+            }
+            Err(e) => {
+                return Err(Error::io(format!(
+                    "cannot inspect path {}: {e}",
+                    existing.display()
+                )));
+            }
         }
     }
-    let base = if existing.exists() {
-        fs::canonicalize(&existing).map_err(|e| {
-            Error::io(format!(
-                "cannot canonicalize path {}: {e}",
-                existing.display()
-            ))
-        })?
+    let base = if let Some(meta) = existing_meta {
+        match fs::canonicalize(&existing) {
+            Ok(canon) => canon,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && meta.file_type().is_symlink() => {
+                return Err(Error::new(
+                    ErrorCode::BackupDestinationNotAllowed,
+                    format!(
+                        "Backup path {} traverses a dangling symbolic link and will not be followed",
+                        existing.display()
+                    ),
+                ));
+            }
+            Err(e) => {
+                return Err(Error::io(format!(
+                    "cannot canonicalize path {}: {e}",
+                    existing.display()
+                )));
+            }
+        }
     } else {
         existing
     };

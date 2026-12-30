@@ -412,8 +412,10 @@ impl SqlEngine {
                         if block.is_empty() {
                             continue;
                         }
+                        let next_total = total_rows_emitted.saturating_add(block.rows());
+                        self.rt.check_result_rows(next_total as u64)?;
                         retained.grow(block.allocated_bytes())?;
-                        total_rows_emitted = total_rows_emitted.saturating_add(block.rows());
+                        total_rows_emitted = next_total;
                         blocks.push(block);
                     }
                     Ok(SearchScatterBranchOutput {
@@ -565,6 +567,15 @@ impl SqlEngine {
                         "column index {col_idx} out of range for table {} ({} columns)",
                         def.name,
                         def.columns.len()
+                    ),
+                ));
+            }
+            if !def.stores_column(col_idx) {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "cannot fetch virtual generated column '{}' of table {} by locator",
+                        def.columns[col_idx].name, def.name
                     ),
                 ));
             }
@@ -731,5 +742,50 @@ mod tests {
             shard_stage.root,
             coordinator_plan::PlanNode::Limit { .. }
         ));
+    }
+
+    #[test]
+    fn search_scatter_and_coordinator_governance_enforce_result_rows() {
+        let mut db = SqlEngine::open_in_memory().unwrap();
+        db.run_program(
+            "CREATE TABLE items (id Int64, body String) ENGINE = MemoryStore;
+             INSERT INTO items VALUES (1, 'a'), (2, 'b'), (3, 'c');",
+        )
+        .unwrap();
+
+        let limit_setting = Setting {
+            name: "max_result_rows".to_owned(),
+            value: coordinator_sql::Literal::Number(coordinator_sql::NumberLiteral {
+                text: "2".to_owned(),
+                value: coordinator_sql::NumberValue::UInt64(2),
+            }),
+        };
+        let err = db
+            .execute_search_scatter(
+                "default",
+                "items",
+                &[SearchScatterBranchInput {
+                    branch_id: 0,
+                    sql: "SELECT id, body FROM items ORDER BY id".to_owned(),
+                    include_row_locator: false,
+                }],
+                std::slice::from_ref(&limit_setting),
+                None,
+                false,
+                5_000,
+            )
+            .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::ResultRowsLimitExceeded);
+
+        // CoordinatorGovernance::check_result_rows enforces max_result_rows and quota result_rows.
+        let gov = db
+            .begin_coordinator_governance(std::slice::from_ref(&limit_setting), None)
+            .unwrap();
+        assert!(gov.check_result_rows(2).is_ok());
+        assert_eq!(
+            gov.check_result_rows(3).unwrap_err().error_code(),
+            ErrorCode::ResultRowsLimitExceeded
+        );
+        db.finish_coordinator_governance(gov, 2, None);
     }
 }

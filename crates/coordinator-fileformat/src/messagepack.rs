@@ -640,19 +640,24 @@ fn convert(ty: &DataType, pack: &Pack) -> Result<Value> {
             })
         }
         DataType::Decimal { precision, .. } => convert_decimal(ty, *precision, pack),
-        DataType::Float16 => match pack {
-            Pack::F32(value) => Ok(Value::Float64(round_to_f16(*value as f64))),
-            Pack::F64(value) => Ok(Value::Float64(round_to_f16(*value))),
-            _ => Err(conversion(ty, "non-Float16 value")),
-        },
-        DataType::Float32 => match pack {
-            Pack::F32(value) => Ok(Value::Float64(*value as f64)),
-            _ => Err(conversion(ty, "non-Float32 value")),
-        },
-        DataType::Float64 => match pack {
-            Pack::F64(value) => Ok(Value::Float64(*value)),
-            _ => Err(conversion(ty, "non-Float64 value")),
-        },
+        DataType::Float16 => {
+            let Some(value) = float_value(pack) else {
+                return Err(conversion(ty, "non-Float16 value"));
+            };
+            Ok(Value::Float64(round_to_f16(value)))
+        }
+        DataType::Float32 => {
+            let Some(value) = float_value(pack) else {
+                return Err(conversion(ty, "non-Float32 value"));
+            };
+            Ok(Value::Float64((value as f32) as f64))
+        }
+        DataType::Float64 => {
+            let Some(value) = float_value(pack) else {
+                return Err(conversion(ty, "non-Float64 value"));
+            };
+            Ok(Value::Float64(value))
+        }
         DataType::Bool
         | DataType::UInt8
         | DataType::UInt16
@@ -673,6 +678,17 @@ fn convert(ty: &DataType, pack: &Pack) -> Result<Value> {
             ErrorCode::UnsupportedFeature,
             format!("message_pack input does not support {ty}"),
         )),
+    }
+}
+
+fn float_value(pack: &Pack) -> Option<f64> {
+    match pack {
+        Pack::F32(value) => Some(*value as f64),
+        Pack::F64(value) => Some(*value),
+        Pack::UInt(value, _) => Some(*value as f64),
+        Pack::Int(value, _) => Some(*value as f64),
+        Pack::Bool(value) => Some(f64::from(*value)),
+        _ => None,
     }
 }
 
@@ -994,11 +1010,10 @@ fn infer_pack(pack: &Pack, depth: usize) -> Result<DataType> {
             }
         }
         Pack::Map(entries) => {
-            let mut key = if entries.is_empty() {
-                DataType::String
-            } else {
-                DataType::Nothing
-            };
+            // Keep empty maps unconstrained (`Nothing`) so a later row with non-string keys
+            // still infers its actual key type; `finalize_messagepack_type` defaults remaining
+            // `Nothing` keys to `String`.
+            let mut key = DataType::Nothing;
             let mut value = DataType::Nothing;
             for (entry_key, entry_value) in entries {
                 key = merge_messagepack_types(&key, &infer_pack(entry_key, depth + 1)?)?;
@@ -1009,6 +1024,20 @@ fn infer_pack(pack: &Pack, depth: usize) -> Result<DataType> {
     })
 }
 
+fn merge_messagepack_numbers(current: &DataType, candidate: &DataType) -> Option<DataType> {
+    match (current, candidate) {
+        (DataType::Float32 | DataType::Float64, DataType::Int64 | DataType::UInt64)
+        | (DataType::Int64 | DataType::UInt64, DataType::Float32 | DataType::Float64) => {
+            Some(DataType::Float64)
+        }
+        _ => coordinator_types::least_supertype(
+            &[current.clone(), candidate.clone()],
+            coordinator_types::SupertypeMode::Strict,
+        )
+        .ok(),
+    }
+}
+
 fn merge_array_element(current: &DataType, candidate: &DataType) -> Result<Option<DataType>> {
     if *current == DataType::Nothing {
         return Ok(Some(candidate.clone()));
@@ -1017,22 +1046,51 @@ fn merge_array_element(current: &DataType, candidate: &DataType) -> Result<Optio
         return Ok(Some(current.clone()));
     }
     if current.is_number() && candidate.is_number() {
-        return coordinator_types::least_supertype(
-            &[current.clone(), candidate.clone()],
-            coordinator_types::SupertypeMode::Strict,
-        )
-        .map(Some);
+        return Ok(merge_messagepack_numbers(current, candidate));
     }
-    if let (DataType::Array(current), DataType::Array(candidate)) = (current, candidate) {
-        return merge_array_element(current, candidate).map(|ty| ty.map(DataType::array));
+    match (current, candidate) {
+        (DataType::Array(current), DataType::Array(candidate)) => {
+            merge_array_element(current, candidate).map(|ty| ty.map(DataType::array))
+        }
+        (DataType::Map(current), DataType::Map(candidate)) => {
+            let Some(key) = merge_array_element(&current.key, &candidate.key)? else {
+                return Ok(None);
+            };
+            let Some(value) = merge_array_element(&current.value, &candidate.value)? else {
+                return Ok(None);
+            };
+            Ok(Some(DataType::map(key, value)?))
+        }
+        (DataType::Tuple(current), DataType::Tuple(candidate))
+            if current.elements.len() == candidate.elements.len() =>
+        {
+            let mut merged = Vec::with_capacity(current.elements.len());
+            for (left, right) in current.elements.iter().zip(&candidate.elements) {
+                let Some(ty) = merge_array_element(left, right)? else {
+                    return Ok(None);
+                };
+                merged.push(ty);
+            }
+            let names = if current.names == candidate.names {
+                current.names.as_ref().map(|names| names.to_vec())
+            } else {
+                None
+            };
+            Ok(Some(DataType::tuple(merged, names)?))
+        }
+        _ => Ok(None),
     }
-    Ok(None)
 }
 
 fn merge_messagepack_types(current: &DataType, candidate: &DataType) -> Result<DataType> {
     match (current, candidate) {
         (DataType::Nothing, _) => Ok(candidate.clone()),
         (_, DataType::Nothing) => Ok(current.clone()),
+        (DataType::Float32, DataType::Int64 | DataType::UInt64)
+        | (DataType::Int64 | DataType::UInt64, DataType::Float32) => Ok(DataType::Float64),
+        (DataType::Array(current), DataType::Array(candidate)) => Ok(DataType::array(
+            merge_messagepack_types(current, candidate)?,
+        )),
         (DataType::Map(current), DataType::Map(candidate)) => Ok(DataType::map(
             merge_messagepack_types(&current.key, &candidate.key)?,
             merge_messagepack_types(&current.value, &candidate.value)?,
@@ -1829,6 +1887,153 @@ mod tests {
             schema[0].data_type.to_string(),
             "Map(String, Nullable(String))"
         );
+    }
+
+    #[test]
+    fn empty_map_before_integer_keyed_map_infers_and_decodes() {
+        // Row 1: [{}], Row 2: [{1: "a"}]
+        let data = [0x91, 0x80, 0x91, 0x81, 0x01, 0xa1, b'a'];
+        let schema = infer_schema(
+            &mut std::io::Cursor::new(data),
+            InputConfig::default(),
+            &FormatOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            schema[0].data_type.to_string(),
+            "Map(UInt8, Nullable(String))"
+        );
+        let mut decoder =
+            Decoder::new(schema, InputConfig::default(), &FormatOptions::default()).unwrap();
+        assert_eq!(
+            decoder.push(&data, true).unwrap(),
+            [
+                vec![Value::Map(Vec::new().into())],
+                vec![Value::Map(
+                    vec![(Value::UInt64(1), Value::string("a"))].into()
+                )],
+            ]
+        );
+    }
+
+    #[test]
+    fn float_widening_and_integer_to_float_infer_and_decode() {
+        let mut data = Vec::new();
+        // Row 1: [1_u8, 1.5_f32, -10_000_000_000_i64]
+        encode::write_array_len(&mut data, 3).unwrap();
+        encode::write_u8(&mut data, 1).unwrap();
+        encode::write_f32(&mut data, 1.5).unwrap();
+        encode::write_i64(&mut data, -10_000_000_000).unwrap();
+        // Row 2: [2.5_f32, 2.5_f64, 3.25_f32]
+        encode::write_array_len(&mut data, 3).unwrap();
+        encode::write_f32(&mut data, 2.5).unwrap();
+        encode::write_f64(&mut data, 2.5).unwrap();
+        encode::write_f32(&mut data, 3.25).unwrap();
+
+        let schema = infer_schema(
+            &mut std::io::Cursor::new(&data),
+            InputConfig::default(),
+            &FormatOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(schema[0].data_type.to_string(), "Nullable(Float32)");
+        assert_eq!(schema[1].data_type.to_string(), "Nullable(Float64)");
+        assert_eq!(schema[2].data_type.to_string(), "Nullable(Float64)");
+
+        let mut decoder =
+            Decoder::new(schema, InputConfig::default(), &FormatOptions::default()).unwrap();
+        assert_eq!(
+            decoder.push(&data, true).unwrap(),
+            [
+                vec![
+                    Value::Float64(1.0),
+                    Value::Float64(1.5),
+                    Value::Float64(-10_000_000_000.0),
+                ],
+                vec![
+                    Value::Float64(2.5),
+                    Value::Float64(2.5),
+                    Value::Float64(3.25),
+                ],
+            ]
+        );
+
+        // Explicit Float32 column also accepts f64 payloads (e.g. from dynamic languages).
+        let mut f64_row = Vec::new();
+        encode::write_array_len(&mut f64_row, 1).unwrap();
+        encode::write_f64(&mut f64_row, 1.25).unwrap();
+        let mut decoder = Decoder::new(
+            vec![InputColumn::new("x", DataType::Float32)],
+            InputConfig::default(),
+            &FormatOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            decoder.push(&f64_row, true).unwrap(),
+            [vec![Value::Float64(1.25)]]
+        );
+    }
+
+    #[test]
+    fn mixed_arrays_and_nested_maps_or_tuples_infer_and_decode() {
+        // Row 1: [[10_000_000_000_i64, 1.5_f64], [u64::MAX, -1_i8], [{"k": 10_000_000_000_i64}], [[1_u8, "a"]]]
+        // Row 2: [[2.5_f32], [u64::MAX, -2_i8], [{"k": 1.5_f64}], [[256_u16, "b"]]]
+        let mut data = Vec::new();
+        encode::write_array_len(&mut data, 4).unwrap();
+        encode::write_array_len(&mut data, 2).unwrap();
+        encode::write_i64(&mut data, 10_000_000_000).unwrap();
+        encode::write_f64(&mut data, 1.5).unwrap();
+        encode::write_array_len(&mut data, 2).unwrap();
+        encode::write_u64(&mut data, u64::MAX).unwrap();
+        encode::write_i8(&mut data, -1).unwrap();
+        encode::write_array_len(&mut data, 1).unwrap();
+        encode::write_map_len(&mut data, 1).unwrap();
+        encode::write_str(&mut data, "k").unwrap();
+        encode::write_i64(&mut data, 10_000_000_000).unwrap();
+        encode::write_array_len(&mut data, 1).unwrap();
+        encode::write_array_len(&mut data, 2).unwrap();
+        encode::write_u8(&mut data, 1).unwrap();
+        encode::write_str(&mut data, "a").unwrap();
+
+        encode::write_array_len(&mut data, 4).unwrap();
+        encode::write_array_len(&mut data, 1).unwrap();
+        encode::write_f32(&mut data, 2.5).unwrap();
+        encode::write_array_len(&mut data, 2).unwrap();
+        encode::write_u64(&mut data, u64::MAX).unwrap();
+        encode::write_i8(&mut data, -2).unwrap();
+        encode::write_array_len(&mut data, 1).unwrap();
+        encode::write_map_len(&mut data, 1).unwrap();
+        encode::write_str(&mut data, "k").unwrap();
+        encode::write_f64(&mut data, 1.5).unwrap();
+        encode::write_array_len(&mut data, 1).unwrap();
+        encode::write_array_len(&mut data, 2).unwrap();
+        encode::write_u16(&mut data, 256).unwrap();
+        encode::write_str(&mut data, "b").unwrap();
+
+        let schema = infer_schema(
+            &mut std::io::Cursor::new(&data),
+            InputConfig::default(),
+            &FormatOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(schema[0].data_type.to_string(), "Array(Nullable(Float64))");
+        assert_eq!(
+            schema[1].data_type.to_string(),
+            "Tuple(Nullable(UInt64), Nullable(Int8))"
+        );
+        assert_eq!(
+            schema[2].data_type.to_string(),
+            "Array(Map(String, Nullable(Float64)))"
+        );
+        assert_eq!(
+            schema[3].data_type.to_string(),
+            "Array(Tuple(Nullable(UInt16), Nullable(String)))"
+        );
+
+        let mut decoder =
+            Decoder::new(schema, InputConfig::default(), &FormatOptions::default()).unwrap();
+        let rows = decoder.push(&data, true).unwrap();
+        assert_eq!(rows.len(), 2);
     }
 
     #[test]

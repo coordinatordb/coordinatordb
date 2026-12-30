@@ -1824,6 +1824,14 @@ fn execute_query(
                 nodes.is_distributed_stream_query(&local_exec, source, settings)
             };
             if is_dist_stream {
+                if let Err(error) = nodes.ensure_catalog_caught_up() {
+                    db.record_query_log_error(
+                        source,
+                        coordinator_sql::query_kind(statement),
+                        &error,
+                    );
+                    return Err(error);
+                }
                 let current_db = db.current_database().to_owned();
                 let identity = {
                     use coordinator_cluster::LocalExecutor as _;
@@ -1876,7 +1884,9 @@ fn execute_query(
                             if block.rows() == 0 {
                                 continue;
                             }
-                            rows += block.rows();
+                            let next_rows = rows.saturating_add(block.rows());
+                            gov.check_result_rows(next_rows as u64)?;
+                            rows = next_rows;
                             result_bytes = result_bytes.saturating_add(block.estimated_bytes());
                             writer.write_block(&block, &mut out)?;
                         }
@@ -1889,10 +1899,12 @@ fn execute_query(
                             if block.rows() == 0 {
                                 continue;
                             }
+                            let next_total = first_row.saturating_add(block.rows());
+                            gov.check_result_rows(next_total as u64)?;
                             result_bytes = result_bytes.saturating_add(block.estimated_bytes());
                             let rows = block.to_rows()?;
                             let start = first_row;
-                            first_row += rows.len();
+                            first_row = next_total;
                             return Ok(Some(OwnedBatch {
                                 first_row: start,
                                 rows,
@@ -1947,6 +1959,12 @@ fn execute_query(
                 }
             }
         } else {
+            if (!read_only || read_allowed)
+                && let Err(error) = nodes.ensure_catalog_caught_up()
+            {
+                db.record_query_log_error(source, coordinator_sql::query_kind(statement), &error);
+                return Err(error);
+            }
             db.query_stream_prefix_with_settings_and_params(
                 prefix,
                 settings,
@@ -2020,7 +2038,7 @@ fn execute_transaction(
                 }
             };
             db.set_suppress_query_log(true);
-            let res = {
+            let mut res = {
                 let mut local_exec = ConnectionLocalExecutor::new(db);
                 if query_params.is_empty() {
                     nodes.execute_query(&mut local_exec, sql, settings)
@@ -2029,6 +2047,11 @@ fn execute_transaction(
                 }
             };
             db.set_suppress_query_log(false);
+            if let Ok(ref qr) = res
+                && let Err(err) = gov.check_result_rows(qr.rows.len() as u64)
+            {
+                res = Err(err);
+            }
             let result_rows = res.as_ref().map_or(0, |qr| qr.rows.len() as u64);
             let err_code = res.as_ref().err().map(Error::error_code);
             db.finish_coordinator_governance(gov, result_rows, err_code);
@@ -2203,6 +2226,9 @@ fn execute_insert(
                         });
                     }
                     Err(err) => {
+                        if let Some(gtx) = db.active_dtx_id() {
+                            nodes.dtx_manager().mark_aborted(gtx);
+                        }
                         db.finish_coordinator_governance(gov, 0, Some(err.error_code()));
                         db.record_external_query_log(
                             started.elapsed(),
@@ -2222,6 +2248,9 @@ fn execute_insert(
                 coord_gov = Some(gov);
             }
             Err(error) => {
+                if let Some(gtx) = db.active_dtx_id() {
+                    nodes.dtx_manager().mark_aborted(gtx);
+                }
                 db.finish_coordinator_governance(gov, 0, Some(error.error_code()));
                 db.record_query_log_error(&insert_sql, "Insert", &error);
                 return Err(error);
@@ -2240,6 +2269,11 @@ fn execute_insert(
         }
         Err(error) => {
             db.abort_batch_with_error(prefix, format, &error);
+            if let Some(nodes) = nodes
+                && let Some(gtx) = db.active_dtx_id()
+            {
+                nodes.dtx_manager().mark_aborted(gtx);
+            }
             if let Some(gov) = coord_gov.take() {
                 db.finish_coordinator_governance(gov, 0, Some(error.error_code()));
             }

@@ -113,8 +113,15 @@ impl AckTracker {
         let entry = g
             .entry(peer_id.to_owned())
             .or_insert_with(|| PeerProgress::new(peer_id.to_owned()));
-        entry.epoch = entry.epoch.max(epoch);
-        entry.sent_lsn = entry.sent_lsn.max(lsn);
+        if epoch < entry.epoch {
+            return;
+        }
+        if epoch > entry.epoch {
+            entry.epoch = epoch;
+            entry.sent_lsn = lsn;
+        } else {
+            entry.sent_lsn = entry.sent_lsn.max(lsn);
+        }
         entry.bytes_sent = entry.bytes_sent.saturating_add(bytes);
     }
 
@@ -128,10 +135,18 @@ impl AckTracker {
         if epoch < entry.acked_epoch {
             return;
         }
-        entry.epoch = entry.epoch.max(epoch);
-        entry.acked_epoch = epoch;
-        entry.sent_lsn = entry.sent_lsn.max(lsn);
-        entry.acked_lsn = entry.acked_lsn.max(lsn);
+        if epoch > entry.acked_epoch {
+            entry.acked_epoch = epoch;
+            entry.acked_lsn = lsn;
+        } else {
+            entry.acked_lsn = entry.acked_lsn.max(lsn);
+        }
+        if epoch > entry.epoch {
+            entry.epoch = epoch;
+            entry.sent_lsn = lsn;
+        } else if epoch == entry.epoch {
+            entry.sent_lsn = entry.sent_lsn.max(lsn);
+        }
         entry.state = ReplicationState::Streaming;
         entry.last_ack_at = Some(unix_now_secs());
         entry.last_error.clear();
@@ -201,10 +216,37 @@ impl AckTracker {
         }
     }
 
-    /** Wait until all configured replicas have ACKed `target_lsn` (for `SYSTEM SYNC REPLICA`). */
+    /** Wait until all currently configured replicas have ACKed `target_lsn` (for `SYSTEM SYNC REPLICA`). */
     pub fn wait_all_caught_up(&self, epoch: u64, target_lsn: u64, timeout: Duration) -> Result<()> {
-        let count = self.peer_count();
-        self.wait_for_quorum(epoch, target_lsn, count, timeout)
+        if target_lsn == 0 {
+            return Ok(());
+        }
+        let deadline = Instant::now() + timeout;
+        let mut g = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let total = g.len();
+            let count = g
+                .values()
+                .filter(|p| p.acked_epoch >= epoch && p.acked_lsn >= target_lsn)
+                .count();
+            if count == total {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Error::new(
+                    ErrorCode::TimeoutExceeded,
+                    format!(
+                        "semi-sync replication timed out waiting for {total} replica(s) to ACK LSN {target_lsn} (got {count})"
+                    ),
+                ));
+            }
+            let (guard, _) = self
+                .acked
+                .wait_timeout(g, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            g = guard;
+        }
     }
 
     /** Snapshot all tracked primary->replica streams for `system.replication_status`. */
@@ -228,5 +270,59 @@ impl AckTracker {
                 last_error: p.last_error.clone(),
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::thread;
+
+    #[test]
+    fn epoch_advance_resets_stale_higher_lsn_from_previous_epoch() {
+        let tracker = AckTracker::new(&["r1".to_owned()]);
+        tracker.note_sent("r1", 1, 500, 1024);
+        tracker.record_ack("r1", 1, 500, None);
+
+        // After failover/re-bootstrap into epoch 2 starting at LSN 10, stale epoch-1 LSN 500
+        // must NOT satisfy a semi-sync wait for epoch 2, LSN 15.
+        tracker.note_sent("r1", 2, 10, 64);
+        tracker.record_ack("r1", 2, 10, None);
+
+        let err = tracker
+            .wait_for_quorum(2, 15, 1, Duration::from_millis(20))
+            .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::TimeoutExceeded);
+
+        let rows = tracker.snapshot_rows("s1", 15);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].epoch, 2);
+        assert_eq!(rows[0].sent_lsn, 10);
+        assert_eq!(rows[0].acked_lsn, 10);
+        assert_eq!(rows[0].lag_lsn, 5);
+
+        // Once epoch 2 reaches LSN 15, quorum wait succeeds immediately.
+        tracker.record_ack("r1", 2, 15, None);
+        tracker
+            .wait_for_quorum(2, 15, 1, Duration::from_millis(20))
+            .unwrap();
+    }
+
+    #[test]
+    fn wait_all_caught_up_re_evaluates_peers_removed_via_set_peers() {
+        let tracker = Arc::new(AckTracker::new(&["r1".to_owned(), "r2".to_owned()]));
+        tracker.record_ack("r1", 1, 10, None);
+
+        let t = Arc::clone(&tracker);
+        let updater = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            t.set_peers(&["r1".to_owned()]);
+        });
+
+        tracker
+            .wait_all_caught_up(1, 10, Duration::from_secs(2))
+            .unwrap();
+        updater.join().unwrap();
     }
 }

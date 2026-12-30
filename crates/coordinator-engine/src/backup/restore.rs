@@ -1286,7 +1286,9 @@ fn select_and_plan_scope(
                 .map(|db| build_target_db_entry(&db.name))
                 .collect();
             for func in &canonical.functions {
-                out_catalog.functions.push(validate_function_entry(func)?);
+                out_catalog
+                    .functions
+                    .push(validate_function_entry(func, plan.settings.mode)?);
             }
             for seq in &canonical.sequences {
                 out_catalog
@@ -1573,11 +1575,13 @@ fn check_table_schema_compatible(
         if live_col.name != bk_col.name {
             return Ok(false);
         }
-        if let Some(ty_str) = &bk_col.type_name
-            && let Ok(parsed_ty) = coordinator_types::DataType::from_name(ty_str)
-            && live_col.data_type != parsed_ty
-        {
-            return Ok(false);
+        if let Some(ty_str) = &bk_col.type_name {
+            let Ok(parsed_ty) = coordinator_types::DataType::from_name(ty_str) else {
+                return Ok(false);
+            };
+            if live_col.data_type != parsed_ty {
+                return Ok(false);
+            }
         }
     }
     // Compare sorting key (`ORDER BY`) expressions when present.
@@ -2388,11 +2392,20 @@ fn rewrite_table_create_sql(
             }
         }
         // Clear historical referenced table UUIDs so foreign keys bind to the live target tables,
-        // and rewrite same-database references when restoring `DATABASE src AS dst`.
+        // qualify unqualified references with `dst_db` (restore executes from the caller's session
+        // database), and rewrite same-database references when restoring `DATABASE src AS dst`.
         for tc in constraints {
             if let TableConstraintKind::ForeignKey(fk) = &mut tc.kind {
                 fk.referenced_uuid = None;
-                if renamed && src_db != dst_db && fk.references.schema.as_deref() == Some(src_db) {
+                if fk.references.schema.is_none()
+                    || (renamed
+                        && !src_db.eq_ignore_ascii_case(dst_db)
+                        && fk
+                            .references
+                            .schema
+                            .as_deref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(src_db)))
+                {
                     fk.references.schema = Some(dst_db.to_owned());
                 }
             }
@@ -2403,6 +2416,7 @@ fn rewrite_table_create_sql(
 
 fn validate_function_entry(
     func: &crate::backup::manifest::BackupFunctionEntry,
+    mode: RestoreConflictMode,
 ) -> Result<crate::backup::manifest::BackupFunctionEntry> {
     let parsed = coordinator_sql::parse(&func.create_sql).map_err(|e| {
         Error::new(
@@ -2419,8 +2433,16 @@ fn validate_function_entry(
             "Backup function DDL must be a single CREATE FUNCTION statement",
         ));
     };
+    let mut cf = (**cf).clone();
+    if mode == RestoreConflictMode::Replace {
+        cf.or_replace = true;
+        cf.if_not_exists = false;
+    } else {
+        cf.or_replace = false;
+        cf.if_not_exists = true;
+    }
     let mut out = func.clone();
-    out.create_sql = coordinator_sql::format_create_function(cf, Layout::OneLine);
+    out.create_sql = coordinator_sql::format_create_function(&cf, Layout::OneLine);
     Ok(out)
 }
 
@@ -2528,15 +2550,19 @@ fn rewrite_mv_entry(
         schema: Some(dst_db.to_owned()),
         name: out.name.clone(),
     };
-    if renamed {
-        if let Some(to) = &mut cmv.to
-            && to.schema.as_deref() == Some(mv.database.as_str())
-        {
-            to.schema = Some(dst_db.to_owned());
-        }
-        if mv.database != dst_db {
-            rewrite_select_database(&mut cmv.select, &mv.database, dst_db);
-        }
+    if let Some(to) = &mut cmv.to
+        && (to.schema.is_none()
+            || (renamed
+                && !mv.database.eq_ignore_ascii_case(dst_db)
+                && to
+                    .schema
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&mv.database))))
+    {
+        to.schema = Some(dst_db.to_owned());
+    }
+    if renamed && !mv.database.eq_ignore_ascii_case(dst_db) {
+        rewrite_select_database(&mut cmv.select, &mv.database, dst_db);
     }
     out.create_sql = format_create_materialized_view(&cmv, None, Layout::OneLine);
     Ok(out)
@@ -2569,7 +2595,15 @@ fn rewrite_dictionary_entry(
     cd.source_uuid = None;
     cd.if_not_exists = true;
     cd.name.schema = Some(dst_db.to_owned());
-    if renamed && cd.source.schema.as_deref() == Some(dict.database.as_str()) {
+    if cd.source.schema.is_none()
+        || (renamed
+            && !dict.database.eq_ignore_ascii_case(dst_db)
+            && cd
+                .source
+                .schema
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&dict.database)))
+    {
         cd.source.schema = Some(dst_db.to_owned());
     }
     out.create_sql = format_create_dictionary(&cd, Layout::OneLine);
@@ -2673,4 +2707,96 @@ fn map_restore_io_error(path: &str, err: std::io::Error) -> Error {
         ErrorCode::BackupCorrupted,
         format!("Failed reading backup file {path:?}: {err}"),
     )
+}
+
+#[cfg(test)]
+mod unqualified_ref_tests {
+    use super::*;
+
+    #[test]
+    fn unqualified_fk_mv_to_and_dict_sources_are_qualified_for_restore() {
+        let fk_same_db = rewrite_table_create_sql(
+            "CREATE TABLE shop.orders (id Int64, uid Int64, FOREIGN KEY (uid) REFERENCES users (id)) ENGINE = MemoryStore",
+            "shop",
+            "shop",
+            "orders",
+            false,
+        )
+        .unwrap();
+        assert!(fk_same_db.contains("REFERENCES shop.users"), "{fk_same_db}");
+
+        let fk_renamed = rewrite_table_create_sql(
+            "CREATE TABLE shop.orders (id Int64, uid Int64, FOREIGN KEY (uid) REFERENCES users (id)) ENGINE = MemoryStore",
+            "shop",
+            "shop_v2",
+            "orders",
+            true,
+        )
+        .unwrap();
+        assert!(
+            fk_renamed.contains("REFERENCES shop_v2.users"),
+            "{fk_renamed}"
+        );
+
+        let mv = rewrite_mv_entry(
+            &BackupMaterializedViewEntry {
+                database: "shop".to_owned(),
+                name: "mv".to_owned(),
+                uuid: String::new(),
+                owns_inner_table: false,
+                inner_table_uuid: None,
+                create_sql:
+                    "CREATE MATERIALIZED VIEW shop.mv TO summary AS SELECT id FROM shop.orders"
+                        .to_owned(),
+            },
+            "shop",
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(
+            mv.create_sql.contains("TO shop.summary"),
+            "{}",
+            mv.create_sql
+        );
+
+        let dict = rewrite_dictionary_entry(
+            &crate::backup::manifest::BackupDictionaryEntry {
+                database: "shop".to_owned(),
+                name: "d".to_owned(),
+                create_sql: "CREATE DICTIONARY shop.d SOURCE users KEY (id)".to_owned(),
+            },
+            "shop",
+            false,
+        )
+        .unwrap();
+        assert!(
+            dict.create_sql.contains("shop.users"),
+            "{}",
+            dict.create_sql
+        );
+    }
+
+    #[test]
+    fn validate_function_entry_applies_restore_conflict_mode() {
+        let entry = crate::backup::manifest::BackupFunctionEntry {
+            name: "double_it".to_owned(),
+            kind: "scalar".to_owned(),
+            create_sql: "CREATE FUNCTION double_it AS (x) -> x * 2".to_owned(),
+        };
+        let replaced = validate_function_entry(&entry, RestoreConflictMode::Replace).unwrap();
+        assert!(
+            replaced.create_sql.contains("CREATE OR REPLACE FUNCTION"),
+            "{}",
+            replaced.create_sql
+        );
+        for mode in [RestoreConflictMode::Create, RestoreConflictMode::Append] {
+            let kept = validate_function_entry(&entry, mode).unwrap();
+            assert!(
+                kept.create_sql.contains("CREATE FUNCTION IF NOT EXISTS"),
+                "{}",
+                kept.create_sql
+            );
+        }
+    }
 }

@@ -98,7 +98,8 @@ where
         let mut arms = Vec::new();
         crate::ops::setop::collect_union_all_arms(inner, &mut arms);
         if arms.len() >= 2
-            && let Some((scan_node, specs)) = crate::ops::setop::try_build_shared_union_scan(&arms)
+            && let Some((scan_node, specs)) =
+                crate::ops::setop::try_build_shared_union_scan(&arms, true)
         {
             let specs = Arc::new(specs);
             let step = Arc::new(step);

@@ -145,19 +145,22 @@ impl QuantizedVectors {
         let mut zero_norm = vec![0u8; count];
 
         // Normalize a working copy for Cosine so distance becomes `1.0 - dot(q, v)`.
+        // Accumulate squared norms in `f64` so valid finite `f32` vectors with large
+        // (`>= 2e19`) or tiny (`<= 1e-20`) magnitudes never overflow/underflow `f32`
+        // and get misclassified as zero-norm vectors.
         let normalized_buf: Vec<f32>;
         let src: &[f32] = if metric == VectorMetric::CosineDistance {
             let mut norm = vec![0.0f32; raw.len()];
             for i in 0..count {
                 let s = &raw[i * dims..(i + 1) * dims];
                 let d = &mut norm[i * dims..(i + 1) * dims];
-                let sq = l2_norm_sq_f32(s);
+                let sq = l2_norm_sq_f64(s);
                 if sq == 0.0 || !sq.is_finite() {
                     zero_norm[i] = 1;
                 } else {
                     let inv = 1.0 / sq.sqrt();
                     for j in 0..dims {
-                        d[j] = s[j] * inv;
+                        d[j] = (f64::from(s[j]) * inv) as f32;
                     }
                 }
             }
@@ -187,18 +190,21 @@ impl QuantizedVectors {
                     }
                 }
                 let mut scales = vec![0.0f32; dims];
-                let mut inv_scales = vec![0.0f32; dims];
+                let mut inv_scales = vec![0.0f64; dims];
                 for d in 0..dims {
                     if !mins[d].is_finite() || !maxs[d].is_finite() {
                         mins[d] = 0.0;
                         maxs[d] = 0.0;
                     }
-                    // Compute span in f64 so large finite ranges like [-2e38, 2e38] never
-                    // overflow f32::MAX to INFINITY and poison distances with NaN.
+                    // Compute span and reciprocal scale in f64 so large ranges like [-2e38, 2e38]
+                    // and tiny subnormal ranges never overflow f32::MAX to INFINITY.
                     let span = f64::from(maxs[d]) - f64::from(mins[d]);
                     if span > 0.0 && span.is_finite() {
                         scales[d] = (span / 255.0) as f32;
-                        inv_scales[d] = (255.0 / span) as f32;
+                        let inv = 255.0 / span;
+                        if inv.is_finite() {
+                            inv_scales[d] = inv;
+                        }
                     }
                 }
                 let mut codes = vec![0u8; count * dims];
@@ -206,10 +212,10 @@ impl QuantizedVectors {
                     let v = &src[i * dims..(i + 1) * dims];
                     let dst = &mut codes[i * dims..(i + 1) * dims];
                     for d in 0..dims {
-                        let q = ((f64::from(v[d]) - f64::from(mins[d])) * f64::from(inv_scales[d]))
+                        let q = ((f64::from(v[d]) - f64::from(mins[d])) * inv_scales[d])
                             .round()
                             .clamp(0.0, 255.0);
-                        dst[d] = q as u8;
+                        dst[d] = if q.is_finite() { q as u8 } else { 0 };
                     }
                 }
                 QuantizedStorage::Sq8 {
@@ -285,13 +291,13 @@ impl QuantizedVectors {
         let mut q = query_f32.to_vec();
         let mut q_norm_zero = false;
         if self.metric == VectorMetric::CosineDistance {
-            let sq = l2_norm_sq_f32(&q);
+            let sq = l2_norm_sq_f64(&q);
             if sq == 0.0 || !sq.is_finite() {
                 q_norm_zero = true;
             } else {
                 let inv = 1.0 / sq.sqrt();
                 for x in &mut q {
-                    *x *= inv;
+                    *x = (f64::from(*x) * inv) as f32;
                 }
             }
         }
@@ -874,16 +880,12 @@ impl QuantizedVectors {
 
         let storage = match kind {
             1 => {
+                let layout = validate_quantized_layout(kind, dims, count, None, file_len)?;
                 let mins = read_f32_direct(file.as_ref(), &mut off, dims, &mut dummy_crc)?;
                 let scales = read_f32_direct(file.as_ref(), &mut off, dims, &mut dummy_crc)?;
                 let codes_off = off;
-                let zero_norm_off = codes_off + (count as u64) * (dims as u64);
-                let expected = zero_norm_off + (count as u64) + 4;
-                if file_len != expected {
-                    return Err(Error::format("truncated VectorStore SQ8 quantized file"));
-                }
                 let zero_norm_rows = if metric == VectorMetric::CosineDistance {
-                    read_zero_norm_bitmap(file.as_ref(), zero_norm_off, count)?
+                    read_zero_norm_bitmap(file.as_ref(), layout.zero_norm_off, count)?
                 } else {
                     roaring::RoaringBitmap::new()
                 };
@@ -896,19 +898,18 @@ impl QuantizedVectors {
                 }
             }
             2 => {
+                if file_len < 22 {
+                    return Err(Error::format("truncated VectorStore BQ quantized file"));
+                }
                 let mut wpv_b = [0u8; 4];
                 file.read_exact_at(&mut wpv_b, off)?;
                 off += 4;
                 let wpv = u32::from_le_bytes(wpv_b) as usize;
+                let layout = validate_quantized_layout(kind, dims, count, Some(wpv), file_len)?;
                 let means = read_f32_direct(file.as_ref(), &mut off, dims, &mut dummy_crc)?;
                 let bits_off = off;
-                let zero_norm_off = bits_off + (count as u64) * (wpv as u64) * 8;
-                let expected = zero_norm_off + (count as u64) + 4;
-                if file_len != expected {
-                    return Err(Error::format("truncated VectorStore BQ quantized file"));
-                }
                 let zero_norm_rows = if metric == VectorMetric::CosineDistance {
-                    read_zero_norm_bitmap(file.as_ref(), zero_norm_off, count)?
+                    read_zero_norm_bitmap(file.as_ref(), layout.zero_norm_off, count)?
                 } else {
                     roaring::RoaringBitmap::new()
                 };
@@ -921,14 +922,10 @@ impl QuantizedVectors {
                 }
             }
             3 => {
+                let layout = validate_quantized_layout(kind, dims, count, None, file_len)?;
                 let data_off = off;
-                let zero_norm_off = data_off + (count as u64) * (dims as u64) * 4;
-                let expected = zero_norm_off + (count as u64) + 4;
-                if file_len != expected {
-                    return Err(Error::format("truncated VectorStore F32 quantized file"));
-                }
                 let zero_norm_rows = if metric == VectorMetric::CosineDistance {
-                    read_zero_norm_bitmap(file.as_ref(), zero_norm_off, count)?
+                    read_zero_norm_bitmap(file.as_ref(), layout.zero_norm_off, count)?
                 } else {
                     roaring::RoaringBitmap::new()
                 };
@@ -967,7 +964,7 @@ impl QuantizedVectors {
      */
     pub fn open(files: &dyn FileStore, path: &str) -> Result<Self> {
         let file = files.open_read(path)?;
-        let file_len = file.len()? as usize;
+        let file_len = file.len()?;
         if file_len < 18 {
             return Err(Error::format("truncated VectorStore quantized file"));
         }
@@ -985,9 +982,11 @@ impl QuantizedVectors {
 
         let storage = match kind {
             1 => {
+                let layout = validate_quantized_layout(kind, dims, count, None, file_len)?;
                 let mins = read_f32_direct(file.as_ref(), &mut off, dims, &mut crc)?;
                 let scales = read_f32_direct(file.as_ref(), &mut off, dims, &mut crc)?;
-                let codes = read_bytes_direct(file.as_ref(), &mut off, count * dims, &mut crc)?;
+                let codes =
+                    read_bytes_direct(file.as_ref(), &mut off, layout.elem_count, &mut crc)?;
                 let zero_norm = read_bytes_direct(file.as_ref(), &mut off, count, &mut crc)?;
                 QuantizedStorage::Sq8 {
                     mins,
@@ -997,13 +996,17 @@ impl QuantizedVectors {
                 }
             }
             2 => {
+                if file_len < 22 {
+                    return Err(Error::format("truncated VectorStore BQ quantized file"));
+                }
                 let mut wpv_b = [0u8; 4];
                 file.read_exact_at(&mut wpv_b, off)?;
                 off += 4;
                 crc = crc32c::crc32c_append(crc, &wpv_b);
                 let wpv = u32::from_le_bytes(wpv_b) as usize;
+                let layout = validate_quantized_layout(kind, dims, count, Some(wpv), file_len)?;
                 let means = read_f32_direct(file.as_ref(), &mut off, dims, &mut crc)?;
-                let bits = read_u64_direct(file.as_ref(), &mut off, count * wpv, &mut crc)?;
+                let bits = read_u64_direct(file.as_ref(), &mut off, layout.elem_count, &mut crc)?;
                 let zero_norm = read_bytes_direct(file.as_ref(), &mut off, count, &mut crc)?;
                 QuantizedStorage::Bq {
                     means,
@@ -1013,17 +1016,20 @@ impl QuantizedVectors {
                 }
             }
             3 => {
-                let data = read_f32_direct(file.as_ref(), &mut off, count * dims, &mut crc)?;
+                let layout = validate_quantized_layout(kind, dims, count, None, file_len)?;
+                let data = read_f32_direct(file.as_ref(), &mut off, layout.elem_count, &mut crc)?;
                 let zero_norm = read_bytes_direct(file.as_ref(), &mut off, count, &mut crc)?;
                 QuantizedStorage::F32 { data, zero_norm }
             }
             4 => {
-                let data = read_u16_direct(file.as_ref(), &mut off, count * dims, &mut crc)?;
+                let layout = validate_quantized_layout(kind, dims, count, None, file_len)?;
+                let data = read_u16_direct(file.as_ref(), &mut off, layout.elem_count, &mut crc)?;
                 let zero_norm = read_bytes_direct(file.as_ref(), &mut off, count, &mut crc)?;
                 QuantizedStorage::F16 { data, zero_norm }
             }
             5 => {
-                let data = read_u16_direct(file.as_ref(), &mut off, count * dims, &mut crc)?;
+                let layout = validate_quantized_layout(kind, dims, count, None, file_len)?;
+                let data = read_u16_direct(file.as_ref(), &mut off, layout.elem_count, &mut crc)?;
                 let zero_norm = read_bytes_direct(file.as_ref(), &mut off, count, &mut crc)?;
                 QuantizedStorage::Bf16 { data, zero_norm }
             }
@@ -1066,12 +1072,14 @@ impl QuantizedVectors {
         let dims = u32::from_le_bytes(payload[5..9].try_into().unwrap()) as usize;
         let count = u32::from_le_bytes(payload[9..13].try_into().unwrap()) as usize;
         let kind = payload[13];
+        let file_len = bytes.len() as u64;
         let mut pos = 14usize;
         let storage = match kind {
             1 => {
+                let layout = validate_quantized_layout(kind, dims, count, None, file_len)?;
                 let mins = read_f32_vec(payload, &mut pos, dims)?;
                 let scales = read_f32_vec(payload, &mut pos, dims)?;
-                let codes = read_bytes(payload, &mut pos, count * dims)?.to_vec();
+                let codes = read_bytes(payload, &mut pos, layout.elem_count)?.to_vec();
                 let zero_norm = read_bytes(payload, &mut pos, count)?.to_vec();
                 QuantizedStorage::Sq8 {
                     mins,
@@ -1083,8 +1091,9 @@ impl QuantizedVectors {
             2 => {
                 let wpv = u32::from_le_bytes(read_bytes(payload, &mut pos, 4)?.try_into().unwrap())
                     as usize;
+                let layout = validate_quantized_layout(kind, dims, count, Some(wpv), file_len)?;
                 let means = read_f32_vec(payload, &mut pos, dims)?;
-                let bits = read_u64_vec(payload, &mut pos, count * wpv)?;
+                let bits = read_u64_vec(payload, &mut pos, layout.elem_count)?;
                 let zero_norm = read_bytes(payload, &mut pos, count)?.to_vec();
                 QuantizedStorage::Bq {
                     means,
@@ -1094,22 +1103,30 @@ impl QuantizedVectors {
                 }
             }
             3 => {
-                let data = read_f32_vec(payload, &mut pos, count * dims)?;
+                let layout = validate_quantized_layout(kind, dims, count, None, file_len)?;
+                let data = read_f32_vec(payload, &mut pos, layout.elem_count)?;
                 let zero_norm = read_bytes(payload, &mut pos, count)?.to_vec();
                 QuantizedStorage::F32 { data, zero_norm }
             }
             4 => {
-                let data = read_u16_vec(payload, &mut pos, count * dims)?;
+                let layout = validate_quantized_layout(kind, dims, count, None, file_len)?;
+                let data = read_u16_vec(payload, &mut pos, layout.elem_count)?;
                 let zero_norm = read_bytes(payload, &mut pos, count)?.to_vec();
                 QuantizedStorage::F16 { data, zero_norm }
             }
             5 => {
-                let data = read_u16_vec(payload, &mut pos, count * dims)?;
+                let layout = validate_quantized_layout(kind, dims, count, None, file_len)?;
+                let data = read_u16_vec(payload, &mut pos, layout.elem_count)?;
                 let zero_norm = read_bytes(payload, &mut pos, count)?.to_vec();
                 QuantizedStorage::Bf16 { data, zero_norm }
             }
             _ => return Err(Error::format("invalid quantized storage tag")),
         };
+        if pos != payload.len() {
+            return Err(Error::format(
+                "VectorStore quantized payload has unexpected trailing bytes",
+            ));
+        }
         Ok(Self {
             metric,
             dims,
@@ -1854,9 +1871,94 @@ unsafe fn l2_sq_f32_sq8_neon(shifted_q: &[f32], scales: &[f32], code: &[u8]) -> 
     }
 }
 
+/** Validated offsets and element counts derived from a `vquant.bin` header before allocation. */
+struct ValidatedQuantizedLayout {
+    /** Total per-row payload elements (`count * dims`, or `count * wpv` for BQ). */
+    elem_count: usize,
+    /** Byte offset of the `zero_norm` table from the start of the file. */
+    zero_norm_off: u64,
+}
+
+/**
+ * Validate `vquant.bin` header dimensions and exact file length using checked arithmetic
+ * before allocating any heap buffers.
+ *
+ * # Errors
+ *
+ * Returns `FORMAT_ERROR` on arithmetic overflow, mismatched BQ `words_per_vec`, or any
+ * mismatch between the header-declared size and `file_len`.
+ */
+fn validate_quantized_layout(
+    kind: u8,
+    dims: usize,
+    count: usize,
+    wpv: Option<usize>,
+    file_len: u64,
+) -> Result<ValidatedQuantizedLayout> {
+    let overflow = || Error::format("VectorStore quantized header size overflow");
+    let dims_u64 = dims as u64;
+    let count_u64 = count as u64;
+    let (elem_count_u64, zero_norm_off) = match kind {
+        1 => {
+            let meta = dims_u64.checked_mul(8).ok_or_else(overflow)?;
+            let codes_off = 14u64.checked_add(meta).ok_or_else(overflow)?;
+            let codes_len = count_u64.checked_mul(dims_u64).ok_or_else(overflow)?;
+            let zero_norm_off = codes_off.checked_add(codes_len).ok_or_else(overflow)?;
+            (codes_len, zero_norm_off)
+        }
+        2 => {
+            let wpv = wpv.ok_or_else(|| Error::format("missing VectorStore BQ words_per_vec"))?;
+            if wpv != dims.div_ceil(64) {
+                return Err(Error::format(
+                    "invalid VectorStore BQ words_per_vec for vector dimensions",
+                ));
+            }
+            let wpv_u64 = wpv as u64;
+            let meta = dims_u64.checked_mul(4).ok_or_else(overflow)?;
+            let bits_off = 18u64.checked_add(meta).ok_or_else(overflow)?;
+            let elem_count = count_u64.checked_mul(wpv_u64).ok_or_else(overflow)?;
+            let bits_bytes = elem_count.checked_mul(8).ok_or_else(overflow)?;
+            let zero_norm_off = bits_off.checked_add(bits_bytes).ok_or_else(overflow)?;
+            (elem_count, zero_norm_off)
+        }
+        3 => {
+            let elem_count = count_u64.checked_mul(dims_u64).ok_or_else(overflow)?;
+            let data_bytes = elem_count.checked_mul(4).ok_or_else(overflow)?;
+            let zero_norm_off = 14u64.checked_add(data_bytes).ok_or_else(overflow)?;
+            (elem_count, zero_norm_off)
+        }
+        4 | 5 => {
+            let elem_count = count_u64.checked_mul(dims_u64).ok_or_else(overflow)?;
+            let data_bytes = elem_count.checked_mul(2).ok_or_else(overflow)?;
+            let zero_norm_off = 14u64.checked_add(data_bytes).ok_or_else(overflow)?;
+            (elem_count, zero_norm_off)
+        }
+        _ => return Err(Error::format("invalid quantized storage tag")),
+    };
+    let expected = zero_norm_off
+        .checked_add(count_u64)
+        .and_then(|v| v.checked_add(4))
+        .ok_or_else(overflow)?;
+    if file_len != expected {
+        return Err(Error::format(
+            "VectorStore quantized file length does not match header",
+        ));
+    }
+    let elem_count = usize::try_from(elem_count_u64).map_err(|_| overflow())?;
+    Ok(ValidatedQuantizedLayout {
+        elem_count,
+        zero_norm_off,
+    })
+}
+
 #[inline]
-fn l2_norm_sq_f32(a: &[f32]) -> f32 {
-    dot_f32(a, a)
+fn l2_norm_sq_f64(a: &[f32]) -> f64 {
+    let mut sum = 0.0f64;
+    for &x in a {
+        let v = f64::from(x);
+        sum += v * v;
+    }
+    sum
 }
 
 fn metric_tag(metric: VectorMetric) -> u8 {
@@ -1897,7 +1999,9 @@ fn read_f32_direct(
     count: usize,
     crc: &mut u32,
 ) -> Result<Vec<f32>> {
-    let byte_len = count * 4;
+    let byte_len = count
+        .checked_mul(4)
+        .ok_or_else(|| Error::format("overflow reading quantized f32 vector"))?;
     let mut out = vec![0.0f32; count];
     if count > 0 {
         #[cfg(target_endian = "little")]
@@ -1926,7 +2030,9 @@ fn read_u16_direct(
     count: usize,
     crc: &mut u32,
 ) -> Result<Vec<u16>> {
-    let byte_len = count * 2;
+    let byte_len = count
+        .checked_mul(2)
+        .ok_or_else(|| Error::format("overflow reading quantized u16 vector"))?;
     let mut out = vec![0u16; count];
     if count > 0 {
         #[cfg(target_endian = "little")]
@@ -1955,7 +2061,9 @@ fn read_u64_direct(
     count: usize,
     crc: &mut u32,
 ) -> Result<Vec<u64>> {
-    let byte_len = count * 8;
+    let byte_len = count
+        .checked_mul(8)
+        .ok_or_else(|| Error::format("overflow reading quantized u64 vector"))?;
     let mut out = vec![0u64; count];
     if count > 0 {
         #[cfg(target_endian = "little")]
@@ -1991,7 +2099,10 @@ fn read_bytes<'a>(buf: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8]
 }
 
 fn read_f32_vec(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<f32>> {
-    let raw = read_bytes(buf, pos, count * 4)?;
+    let byte_len = count
+        .checked_mul(4)
+        .ok_or_else(|| Error::format("overflow decoding quantized f32 vector"))?;
+    let raw = read_bytes(buf, pos, byte_len)?;
     let mut out = vec![0.0f32; count];
     #[cfg(target_endian = "little")]
     if count > 0 {
@@ -2007,7 +2118,10 @@ fn read_f32_vec(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<f32>> {
 }
 
 fn read_u16_vec(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<u16>> {
-    let raw = read_bytes(buf, pos, count * 2)?;
+    let byte_len = count
+        .checked_mul(2)
+        .ok_or_else(|| Error::format("overflow decoding quantized u16 vector"))?;
+    let raw = read_bytes(buf, pos, byte_len)?;
     let mut out = vec![0u16; count];
     #[cfg(target_endian = "little")]
     if count > 0 {
@@ -2023,7 +2137,10 @@ fn read_u16_vec(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<u16>> {
 }
 
 fn read_u64_vec(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<u64>> {
-    let raw = read_bytes(buf, pos, count * 8)?;
+    let byte_len = count
+        .checked_mul(8)
+        .ok_or_else(|| Error::format("overflow decoding quantized u64 vector"))?;
+    let raw = read_bytes(buf, pos, byte_len)?;
     let mut out = vec![0u64; count];
     #[cfg(target_endian = "little")]
     if count > 0 {
@@ -2496,5 +2613,90 @@ mod f16_bf16_simd_tests {
         assert!((l2_sq_f32_bf16(&q, &a_bf16) - ref_l2_bf16).abs() < 1e-4);
         assert!((dot_bf16_pair(&a_bf16, &b_bf16) - ref_pair_dot_bf16).abs() < 1e-4);
         assert!((l2_sq_bf16_pair(&a_bf16, &b_bf16) - ref_pair_l2_bf16).abs() < 1e-4);
+    }
+
+    #[test]
+    fn cosine_normalization_handles_huge_and_tiny_finite_vectors() {
+        let huge = [1.0e20f32, 0.0, 0.0, 1.0e20];
+        let tiny = [1.0e-25f32, 0.0, 0.0, 1.0e-25];
+        for raw in [&huge[..], &tiny[..]] {
+            for quant in [VectorQuantization::F32, VectorQuantization::I8] {
+                let qv =
+                    QuantizedVectors::build_from_f32(VectorMetric::CosineDistance, quant, 2, raw);
+                let pq = qv.prepare_query(&raw[..2]);
+                let d0 = qv.approx_order_distance(&pq, 0);
+                let d1 = qv.approx_order_distance(&pq, 1);
+                assert!(
+                    d0.is_finite() && d0.abs() < 0.02,
+                    "same direction dist={d0}"
+                );
+                assert!(
+                    d1.is_finite() && (d1 - 1.0).abs() < 0.02,
+                    "orthogonal dist={d1}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sq8_handles_tiny_subnormal_span_without_nan_codes() {
+        let raw = [0.0f32, 0.0, 5.0e-41, 1.0e-40, 1.0e-40, 2.0e-40];
+        let qv = QuantizedVectors::build_from_f32(
+            VectorMetric::L2Distance,
+            VectorQuantization::I8,
+            2,
+            &raw,
+        );
+        let QuantizedStorage::Sq8 { codes, .. } = &qv.storage else {
+            panic!("expected Sq8 storage");
+        };
+        assert_eq!(codes, &[0, 0, 128, 127, 255, 255]);
+    }
+
+    #[test]
+    fn decode_rejects_corrupt_header_counts_bad_bq_wpv_and_trailing_bytes() {
+        // Oversized header dims/count with valid CRC must fail cleanly with FormatError, not OOM/panic.
+        let mut payload = Vec::new();
+        payload.extend_from_slice(QMAGIC);
+        payload.push(metric_tag(VectorMetric::L2Distance));
+        payload.extend_from_slice(&1_000_000u32.to_le_bytes()); // dims
+        payload.extend_from_slice(&1_000_000u32.to_le_bytes()); // count
+        payload.push(1); // Sq8
+        let mut frame = payload.clone();
+        frame.extend_from_slice(&crc32c::crc32c(&payload).to_le_bytes());
+        let err = QuantizedVectors::decode(&frame).unwrap_err();
+        assert_eq!(err.error_code(), coordinator_types::ErrorCode::FormatError);
+
+        // BQ with mismatched words_per_vec (0 instead of 1 for dims=4) must fail cleanly.
+        let mut bq_payload = Vec::new();
+        bq_payload.extend_from_slice(QMAGIC);
+        bq_payload.push(metric_tag(VectorMetric::CosineDistance));
+        bq_payload.extend_from_slice(&4u32.to_le_bytes()); // dims = 4
+        bq_payload.extend_from_slice(&1u32.to_le_bytes()); // count = 1
+        bq_payload.push(2); // Bq
+        bq_payload.extend_from_slice(&0u32.to_le_bytes()); // corrupt wpv = 0
+        for _ in 0..4 {
+            bq_payload.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+        bq_payload.push(0); // zero_norm
+        let mut bq_frame = bq_payload.clone();
+        bq_frame.extend_from_slice(&crc32c::crc32c(&bq_payload).to_le_bytes());
+        let err = QuantizedVectors::decode(&bq_frame).unwrap_err();
+        assert_eq!(err.error_code(), coordinator_types::ErrorCode::FormatError);
+
+        // Trailing garbage before CRC trailer must be rejected.
+        let valid = QuantizedVectors::build_from_f32(
+            VectorMetric::L2Distance,
+            VectorQuantization::F32,
+            2,
+            &[1.0, 2.0],
+        )
+        .encode();
+        let mut with_tail = valid[..valid.len() - 4].to_vec();
+        with_tail.push(0xAA);
+        let crc = crc32c::crc32c(&with_tail);
+        with_tail.extend_from_slice(&crc.to_le_bytes());
+        let err = QuantizedVectors::decode(&with_tail).unwrap_err();
+        assert_eq!(err.error_code(), coordinator_types::ErrorCode::FormatError);
     }
 }

@@ -9,6 +9,7 @@ use crate::input::{InputField, InputRecord};
 struct CsvState {
     in_quotes: bool,
     after_quote: bool,
+    after_quote_space: bool,
     pending_cr: bool,
     at_field_start: bool,
     field: InputField,
@@ -27,7 +28,12 @@ struct ValuesState {
     block_comment_prev: Option<u8>,
     line_comment: bool,
     pending_outside_comment: Option<u8>,
-    heredoc: Option<Vec<u8>>,
+    /** Active dollar-quoted string marker and the byte index in `row` where its body begins. */
+    heredoc: Option<(Vec<u8>, usize)>,
+    /** Last unquoted, non-comment byte inside the current row for comment-start detection. */
+    prev_code_byte: Option<u8>,
+    /** Earliest index in `row` that backward `$tag$` marker scanning may inspect. */
+    heredoc_scan_floor: usize,
 }
 
 /** A decoder retaining only parser state and the current bounded record between chunks. */
@@ -120,18 +126,20 @@ impl DelimitedDecoder {
             self.check_size(self.csv.size)?;
             if self.csv.in_quotes {
                 if self.csv.after_quote {
-                    if byte == b'"' {
+                    if byte == b'"' && !self.csv.after_quote_space {
                         self.csv.field.bytes.push(b'"');
                         self.csv.after_quote = false;
                         index += 1;
                         continue;
                     }
                     if matches!(byte, b' ' | b'\t') {
+                        self.csv.after_quote_space = true;
                         index += 1;
                         continue;
                     }
                     self.csv.in_quotes = false;
                     self.csv.after_quote = false;
+                    self.csv.after_quote_space = false;
                     if !matches!(byte, b',' | b'\n' | b'\r') {
                         return Err(format_error(
                             "unexpected character after a CSV closing quote",
@@ -139,6 +147,7 @@ impl DelimitedDecoder {
                     }
                 } else if byte == b'"' {
                     self.csv.after_quote = true;
+                    self.csv.after_quote_space = false;
                     index += 1;
                     continue;
                 } else {
@@ -185,6 +194,7 @@ impl DelimitedDecoder {
         }
         self.csv.in_quotes = false;
         self.csv.after_quote = false;
+        self.csv.after_quote_space = false;
         if self.csv.pending_cr {
             self.csv.pending_cr = false;
             return Ok(vec![csv_record(&mut self.csv)]);
@@ -245,6 +255,9 @@ impl DelimitedDecoder {
                 self.values.line_comment = *byte != b'\n';
                 if self.values.depth != 0 {
                     self.values.row.push(*byte);
+                    if !self.values.line_comment {
+                        self.values.heredoc_scan_floor = self.values.row.len();
+                    }
                 }
                 continue;
             }
@@ -259,6 +272,9 @@ impl DelimitedDecoder {
                 } else if prev == Some(b'*') && *byte == b'/' {
                     self.values.block_comment -= 1;
                     self.values.block_comment_prev = None;
+                    if self.values.block_comment == 0 && self.values.depth != 0 {
+                        self.values.heredoc_scan_floor = self.values.row.len();
+                    }
                 } else {
                     self.values.block_comment_prev = Some(*byte);
                 }
@@ -286,6 +302,8 @@ impl DelimitedDecoder {
                     b'(' => {
                         self.values.depth = 1;
                         self.values.row.push(*byte);
+                        self.values.prev_code_byte = Some(*byte);
+                        self.values.heredoc_scan_floor = 0;
                     }
                     b' ' | b'\t' | b'\n' | b'\r' | 0x0c | b',' | b';' => {}
                     _ => return Err(format_error("expected a parenthesized VALUES row")),
@@ -304,64 +322,83 @@ impl DelimitedDecoder {
                     } else {
                         self.values.quote_doubled = true;
                         self.values.quote = None;
+                        self.values.heredoc_scan_floor = self.values.row.len();
                     }
                 } else {
                     self.values.quote_doubled = false;
                 }
                 continue;
             }
-            if let Some(marker) = &self.values.heredoc {
+            if let Some((marker, body_start)) = &self.values.heredoc {
                 self.values.row.push(*byte);
-                if self.values.row.ends_with(marker) {
+                if self.values.row.len() >= *body_start + marker.len()
+                    && self.values.row.ends_with(marker)
+                {
                     self.values.heredoc = None;
+                    self.values.heredoc_scan_floor = self.values.row.len();
                 }
                 continue;
             }
             if *byte == b'$' {
                 self.values.row.push(*byte);
-                if let Some(marker) = heredoc_marker(&self.values.row) {
-                    self.values.heredoc = Some(marker);
+                if let Some(marker) =
+                    heredoc_marker(&self.values.row[self.values.heredoc_scan_floor..])
+                {
+                    let body_start = self.values.row.len();
+                    self.values.heredoc = Some((marker, body_start));
+                    self.values.prev_code_byte = None;
+                } else {
+                    self.values.prev_code_byte = Some(b'$');
                 }
                 continue;
             }
             match *byte {
-                b'*' if self.values.previous_byte() == Some(b'/') => {
+                b'*' if self.values.prev_code_byte == Some(b'/') => {
                     self.values.block_comment = 1;
                     self.values.block_comment_prev = None;
+                    self.values.prev_code_byte = None;
                     self.values.row.push(*byte);
                 }
                 b'-' | b'/'
                     if matches!(
-                        (*byte, self.values.previous_byte()),
+                        (*byte, self.values.prev_code_byte),
                         (b'-', Some(b'-')) | (b'/', Some(b'/'))
                     ) =>
                 {
                     self.values.line_comment = true;
+                    self.values.prev_code_byte = None;
                     self.values.row.push(*byte);
                 }
-                b'!' | b' ' if self.values.previous_byte() == Some(b'#') => {
+                b'!' | b' ' if self.values.prev_code_byte == Some(b'#') => {
                     self.values.line_comment = true;
+                    self.values.prev_code_byte = None;
                     self.values.row.push(*byte);
                 }
                 b'\'' | b'"' | b'`' => {
                     self.values.quote = Some(*byte);
                     self.values.quote_doubled = false;
                     self.values.quote_escape = false;
+                    self.values.prev_code_byte = None;
                     self.values.row.push(*byte);
                 }
                 b'(' => {
                     self.values.depth += 1;
                     self.values.row.push(*byte);
+                    self.values.prev_code_byte = Some(*byte);
                 }
                 b')' if self.values.depth != 0 => {
                     self.values.depth -= 1;
                     self.values.row.push(*byte);
                     if self.values.depth == 0 {
                         let row = std::mem::take(&mut self.values.row);
+                        self.values.prev_code_byte = None;
+                        self.values.heredoc_scan_floor = 0;
                         rows.push(InputRecord::Text(
                             String::from_utf8(row)
                                 .map_err(|_| format_error("VALUES is not valid UTF-8"))?,
                         ));
+                    } else {
+                        self.values.prev_code_byte = Some(*byte);
                     }
                 }
                 _ => {
@@ -372,6 +409,7 @@ impl DelimitedDecoder {
                     }
                     if self.values.depth != 0 {
                         self.values.row.push(*byte);
+                        self.values.prev_code_byte = Some(*byte);
                     }
                 }
             }
@@ -380,21 +418,13 @@ impl DelimitedDecoder {
     }
 
     fn finish_values(&mut self) -> Result<Vec<InputRecord>> {
-        let heredoc_open = self.values.heredoc.as_ref().is_some_and(|marker| {
-            let tail = std::str::from_utf8(&self.values.row)
-                .unwrap_or_default()
-                .trim_end_matches(|byte: char| {
-                    matches!(byte, ' ' | '\t' | '\n' | '\r' | ',' | ';')
-                });
-            !tail.ends_with(std::str::from_utf8(marker).expect("ASCII heredoc tag"))
-        });
         if self.values.pending_outside_comment.is_some() {
             return Err(format_error("expected a parenthesized VALUES row"));
         }
         if self.values.quote.is_some()
             || self.values.block_comment != 0
             || self.values.depth != 0
-            || heredoc_open
+            || self.values.heredoc.is_some()
         {
             return Err(format_error("unterminated VALUES row"));
         }
@@ -412,15 +442,6 @@ impl DelimitedDecoder {
         } else {
             Ok(())
         }
-    }
-}
-
-trait PreviousByte {
-    fn previous_byte(&self) -> Option<u8>;
-}
-impl PreviousByte for ValuesState {
-    fn previous_byte(&self) -> Option<u8> {
-        self.row.last().copied()
     }
 }
 
@@ -596,6 +617,7 @@ mod tests {
         for data in [
             b"\"unterminated".as_slice(),
             b"\"a\"x\n",
+            b"\"a\" \"b\"\n",
             b"1,\"a".as_slice(),
         ] {
             assert_eq!(
@@ -683,6 +705,39 @@ mod tests {
         assert_eq!(
             decode(FormatFamily::SqlValues, &[b"(1 /*/ ) */)"]).unwrap(),
             [InputRecord::Text("(1 /*/ ) */)".into())]
+        );
+    }
+
+    #[test]
+    fn values_heredoc_closing_never_overlaps_opening_delimiter() {
+        let data = b"(1, $$$$), (2, $$$100$$), (3, $$$(x)$$), (4, $a$a$a$)";
+        let expected = [
+            InputRecord::Text("(1, $$$$)".into()),
+            InputRecord::Text("(2, $$$100$$)".into()),
+            InputRecord::Text("(3, $$$(x)$$)".into()),
+            InputRecord::Text("(4, $a$a$a$)".into()),
+        ];
+        assert_eq!(decode(FormatFamily::SqlValues, &[data]).unwrap(), expected);
+        let one_byte_chunks = data.iter().map(std::slice::from_ref).collect::<Vec<_>>();
+        assert_eq!(
+            decode(FormatFamily::SqlValues, &one_byte_chunks).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn values_block_comment_close_does_not_combine_with_following_slash_or_star() {
+        let data = b"(1/*a*//*b*/, 2), (3/*c*/*4), (5/*d*//6)";
+        let expected = [
+            InputRecord::Text("(1/*a*//*b*/, 2)".into()),
+            InputRecord::Text("(3/*c*/*4)".into()),
+            InputRecord::Text("(5/*d*//6)".into()),
+        ];
+        assert_eq!(decode(FormatFamily::SqlValues, &[data]).unwrap(), expected);
+        let one_byte_chunks = data.iter().map(std::slice::from_ref).collect::<Vec<_>>();
+        assert_eq!(
+            decode(FormatFamily::SqlValues, &one_byte_chunks).unwrap(),
+            expected
         );
     }
 

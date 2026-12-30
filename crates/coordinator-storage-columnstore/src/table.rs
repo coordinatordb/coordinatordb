@@ -2154,7 +2154,7 @@ impl StorageTable for ColumnStoreTable {
         let source = PartSource::with_overlay(ctx.files(), self.id(), snapshot.overlay.clone());
         let mut best = vec![None; columns.len()];
         for part in snapshot.parts.iter().filter(|p| !p.is_empty()) {
-            if part.deleted != 0 || source.has_tx_patch(part.name) {
+            if part.deleted != 0 || source.has_tx_changes(part.name) {
                 return Ok(None);
             }
             let meta = source.meta(part.name)?;

@@ -398,10 +398,16 @@ pub(super) fn direct_join_aggregate<'e>(
     // For INNER JOIN against a compact build table (<= 65,536 rows), a probe-side GROUP BY key
     // that equals the equi-join key is identical to the build-side key column. Rewriting it to
     // the build column promotes `SplitMixed` / `LeftOnly` into zero-hash `RightOnly` dictionary
-    // aggregation and eliminates per-worker key interning and hash merges.
+    // aggregation and eliminates per-worker key interning and hash merges, provided the build
+    // column has the exact same `DataType` (matching nullability, signedness, and encoding).
     if matches!(j.join_type, JoinType::Inner)
         && estimated_join_rows(build_node, env)?.is_some_and(|rows| rows <= 65_536)
+        && let Some(build_schema) = crate::ops::block::plan_schema(build_node, env)?
     {
+        let build_key_ty = build_schema.types().get(right_key);
+        let build_text_ty = text_int_keys
+            .as_ref()
+            .and_then(|&(_, col, _)| build_schema.types().get(col));
         for ((expr, ty), &collation) in probe_group_by
             .iter_mut()
             .zip(&a.group_types)
@@ -410,11 +416,15 @@ pub(super) fn direct_join_aggregate<'e>(
             if collation != Collation::Binary {
                 continue;
             }
-            if coordinator_expr::same_expression(expr, &left_key) && ty == &key_type {
+            if coordinator_expr::same_expression(expr, &left_key)
+                && ty == &key_type
+                && build_key_ty == Some(ty)
+            {
                 *expr = EvalExpr::Column(probe_width + right_key);
             } else if let Some((ref probe_text, build_text_col, ref text_ty)) = text_int_keys
                 && coordinator_expr::same_expression(expr, probe_text)
                 && ty == text_ty
+                && build_text_ty == Some(ty)
             {
                 *expr = EvalExpr::Column(probe_width + build_text_col);
             }

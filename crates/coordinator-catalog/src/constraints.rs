@@ -130,10 +130,16 @@ fn bind_parent(
                     })?;
                     snapshot.table_in(db, &key.parent.name)?
                 }
-                None => match snapshot.table_in(DatabaseId::TEMPORARY, &key.parent.name)? {
-                    Some(table) => Some(table),
-                    None => snapshot.table_in(database, &key.parent.name)?,
-                },
+                None => {
+                    if database == DatabaseId::TEMPORARY {
+                        match snapshot.table_in(DatabaseId::TEMPORARY, &key.parent.name)? {
+                            Some(table) => Some(table),
+                            None => snapshot.table_in(snapshot.current, &key.parent.name)?,
+                        }
+                    } else {
+                        snapshot.table_in(database, &key.parent.name)?
+                    }
+                }
             }
             .ok_or_else(|| {
                 Error::new(
@@ -147,6 +153,12 @@ fn bind_parent(
             (db, parent)
         }
     };
+    if database != DatabaseId::TEMPORARY && parent_db == DatabaseId::TEMPORARY {
+        return Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            "A persistent table cannot reference a temporary table in a FOREIGN KEY",
+        ));
+    }
     if parent.storage.table_id == table.storage.table_id {
         return Err(Error::new(
             ErrorCode::CircularReference,

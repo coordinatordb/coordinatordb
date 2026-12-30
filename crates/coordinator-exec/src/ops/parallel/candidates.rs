@@ -604,9 +604,7 @@ impl<'e> ParallelCursor<'e> {
                 Error::internal("materialized a row outside the vector global top-k")
             })?;
             let bytes = row_bytes(&row);
-            if let Some(process) = &shared.process {
-                process.add_read(1, bytes);
-            }
+            shared.record_read(1, bytes)?;
             final_held.grow(bytes + size_of::<(usize, Row)>() as u64)?;
             rows.insert(position, row);
         }
@@ -753,12 +751,12 @@ pub(super) fn candidate_worker(shared: &Shared, ctx: &mut WorkerCtx) -> Finished
                 };
                 stats.candidates += 1;
                 stats.rescored += 1;
-                if let Some(process) = &shared.process {
-                    process.add_read(
+                shared
+                    .record_read(
                         1,
                         candidate.row.iter().map(value_bytes).sum::<usize>() as u64,
-                    );
-                }
+                    )
+                    .map_err(|error| (position, error))?;
                 let mut keep = true;
                 if !skip_filters {
                     for predicate in &plan.filters {

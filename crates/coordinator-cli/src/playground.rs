@@ -422,8 +422,16 @@ impl PlaygroundManager {
         Ok(ConsoleTicket { id, token })
     }
 
+    /** Whether `user` is still allowed to hold a live Playground session under current RBAC state. */
+    fn user_still_active(&self, user: &str) -> bool {
+        self.access.is_anonymous_mode() || self.access.check_account_active(user).is_ok()
+    }
+
     /** Reissue a tab cookie after reload only to the authenticated session owner. */
     pub(crate) fn attach(&self, id: &str, user: &str) -> Option<ConsoleTicket> {
+        if !self.user_still_active(user) {
+            return None;
+        }
         let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         sessions.get(id).and_then(|session| {
             (session.alive.load(Ordering::Acquire) && session.user == user).then(|| ConsoleTicket {
@@ -440,6 +448,7 @@ impl PlaygroundManager {
             .get(id)
             .filter(|session| {
                 session.alive.load(Ordering::Acquire)
+                    && self.user_still_active(&session.user)
                     && bool::from(session.token.as_bytes().ct_eq(token.as_bytes()))
             })
             .cloned()
@@ -661,7 +670,7 @@ impl PlaygroundManager {
             let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
             let ids: Vec<String> = sessions
                 .iter()
-                .filter(|(_, session)| session.expired())
+                .filter(|(_, session)| session.expired() || !self.user_still_active(&session.user))
                 .map(|(id, _)| id.clone())
                 .collect();
             ids.into_iter()
@@ -991,6 +1000,67 @@ mod tests {
 
         manager.finish_import(&first_done.id, "alice", true);
         manager.finish_import(&second_done.id, "alice", true);
+        drop(manager);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_still_active_revokes_anonymous_disabled_and_dropped_accounts() {
+        let dir = std::env::temp_dir().join(format!("coordinatordb_pg_{}", random_token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let access = coordinator::AccessStore::new_in_memory();
+        let manager = PlaygroundManager::start(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            &dir,
+            Arc::clone(&access),
+            None,
+            1024 * 1024,
+        )
+        .unwrap();
+
+        // Anonymous mode allows default sessions.
+        assert!(manager.user_still_active("default"));
+
+        // Creating the first SQL user transitions to enforced mode, immediately revoking
+        // anonymous `default` sessions while keeping active SQL users allowed.
+        let hash = coordinator::hash_password("pw").unwrap();
+        access
+            .apply_mutation(&coordinator::AccessMutation::CreateUser {
+                name: "admin".to_owned(),
+                if_not_exists: false,
+                password_hash: Some(hash.clone()),
+                is_admin: true,
+                is_enabled: true,
+                valid_until_ms: None,
+            })
+            .unwrap();
+        access
+            .apply_mutation(&coordinator::AccessMutation::CreateUser {
+                name: "alice".to_owned(),
+                if_not_exists: false,
+                password_hash: Some(hash),
+                is_admin: false,
+                is_enabled: true,
+                valid_until_ms: None,
+            })
+            .unwrap();
+        assert!(!manager.user_still_active("default"));
+        assert!(manager.user_still_active("alice"));
+
+        // Disabling alice immediately revokes her Playground session eligibility.
+        access
+            .apply_mutation(&coordinator::AccessMutation::AlterUser {
+                name: "alice".to_owned(),
+                rename_to: None,
+                password_hash: None,
+                is_admin: None,
+                is_enabled: Some(false),
+                valid_until: None,
+                acting_user: Some("admin".to_owned()),
+            })
+            .unwrap();
+        assert!(!manager.user_still_active("alice"));
+
         drop(manager);
         let _ = std::fs::remove_dir_all(&dir);
     }

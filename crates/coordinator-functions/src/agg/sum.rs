@@ -231,24 +231,26 @@ impl<const MEAN: bool> GroupAggregate for FloatGroups<MEAN> {
         };
         if let Some((buffer, selection)) = column.buffer() {
             let view = buffer.view();
-            macro_rules! step {
-                ($values:expr) => {{
-                    if let Some(values) = selection.contiguous($values) {
-                        for (&group, &value) in ids.iter().zip(values) {
-                            add(group, f64::from(value));
+            if !selected_has_nulls(view.nulls, selection) {
+                macro_rules! step {
+                    ($values:expr) => {{
+                        if let Some(values) = selection.contiguous($values) {
+                            for (&group, &value) in ids.iter().zip(values) {
+                                add(group, f64::from(value));
+                            }
+                        } else {
+                            for (row, &group) in ids.iter().enumerate() {
+                                add(group, f64::from($values[selection.source_row(row)]));
+                            }
                         }
-                    } else {
-                        for (row, &group) in ids.iter().enumerate() {
-                            add(group, f64::from($values[selection.source_row(row)]));
-                        }
-                    }
-                    return Ok(());
-                }};
-            }
-            match view.values {
-                ColumnView::Float64(values) => step!(values),
-                ColumnView::Float32(values) => step!(values),
-                _ => {}
+                        return Ok(());
+                    }};
+                }
+                match view.values {
+                    ColumnView::Float64(values) => step!(values),
+                    ColumnView::Float32(values) => step!(values),
+                    _ => {}
+                }
             }
         }
         for (row, &group) in ids.iter().enumerate() {
@@ -456,15 +458,19 @@ impl GroupAggregate for SumGroups {
                         return Ok(());
                     }};
                 }
-                match view.values {
-                    ColumnView::UInt8(v) => fold_runs!(v, add_u64, u64),
-                    ColumnView::UInt16(v) => fold_runs!(v, add_u64, u64),
-                    ColumnView::UInt32(v) => fold_runs!(v, add_u64, u64),
-                    ColumnView::UInt64(v) => fold_runs!(v, add_u64, u64),
-                    ColumnView::Int8(v) => fold_runs!(v, add_i64, i64),
-                    ColumnView::Int16(v) => fold_runs!(v, add_i64, i64),
-                    ColumnView::Int32(v) => fold_runs!(v, add_i64, i64),
-                    ColumnView::Int64(v) => fold_runs!(v, add_i64, i64),
+                match (self.adder, view.values) {
+                    (Adder::U64, ColumnView::UInt8(v)) => fold_runs!(v, add_u64, u64),
+                    (Adder::U64, ColumnView::UInt16(v)) => fold_runs!(v, add_u64, u64),
+                    (Adder::U64, ColumnView::UInt32(v)) => fold_runs!(v, add_u64, u64),
+                    (Adder::U64, ColumnView::UInt64(v)) => fold_runs!(v, add_u64, u64),
+                    (Adder::I64, ColumnView::Int8(v)) => fold_runs!(v, add_i64, i64),
+                    (Adder::I64, ColumnView::Int16(v)) => fold_runs!(v, add_i64, i64),
+                    (Adder::I64, ColumnView::Int32(v)) => fold_runs!(v, add_i64, i64),
+                    (Adder::I64, ColumnView::Int64(v)) => fold_runs!(v, add_i64, i64),
+                    (Adder::I128, ColumnView::Int32(v)) => fold_runs!(v, add_i128, i128),
+                    (Adder::I128, ColumnView::Int64(v)) => fold_runs!(v, add_i128, i128),
+                    (Adder::I128, ColumnView::Int128(v)) => fold_runs!(v, add_i128, i128),
+                    (Adder::U128, ColumnView::UInt128(v)) => fold_runs!(v, add_u128, u128),
                     _ => {}
                 }
             }
@@ -1701,6 +1707,30 @@ impl Running {
         }
     }
 
+    fn add_u128(&mut self, value: u128) {
+        match self {
+            Running::U64(sum) => *sum = sum.wrapping_add(value as u64),
+            Running::I64(sum) => *sum = sum.wrapping_add(value as i64),
+            Running::U128(sum) => *sum = sum.wrapping_add(value),
+            Running::I128(sum) => *sum = sum.wrapping_add(value as i128),
+            Running::U256(sum) => *sum = sum.wrapping_add(U256::from_u128(value)),
+            Running::I256(sum) => *sum = sum.wrapping_add(I256::from_u128(value)),
+            Running::F64(sum) => *sum += value as f64,
+        }
+    }
+
+    fn add_i128(&mut self, value: i128) {
+        match self {
+            Running::U64(sum) => *sum = sum.wrapping_add(value as u64),
+            Running::I64(sum) => *sum = sum.wrapping_add(value as i64),
+            Running::U128(sum) => *sum = sum.wrapping_add(value as u128),
+            Running::I128(sum) => *sum = sum.wrapping_add(value),
+            Running::U256(sum) => *sum = sum.wrapping_add(U256::from_u128(value as u128)),
+            Running::I256(sum) => *sum = sum.wrapping_add(I256::from_i128(value)),
+            Running::F64(sum) => *sum += value as f64,
+        }
+    }
+
     fn add_f64(&mut self, value: f64) {
         match self {
             Running::F64(sum) => *sum += value,
@@ -2734,6 +2764,50 @@ mod tests {
         assert_eq!(
             aggregate("sumCount", &["Int16"], &[]).unwrap().0,
             Value::Tuple(Box::new([Value::Int64(0), Value::UInt64(0)]))
+        );
+    }
+
+    #[test]
+    fn sum_groups_step_runs_accumulates_decimal64_in_128_bits() {
+        use coordinator_columns::{Column, ColumnBuffer};
+        use coordinator_expr::{AggregateFunction, FnContext};
+        use coordinator_types::{Collation, DataType};
+        use std::sync::Arc;
+
+        struct Ctx;
+        impl FnContext for Ctx {
+            fn now_unix_millis(&self) -> i64 {
+                0
+            }
+            fn random_i64(&mut self) -> i64 {
+                0
+            }
+            fn fill_random(&mut self, buf: &mut [u8]) {
+                buf.fill(0);
+            }
+        }
+
+        let dec64 = DataType::Decimal {
+            precision: 18,
+            scale: 2,
+        };
+        let bound = super::Sum
+            .bind("sum", std::slice::from_ref(&dec64), Collation::Binary)
+            .unwrap();
+        let mut groups = bound.kernel.dense_group_aggregate().unwrap();
+        groups.add_groups(1);
+
+        let mut buf = ColumnBuffer::new(&dec64);
+        let big = 5_000_000_000_000_000_000i64;
+        for _ in 0..3 {
+            buf.push(Value::Int64(big)).unwrap();
+        }
+        let col = Column::new(Arc::new(buf));
+        let mut ctx = Ctx;
+        groups.step_runs(&[0], &[0, 3], &[col], &mut ctx).unwrap();
+        assert_eq!(
+            groups.finalize(0, &mut ctx).unwrap(),
+            Value::from_i128(15_000_000_000_000_000_000i128)
         );
     }
 }

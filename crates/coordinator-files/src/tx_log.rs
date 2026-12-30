@@ -383,12 +383,17 @@ impl TxCommitLog {
                 }
                 return Err(err);
             }
+            // The record is now durably in the file; advance `state.offset` before syncing
+            // the directory so a transient `sync_dir` failure never causes the next append
+            // to overwrite this record at `prev_offset`.
+            state.offset = prev_offset + RECORD_LEN as u64;
             if state.needs_dir_sync {
                 files.sync_dir("")?;
                 state.needs_dir_sync = false;
             }
+        } else {
+            state.offset = prev_offset + RECORD_LEN as u64;
         }
-        state.offset = prev_offset + RECORD_LEN as u64;
         Ok(())
     }
 
@@ -568,5 +573,95 @@ mod tests {
         assert!(final_committed.contains(&tx_commit));
         assert!(!final_committed.contains(&tx_abort));
         assert!(final_log.in_doubt_dtx().is_empty());
+    }
+
+    #[test]
+    fn sync_dir_failure_does_not_overwrite_synced_commit_record() {
+        struct FailFirstSyncDir {
+            inner: MemFiles,
+            fail_next: AtomicBool,
+        }
+
+        impl FileStore for FailFirstSyncDir {
+            fn open(&self, path: &str) -> Result<Box<dyn crate::StoreFile>> {
+                self.inner.open(path)
+            }
+            fn open_read(&self, path: &str) -> Result<Arc<dyn crate::StoreFile>> {
+                self.inner.open_read(path)
+            }
+            fn create(&self, path: &str) -> Result<Box<dyn crate::StoreFile>> {
+                self.inner.create(path)
+            }
+            fn exists(&self, path: &str) -> Result<bool> {
+                self.inner.exists(path)
+            }
+            fn is_dir(&self, path: &str) -> Result<bool> {
+                self.inner.is_dir(path)
+            }
+            fn create_dir(&self, path: &str) -> Result<()> {
+                self.inner.create_dir(path)
+            }
+            fn remove_file(&self, path: &str) -> Result<()> {
+                self.inner.remove_file(path)
+            }
+            fn remove_dir(&self, path: &str) -> Result<()> {
+                self.inner.remove_dir(path)
+            }
+            fn list(&self, path: &str) -> Result<Vec<String>> {
+                self.inner.list(path)
+            }
+            fn rename(&self, from: &str, to: &str) -> Result<()> {
+                self.inner.rename(from, to)
+            }
+            fn rename_new(&self, from: &str, to: &str) -> Result<()> {
+                self.inner.rename_new(from, to)
+            }
+            fn hard_link(&self, from: &str, to: &str) -> Result<()> {
+                self.inner.hard_link(from, to)
+            }
+            fn rename_dir(&self, from: &str, to: &str) -> Result<()> {
+                self.inner.rename_dir(from, to)
+            }
+            fn sync_dir(&self, path: &str) -> Result<()> {
+                if self.fail_next.swap(false, Ordering::AcqRel) {
+                    return Err(Error::new(ErrorCode::IoError, "injected sync_dir failure"));
+                }
+                self.inner.sync_dir(path)
+            }
+            fn snapshots(&self) -> &Arc<coordinator_snapshot::SnapshotPins> {
+                self.inner.snapshots()
+            }
+            fn caches(&self) -> &Arc<crate::StoreCaches> {
+                self.inner.caches()
+            }
+            fn remove_after_readers(&self, paths: Vec<String>) -> Result<()> {
+                self.inner.remove_after_readers(paths)
+            }
+        }
+
+        let store = FailFirstSyncDir {
+            inner: MemFiles::new(),
+            fail_next: AtomicBool::new(true),
+        };
+        store.create_dir("").unwrap();
+        let log = TxCommitLog::default();
+        log.recover(&store).unwrap();
+
+        let tx1 = log.allocate_tx_id();
+        let tx2 = log.allocate_tx_id();
+        let err = log.record_committed(&store, tx1, true).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::IoError);
+
+        // Next commit must append after `tx1`'s already-synced record instead of overwriting it.
+        log.record_committed(&store, tx2, true).unwrap();
+
+        let recovered = TxCommitLog::default();
+        let committed = recovered.recover(&store).unwrap();
+        assert!(committed.contains(&tx1));
+        assert!(committed.contains(&tx2));
+        assert_eq!(
+            store.open(TX_COMMIT_LOG_PATH).unwrap().len().unwrap() as usize,
+            MAGIC.len() + 2 * RECORD_LEN
+        );
     }
 }

@@ -905,6 +905,110 @@ pub fn scalar_subquery_refs(expr: &EvalExpr) -> Vec<SubqueryId> {
     ids
 }
 
+/** Collect every subquery ID (`ScalarSubquery`, `Exists`, `InSubquery`, `InSubqueryRow`) referenced by `expr`. */
+pub fn subquery_refs(expr: &EvalExpr) -> Vec<SubqueryId> {
+    fn visit(expr: &EvalExpr, out: &mut Vec<SubqueryId>) {
+        use EvalExpr as E;
+        match expr {
+            E::ScalarSubquery(id) | E::Exists { id, .. } => out.push(*id),
+            E::InSubquery { subject, id, .. } => {
+                out.push(*id);
+                visit(subject, out);
+            }
+            E::InSubqueryRow { subjects, id, .. } => {
+                out.push(*id);
+                for subject in subjects {
+                    visit(subject, out);
+                }
+            }
+            E::Literal(_) | E::Column(_) | E::Now(_) => {}
+            E::Unary { operand, .. }
+            | E::IsNull(operand)
+            | E::NotNull(operand)
+            | E::Cast { operand, .. }
+            | E::Subcolumn { operand, .. } => visit(operand, out),
+            E::Arith { left, right, .. }
+            | E::Concat { left, right }
+            | E::Compare { left, right, .. }
+            | E::NullIf { left, right, .. }
+            | E::And(left, right)
+            | E::Or(left, right) => {
+                visit(left, out);
+                visit(right, out);
+            }
+            E::Logic { args, .. } | E::Coalesce(args) | E::Array(args) | E::Tuple(args) => {
+                for arg in args {
+                    visit(arg, out);
+                }
+            }
+            E::Between {
+                subject, low, high, ..
+            } => {
+                visit(subject, out);
+                visit(low, out);
+                visit(high, out);
+            }
+            E::InList { subject, items, .. } => {
+                visit(subject, out);
+                for item in items {
+                    visit(item, out);
+                }
+            }
+            E::Case {
+                operand,
+                whens,
+                else_expr,
+                ..
+            } => {
+                if let Some(operand) = operand {
+                    visit(operand, out);
+                }
+                for arm in whens {
+                    visit(&arm.when, out);
+                    visit(&arm.then, out);
+                }
+                if let Some(otherwise) = else_expr {
+                    visit(otherwise, out);
+                }
+            }
+            E::Like {
+                subject,
+                pattern,
+                escape,
+                ..
+            } => {
+                visit(subject, out);
+                visit(pattern, out);
+                if let Some(escape) = escape {
+                    visit(escape, out);
+                }
+            }
+            E::Func { args, .. } | E::HigherOrderFunc { args, .. } => {
+                for arg in args {
+                    visit(arg, out);
+                }
+                if let E::HigherOrderFunc { lambdas, .. } = expr {
+                    for lambda in lambdas {
+                        visit(&lambda.body, out);
+                    }
+                }
+            }
+            E::Map(entries) => {
+                for (key, value) in entries {
+                    visit(key, out);
+                    visit(value, out);
+                }
+            }
+        }
+    }
+
+    let mut ids = Vec::new();
+    visit(expr, &mut ids);
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 /**
  * Move the selected outer register references by `amount`, leaving every other column and
  * every lambda parameter untouched (re-anchoring capturing lambdas when outer widths change).

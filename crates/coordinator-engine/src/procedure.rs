@@ -652,11 +652,9 @@ impl SqlEngine {
                     self.session.abort_statement();
                     self.session.end_statement();
 
-                    // Cancellation and query deadline timeouts must never be swallowed.
-                    let catchable = !matches!(
-                        err.error_code(),
-                        ErrorCode::QueryWasCancelled | ErrorCode::TimeoutExceeded
-                    );
+                    // Cancellation, deadline timeouts, hard resource/quota/memory limits, and
+                    // account revocation must never be swallowed by EXCEPTION handlers.
+                    let catchable = is_catchable_proc_error(err.error_code());
                     let matched = if catchable {
                         block
                             .exceptions
@@ -1181,6 +1179,20 @@ fn value_to_bool(val: &Value, ty: &DataType) -> Result<bool> {
         Value::UInt64(n) => Ok(*n != 0),
         Value::Int64(n) => Ok(*n != 0),
         Value::Float64(f) => Ok(*f != 0.0 && !f.is_nan()),
+        Value::UInt128(limbs) | Value::Int128(limbs)
+            if matches!(
+                ty.base(),
+                DataType::UInt128 | DataType::Int128 | DataType::Decimal { .. }
+            ) =>
+        {
+            Ok(limbs[0] != 0 || limbs[1] != 0)
+        }
+        Value::UInt256(n) if matches!(ty.base(), DataType::UInt256 | DataType::Decimal { .. }) => {
+            Ok(!n.is_zero())
+        }
+        Value::Int256(n) if matches!(ty.base(), DataType::Int256 | DataType::Decimal { .. }) => {
+            Ok(!n.is_zero())
+        }
         _ => {
             let casted =
                 Caster::new(ty, &DataType::UInt8, CastMode::Accurate)?.cast(val.clone())?;
@@ -1256,4 +1268,133 @@ fn exception_handler_matches(handler: &ExceptionHandler, err: &Error) -> bool {
         }
         false
     })
+}
+
+/**
+ * Whether `code` may be caught by `BEGIN ... EXCEPTION WHEN ...` inside a stored procedure
+ * or `DO` block.
+ *
+ * Cancellation, deadlines, hard resource/quota/memory guardrails, and account revocation
+ * always unwind the entire procedure so untrusted procedural code cannot loop past limits.
+ */
+fn is_catchable_proc_error(code: ErrorCode) -> bool {
+    !matches!(
+        code,
+        ErrorCode::QueryWasCancelled
+            | ErrorCode::TimeoutExceeded
+            | ErrorCode::QuotaExceeded
+            | ErrorCode::ReadRowsLimitExceeded
+            | ErrorCode::ResultRowsLimitExceeded
+            | ErrorCode::QueryMemoryLimitExceeded
+            | ErrorCode::ServerMemoryLimitExceeded
+            | ErrorCode::AccountDisabled
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exception_when_others_cannot_swallow_resource_limits() {
+        assert!(!is_catchable_proc_error(ErrorCode::QueryWasCancelled));
+        assert!(!is_catchable_proc_error(ErrorCode::TimeoutExceeded));
+        assert!(!is_catchable_proc_error(ErrorCode::QuotaExceeded));
+        assert!(!is_catchable_proc_error(ErrorCode::ReadRowsLimitExceeded));
+        assert!(!is_catchable_proc_error(ErrorCode::ResultRowsLimitExceeded));
+        assert!(!is_catchable_proc_error(
+            ErrorCode::QueryMemoryLimitExceeded
+        ));
+        assert!(!is_catchable_proc_error(
+            ErrorCode::ServerMemoryLimitExceeded
+        ));
+        assert!(!is_catchable_proc_error(ErrorCode::AccountDisabled));
+        assert!(is_catchable_proc_error(ErrorCode::IllegalDivision));
+        assert!(is_catchable_proc_error(ErrorCode::ProcedureException));
+
+        let mut db = SqlEngine::open_in_memory().unwrap();
+        db.run_program(
+            "CREATE TABLE nums (n Int64) ENGINE = MemoryStore;
+             INSERT INTO nums VALUES (1), (2), (3), (4), (5);
+             SET max_read_rows = 2;",
+        )
+        .unwrap();
+        let err = db
+            .run_program(
+                "DO $$
+                 DECLARE x Int64 := 0;
+                 BEGIN
+                     BEGIN
+                         SELECT sum(n) INTO x FROM nums;
+                     EXCEPTION WHEN OTHERS THEN
+                         x := 99;
+                     END;
+                 END;
+                 $$;",
+            )
+            .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::ReadRowsLimitExceeded);
+    }
+
+    #[test]
+    fn show_create_and_exists_procedure_enforce_procedure_execute_privilege() {
+        let mut db = SqlEngine::open_in_memory().unwrap();
+        db.run_program("CREATE USER admin WITH PASSWORD 'admin-pw' ADMIN;")
+            .unwrap();
+        db.set_user("admin");
+        db.run_program(
+            "CREATE PROCEDURE secret_proc() AS $$ BEGIN SELECT 1; END $$;
+             CREATE USER table_reader WITH PASSWORD 'pw123';
+             CREATE USER proc_runner WITH PASSWORD 'pw123';
+             GRANT SELECT ON default.* TO table_reader;
+             GRANT EXECUTE ON PROCEDURE default.secret_proc TO proc_runner;",
+        )
+        .unwrap();
+
+        db.set_user("table_reader");
+        for sql in [
+            "SHOW CREATE PROCEDURE default.secret_proc",
+            "EXISTS PROCEDURE default.secret_proc",
+        ] {
+            let err = db
+                .run_program(sql)
+                .expect_err(&format!("table_reader must be denied `{sql}`"));
+            assert_eq!(err.error_code(), ErrorCode::AccessDenied, "`{sql}`");
+        }
+
+        db.set_user("proc_runner");
+        let show = db
+            .run_program("SHOW CREATE PROCEDURE default.secret_proc")
+            .unwrap()
+            .expect("SHOW CREATE PROCEDURE result");
+        assert_eq!(show.rows.len(), 1);
+        let exists = db
+            .run_program("EXISTS PROCEDURE default.secret_proc")
+            .unwrap()
+            .expect("EXISTS PROCEDURE result");
+        assert_eq!(exists.rows, vec![vec![Value::UInt64(1)]]);
+    }
+
+    #[test]
+    fn procedure_if_handles_wide_integers_and_decimals_without_u8_overflow() {
+        let mut db = SqlEngine::open_in_memory().unwrap();
+        let res = db
+            .run_program(
+                "DO $$
+                 DECLARE
+                     a Int128 := 1000;
+                     b Decimal(38, 2) := 500.25;
+                     z Int128 := 0;
+                     hits Int64 := 0;
+                 BEGIN
+                     IF a THEN hits := hits + 1; END IF;
+                     IF b THEN hits := hits + 1; END IF;
+                     IF z THEN hits := hits + 10; END IF;
+                     SELECT hits;
+                 END $$",
+            )
+            .unwrap()
+            .expect("DO result");
+        assert_eq!(res.rows, vec![vec![Value::Int64(2)]]);
+    }
 }

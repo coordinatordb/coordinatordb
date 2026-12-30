@@ -398,24 +398,7 @@ fn parse_target(
         let client = provider.resolve_connection(kind, &first)?;
         let paths = constant_paths(&positional[1])?;
         let base = client.base_prefix();
-        let mut keys = Vec::with_capacity(paths.len());
-        let mut archive_template: Option<ArchiveSpec> = None;
-        for p in paths {
-            if let Some(spec) = parse_archive_spec(&p)? {
-                if let Some(existing) = &archive_template
-                    && existing.member_pattern != spec.member_pattern
-                {
-                    return Err(Error::new(
-                        ErrorCode::InvalidArgument,
-                        "All archive keys in one object-storage call must use the same '::' member pattern",
-                    ));
-                }
-                keys.push(join_under_prefix(base, &spec.outer)?);
-                archive_template = Some(spec);
-            } else {
-                keys.push(join_under_prefix(base, &p)?);
-            }
-        }
+        let (keys, archive_template) = split_object_archive_keys(base, paths)?;
         (client, keys, archive_template, 2usize)
     };
 
@@ -853,6 +836,65 @@ enum VirtualColumnKind {
     Size,
 }
 
+fn split_object_archive_keys(
+    base: &str,
+    paths: Vec<String>,
+) -> Result<(Vec<String>, Option<ArchiveSpec>)> {
+    let mut keys = Vec::with_capacity(paths.len());
+    let mut archive_template: Option<ArchiveSpec> = None;
+    let mut saw_plain = false;
+    for p in paths {
+        if let Some(spec) = parse_archive_spec(&p)? {
+            if saw_plain {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "Cannot mix archive and non-archive keys in one object-storage call",
+                ));
+            }
+            if let Some(existing) = &archive_template
+                && existing.member_pattern != spec.member_pattern
+            {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "All archive keys in one object-storage call must use the same '::' member pattern",
+                ));
+            }
+            keys.push(join_under_prefix(base, &spec.outer)?);
+            archive_template = Some(spec);
+        } else {
+            if archive_template.is_some() {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "Cannot mix archive and non-archive keys in one object-storage call",
+                ));
+            }
+            saw_plain = true;
+            keys.push(join_under_prefix(base, &p)?);
+        }
+    }
+    Ok((keys, archive_template))
+}
+
+fn object_schema_cache_key(
+    display_uri: &str,
+    meta: &ObjectMeta,
+    archive_template: Option<&ArchiveSpec>,
+    compression: Compression,
+) -> String {
+    let member_key = archive_template
+        .map(|spec| format!("::{}", spec.member_pattern.as_deref().unwrap_or("*")))
+        .unwrap_or_default();
+    let mtime = meta
+        .last_modified_secs
+        .map_or_else(String::new, |ts| ts.to_string());
+    format!(
+        "{display_uri}{}{member_key}?etag={}&size={}&mtime={mtime}#{compression:?}",
+        meta.key,
+        meta.e_tag.as_deref().unwrap_or(""),
+        meta.size,
+    )
+}
+
 fn bind_object_read(
     kind: ObjectStorageKind,
     args: &[TableFunctionArgument],
@@ -888,27 +930,25 @@ fn bind_object_read(
                     "No objects match the requested path; specify the structure manually",
                 )
             })?;
-            let member_key = parsed
-                .archive_template
-                .as_ref()
-                .map(|spec| format!("::{}", spec.member_pattern.as_deref().unwrap_or("*")))
-                .unwrap_or_default();
-            let cache_key = format!(
-                "{}{}{}?etag={}#{:?}",
+            let cache_key = object_schema_cache_key(
                 parsed.client.display_uri(),
-                first.key,
-                member_key,
-                first.e_tag.as_deref().unwrap_or(""),
-                compression
+                first,
+                parsed.archive_template.as_ref(),
+                compression,
             );
             let cache_format = format.map_or("auto", InputFormat::name);
-            let schema = match resources.cache.get(
+            let schema = match resources.cache.get_with_format(
                 &cache_key,
                 cache_format,
                 resources.input,
                 &resources.format_options,
             ) {
-                Some(cached) => cached,
+                Some((cached, cached_format)) => {
+                    if format.is_none() {
+                        format = cached_format;
+                    }
+                    cached
+                }
                 None => {
                     let inferred = if let Some(template) = &parsed.archive_template {
                         let spec = object_archive_spec(&first.key, template)?;
@@ -935,12 +975,13 @@ fn bind_object_read(
                         let fmt = format.expect("non-archive object always resolves format");
                         infer_object_schema(&parsed.client, first, fmt, compression, &resources)?
                     };
-                    resources.cache.insert(
+                    resources.cache.insert_with_format(
                         &cache_key,
                         cache_format,
                         resources.input,
                         &resources.format_options,
                         inferred.clone(),
+                        format,
                         &resources.memory,
                     )?;
                     inferred
@@ -1556,5 +1597,71 @@ impl TableFunctionSink for ObjectTableSink {
         let raw_sink = compressed.finish()?;
         raw_sink.finish_upload()?;
         Ok(summary.rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::table::InferenceCache;
+
+    #[test]
+    fn split_object_archive_keys_rejects_mixed_archive_and_plain() {
+        let err = split_object_archive_keys("", vec!["a.zip".into(), "b.csv".into()]).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::InvalidArgument);
+
+        let err = split_object_archive_keys("", vec!["b.csv".into(), "a.zip".into()]).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn cache_key_distinguishes_size_and_mtime_without_etag() {
+        let a = ObjectMeta {
+            key: "data.csv".into(),
+            size: 10,
+            e_tag: None,
+            last_modified_secs: Some(100),
+        };
+        let b = ObjectMeta {
+            key: "data.csv".into(),
+            size: 20,
+            e_tag: None,
+            last_modified_secs: Some(100),
+        };
+        let c = ObjectMeta {
+            key: "data.csv".into(),
+            size: 10,
+            e_tag: None,
+            last_modified_secs: Some(200),
+        };
+        let ka = object_schema_cache_key("s3://b/", &a, None, Compression::Auto);
+        let kb = object_schema_cache_key("s3://b/", &b, None, Compression::Auto);
+        let kc = object_schema_cache_key("s3://b/", &c, None, Compression::Auto);
+        assert_ne!(ka, kb);
+        assert_ne!(ka, kc);
+    }
+
+    #[test]
+    fn inference_cache_preserves_auto_inferred_archive_format() {
+        let cache = InferenceCache::default();
+        let tracker = MemoryTracker::new(0);
+        let config = InputConfig::default();
+        let options = FormatOptions::default();
+        let fmt = InputFormat::resolve("CSV").unwrap();
+        cache
+            .insert_with_format(
+                "s3://b/a.zip::*",
+                "auto",
+                config,
+                &options,
+                Vec::new(),
+                Some(fmt),
+                &tracker,
+            )
+            .unwrap();
+        let (_, restored) = cache
+            .get_with_format("s3://b/a.zip::*", "auto", config, &options)
+            .expect("cached entry");
+        assert_eq!(restored.map(InputFormat::name), Some(fmt.name()));
     }
 }

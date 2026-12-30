@@ -818,7 +818,7 @@ pub(crate) fn record_direct_error(
 impl SqlEngine {
     fn targets_query_log(&self, name: &QualifiedName) -> bool {
         let db = name.schema.as_deref().unwrap_or(self.current_name.as_ref());
-        db == coordinator_system::DATABASE && name.name == QUERY_LOG_TABLE
+        db == coordinator_system::DATABASE && name.name.eq_ignore_ascii_case(QUERY_LOG_TABLE)
     }
 
     /**
@@ -1112,5 +1112,44 @@ impl SqlEngine {
     pub(crate) fn plan_tables_for_log(&self, plan: &Plan) -> Vec<String> {
         let catalog: &dyn Catalog = &self.snapshot;
         collect_plan_tables(plan, catalog)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Engine;
+
+    #[test]
+    fn query_log_suppression_matches_table_name_case_insensitively() {
+        let engine = SqlEngine::open_in_memory().unwrap();
+        for sql in [
+            "TRUNCATE TABLE system.QUERY_LOG",
+            "DROP TABLE system.Query_Log",
+            "INSERT INTO system.QUERY_LOG (query_id) VALUES ('1')",
+            "OPTIMIZE TABLE system.QUERY_LOG",
+        ] {
+            let stmt = coordinator_sql::parse(sql).unwrap().statements.remove(0);
+            assert!(
+                engine.should_suppress_query_log(&stmt),
+                "expected query log suppression for `{sql}`"
+            );
+        }
+        let create = coordinator_sql::parse("CREATE TABLE system.QUERY_LOG (x Int64)")
+            .unwrap()
+            .statements
+            .remove(0);
+        assert!(engine.should_skip_read_flush(&create));
+    }
+
+    #[test]
+    fn system_flush_logs_accepts_case_variant_log_table_names() {
+        let mut engine = SqlEngine::open_in_memory().unwrap();
+        engine
+            .execute("SYSTEM FLUSH LOGS system.QUERY_LOG")
+            .unwrap();
+        engine
+            .execute("SYSTEM FLUSH LOGS system.CLIENT_HISTORY")
+            .unwrap();
     }
 }

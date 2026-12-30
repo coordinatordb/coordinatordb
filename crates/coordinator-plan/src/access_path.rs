@@ -274,6 +274,31 @@ pub(crate) fn sorting_key_terms(
     key_terms(td, &key.columns[..key.primary_len], conjuncts, base)
 }
 
+/**
+ * Extract sorting-key bounds from `pred` without pushing any of its conjuncts into
+ * `PREWHERE`. Used when row-level security acts as a security barrier below user
+ * predicates so constant key bounds can still prune granules safely.
+ */
+pub(crate) fn sorting_key_bounds(
+    td: &TableDef,
+    pred: &EvalExpr,
+    base: usize,
+    has_source: bool,
+) -> Vec<KeyTerm> {
+    let Some(key) = &td.storage.sorting_key else {
+        return Vec::new();
+    };
+    let mut conjuncts = Vec::new();
+    flatten_and(pred.clone(), &mut conjuncts);
+    let conjuncts = expand_betweens(conjuncts);
+    let positions = &key.columns[..key.primary_len];
+    if has_source {
+        scan_key_terms(td, positions, &conjuncts, base)
+    } else {
+        key_terms(td, positions, &conjuncts, base)
+    }
+}
+
 /** Add a bounded range union when every arm independently restricts this layout. */
 fn scan_key_terms(
     td: &TableDef,
@@ -901,6 +926,23 @@ pub(crate) fn exact_key(v: &Value, from: &DataType, to: &DataType) -> Option<Val
     if matches!(from, DataType::FixedString(_)) || matches!(to, DataType::FixedString(_)) {
         return None;
     }
+    // Comparing Decimal, DateTime64, or Time64 with a float casts both sides to Float64,
+    // which is many-to-one beyond 53 bits of significand; narrowing a float literal back
+    // to a single key value drops adjacent keys that round to the same Float64.
+    if from.is_float()
+        && (to.is_decimal() || matches!(to, DataType::DateTime64(..) | DataType::Time64(_)))
+    {
+        return None;
+    }
+    // Widening Date/Date32 keys to DateTime/DateTime64 is not injective (pre-epoch days
+    // clamp in UTC+ zones, Date32 -> DateTime wraps u32, and Date32 -> DateTime64 saturates
+    // at high precision), so narrowing a timestamp literal back to one date drops colliding
+    // date keys.
+    if matches!(to, DataType::Date | DataType::Date32)
+        && matches!(from, DataType::DateTime(_) | DataType::DateTime64(..))
+    {
+        return None;
+    }
     let key = Caster::new(from, to, CastMode::AccurateOrNull)
         .ok()?
         .cast(v.clone())
@@ -956,12 +998,21 @@ fn range_key(
 /**
  * The runtime value `value` of type `from` converted to a key of type `to`, NULL where no
  * key equals it (an equality seek of NULL reaches no row it keeps).
+ *
+ * Only type pairs where SQL comparison is total and `AccurateOrNull` is exact and
+ * infallible (never throws and never falls back to unconditional `Kernel::fail()`) are
+ * converted; all other pairs decline so the scan falls back to the residual comparison.
  */
 fn converted_key(value: &EvalExpr, from: &DataType, to: &DataType) -> Option<EvalExpr> {
-    if from.base() != to
-        && (matches!(from.base(), DataType::FixedString(_))
-            || matches!(to, DataType::FixedString(_)))
-    {
+    let from_base = from.base();
+    let safe_pair = (from_base.is_number() && to.is_number())
+        || matches!(
+            (from_base, to),
+            (DataType::IPv4, DataType::IPv6)
+                | (DataType::IPv6, DataType::IPv4)
+                | (DataType::Date, DataType::Date32)
+        );
+    if !safe_pair {
         return None;
     }
     let caster = Caster::new(from, to, CastMode::AccurateOrNull).ok()?;
@@ -1488,3 +1539,59 @@ type RangeEnd = Option<(Value, bool)>;
 
 /** One end of a key range as the scan owns it: the key prefix's values and whether it is inclusive. */
 pub type PrefixEnd = Option<(Vec<Value>, bool)>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coordinator_types::time::TimeZone;
+
+    #[test]
+    fn exact_key_declines_lossy_float_and_non_injective_date_narrowings() {
+        let dec = DataType::decimal(20, 0).unwrap();
+        let f = Value::Float64(9_007_199_254_740_992.0);
+        assert!(exact_key(&f, &DataType::Float64, &dec).is_none());
+        assert!(range_key(&f, &DataType::Float64, &dec, &Side::Hi, true).is_none());
+
+        let dt64 = DataType::DateTime64(9, None);
+        assert!(exact_key(&f, &DataType::Float64, &dt64).is_none());
+        let t64 = DataType::Time64(9);
+        assert!(exact_key(&Value::Float64(1.0), &DataType::Float64, &t64).is_none());
+
+        // Date -> DateTime in UTC+ zones collapses pre-epoch days (1970-01-01 == 1970-01-02).
+        let tokyo = TimeZone::get("Asia/Tokyo").unwrap();
+        let dt_tokyo = DataType::DateTime(Some(tokyo));
+        assert!(exact_key(&Value::UInt64(54_000), &dt_tokyo, &DataType::Date).is_none());
+        assert!(exact_key(&Value::UInt64(54_000), &dt_tokyo, &DataType::Date32).is_none());
+
+        // Exact integer/float comparisons remain usable.
+        assert_eq!(
+            exact_key(&Value::Float64(42.0), &DataType::Float64, &DataType::Int64),
+            Some(Value::Int64(42))
+        );
+    }
+
+    #[test]
+    fn converted_key_declines_throwing_failing_or_lossy_runtime_casts() {
+        let expr = EvalExpr::Literal(Value::Int64(1));
+        let dec = DataType::decimal(38, 0).unwrap();
+        let enum8 = DataType::from_name("Enum8('a' = 1)").unwrap();
+
+        // Int128 -> Decimal produces Kernel::fail() in AccurateOrNull and would drop all rows.
+        assert!(converted_key(&expr, &DataType::Int128, &dec).is_none());
+        // Float -> Decimal loses precision beyond 53 bits.
+        assert!(converted_key(&expr, &DataType::Float64, &dec).is_none());
+        // Casting into Enum throws UNKNOWN_ELEMENT_OF_ENUM even in AccurateOrNull.
+        assert!(converted_key(&expr, &DataType::String, &enum8).is_none());
+        assert!(converted_key(&expr, &DataType::Int64, &enum8).is_none());
+        // Decimal -> Int throws DECIMAL_OVERFLOW on out-of-range runtime values.
+        assert!(converted_key(&expr, &dec, &DataType::Int64).is_none());
+        // DateTime -> Date is non-injective in UTC+ zones.
+        assert!(converted_key(&expr, &DataType::DateTime(None), &DataType::Date).is_none());
+
+        // Safe exact/infallible pairs continue to produce a converted key seek.
+        assert!(converted_key(&expr, &DataType::Int64, &DataType::Int32).is_some());
+        assert!(converted_key(&expr, &DataType::Float64, &DataType::Int64).is_some());
+        assert!(converted_key(&expr, &DataType::IPv6, &DataType::IPv4).is_some());
+        assert!(converted_key(&expr, &DataType::Date, &DataType::Date32).is_some());
+    }
+}

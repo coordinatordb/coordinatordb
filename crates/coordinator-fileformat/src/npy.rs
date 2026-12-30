@@ -616,6 +616,14 @@ impl NpyDecoder {
         Ok(take)
     }
 
+    fn release_spool_buffer(&mut self) {
+        self.spool_buffer = Vec::new();
+        if self.spool_reserved != 0 {
+            self.memory.shrink(self.spool_reserved);
+            self.spool_reserved = 0;
+        }
+    }
+
     fn compact_buffer(&mut self) {
         if self.offset == self.buffer.len() {
             self.buffer.clear();
@@ -713,11 +721,12 @@ impl NpyDecoder {
             return Ok(None);
         }
         if header.needs_reorder() {
-            let count = (header.rows - self.rows_emitted)
+            let total_rows = header.rows;
+            let count = (total_rows - self.rows_emitted)
                 .min(self.config.pending_rows.max(1))
                 .min(self.config.pending_bytes.max(1) / header.row_bytes.max(1))
                 .max(1);
-            let (rows, reserved) = decode_fortran_block(
+            let decoded = decode_fortran_block(
                 header,
                 self.spool.as_mut().expect("Fortran input has a spool"),
                 &mut self.spool_buffer,
@@ -725,8 +734,21 @@ impl NpyDecoder {
                 self.rows_emitted,
                 count,
                 &mut self.memory,
-            )?;
+            );
+            let (rows, reserved) = match decoded {
+                Ok(result) => result,
+                Err(error) => {
+                    self.release_spool_buffer();
+                    return Err(error);
+                }
+            };
             self.rows_emitted += count;
+            if self.rows_emitted == total_rows {
+                // Every Fortran row has been read from the spool; release the temp file
+                // and read buffer immediately rather than retaining them until drop.
+                self.spool = None;
+                self.release_spool_buffer();
+            }
             self.pending_reserved = reserved;
             self.pending = rows.into();
             return self.next_row(finish);
@@ -788,27 +810,34 @@ fn row_reservation(header: &Header) -> Result<usize> {
         .ok_or_else(shape_overflow)
 }
 
-struct RowReservation<'a> {
+struct ByteReservation<'a> {
     reservation: &'a mut Reservation,
     bytes: u64,
 }
 
-impl<'a> RowReservation<'a> {
-    fn new(reservation: &'a mut Reservation, header: &Header) -> Result<Self> {
-        let bytes = row_reservation(header)? as u64;
+impl<'a> ByteReservation<'a> {
+    fn new(reservation: &'a mut Reservation, bytes: u64) -> Result<Self> {
         reservation.grow(bytes)?;
         Ok(Self { reservation, bytes })
     }
+
+    fn disarm(mut self) -> u64 {
+        let bytes = self.bytes;
+        self.bytes = 0;
+        bytes
+    }
 }
 
-impl Drop for RowReservation<'_> {
+impl Drop for ByteReservation<'_> {
     fn drop(&mut self) {
-        self.reservation.shrink(self.bytes);
+        if self.bytes != 0 {
+            self.reservation.shrink(self.bytes);
+        }
     }
 }
 
 fn decode_c_row(header: &Header, bytes: &[u8], memory: &mut Reservation) -> Result<Row> {
-    let _reserved = RowReservation::new(memory, header)?;
+    let _reserved = ByteReservation::new(memory, row_reservation(header)? as u64)?;
     let mut input = bytes;
     let value = decode_nested(header, &header.shape[1..], &mut input)?;
     debug_assert!(input.is_empty());
@@ -842,7 +871,6 @@ fn decode_fortran_block(
     let value_bytes = row_reservation(header)?
         .checked_mul(rows)
         .ok_or_else(shape_overflow)? as u64;
-    memory.grow(value_bytes)?;
     let raw_bytes = rows
         .checked_mul(header.dtype.width)
         .ok_or_else(shape_overflow)?;
@@ -850,6 +878,9 @@ fn decode_fortran_block(
         memory.grow(raw_bytes as u64 - *cache_reserved)?;
         *cache_reserved = raw_bytes as u64;
     }
+    // Guard `value_bytes` until ownership transfers to `NpyDecoder::pending_reserved`,
+    // so any I/O or decode error (e.g. an invalid Bool byte) rolls back the reservation.
+    let value_guard = ByteReservation::new(memory, value_bytes)?;
     cache.resize(raw_bytes, 0);
     let mut values: Vec<Vec<Value>> = (0..rows).map(|_| vec![Value::Null; inner_count]).collect();
 
@@ -893,7 +924,7 @@ fn decode_fortran_block(
             vec![build_nested(inner_shape, &mut values)]
         })
         .collect();
-    Ok((rows, value_bytes))
+    Ok((rows, value_guard.disarm()))
 }
 
 fn build_nested(shape: &[usize], values: &mut std::vec::IntoIter<Value>) -> Value {
@@ -1811,5 +1842,54 @@ mod tests {
             rows.push(row);
         }
         assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn fortran_decode_error_and_eof_release_all_memory_reservations() {
+        // Case 1: Invalid Bool payload during Fortran decode must roll back both
+        // pending value and spool buffer reservations without waiting for Drop.
+        let invalid_bool = encode_numpy("|b1", true, "(2, 2)", &[0, 1, 2, 0]);
+        let memory = MemoryTracker::new(64 * 1024);
+        let mut decoder = NpyDecoder::infer_with_memory(
+            InputConfig::default(),
+            &FormatOptions::default(),
+            memory.clone(),
+        );
+        let error = decoder
+            .push(&invalid_bool)
+            .and_then(|_| decoder.finish())
+            .unwrap_err();
+        assert_eq!(error.error_code(), ErrorCode::IncorrectData);
+        assert_eq!(memory.used(), 0);
+        assert!(decoder.set_memory(&memory).is_ok());
+
+        // Case 2: Memory limit exceeded after spool cache reservation must roll back
+        // the spool buffer reservation immediately.
+        let valid_i64 = encode_numpy("<i8", true, "(2, 2)", &[0; 32]);
+        let tight = MemoryTracker::new(32);
+        let mut decoder = NpyDecoder::infer_with_memory(
+            InputConfig::default(),
+            &FormatOptions::default(),
+            tight.clone(),
+        );
+        let error = decoder.push(&valid_i64).unwrap_err();
+        assert_eq!(error.error_code(), ErrorCode::QueryMemoryLimitExceeded);
+        assert_eq!(tight.used(), 0);
+        assert!(decoder.set_memory(&tight).is_ok());
+
+        // Case 3: Clean Fortran EOF releases the spool buffer and temp file immediately.
+        let valid_bool = encode_numpy("|b1", true, "(2, 2)", &[0, 1, 1, 0]);
+        let memory = MemoryTracker::new(64 * 1024);
+        let mut decoder = NpyDecoder::infer_with_memory(
+            InputConfig::default(),
+            &FormatOptions::default(),
+            memory.clone(),
+        );
+        let mut rows = decoder.push(&valid_bool).unwrap();
+        rows.extend(decoder.finish().unwrap());
+        assert_eq!(rows.len(), 2);
+        assert!(decoder.spool.is_none());
+        assert_eq!(memory.used(), 0);
+        assert!(decoder.set_memory(&memory).is_ok());
     }
 }

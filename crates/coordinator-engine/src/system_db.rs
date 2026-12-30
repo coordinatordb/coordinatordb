@@ -1,5 +1,5 @@
 use coordinator_catalog::{Catalog, CatalogSnapshot};
-use coordinator_sql::{DropKind, QualifiedName, Statement};
+use coordinator_sql::{DropKind, QualifiedName, Statement, SystemAction};
 use coordinator_system::{DATABASE, SystemWrite, lookup, read_only_database, write_refusal};
 use coordinator_types::{DatabaseId, Error, ErrorCode, Result};
 
@@ -40,9 +40,17 @@ pub(crate) fn system_ddl(stmt: &Statement, catalog: &CatalogSnapshot) -> Option<
         system_target(name) && (name.schema.is_some() || !catalog.owns_temporary_name(&name.name))
     };
     let refused = |name: &QualifiedName, write| Some(Err(write_refusal(&name.name, write)));
+    // Catalog object names within a database are ASCII-case-insensitive, so object-creation
+    // and rename guards match built-in system table names case-insensitively to prevent
+    // case-variant objects (e.g. `system.TABLE_CATALOG`) from shadowing built-ins.
+    let has_builtin_ci = |name: &str| {
+        lookup(name).is_some()
+            || (name.bytes().any(|b| b.is_ascii_uppercase())
+                && lookup(&name.to_ascii_lowercase()).is_some())
+    };
     // `CREATE ... IF NOT EXISTS` of a name a system table has finds it there: nothing to do.
-    let exists =
-        |if_not_exists: bool, name: &QualifiedName| if_not_exists && lookup(&name.name).is_some();
+    let exists_ci =
+        |if_not_exists: bool, name: &QualifiedName| if_not_exists && has_builtin_ci(&name.name);
     match stmt {
         Statement::Truncate { table, .. } if in_system(table) && lookup(&table.name).is_some() => {
             refused(table, SystemWrite::Alter("TRUNCATE"))
@@ -63,22 +71,27 @@ pub(crate) fn system_ddl(stmt: &Statement, catalog: &CatalogSnapshot) -> Option<
             refused(&merge.target, SystemWrite::Alter("MERGE"))
         }
         Statement::CreateTable(ct)
-            if !ct.temp && system_target(&ct.name) && exists(ct.if_not_exists, &ct.name) =>
+            if !ct.temp && system_target(&ct.name) && exists_ci(ct.if_not_exists, &ct.name) =>
         {
             Some(Ok(()))
         }
         Statement::CreateView(cv)
-            if !cv.temp && system_target(&cv.name) && exists(cv.if_not_exists, &cv.name) =>
+            if !cv.temp && system_target(&cv.name) && exists_ci(cv.if_not_exists, &cv.name) =>
         {
             Some(Ok(()))
         }
         Statement::CreateMaterializedView(mv)
-            if system_target(&mv.name) && exists(mv.if_not_exists, &mv.name) =>
+            if system_target(&mv.name) && exists_ci(mv.if_not_exists, &mv.name) =>
+        {
+            Some(Ok(()))
+        }
+        Statement::CreateDictionary(cd)
+            if system_target(&cd.name) && exists_ci(cd.if_not_exists, &cd.name) =>
         {
             Some(Ok(()))
         }
         Statement::CreateTable(ct)
-            if !ct.temp && system_target(&ct.name) && lookup(&ct.name.name).is_some() =>
+            if !ct.temp && system_target(&ct.name) && has_builtin_ci(&ct.name.name) =>
         {
             Some(Err(Error::new(
                 ErrorCode::ObjectAlreadyExists,
@@ -86,7 +99,7 @@ pub(crate) fn system_ddl(stmt: &Statement, catalog: &CatalogSnapshot) -> Option<
             )))
         }
         Statement::CreateView(cv)
-            if !cv.temp && system_target(&cv.name) && lookup(&cv.name.name).is_some() =>
+            if !cv.temp && system_target(&cv.name) && has_builtin_ci(&cv.name.name) =>
         {
             Some(Err(Error::new(
                 ErrorCode::ObjectAlreadyExists,
@@ -94,7 +107,15 @@ pub(crate) fn system_ddl(stmt: &Statement, catalog: &CatalogSnapshot) -> Option<
             )))
         }
         Statement::CreateMaterializedView(mv)
-            if system_target(&mv.name) && lookup(&mv.name.name).is_some() =>
+            if system_target(&mv.name) && has_builtin_ci(&mv.name.name) =>
+        {
+            Some(Err(Error::new(
+                ErrorCode::ObjectAlreadyExists,
+                "System table already exists",
+            )))
+        }
+        Statement::CreateDictionary(cd)
+            if system_target(&cd.name) && has_builtin_ci(&cd.name.name) =>
         {
             Some(Err(Error::new(
                 ErrorCode::ObjectAlreadyExists,
@@ -107,12 +128,12 @@ pub(crate) fn system_ddl(stmt: &Statement, catalog: &CatalogSnapshot) -> Option<
             refused(&rmv.name, SystemWrite::Alter("REFRESH"))
         }
         Statement::CreateSequence(cs)
-            if !cs.temp && system_target(&cs.name) && exists(cs.if_not_exists, &cs.name) =>
+            if !cs.temp && system_target(&cs.name) && exists_ci(cs.if_not_exists, &cs.name) =>
         {
             Some(Ok(()))
         }
         Statement::CreateSequence(cs)
-            if !cs.temp && system_target(&cs.name) && lookup(&cs.name.name).is_some() =>
+            if !cs.temp && system_target(&cs.name) && has_builtin_ci(&cs.name.name) =>
         {
             Some(Err(Error::new(
                 ErrorCode::ObjectAlreadyExists,
@@ -129,15 +150,13 @@ pub(crate) fn system_ddl(stmt: &Statement, catalog: &CatalogSnapshot) -> Option<
         Statement::RenameTable { from, .. } if in_system(from) && lookup(&from.name).is_some() => {
             refused(from, SystemWrite::Rename)
         }
-        Statement::RenameTable { to, .. } if system_target(to) && lookup(&to.name).is_some() => {
+        Statement::RenameTable { to, .. } if system_target(to) && has_builtin_ci(&to.name) => {
             Some(Err(Error::new(
                 ErrorCode::ObjectAlreadyExists,
                 "System table already exists",
             )))
         }
-        Statement::CreateTrigger(ct) if in_system(&ct.table) => {
-            refused(&ct.table, SystemWrite::Trigger)
-        }
+        Statement::CreateTrigger(ct) if in_system(&ct.table) => Some(Err(read_only_database())),
         Statement::CreateProcedure(cp) if in_system(&cp.name) => Some(Err(read_only_database())),
         Statement::Drop(drop)
             if drop.kind == DropKind::Index
@@ -187,14 +206,9 @@ pub(crate) fn system_ddl(stmt: &Statement, catalog: &CatalogSnapshot) -> Option<
             refused(table, SystemWrite::Optimize)
         }
         Statement::System {
-            table: Some(table), ..
-        } if in_system(table) && lookup(&table.name).is_some() => match lookup(&table.name) {
-            Some(_) => Some(Ok(())),
-            None => Some(Err(Error::new(
-                ErrorCode::UnknownTable,
-                format!("Unknown table {DATABASE}.{}", table.name),
-            ))),
-        },
+            action: SystemAction::StopMerges | SystemAction::StartMerges,
+            table: Some(table),
+        } if in_system(table) && lookup(&table.name).is_some() => Some(Ok(())),
         Statement::Backup(backup) => match &backup.target {
             coordinator_sql::BackupTarget::Table { name, .. } if in_system(name) => {
                 Some(Err(read_only_database()))
@@ -223,5 +237,90 @@ pub(crate) fn system_ddl(stmt: &Statement, catalog: &CatalogSnapshot) -> Option<
             _ => None,
         },
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::system_ddl;
+    use coordinator_catalog::CatalogSnapshot;
+    use coordinator_sql::parse;
+    use coordinator_types::{DatabaseId, ErrorCode};
+
+    fn parse_one(sql: &str) -> coordinator_sql::Statement {
+        parse(sql)
+            .unwrap_or_else(|e| panic!("failed to parse `{sql}`: {e}"))
+            .statements
+            .pop()
+            .expect("one statement")
+    }
+
+    fn snapshot() -> CatalogSnapshot {
+        CatalogSnapshot::single(DatabaseId::DEFAULT, Vec::new())
+    }
+
+    #[test]
+    fn non_merge_system_actions_on_builtin_tables_are_not_swallowed() {
+        let snap = snapshot();
+        for sql in [
+            "SYSTEM STOP MERGES system.data_parts",
+            "SYSTEM START MERGES system.data_parts",
+        ] {
+            let outcome = system_ddl(&parse_one(sql), &snap);
+            assert!(matches!(outcome, Some(Ok(()))), "expected Ok for `{sql}`");
+        }
+        for sql in [
+            "SYSTEM FLUSH LOGS system.table_catalog",
+            "SYSTEM PAUSE REFRESH system.table_catalog",
+            "SYSTEM RESUME REFRESH system.table_catalog",
+            "SYSTEM FLUSH ASYNC INSERT QUEUE system.async_inserts",
+        ] {
+            assert!(
+                system_ddl(&parse_one(sql), &snap).is_none(),
+                "must not short-circuit `{sql}` before authorization and validation"
+            );
+        }
+    }
+
+    #[test]
+    fn case_variant_and_dictionary_ddl_cannot_shadow_builtin_system_tables() {
+        let snap = snapshot();
+        for sql in [
+            "CREATE TABLE system.TABLE_CATALOG (id Int64) ENGINE = MemoryStore",
+            "CREATE VIEW system.Users AS SELECT 1",
+            "CREATE MATERIALIZED VIEW system.Data_Parts AS SELECT 1",
+            "CREATE SEQUENCE system.Errors",
+            "CREATE DICTIONARY system.table_catalog SOURCE default.t KEY (id)",
+            "CREATE DICTIONARY system.TABLE_CATALOG SOURCE default.t KEY (id)",
+            "RENAME TABLE default.t TO system.TABLE_CATALOG",
+        ] {
+            let err = system_ddl(&parse_one(sql), &snap)
+                .unwrap_or_else(|| panic!("expected refusal for `{sql}`"))
+                .unwrap_err();
+            assert_eq!(err.error_code(), ErrorCode::ObjectAlreadyExists, "{sql}");
+        }
+        for sql in [
+            "CREATE TABLE IF NOT EXISTS system.TABLE_CATALOG (id Int64) ENGINE = MemoryStore",
+            "CREATE DICTIONARY IF NOT EXISTS system.table_catalog SOURCE default.t KEY (id)",
+        ] {
+            assert!(
+                matches!(system_ddl(&parse_one(sql), &snap), Some(Ok(()))),
+                "expected IF NOT EXISTS no-op for `{sql}`"
+            );
+        }
+    }
+
+    #[test]
+    fn create_trigger_on_any_system_table_returns_read_only() {
+        let snap = snapshot();
+        for sql in [
+            "CREATE TRIGGER tr1 AFTER INSERT ON system.table_catalog FOR EACH ROW EXECUTE RETURN",
+            "CREATE TRIGGER tr2 AFTER INSERT ON system.query_log FOR EACH ROW EXECUTE RETURN",
+        ] {
+            let err = system_ddl(&parse_one(sql), &snap)
+                .unwrap_or_else(|| panic!("expected refusal for `{sql}`"))
+                .unwrap_err();
+            assert_eq!(err.error_code(), ErrorCode::ReadOnly, "{sql}");
+        }
     }
 }

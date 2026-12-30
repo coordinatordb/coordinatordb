@@ -3262,6 +3262,115 @@ fn statement_prefix_accepts_any_output_format_identifier() {
 }
 
 #[test]
+fn statement_prefix_keeps_trigger_begin_end_blocks_together_and_handles_begin_names() {
+    let trigger_sql = "CREATE TRIGGER a_audit AFTER INSERT ON items FOR EACH ROW \
+         EXECUTE BEGIN \
+             IF NEW.price < 0 THEN RETURN NULL; END IF; \
+             INSERT INTO audit VALUES (NEW.id); \
+         END; SELECT 2";
+    let parsed = crate::parse_statement_prefix(trigger_sql).unwrap().unwrap();
+    let StatementPrefix::Statement {
+        statement,
+        consumed,
+        ..
+    } = parsed
+    else {
+        panic!("expected a statement");
+    };
+    assert!(matches!(statement, Statement::CreateTrigger(_)));
+    assert_eq!(trigger_sql[consumed..].trim(), "SELECT 2");
+
+    let replace_trigger = "CREATE OR REPLACE TRIGGER t BEFORE INSERT ON items FOR EACH ROW \
+         BEGIN SET NEW.v = 1; INSERT INTO log VALUES (1); END; SELECT 3";
+    let parsed = crate::parse_statement_prefix(replace_trigger)
+        .unwrap()
+        .unwrap();
+    let StatementPrefix::Statement {
+        statement,
+        consumed,
+        ..
+    } = parsed
+    else {
+        panic!("expected a statement");
+    };
+    assert!(matches!(statement, Statement::CreateTrigger(_)));
+    assert_eq!(replace_trigger[consumed..].trim(), "SELECT 3");
+
+    // A trigger or procedure named `begin` must not confuse the block depth tracker.
+    let named_begin_trigger = "CREATE TRIGGER begin AFTER INSERT ON items FOR EACH ROW \
+         EXECUTE INSERT INTO log VALUES (NEW.id); SELECT 4";
+    let parsed = crate::parse_statement_prefix(named_begin_trigger)
+        .unwrap()
+        .unwrap();
+    let StatementPrefix::Statement {
+        statement,
+        consumed,
+        ..
+    } = parsed
+    else {
+        panic!("expected a statement");
+    };
+    assert!(matches!(statement, Statement::CreateTrigger(_)));
+    assert_eq!(named_begin_trigger[consumed..].trim(), "SELECT 4");
+
+    let named_begin_proc = "CREATE PROCEDURE begin() BEGIN SELECT 1; END; SELECT 5";
+    let parsed = crate::parse_statement_prefix(named_begin_proc)
+        .unwrap()
+        .unwrap();
+    let StatementPrefix::Statement {
+        statement,
+        consumed,
+        ..
+    } = parsed
+    else {
+        panic!("expected a statement");
+    };
+    assert!(matches!(statement, Statement::CreateProcedure(_)));
+    assert_eq!(named_begin_proc[consumed..].trim(), "SELECT 5");
+}
+
+#[test]
+fn statement_prefix_does_not_misread_aliased_format_table_or_column_as_output_format() {
+    for sql in [
+        "SELECT * FROM format f",
+        "SELECT * FROM db.format f",
+        "SELECT format f",
+        "SELECT a, format f",
+        "DELETE FROM format f",
+    ] {
+        let parsed = crate::parse_statement_prefix(sql).unwrap().unwrap();
+        let StatementPrefix::Statement { output_format, .. } = parsed else {
+            panic!("expected a statement for {sql}");
+        };
+        assert_eq!(output_format, None, "{sql}");
+    }
+}
+
+#[test]
+fn show_create_and_exists_treat_bare_dictionary_as_table_name() {
+    for (sql, is_exists) in [
+        ("SHOW CREATE dictionary", false),
+        ("EXISTS dictionary", true),
+    ] {
+        let ast = parse(sql).unwrap();
+        let object = match &ast.statements[0] {
+            Statement::ShowCreate(obj) if !is_exists => obj,
+            Statement::Exists(obj) if is_exists => obj,
+            other => panic!("unexpected statement for {sql}: {other:?}"),
+        };
+        assert_eq!(object.kind, ObjectKind::Table, "{sql}");
+        assert_eq!(object.name, QualifiedName::bare("dictionary"), "{sql}");
+    }
+
+    let ast = parse("SHOW CREATE DICTIONARY my_dict").unwrap();
+    let Statement::ShowCreate(object) = &ast.statements[0] else {
+        panic!("expected SHOW CREATE");
+    };
+    assert_eq!(object.kind, ObjectKind::Dictionary);
+    assert_eq!(object.name, QualifiedName::bare("my_dict"));
+}
+
+#[test]
 fn statement_source_slices_multibyte_utf8_correctly() {
     // The span slices `src` by BYTE offset, so a non-ASCII literal must be preserved
     // whole. This would panic (mid-char boundary) or mis-slice if token offsets were

@@ -543,6 +543,16 @@ impl ObjectMetadataIndex {
             return;
         }
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        // Re-check `open_handles` under `state -> open_handles` lock order so a concurrent
+        // re-attach + open pin cannot be stripped from `state.blobs` and queued for GC.
+        let still_pinned = self
+            .open_handles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&blob_id);
+        if still_pinned {
+            return;
+        }
         if let Some(rec) = state.blobs.get(&blob_id)
             && rec.refcount == 0
         {

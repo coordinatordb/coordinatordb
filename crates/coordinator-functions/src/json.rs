@@ -1257,10 +1257,12 @@ fn sql_value_to_json_node(ty: &DataType, val: &Value) -> JsonNode {
  * Set or insert `new_val` at `steps` inside `node`.
  *
  * - Empty `steps` replaces `node` itself.
- * - Intermediate missing object keys create an empty nested object when the following step
- *   is also a key; otherwise missing parents or type mismatches are no-ops.
- * - At the leaf, an existing object key is updated in place (or appended if absent), and an
- *   array index replaces an existing element or appends when equal to the array's length.
+ * - Intermediate missing object keys create empty nested objects only when every remaining
+ *   step is an object key (so an unreachable array-index target never leaves empty objects
+ *   behind); otherwise missing parents or type mismatches are no-ops.
+ * - At the leaf, an existing object key is updated in place (collapsing any duplicate keys
+ *   with the same name) or appended if absent, and an array index replaces an existing
+ *   element or appends when equal to the array's length.
  */
 fn apply_set(node: &mut JsonNode, steps: &[PathStep], new_val: JsonNode) {
     let Some((first, rest)) = steps.split_first() else {
@@ -1270,8 +1272,14 @@ fn apply_set(node: &mut JsonNode, steps: &[PathStep], new_val: JsonNode) {
     if rest.is_empty() {
         match (node, first) {
             (JsonNode::Object(entries), PathStep::Key(key)) => {
-                if let Some((_, existing)) = entries.iter_mut().find(|(k, _)| k == key) {
-                    *existing = new_val;
+                if let Some(pos) = entries.iter().position(|(k, _)| k == key) {
+                    entries[pos].1 = new_val;
+                    let mut idx = 0usize;
+                    entries.retain(|(k, _)| {
+                        let keep = idx == pos || k != key;
+                        idx += 1;
+                        keep
+                    });
                 } else {
                     entries.push((key.clone(), new_val));
                 }
@@ -1291,7 +1299,7 @@ fn apply_set(node: &mut JsonNode, steps: &[PathStep], new_val: JsonNode) {
         (JsonNode::Object(entries), PathStep::Key(key)) => {
             if let Some((_, child)) = entries.iter_mut().find(|(k, _)| k == key) {
                 apply_set(child, rest, new_val);
-            } else if matches!(rest[0], PathStep::Key(_)) {
+            } else if rest.iter().all(|step| matches!(step, PathStep::Key(_))) {
                 entries.push((key.clone(), JsonNode::Object(Vec::new())));
                 if let Some((_, child)) = entries.last_mut() {
                     apply_set(child, rest, new_val);

@@ -593,21 +593,25 @@ fn renamed_reference(
     if parameters.iter().any(|p| p.eq_ignore_ascii_case(parts[0])) {
         return Ok(None);
     }
-    let mut matches = None;
-    for start in 0..parts.len() {
-        for end in (start + 1)..=parts.len() {
-            if parts[start..end].join(".").eq_ignore_ascii_case(from) {
-                matches = Some((start, end));
-                break;
+    let mut candidates = Vec::new();
+    // Single-table index references carry at most one leading table qualifier (`parts[0]`).
+    // Check a table-qualified match (`start == 1`) before an unqualified one (`start == 0`)
+    // when both spellings match `from` (e.g. `a.a` or `a.a.b` on table `a` with column `a`).
+    if parts.len() > 1 && parts[0].eq_ignore_ascii_case(&table_def.name) {
+        for end in 2..=parts.len() {
+            if parts[1..end].join(".").eq_ignore_ascii_case(from) {
+                candidates.push((1usize, end));
             }
         }
-        if matches.is_some() {
-            break;
+    }
+    for end in 1..=parts.len() {
+        if parts[0..end].join(".").eq_ignore_ascii_case(from) {
+            candidates.push((0usize, end));
         }
     }
-    let Some((_, end)) = matches else {
+    if candidates.is_empty() {
         return Ok(None);
-    };
+    }
     let inputs = inference.index_key(table_def, expr)?;
     if !inputs
         .dependencies
@@ -617,6 +621,29 @@ fn renamed_reference(
     {
         return Ok(None);
     }
+    let end = if candidates.len() == 1 {
+        candidates[0].1
+    } else {
+        let mut chosen = None;
+        for &(start, end) in &candidates {
+            let mut probe = Expr::Column {
+                schema: None,
+                table: (start == 1).then(|| table_def.name.clone()),
+                name: from.to_owned(),
+            };
+            for field in &parts[end..] {
+                probe = Expr::Element {
+                    expr: Box::new(probe),
+                    step: coordinator_sql::ElementStep::Name((*field).to_owned()),
+                };
+            }
+            if inference.same_index_reference(table_def, expr, &probe)? {
+                chosen = Some(end);
+                break;
+            }
+        }
+        chosen.unwrap_or(candidates[0].1)
+    };
     // A newly named column can collide with a lambda parameter. Qualification preserves binding.
     let qualifier = parameters
         .iter()
@@ -735,5 +762,128 @@ mod tests {
             &check_expr("1 IN (SELECT z FROM t)"),
             "a"
         )); // IN (SELECT)
+    }
+
+    struct StubIndexInference;
+
+    impl crate::ColumnTypeInference for StubIndexInference {
+        fn expression_type(
+            &self,
+            _table: &crate::TableDef,
+            _untyped: &[usize],
+            _expr: crate::ColumnExpression<'_>,
+        ) -> coordinator_types::Result<Option<coordinator_types::DataType>> {
+            Ok(Some(coordinator_types::DataType::Int64))
+        }
+
+        fn default_value(
+            &self,
+            _table: &crate::TableDef,
+            _expr: &Expr,
+            _ty: &coordinator_types::DataType,
+        ) -> coordinator_types::Result<Option<coordinator_types::Value>> {
+            Ok(None)
+        }
+
+        fn check_aggregate_states(
+            &self,
+            _ty: &coordinator_types::DataType,
+        ) -> coordinator_types::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn stub_table(name: &str, cols: &[(&str, &str)]) -> crate::TableDef {
+        crate::TableDef {
+            name: name.to_string(),
+            columns: cols
+                .iter()
+                .map(|(col_name, ty)| {
+                    crate::ColumnDef::new(
+                        *col_name,
+                        coordinator_types::DataType::from_name(ty).unwrap(),
+                    )
+                })
+                .collect(),
+            checks: Vec::new(),
+            constraints: Default::default(),
+            storage: crate::StorageBinding::default(),
+        }
+    }
+
+    #[test]
+    fn rename_index_column_does_not_mistake_table_qualifier_for_column() {
+        let inference = StubIndexInference;
+
+        // Table `a`, column `a`: `a.a` is table-qualified column `a`, so renaming `a -> x`
+        // must produce `x`, never `x.a`.
+        let table_a = stub_table("a", &[("a", "Int64")]);
+        let mut expr = check_expr("a.a");
+        rename_index_column(&mut expr, &table_a, &inference, "a", "x").unwrap();
+        assert_eq!(
+            expr,
+            Expr::Column {
+                schema: None,
+                table: None,
+                name: "x".to_string(),
+            }
+        );
+
+        // Table `a`, tuple column `a`: `a.a.b` is table `a`, column `a`, field `b`, so
+        // renaming `a -> x` must produce `x.b`, never `x.a.b`.
+        let table_a_tuple = stub_table("a", &[("a", "Tuple(a Int64, b Int64)")]);
+        let mut expr = check_expr("a.a.b");
+        rename_index_column(&mut expr, &table_a_tuple, &inference, "a", "x").unwrap();
+        assert_eq!(
+            expr,
+            Expr::Element {
+                expr: Box::new(Expr::Column {
+                    schema: None,
+                    table: None,
+                    name: "x".to_string(),
+                }),
+                step: coordinator_sql::ElementStep::Name("b".to_string()),
+            }
+        );
+
+        // Table `a`, tuple column `a`: unqualified `a.b` (no column `b`) still rewrites to `x.b`.
+        let mut expr = check_expr("a.b");
+        rename_index_column(&mut expr, &table_a_tuple, &inference, "a", "x").unwrap();
+        assert_eq!(
+            expr,
+            Expr::Element {
+                expr: Box::new(Expr::Column {
+                    schema: None,
+                    table: None,
+                    name: "x".to_string(),
+                }),
+                step: coordinator_sql::ElementStep::Name("b".to_string()),
+            }
+        );
+
+        // Table `t`, tuple column `a`: `a.a` is unqualified column `a` field `a` -> `x.a`.
+        let table_t = stub_table(
+            "t",
+            &[("a", "Tuple(a Int64, b Int64)"), ("p", "Tuple(a Int64)")],
+        );
+        let mut expr = check_expr("a.a");
+        rename_index_column(&mut expr, &table_t, &inference, "a", "x").unwrap();
+        assert_eq!(
+            expr,
+            Expr::Element {
+                expr: Box::new(Expr::Column {
+                    schema: None,
+                    table: None,
+                    name: "x".to_string(),
+                }),
+                step: coordinator_sql::ElementStep::Name("a".to_string()),
+            }
+        );
+
+        // Table `t`, tuple column `p`: field access `p.a` must stay untouched when renaming `a -> x`.
+        let mut expr = check_expr("p.a");
+        let original = expr.clone();
+        rename_index_column(&mut expr, &table_t, &inference, "a", "x").unwrap();
+        assert_eq!(expr, original);
     }
 }

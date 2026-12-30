@@ -266,14 +266,21 @@ fn scalar(ty: &DataType, node: &Node, exact: bool) -> Result<Value> {
  * # Errors
  *
  * `INCORRECT_DATA` when no member takes the element; the errors of [`extract`] other
- * than `INCORRECT_DATA` from a member.
+ * than `INCORRECT_DATA` and `DECIMAL_OVERFLOW` from a member.
  */
 fn variant(members: &[DataType], node: &Node) -> Result<Value> {
     let (order, n) = crate::text::text_read_order(members);
     for &i in &order[..n] {
         match extract(&members[i as usize], node, true) {
             Ok(value) => return Ok(Value::Variant(Box::new((i, value)))),
-            Err(e) if e.error_code() == ErrorCode::IncorrectData => continue,
+            Err(e)
+                if matches!(
+                    e.error_code(),
+                    ErrorCode::IncorrectData | ErrorCode::DecimalOverflow
+                ) =>
+            {
+                continue;
+            }
             Err(e) => return Err(e),
         }
     }
@@ -741,5 +748,29 @@ mod tests {
         assert_eq!(fmt_double(-1.5), "-1.5");
         assert_eq!(fmt_double(300.5), "300.5");
         assert_eq!(fmt_double(1e-7), "1e-07");
+    }
+
+    #[test]
+    fn variant_falls_through_on_decimal_and_timestamp_overflow() {
+        assert_eq!(
+            read("Variant(Decimal(9, 2), Float64)", "12345678901").unwrap(),
+            "12345678901"
+        );
+        assert_eq!(
+            read("Variant(Decimal(9, 2), Float64)", "1e20").unwrap(),
+            "100000000000000000000"
+        );
+        assert_eq!(
+            read("Variant(Decimal(9, 2), String)", "\"12345678901\"").unwrap(),
+            "\"12345678901\""
+        );
+        assert_eq!(
+            read("Variant(DateTime64(3), String)", "99999999999999999").unwrap(),
+            "\"99999999999999999\""
+        );
+        assert_eq!(
+            read("Variant(Decimal(9, 2), UInt8)", "12345678901").unwrap_err(),
+            "INCORRECT_DATA: cannot read Variant value from JSON element: 12345678901"
+        );
     }
 }

@@ -795,7 +795,11 @@ impl Session {
     /** Import an uploaded file through this connection and print the actual table name. */
     fn import(&mut self, upload: &str, out: &mut RenderDestination<'_>) -> CliResult<()> {
         let mut stream = &self.stream;
-        write_import_with_limit(&mut stream, upload, self.max_message_size).map_err(closed)?;
+        if let Err(error) = write_import_with_limit(&mut stream, upload, self.max_message_size) {
+            let error = map_unsent_request_error(error, "Import request", self.max_message_size)?;
+            eprintln!("{}", OneLine(error));
+            return Ok(());
+        }
         let response = read_frame_with_limit(&mut stream, self.max_message_size)
             .map_err(closed)?
             .ok_or_else(server_closed)?;
@@ -1406,14 +1410,17 @@ fn submit_insert(
     statement: StatementOptions<'_>,
 ) -> CliResult<bool> {
     let started = Instant::now();
-    write_insert_with_limit(
+    if let Err(error) = write_insert_with_limit(
         &mut stream,
         &insert.prefix,
         &insert.format,
         statement.settings,
         max_message_size,
-    )
-    .map_err(closed)?;
+    ) {
+        let error = map_unsent_request_error(error, "SQL", max_message_size)?;
+        eprintln!("{}", OneLine(error));
+        return Ok(false);
+    }
     let chunk_size = (64 * 1024).min(max_message_size.saturating_sub(1)).max(1);
     for chunk in insert.data.as_bytes().chunks(chunk_size) {
         write_insert_data(&mut stream, chunk, max_message_size).map_err(closed)?;
@@ -1493,20 +1500,9 @@ fn submit(
     if let Err(error) =
         write_query_settings_with_limit(&mut stream, sql, statement.settings, max_message_size)
     {
-        if error.kind() == io::ErrorKind::InvalidInput {
-            eprintln!(
-                "{}",
-                OneLine(Error::new(
-                    ErrorCode::RequestTooLarge,
-                    format!(
-                        "SQL exceeds the {} request limit",
-                        message_size(max_message_size)
-                    )
-                ))
-            );
-            return Ok(false);
-        }
-        return Err(closed(error));
+        let error = map_unsent_request_error(error, "SQL", max_message_size)?;
+        eprintln!("{}", OneLine(error));
+        return Ok(false);
     }
     let response = read_frame_with_limit(&mut stream, max_message_size)
         .map_err(closed)?
@@ -1562,6 +1558,40 @@ fn submit(
         }
         _ => Err(invalid_response()),
     }
+}
+
+/**
+ * Classify a failure from writing a single initial request frame before any bytes
+ * leave the client.
+ *
+ * `io::ErrorKind::InvalidInput` means the encoder rejected the frame locally (for
+ * example, it exceeded `max_message_size`) without writing to the socket, so the
+ * connection remains synchronized and the session can report `REQUEST_TOO_LARGE`
+ * and continue. Any other I/O error is fatal to the connection.
+ *
+ * # Returns
+ *
+ * `Ok(error)` for a recoverable client-side `REQUEST_TOO_LARGE` error.
+ *
+ * # Errors
+ *
+ * Fatal connection error mapped through [`closed`].
+ */
+fn map_unsent_request_error(
+    error: io::Error,
+    subject: &str,
+    max_message_size: usize,
+) -> CliResult<Error> {
+    if error.kind() == io::ErrorKind::InvalidInput {
+        return Ok(Error::new(
+            ErrorCode::RequestTooLarge,
+            format!(
+                "{subject} exceeds the {} request limit",
+                message_size(max_message_size)
+            ),
+        ));
+    }
+    Err(closed(error))
 }
 
 /**
@@ -1706,5 +1736,30 @@ mod tests {
             format_version_mismatch_warning("0.1.22", "0.1.23").as_deref(),
             Some("Warning: client version (0.1.22) differs from server version (0.1.23).")
         );
+    }
+
+    #[test]
+    fn unsent_oversized_insert_and_import_frames_stay_recoverable() {
+        let mut wire = Vec::new();
+        let insert_err =
+            write_insert_with_limit(&mut wire, "INSERT INTO t FORMAT csv", "csv", &[], 8)
+                .unwrap_err();
+        assert!(wire.is_empty());
+        let mapped = map_unsent_request_error(insert_err, "SQL", 8).unwrap();
+        assert_eq!(mapped.error_code(), ErrorCode::RequestTooLarge);
+
+        let import_err =
+            write_import_with_limit(&mut wire, "upload-token-too-long", 8).unwrap_err();
+        assert!(wire.is_empty());
+        let mapped = map_unsent_request_error(import_err, "Import request", 8).unwrap();
+        assert_eq!(mapped.error_code(), ErrorCode::RequestTooLarge);
+
+        let fatal = map_unsent_request_error(
+            io::Error::new(io::ErrorKind::BrokenPipe, "closed"),
+            "SQL",
+            8,
+        )
+        .unwrap_err();
+        assert_eq!(fatal.error_code(), ErrorCode::IoError);
     }
 }

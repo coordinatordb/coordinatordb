@@ -265,10 +265,10 @@ impl StorageEngine for MemoryStoreEngine {
         10
     }
 
-    fn begin_tx(&self, state: &EngineState, tx_id: u64, _snapshot_lsn: u64) {
+    fn begin_tx(&self, state: &EngineState, tx_id: u64, snapshot_lsn: u64) {
         state
             .get::<tx::MemoryStoreTxState>()
-            .begin(state.files(), tx_id);
+            .begin(state.files(), tx_id, snapshot_lsn);
     }
 
     fn tx_created_table(&self, state: &EngineState, table: &TableDef) -> Result<()> {

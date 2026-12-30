@@ -186,8 +186,16 @@ pub(super) fn build<'e>(
     let Some(right_schema) = super::super::block::plan_schema(&join.right, env)? else {
         return Ok(None);
     };
-    if left_schema.types()[l_val] != DataType::Float64
-        || right_schema.types()[r_val] != DataType::Float64
+    if left_schema
+        .types()
+        .get(*l_key)
+        .is_none_or(DataType::holds_null)
+        || right_schema
+            .types()
+            .get(*r_key)
+            .is_none_or(DataType::holds_null)
+        || left_schema.types().get(l_val) != Some(&DataType::Float64)
+        || right_schema.types().get(r_val) != Some(&DataType::Float64)
     {
         return Ok(None);
     }
@@ -238,8 +246,13 @@ struct BuildCsr {
     index: KeyIndex,
     /** Sorted non-NaN right values grouped contiguously by key. */
     values: Vec<f64>,
-    /** Prefix sums per key slice: `prefix[start + k]` = sum of `values[start..start + k]`. */
-    prefix: Vec<f64>,
+    /**
+     * Per-key cumulative sums aligned with `values`:
+     * - For `RangeOp::Gt` / `RangeOp::Ge`: prefix sums (`sums[start + k]` = sum of `values[start..=start + k]`).
+     * - For `RangeOp::Lt` / `RangeOp::Le`: suffix sums (`sums[start + k]` = sum of `values[start + k..end]`),
+     *   avoiding `Inf - Inf = NaN` and catastrophic cancellation from prefix subtraction.
+     */
+    sums: Vec<f64>,
 }
 
 impl BuildCsr {
@@ -257,18 +270,18 @@ impl BuildCsr {
         (s < e).then_some((s as usize, e as usize))
     }
 
-    /** Return `(matched_count, sum_of_matched_right_values)` for one finite probe value `v`. */
+    /** Return `(matched_right_slice, sum_of_matched_right_values)` for one probe value `v`. */
     #[inline]
-    fn probe(&self, key: u64, v: f64, op: RangeOp) -> (u64, f64) {
+    fn probe(&self, key: u64, v: f64, op: RangeOp) -> (&[f64], f64) {
         if v.is_nan() {
-            return (0, 0.0);
+            return (&[], 0.0);
         }
         let Some((start, end)) = self.range(key) else {
-            return (0, 0.0);
+            return (&[], 0.0);
         };
         let slice = &self.values[start..end];
         let len = slice.len();
-        let pref = &self.prefix[start..end];
+        let sums = &self.sums[start..end];
         match op {
             RangeOp::Gt => {
                 // Match right < v: prefix of sorted slice.
@@ -278,9 +291,9 @@ impl BuildCsr {
                     slice.partition_point(|&r| r < v)
                 };
                 if k == 0 {
-                    (0, 0.0)
+                    (&[], 0.0)
                 } else {
-                    (k as u64, pref[k - 1])
+                    (&slice[..k], sums[k - 1])
                 }
             }
             RangeOp::Ge => {
@@ -291,9 +304,9 @@ impl BuildCsr {
                     slice.partition_point(|&r| r <= v)
                 };
                 if k == 0 {
-                    (0, 0.0)
+                    (&[], 0.0)
                 } else {
-                    (k as u64, pref[k - 1])
+                    (&slice[..k], sums[k - 1])
                 }
             }
             RangeOp::Lt => {
@@ -303,13 +316,10 @@ impl BuildCsr {
                 } else {
                     slice.partition_point(|&r| r <= v)
                 };
-                let matched = len - k;
-                if matched == 0 {
-                    (0, 0.0)
-                } else if k == 0 {
-                    (matched as u64, pref[len - 1])
+                if k == len {
+                    (&[], 0.0)
                 } else {
-                    (matched as u64, pref[len - 1] - pref[k - 1])
+                    (&slice[k..], sums[k])
                 }
             }
             RangeOp::Le => {
@@ -319,16 +329,22 @@ impl BuildCsr {
                 } else {
                     slice.partition_point(|&r| r < v)
                 };
-                let matched = len - k;
-                if matched == 0 {
-                    (0, 0.0)
-                } else if k == 0 {
-                    (matched as u64, pref[len - 1])
+                if k == len {
+                    (&[], 0.0)
                 } else {
-                    (matched as u64, pref[len - 1] - pref[k - 1])
+                    (&slice[k..], sums[k])
                 }
             }
         }
+    }
+}
+
+#[cold]
+fn exact_diff_sum(v: f64, matched: &[f64], reverse: bool) -> f64 {
+    if reverse {
+        matched.iter().fold(0.0, |acc, &r| acc + (r - v))
+    } else {
+        matched.iter().fold(0.0, |acc, &r| acc + (v - r))
     }
 }
 
@@ -342,6 +358,51 @@ struct ProbeTotals {
 }
 
 impl ProbeTotals {
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate(
+        &mut self,
+        v: f64,
+        matched: &[f64],
+        rsum: f64,
+        need_l: bool,
+        need_r: bool,
+        need_lmr: bool,
+        need_rml: bool,
+    ) {
+        let c = matched.len() as u64;
+        if c == 0 {
+            return;
+        }
+        self.count += c;
+        let lsum = (c as f64) * v;
+        if need_l {
+            self.sum_left += lsum;
+        }
+        if need_r {
+            self.sum_right += rsum;
+        }
+        if need_lmr || need_rml {
+            let same_sign_inf = lsum.is_infinite()
+                && rsum.is_infinite()
+                && lsum.is_sign_positive() == rsum.is_sign_positive();
+            if need_lmr {
+                self.sum_left_minus_right += if same_sign_inf {
+                    exact_diff_sum(v, matched, false)
+                } else {
+                    lsum - rsum
+                };
+            }
+            if need_rml {
+                self.sum_right_minus_left += if same_sign_inf {
+                    exact_diff_sum(v, matched, true)
+                } else {
+                    rsum - lsum
+                };
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn ingest_block(
         &mut self,
@@ -368,23 +429,8 @@ impl ProbeTotals {
         {
             super::super::aggregate::for_each_u64(keys, |row, k| {
                 let v = dense[row];
-                let (c, rsum) = csr.probe(k, v, op);
-                if c != 0 {
-                    self.count += c;
-                    let lsum = (c as f64) * v;
-                    if need_l {
-                        self.sum_left += lsum;
-                    }
-                    if need_r {
-                        self.sum_right += rsum;
-                    }
-                    if need_lmr {
-                        self.sum_left_minus_right += lsum - rsum;
-                    }
-                    if need_rml {
-                        self.sum_right_minus_left += rsum - lsum;
-                    }
-                }
+                let (matched, rsum) = csr.probe(k, v, op);
+                self.accumulate(v, matched, rsum, need_l, need_r, need_lmr, need_rml);
                 Ok(())
             })?;
             return Ok(());
@@ -393,23 +439,8 @@ impl ProbeTotals {
             let v = vals
                 .as_f64(row)
                 .ok_or_else(|| Error::internal("expected Float64 probe value"))?;
-            let (c, rsum) = csr.probe(k, v, op);
-            if c != 0 {
-                self.count += c;
-                let lsum = (c as f64) * v;
-                if need_l {
-                    self.sum_left += lsum;
-                }
-                if need_r {
-                    self.sum_right += rsum;
-                }
-                if need_lmr {
-                    self.sum_left_minus_right += lsum - rsum;
-                }
-                if need_rml {
-                    self.sum_right_minus_left += rsum - lsum;
-                }
-            }
+            let (matched, rsum) = csr.probe(k, v, op);
+            self.accumulate(v, matched, rsum, need_l, need_r, need_lmr, need_rml);
             Ok(())
         })
     }
@@ -482,8 +513,26 @@ impl BlockCursor for RangeJoinAggCursor<'_> {
             pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
             let m = pairs.len();
             let mut values = Vec::with_capacity(m);
-            let mut prefix = Vec::with_capacity(m);
+            let mut sums = Vec::with_capacity(m);
             held.grow((m * 2 * size_of::<f64>()) as u64)?;
+            let suffix_mode = matches!(self.range_op, RangeOp::Lt | RangeOp::Le);
+            let fill_group_sums =
+                |values: &[f64], sums: &mut Vec<f64>, start: usize, end: usize| {
+                    if suffix_mode {
+                        sums.resize(end, 0.0);
+                        let mut running = 0.0f64;
+                        for i in (start..end).rev() {
+                            running += values[i];
+                            sums[i] = running;
+                        }
+                    } else {
+                        let mut running = 0.0f64;
+                        for &v in &values[start..end] {
+                            running += v;
+                            sums.push(running);
+                        }
+                    }
+                };
             let span = max_key.saturating_sub(min_key).saturating_add(1);
             let use_dense =
                 span <= DENSE_KEY_SPAN_LIMIT && span <= (m as u64).saturating_mul(16).max(16_384);
@@ -494,14 +543,11 @@ impl BlockCursor for RangeJoinAggCursor<'_> {
                 while pos < m {
                     let k = pairs[pos].0;
                     let start = pos;
-                    let mut running = 0.0f64;
                     while pos < m && pairs[pos].0 == k {
-                        let v = pairs[pos].1;
-                        values.push(v);
-                        running += v;
-                        prefix.push(running);
+                        values.push(pairs[pos].1);
                         pos += 1;
                     }
+                    fill_group_sums(&values, &mut sums, start, pos);
                     ranges[(k - min_key) as usize] = (start as u32, pos as u32);
                 }
                 KeyIndex::Dense {
@@ -514,14 +560,11 @@ impl BlockCursor for RangeJoinAggCursor<'_> {
                 while pos < m {
                     let k = pairs[pos].0;
                     let start = pos;
-                    let mut running = 0.0f64;
                     while pos < m && pairs[pos].0 == k {
-                        let v = pairs[pos].1;
-                        values.push(v);
-                        running += v;
-                        prefix.push(running);
+                        values.push(pairs[pos].1);
                         pos += 1;
                     }
+                    fill_group_sums(&values, &mut sums, start, pos);
                     map.insert(k, (start as u32, pos as u32));
                 }
                 held.grow((map.capacity() * (size_of::<(u64, (u32, u32))>() + 1)) as u64)?;
@@ -532,7 +575,7 @@ impl BlockCursor for RangeJoinAggCursor<'_> {
             let csr = Arc::new(BuildCsr {
                 index,
                 values,
-                prefix,
+                sums,
             });
             let need_l = self.kinds.iter().any(|k| matches!(k, AggKind::SumLeft));
             let need_r = self.kinds.iter().any(|k| matches!(k, AggKind::SumRight));

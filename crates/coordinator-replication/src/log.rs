@@ -38,6 +38,7 @@ struct SegmentMeta {
     path: PathBuf,
     first_lsn: u64,
     last_lsn: u64,
+    max_epoch: u64,
     bytes: u64,
     created_ms: u64,
 }
@@ -111,27 +112,59 @@ impl ReplicationLog {
         }
         seg_ids.sort_unstable();
 
+        let max_seg_id = seg_ids.last().copied().unwrap_or(0);
         let mut segments = Vec::with_capacity(seg_ids.len());
         let mut index = BTreeMap::new();
+        let mut removed_stale_files = false;
         for (i, id) in seg_ids.iter().copied().enumerate() {
             let is_last = i + 1 == seg_ids.len();
             let path = segment_path(&root, id);
-            let meta = scan_segment(&path, id, is_last, &mut index, &mut epoch, &mut head_lsn)?;
+            let mut seg_index = BTreeMap::new();
+            let meta = scan_segment(
+                &path,
+                id,
+                is_last,
+                &mut seg_index,
+                &mut epoch,
+                &mut head_lsn,
+            )?;
+            // If a crash happened right after `promote_to` wrote `state.meta` but before
+            // pre-promotion segment files were unlinked, drop any segment strictly older than
+            // `persisted_epoch` so stale fenced entries can never resurface or lower `min_lsn`.
+            if persisted_epoch > 0 && meta.last_lsn > 0 && meta.max_epoch < persisted_epoch {
+                let _ = fs::remove_file(&meta.path);
+                removed_stale_files = true;
+                continue;
+            }
+            index.extend(seg_index);
             segments.push(meta);
         }
 
-        let min_lsn = index
-            .keys()
-            .next()
-            .copied()
-            .unwrap_or(head_lsn.saturating_add(1));
+        // Preserve the replication log invariant: every LSN in `min_lsn..=head_lsn` is present
+        // contiguously in `index`. Any pre-gap entries left behind by a crash during promotion
+        // are discarded so lagging replicas always bootstrap cleanly instead of stalling on a gap.
+        let min_lsn = compute_contiguous_min_lsn(&index, head_lsn);
+        if index.keys().next().is_some_and(|&first| first < min_lsn) {
+            index.retain(|&lsn, _| lsn >= min_lsn);
+        }
+        segments.retain(|seg| {
+            let keep = seg.last_lsn >= min_lsn || (seg.last_lsn == 0 && head_lsn == 0);
+            if !keep {
+                let _ = fs::remove_file(&seg.path);
+                removed_stale_files = true;
+            }
+            keep
+        });
+        if removed_stale_files {
+            sync_dir(&root)?;
+        }
 
         let (active_file, active_segment_id, active_bytes) = if let Some(last) = segments.last() {
             let mut file = OpenOptions::new().read(true).write(true).open(&last.path)?;
             let len = file.seek(SeekFrom::End(0))?;
             (Some(file), last.id, len)
         } else {
-            (None, 0, 0)
+            (None, max_seg_id, 0)
         };
 
         let inner = LogInner {
@@ -228,6 +261,19 @@ impl ReplicationLog {
         }
         let next_head = g.head_lsn.max(base_lsn);
         write_state_meta(&g.root, &g.shard_id, new_epoch, next_head, false)?;
+        // Purge pre-promotion segments and index entries so stale/fenced epoch data cannot be
+        // served across a gap and `min_lsn` cannot regress on GC or restart.
+        g.active_file = None;
+        g.active_bytes = 0;
+        g.index.clear();
+        let mut removed_any = false;
+        for seg in g.segments.drain(..) {
+            let _ = fs::remove_file(&seg.path);
+            removed_any = true;
+        }
+        if removed_any {
+            sync_dir(&g.root)?;
+        }
         g.epoch = new_epoch;
         g.head_lsn = next_head;
         g.min_lsn = next_head.saturating_add(1);
@@ -290,6 +336,7 @@ impl ReplicationLog {
                 path,
                 first_lsn: 0,
                 last_lsn: 0,
+                max_epoch: epoch,
                 bytes: LOG_MAGIC.len() as u64,
                 created_ms: ts_ms,
             });
@@ -320,6 +367,7 @@ impl ReplicationLog {
                 seg.first_lsn = lsn;
             }
             seg.last_lsn = lsn;
+            seg.max_epoch = seg.max_epoch.max(epoch);
             seg.bytes = active_bytes;
         }
         g.index.insert(lsn, (seg_id, offset, frame.len()));
@@ -436,16 +484,38 @@ impl ReplicationLog {
         }
 
         if removed > 0 {
-            g.min_lsn = g
-                .index
-                .keys()
-                .next()
-                .copied()
-                .unwrap_or(g.head_lsn.saturating_add(1));
+            g.min_lsn = compute_contiguous_min_lsn(&g.index, g.head_lsn);
             write_state_meta(&g.root, &g.shard_id, g.epoch, g.head_lsn, g.fenced)?;
         }
         Ok(removed)
     }
+}
+
+/**
+ * Compute the lowest LSN `min_lsn` such that every LSN in `min_lsn..=head_lsn` exists
+ * contiguously in `index`, or `head_lsn + 1` when `head_lsn` itself is absent.
+ */
+fn compute_contiguous_min_lsn(index: &BTreeMap<u64, (u64, u64, usize)>, head_lsn: u64) -> u64 {
+    if head_lsn == 0 || !index.contains_key(&head_lsn) {
+        return head_lsn.saturating_add(1);
+    }
+    if let Some(&first) = index.keys().next()
+        && head_lsn
+            .checked_sub(first)
+            .and_then(|diff| diff.checked_add(1))
+            .is_some_and(|expected| expected == index.len() as u64)
+    {
+        return first;
+    }
+    let mut expected = head_lsn;
+    for (&lsn, _) in index.range(..=head_lsn).rev() {
+        if lsn == expected {
+            expected = lsn.saturating_sub(1);
+        } else {
+            break;
+        }
+    }
+    expected.saturating_add(1)
 }
 
 fn segment_path(root: &Path, id: u64) -> PathBuf {
@@ -521,6 +591,7 @@ fn scan_segment(
                 path: path.to_path_buf(),
                 first_lsn: 0,
                 last_lsn: 0,
+                max_epoch: 0,
                 bytes: 8,
                 created_ms: unix_now_ms(),
             });
@@ -541,6 +612,7 @@ fn scan_segment(
     let mut offset = 8u64;
     let mut first_lsn = 0u64;
     let mut last_lsn = 0u64;
+    let mut max_epoch = 0u64;
     let mut created_ms = 0u64;
 
     while offset < total_len {
@@ -593,6 +665,7 @@ fn scan_segment(
                     created_ms = rec.timestamp_ms;
                 }
                 last_lsn = rec.lsn;
+                max_epoch = max_epoch.max(rec.epoch);
                 *epoch = (*epoch).max(rec.epoch);
                 *head_lsn = (*head_lsn).max(rec.lsn);
                 index.insert(rec.lsn, (id, offset, frame_len));
@@ -613,6 +686,7 @@ fn scan_segment(
         path: path.to_path_buf(),
         first_lsn,
         last_lsn,
+        max_epoch,
         bytes: offset,
         created_ms: if created_ms == 0 {
             unix_now_ms()

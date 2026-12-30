@@ -459,14 +459,17 @@ impl AccessSnapshot {
     }
 
     /**
-     * Return whether at least one user account in the snapshot is active at `now_ms`
-     * and can administer access control (`is_admin == true` or holds global `ACCESS`).
+     * Return whether at least one user account in the snapshot is active at `now_ms`,
+     * holds a verifiable credential, and can administer access control (`is_admin == true`
+     * or holds global `ACCESS`).
      *
      * Used by the anti-lockout guard on every mutating RBAC statement.
      */
     pub fn has_active_access_admin(&self, now_ms: i64) -> bool {
         for user in self.users.values() {
-            if user.status_at(now_ms) != AccountStatus::Active {
+            if user.status_at(now_ms) != AccountStatus::Active
+                || !matches!(user.credential, PasswordCredential::Argon2id(_))
+            {
                 continue;
             }
             if user.is_admin
