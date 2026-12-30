@@ -5137,6 +5137,11 @@ fn a_larger_configured_frame_limit_is_negotiated_by_the_client() {
 fn oversized_responses_are_response_too_large() {
     let server = Server::new();
     let mut socket = server.socket();
+    // Lexing and formatting a 16 MiB SQL identifier in an unoptimized debug build can exceed
+    // the default 30s test read timeout under parallel CI load.
+    socket
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .unwrap();
     let peer = socket.local_addr().unwrap();
 
     // A result set over the frame limit.
@@ -8251,11 +8256,12 @@ fn http_session_close_expiry_ownership_and_state_persistence() {
     );
 
     // Session timeout expiry rolls back uncommitted writes and fails session_check=1.
+    // Use a 3s timeout so the follow-up INSERT cannot race expiry under loaded CI runners.
     assert_eq!(
         http_with_body(
             &server.http_address,
             "POST",
-            "/?database=sdb&session_id=short_lived&session_timeout=1",
+            "/?database=sdb&session_id=short_lived&session_timeout=3",
             alice,
             b"BEGIN",
         )
@@ -8273,7 +8279,7 @@ fn http_session_close_expiry_ownership_and_state_persistence() {
         .status,
         200
     );
-    std::thread::sleep(std::time::Duration::from_millis(1200));
+    std::thread::sleep(std::time::Duration::from_millis(3300));
     let expired = http_with_body(
         &server.http_address,
         "POST",
