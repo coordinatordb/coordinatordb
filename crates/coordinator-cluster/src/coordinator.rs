@@ -7216,7 +7216,9 @@ mod tests {
                 _settings: &[Setting],
             ) -> Result<QueryResult, Error> {
                 if endpoint.id == "node-3" {
-                    std::thread::sleep(Duration::from_millis(12));
+                    // Use a margin well above CI runner scheduling jitter (up to ~25ms on busy ARM64 hosts)
+                    // so max_ms reliably exceeds 2x median_ms.
+                    std::thread::sleep(Duration::from_millis(120));
                 }
                 Ok(QueryResult {
                     columns: vec!["id".into()],
@@ -7281,7 +7283,7 @@ mod tests {
         let json = String::from_utf8(json_res.rows[0][0].as_bytes().unwrap().to_vec()).unwrap();
         assert!(
             json.contains("\"skew_warning\":true"),
-            "expected skew_warning=true when node-3 sleeps 12ms: {json}"
+            "expected skew_warning=true when node-3 sleeps 120ms: {json}"
         );
 
         let tree_res = coord
