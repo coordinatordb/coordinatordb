@@ -15,11 +15,14 @@ navigation:
 
 Release history for CoordinatorDB. See [Installation](./get-started/installation.mdx) to download or update `coordinatordb`.
 
-<Update label="December 31, 2026" description="v0.1.48" tags={["Operations"]}>
+<Update label="December 31, 2026" description="v0.1.48" tags={["Security", "Operations"]}>
   ### Added
 
   - ci: add `.github/workflows/nightly-hardening.yml` running nightly Miri and AddressSanitizer checks across core low-level crates
   - metrics: add `coordinatordb_query_worker_panics_total` Prometheus counter tracking recovered panics in `main` and `internal` SQL worker lanes ([docs](./operations/metrics.mdx))
+  - security: add automatic size-based rotation for `<security><audit_log>` with startup path-clash checks against `<logger><log>` and `<logger><errorlog>` ([docs](./operations/logging.mdx#security-audit-log)):
+    - `<audit_log_size>` (default `100M`)
+    - `<audit_log_count>` (default `10`, `0` truncates in place)
 
   ### Changed
 
@@ -38,6 +41,7 @@ Release history for CoordinatorDB. See [Installation](./get-started/installation
     - `crates/coordinator-plan/src/distributed.rs` into `src/distributed/`
     - `crates/coordinator-storage-columnstore/src/scan.rs` into `src/scan/`
     - `crates/coordinator-storage-vectorstore/src/payload_index.rs` into `src/payload_index/`
+  - build: centralize 31 shared external dependencies under `[workspace.dependencies]` in `Cargo.toml` and enforce workspace inheritance in `scripts/check-repo-hygiene.sh`
   - reliability: enforce `#![cfg_attr(not(test), deny(clippy::unwrap_used))]` across all 30 workspace crates (verified by `scripts/check-repo-hygiene.sh`), enable workspace-wide `clippy::undocumented_unsafe_blocks = "warn"` with `// SAFETY:` documentation on all `unsafe` blocks, and replace production `.unwrap()`, `.unwrap_err()`, and lock/writer `.expect()` calls with typed errors or panic-free handling:
     - `coordinator`
     - `coordinator-arrow`

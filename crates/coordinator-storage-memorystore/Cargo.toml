@@ -27,11 +27,11 @@ coordinator-columns = { path = "../coordinator-columns" }
 coordinator-fileformat = { path = "../coordinator-fileformat" }
 coordinator-blocks = { path = "../coordinator-blocks" }
 # The delete masks of blocks: 64-bit Roaring bitmaps, as in ColumnStore.
-roaring = "0.11.5"
+roaring = { workspace = true }
 # In-memory HNSW graphs and SIMD distance kernels for vector_similarity indexes.
-usearch = { version = "=2.26.6", default-features = false, features = ["numkong"] }
+usearch = { workspace = true }
 # In-memory inverted indexes and query parser for full_text BM25 indexes.
-tantivy = "=0.27.0"
+tantivy = { workspace = true }
 
 [lints]
 workspace = true
