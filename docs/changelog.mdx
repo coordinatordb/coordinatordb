@@ -15,6 +15,27 @@ navigation:
 
 Release history for CoordinatorDB. See [Installation](./get-started/installation.mdx) to download or update `coordinatordb`.
 
+<Update label="December 31, 2026" description="v0.1.48" tags={["Operations"]}>
+  ### Changed
+
+  - architecture: split oversized Rust modules (5,000+ lines) into cohesive domain submodules with no behavior changes:
+    - `crates/coordinator-catalog/src/atomic.rs` into `src/atomic/`
+    - `crates/coordinator-cli/src/cluster_transport.rs` into `src/cluster_transport/`
+    - `crates/coordinator-cli/src/protocol.rs` into `src/protocol/`
+    - `crates/coordinator-cli/src/server.rs` into `src/server/`
+    - `crates/coordinator-cli/tests/cli.rs` into `tests/cli/`
+    - `crates/coordinator-cluster/src/coordinator.rs` into `src/coordinator/`
+    - `crates/coordinator-expr/src/block_eval.rs` into `src/block_eval/`
+    - `crates/coordinator-functions/src/documentation.rs` into `src/documentation/`
+    - `crates/coordinator-functions/src/names.rs` into `src/names/`
+    - `crates/coordinator-output/src/chart/svg.rs` into `src/chart/svg/`
+    - `crates/coordinator-plan/src/compile/from.rs` into `src/compile/from/`
+    - `crates/coordinator-plan/src/distributed.rs` into `src/distributed/`
+    - `crates/coordinator-storage-columnstore/src/scan.rs` into `src/scan/`
+    - `crates/coordinator-storage-vectorstore/src/payload_index.rs` into `src/payload_index/`
+  - repo: add `/crates/coordinator-cli/src/protocol/` ownership rule to `.github/CODEOWNERS`
+</Update>
+
 <Update label="December 31, 2026" description="v0.1.47" tags={["Security", "Operations"]}>
   ### Added
 
