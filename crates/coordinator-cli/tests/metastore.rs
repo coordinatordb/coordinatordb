@@ -5,8 +5,8 @@
  * `SYSTEM FAILOVER SHARD` with self-healing demotion.
  */
 
-use std::io::{BufRead, BufReader};
-use std::net::{SocketAddr, TcpListener};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -69,20 +69,34 @@ fn pick_free_port() -> u16 {
 struct MetaNodeProcess {
     child: Child,
     tcp_addr: SocketAddr,
+    http_addr: Option<SocketAddr>,
     _dir: PathBuf,
     _stderr_drain: thread::JoinHandle<()>,
 }
 
 impl MetaNodeProcess {
     fn start(dir: PathBuf, tcp_port: u16, cluster_xml: &str) -> Self {
+        Self::start_inner(dir, tcp_port, false, cluster_xml)
+    }
+
+    fn start_with_http(dir: PathBuf, tcp_port: u16, cluster_xml: &str) -> Self {
+        Self::start_inner(dir, tcp_port, true, cluster_xml)
+    }
+
+    fn start_inner(dir: PathBuf, tcp_port: u16, http_enabled: bool, cluster_xml: &str) -> Self {
         let data_dir = dir.join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
         let config_path = dir.join("config.xml");
+        let http_section = if http_enabled {
+            "<http><enabled>true</enabled><host>127.0.0.1</host><port>0</port></http>"
+        } else {
+            "<http><enabled>false</enabled></http>"
+        };
         let config_xml = format!(
             "<coordinator>\n\
                <storage><data_dir>{}</data_dir></storage>\n\
                <native><host>127.0.0.1</host><port>{tcp_port}</port></native>\n\
-               <http><enabled>false</enabled></http>\n\
+               {http_section}\n\
                {cluster_xml}\n\
              </coordinator>\n",
             data_dir.display()
@@ -109,6 +123,7 @@ impl MetaNodeProcess {
 
         let deadline = Instant::now() + STARTUP_TIMEOUT;
         let mut tcp_addr = None;
+        let mut http_addr = None;
         let mut logs = Vec::new();
         while Instant::now() < deadline {
             if let Ok(Some(status)) = child.try_wait() {
@@ -117,9 +132,15 @@ impl MetaNodeProcess {
             if let Ok(line) = rx.recv_timeout(Duration::from_millis(50)) {
                 if let Some(addr_str) = line.split("Listening for native protocol (tcp): ").nth(1) {
                     tcp_addr = addr_str.trim().parse::<SocketAddr>().ok();
+                }
+                if let Some(addr_str) = line.split("Listening for HTTP protocol (http): ").nth(1) {
+                    http_addr = addr_str.trim().parse::<SocketAddr>().ok();
+                }
+                let ready = line.contains("Ready for connections.");
+                logs.push(line);
+                if ready || (!http_enabled && tcp_addr.is_some()) {
                     break;
                 }
-                logs.push(line);
             }
         }
         let tcp_addr = tcp_addr.unwrap_or_else(|| {
@@ -131,6 +152,7 @@ impl MetaNodeProcess {
         Self {
             child,
             tcp_addr,
+            http_addr,
             _dir: dir,
             _stderr_drain: drain,
         }
@@ -478,5 +500,76 @@ fn three_node_cluster_distributed_transactions_acid_and_isolation() {
     assert_eq!(
         n1.query_ok("SELECT count() FROM system.distributed_transactions"),
         "0"
+    );
+}
+
+fn http_probe(addr: SocketAddr, path: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).expect("connect HTTP probe");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, body.to_owned())
+}
+
+#[test]
+fn readiness_probe_tracks_raft_metastore_quorum() {
+    let p1 = pick_free_port();
+    let p2 = pick_free_port();
+    let p3 = pick_free_port();
+    let a1: SocketAddr = format!("127.0.0.1:{p1}").parse().unwrap();
+    let a2: SocketAddr = format!("127.0.0.1:{p2}").parse().unwrap();
+    let a3: SocketAddr = format!("127.0.0.1:{p3}").parse().unwrap();
+    let sec = "health-quorum-secret";
+
+    let n1 = MetaNodeProcess::start_with_http(
+        temp_directory("h1"),
+        p1,
+        &symmetric_node_xml("node-1", a1, sec, &[("node-2", a2), ("node-3", a3)]),
+    );
+    let h1 = n1.http_addr.expect("node-1 HTTP address");
+
+    // 1 of 3 voters online: live, legacy /ping ok, but /readyz fails closed with no quorum.
+    assert_eq!(http_probe(h1, "/livez"), (200, "Ok.\n".to_owned()));
+    assert_eq!(http_probe(h1, "/ping"), (200, "Ok.\n".to_owned()));
+    assert_eq!(
+        http_probe(h1, "/readyz"),
+        (503, "Not ready: metastore_no_quorum\n".to_owned())
+    );
+
+    // Bring up node-2 to establish 2/3 Raft quorum; both nodes become ready.
+    let n2 = MetaNodeProcess::start_with_http(
+        temp_directory("h2"),
+        p2,
+        &symmetric_node_xml("node-2", a2, sec, &[("node-1", a1), ("node-3", a3)]),
+    );
+    let h2 = n2.http_addr.expect("node-2 HTTP address");
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut both_ready = false;
+    while Instant::now() < deadline {
+        if http_probe(h1, "/readyz") == (200, "Ok.\n".to_owned())
+            && http_probe(h2, "/readyz") == (200, "Ok.\n".to_owned())
+        {
+            both_ready = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        both_ready,
+        "expected both nodes to report /readyz 200 after Raft quorum formed; n1={:?} n2={:?}",
+        http_probe(h1, "/readyz"),
+        http_probe(h2, "/readyz")
     );
 }

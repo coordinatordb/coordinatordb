@@ -18,6 +18,7 @@ use crate::connections::{
     ConnectionGuard, Connections, QueryGuard, http_client_info, unix_seconds,
 };
 use crate::error_line::{KeepLines, OneLine};
+use crate::health::ServerHealth;
 use crate::http_session::{HttpSessionStore, SessionReservation, validate_session_id};
 use crate::log::{Level, Logger, QueryId};
 use crate::metastore::MetastoreHost;
@@ -53,7 +54,7 @@ use coordinator_sql::{Setting, Statement, StatementPrefix, parse, parse_statemen
 use futures_util::{StreamExt, stream};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc as async_mpsc, oneshot};
 
@@ -98,59 +99,50 @@ impl Drop for RequestResources {
     }
 }
 
+/** Router-level state available immediately on listener bind, before storage recovery finishes. */
+#[derive(Clone)]
+struct HttpRouterState {
+    health: Arc<ServerHealth>,
+    ready: Arc<OnceLock<Arc<HttpState>>>,
+}
+
 /** Runs on the shared server Tokio runtime until shutdown; dropping stops the listener. */
 pub(crate) struct HttpServer {
+    local: SocketAddr,
+    ready: Arc<OnceLock<Arc<HttpState>>>,
     shutdown: Option<oneshot::Sender<()>>,
     reaper_shutdown: Option<oneshot::Sender<()>>,
-    sessions: Arc<HttpSessionStore>,
+    sessions: Option<Arc<HttpSessionStore>>,
 }
 
 impl HttpServer {
     /**
-     * Start HTTP on an already bound loopback socket using the server's shared Tokio
-     * async I/O runtime and shared [`QueryWorkerPool`].
+     * Start the HTTP listener immediately on an already bound loopback socket so `/livez`,
+     * `/readyz`, and `/ping` respond during storage recovery and cluster bootstrap.
+     *
+     * SQL and Playground routes return `503 Service Unavailable` until [`activate`](Self::activate)
+     * installs the live engine state.
      *
      * # Errors
      *
      * Returns `IO_ERROR` if the nonblocking listener cannot be registered with Tokio.
      */
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn start(
+    pub(crate) fn start_listening(
         handle: &tokio::runtime::Handle,
         listener: TcpListener,
-        context: Arc<ServerContext>,
-        access: Arc<AccessStore>,
-        metastore: Option<Arc<MetastoreHost>>,
-        connections: Arc<Connections>,
-        admission: Admission,
-        auth_counters: Arc<ServerAuthCounters>,
-        workers: Arc<QueryWorkerPool>,
-        nodes: Option<Arc<NodeCoordinator>>,
-        playground_sessions: Arc<PlaygroundManager>,
+        health: Arc<ServerHealth>,
         playground_enabled: bool,
-        sessions_config: HttpSessionsConfig,
     ) -> CliResult<Self> {
         let local = listener.local_addr()?;
         listener.set_nonblocking(true)?;
         let _guard = handle.enter();
         let listener = tokio::net::TcpListener::from_std(listener)
             .map_err(|error| Error::from(error).with_context("cannot register HTTP listener"))?;
-        let sessions = HttpSessionStore::new(Arc::clone(&context), nodes.clone(), sessions_config);
-        let (reaper_shutdown, reaper_stopped) = oneshot::channel();
-        sessions.start_reaper(handle, reaper_stopped);
-        let state = Arc::new(HttpState {
-            context,
-            access,
-            metastore,
-            connections,
-            admission,
-            auth_counters,
-            workers,
-            nodes,
-            sessions: Arc::clone(&sessions),
-            playground: playground_sessions,
-            local,
-        });
+        let ready = Arc::new(OnceLock::new());
+        let router_state = HttpRouterState {
+            health,
+            ready: Arc::clone(&ready),
+        };
         let sql = Router::new().route("/", get(root).post(root));
         let playground = Router::new()
             .route("/play", get(playground))
@@ -171,22 +163,26 @@ impl HttpServer {
             sql
         }
         .route_layer(middleware::from_fn_with_state(
-            Arc::clone(&state),
+            router_state.clone(),
             authenticate,
         ));
         let terminal = Router::new()
             .route("/play/session/{id}/terminal", get(playground_terminal))
             .route_layer(middleware::from_fn_with_state(
-                Arc::clone(&state),
+                router_state.clone(),
                 authenticate_playground_terminal,
             ));
-        let app = Router::new().route("/ping", get(ping)).merge(protected);
+        let app = Router::new()
+            .route("/ping", get(ping))
+            .route("/livez", get(livez))
+            .route("/readyz", get(readyz))
+            .merge(protected);
         let app = if playground_enabled {
             app.merge(terminal)
         } else {
             app
         }
-        .with_state(state)
+        .with_state(router_state)
         .layer(middleware::from_fn(cors));
 
         let (shutdown, stopped) = oneshot::channel();
@@ -212,15 +208,57 @@ impl HttpServer {
         });
         drop(task);
         Ok(Self {
+            local,
+            ready,
             shutdown: Some(shutdown),
-            reaper_shutdown: Some(reaper_shutdown),
-            sessions,
+            reaper_shutdown: None,
+            sessions: None,
         })
     }
 
-    /** Shared stateful HTTP session store for observability counters. */
-    pub(crate) fn sessions(&self) -> Arc<HttpSessionStore> {
-        Arc::clone(&self.sessions)
+    /**
+     * Activate SQL and Playground routes on a running [`HttpServer`] once database recovery,
+     * query workers, and cluster services are initialized.
+     */
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn activate(
+        &mut self,
+        handle: &tokio::runtime::Handle,
+        context: Arc<ServerContext>,
+        access: Arc<AccessStore>,
+        metastore: Option<Arc<MetastoreHost>>,
+        connections: Arc<Connections>,
+        admission: Admission,
+        auth_counters: Arc<ServerAuthCounters>,
+        workers: Arc<QueryWorkerPool>,
+        nodes: Option<Arc<NodeCoordinator>>,
+        playground_sessions: Arc<PlaygroundManager>,
+        sessions_config: HttpSessionsConfig,
+    ) {
+        let sessions = HttpSessionStore::new(Arc::clone(&context), nodes.clone(), sessions_config);
+        let (reaper_shutdown, reaper_stopped) = oneshot::channel();
+        sessions.start_reaper(handle, reaper_stopped);
+        let state = Arc::new(HttpState {
+            context,
+            access,
+            metastore,
+            connections,
+            admission,
+            auth_counters,
+            workers,
+            nodes,
+            sessions: Arc::clone(&sessions),
+            playground: playground_sessions,
+            local: self.local,
+        });
+        let _ = self.ready.set(state);
+        self.reaper_shutdown = Some(reaper_shutdown);
+        self.sessions = Some(sessions);
+    }
+
+    /** Shared stateful HTTP session store for observability counters once activated. */
+    pub(crate) fn sessions(&self) -> Option<Arc<HttpSessionStore>> {
+        self.sessions.as_ref().map(Arc::clone)
     }
 }
 
@@ -235,9 +273,45 @@ impl Drop for HttpServer {
     }
 }
 
-/** Public health check without authentication or server details. */
-async fn ping() -> Response {
-    text_response(StatusCode::OK, "Ok.\n")
+/** Public legacy health check (`200 Ok.` once ready, `503` while starting or draining). */
+async fn ping(State(router): State<HttpRouterState>) -> Response {
+    let report = router.health.ping_status();
+    let status = if report.ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    probe_response(status, report.http_body())
+}
+
+/** Public liveness probe (`200 Ok.` whenever the HTTP listener and process are alive). */
+async fn livez() -> Response {
+    probe_response(StatusCode::OK, "Ok.\n")
+}
+
+/** Public readiness probe (`200 Ok.` when ready for traffic, `503` with reason otherwise). */
+async fn readyz(State(router): State<HttpRouterState>) -> Response {
+    let report = router.health.readiness();
+    let status = if report.ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    probe_response(status, report.http_body())
+}
+
+/** Infallible plain-text non-cacheable probe response for `/livez`, `/readyz`, and `/ping`. */
+fn probe_response(status: StatusCode, text: &str) -> Response {
+    let mut response = Response::new(Body::from(text.to_owned()));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 /** The self-contained Playground connected to the real console of this server. */
@@ -292,7 +366,7 @@ fn playground_response(
 
 /** Create the real client process and return its tab-scoped WebSocket address. */
 async fn create_playground_session(
-    State(state): State<Arc<HttpState>>,
+    Extension(state): Extension<Arc<HttpState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Extension(credentials): Extension<ConsoleCredentials>,
     headers: HeaderMap,
@@ -332,7 +406,7 @@ async fn create_playground_session(
 
 /** Close one console without deleting its imported files or tables. */
 async fn close_playground_session(
-    State(state): State<Arc<HttpState>>,
+    Extension(state): Extension<Arc<HttpState>>,
     UrlPath(id): UrlPath<String>,
     Extension(credentials): Extension<ConsoleCredentials>,
 ) -> Response {
@@ -349,11 +423,14 @@ async fn close_playground_session(
 
 /** Authenticate the WebSocket with the HttpOnly cookie issued after Basic authentication. */
 async fn authenticate_playground_terminal(
-    State(state): State<Arc<HttpState>>,
+    State(router): State<HttpRouterState>,
     UrlPath(id): UrlPath<String>,
     mut request: Request,
     next: Next,
 ) -> Response {
+    let Some(state) = router.ready.get() else {
+        return probe_response(StatusCode::SERVICE_UNAVAILABLE, "Server is starting\n");
+    };
     let Some(token) = session_token(request.headers()).map(str::to_owned) else {
         state.auth_counters.record_http_failure();
         return text_response(StatusCode::UNAUTHORIZED, "Playground session required\n");
@@ -436,7 +513,7 @@ async fn serve_playground_terminal(connection: ConsoleConnection, mut socket: We
 
 /** List the authenticated user's uploaded files, never another user's namespace. */
 async fn list_playground_files(
-    State(state): State<Arc<HttpState>>,
+    Extension(state): Extension<Arc<HttpState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Extension(credentials): Extension<ConsoleCredentials>,
 ) -> Response {
@@ -464,7 +541,7 @@ async fn list_playground_files(
 
 /** Stream one upload to disk and return the native import command for this console. */
 async fn upload_playground_file(
-    State(state): State<Arc<HttpState>>,
+    Extension(state): Extension<Arc<HttpState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Extension(credentials): Extension<ConsoleCredentials>,
     request: Request,
@@ -519,7 +596,7 @@ async fn upload_playground_file(
 
 /** Remove one named file, or all files when no name is supplied; tables are untouched. */
 async fn delete_all_playground_files(
-    State(state): State<Arc<HttpState>>,
+    Extension(state): Extension<Arc<HttpState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Extension(credentials): Extension<ConsoleCredentials>,
     request: Request,
@@ -541,7 +618,7 @@ async fn delete_all_playground_files(
 
 /** Stream a download through bounded chunks rather than materializing a large file. */
 async fn download_playground_file(
-    State(state): State<Arc<HttpState>>,
+    Extension(state): Extension<Arc<HttpState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Extension(credentials): Extension<ConsoleCredentials>,
     request: Request,
@@ -780,7 +857,7 @@ fn completion_extension(completion: oneshot::Sender<()>) -> ResponseCompletion {
 
 /** Parse and execute the root endpoint's single statement. */
 async fn root(
-    State(state): State<Arc<HttpState>>,
+    Extension(state): Extension<Arc<HttpState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Extension(resources): Extension<Arc<RequestResources>>,
     request: Request,
@@ -2634,14 +2711,19 @@ fn add_cors_headers(headers: &mut HeaderMap) {
 
 /**
  * Verify Basic credentials and register request resources before calling the handler.
- * `/ping` bypasses this middleware; with no configured users, the identity is `default`.
+ * `/ping`, `/livez`, and `/readyz` bypass this middleware; with no configured users, the
+ * identity is `default`.
  */
 async fn authenticate(
-    State(state): State<Arc<HttpState>>,
+    State(router): State<HttpRouterState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     mut request: Request,
     next: Next,
 ) -> Response {
+    let Some(state) = router.ready.get() else {
+        return probe_response(StatusCode::SERVICE_UNAVAILABLE, "Server is starting\n");
+    };
+    request.extensions_mut().insert(Arc::clone(state));
     let credentials = if state.access.is_anonymous_mode() {
         ConsoleCredentials {
             username: "default".to_owned(),
