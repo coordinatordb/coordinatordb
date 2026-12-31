@@ -4,97 +4,41 @@
 
 ### Added
 
-- server: add zero-downtime configuration and native TLS certificate hot reload with transactional validate-before-swap staging, automatic rollback on errors, restart-required diff warnings, external `logrotate` file reopening, and structured `"event":"reload"` audit entries:
-  - `SYSTEM RELOAD CONFIG` SQL statement (requires `SYSTEM` or `ADMIN` privilege)
-  - `SYSTEM RELOAD TLS` SQL statement (requires `SYSTEM` or `ADMIN` privilege)
-  - `coordinatordb reload [--path PATH] [--config PATH]` CLI subcommand
-  - Unix `SIGHUP` handling in `coordinatordb serve` and transparent `SIGHUP` forwarding in the watchdog supervisor without restarting the server
-  - `<native><tls><reload_interval_sec>` automatic PEM content-fingerprint polling watcher with Playground CA updates and inter-node `TlsClientCache` invalidation
-  - hot-reloadable `<logger>` settings (`<level>`, `<console_level>`, `<format>`, `<log>`, `<errorlog>`, `<size>`, `<count>`)
-  - hot-reloadable `<security>` audit settings (`<audit_log>`, `<audit_log_size>`, `<audit_log_count>`)
-  - hot-reloadable `<limits>` settings (`<max_server_memory>`, `<max_clients>`, `<max_running_queries>`, `<max_query_time_sec>`, `<max_sort_memory>`, `<max_group_by_memory>`, `<shutdown_drain_ms>`)
-  - hot-reloadable transport and exporter settings (`<native><max_message_size>`, `<http><playground><max_upload_size>`, `<http><sessions>`, `<metrics><collect_connections>`, `<metrics><prometheus><require_auth>`, `<metrics><prometheus><include_tables>`)
-  - `coordinatordb_config_reloads_total` Prometheus counter
-  - `coordinatordb_config_last_reload_success` Prometheus gauge
-  - `coordinatordb_config_last_reload_timestamp_seconds` Prometheus gauge
-  - `coordinatordb_tls_certificate_not_after_timestamp_seconds` Prometheus gauge
-- server: add separate unauthenticated HTTP liveness and readiness probes with explicit `Starting -> Ready -> Draining` lifecycle tracking, early probe listener startup during storage recovery, and optional `<limits><shutdown_drain_ms>` graceful drain window:
-  - `GET` / `HEAD /livez` (`200 Ok.` while alive, recovering, or draining)
-  - `GET` / `HEAD /readyz` (`200 Ok.` when ready; `503 Service Unavailable` with machine-readable reason while starting, draining, missing Raft metastore quorum, or in `fenced` / `bootstrapping` / `error` replication state)
-  - `coordinatordb ping --live` and `coordinatordb ping --ready` CLI probe modes
-  - `coordinatordb_server_ready` Prometheus readiness gauge (`0` or `1`)
-- logging: add structured single-line JSON Lines logging and independent `stderr` level control under `<logger>` in `config.xml`:
-  - `<format>` (`text` by default, or `json` with UTC RFC 3339 `timestamp`, `timestamp_ns`, lowercase `level`, `source`, `thread_id`, optional `query_id`, and secret-redacted `message`)
-  - `<console_level>` (optional override for `stderr` severity; inherits `<level>` when omitted)
-- ci: add `.github/workflows/nightly-hardening.yml` running nightly Miri and AddressSanitizer checks across core low-level crates
-- metrics: add `coordinatordb_query_worker_panics_total` Prometheus counter tracking recovered panics in `main` and `internal` SQL worker lanes
+- ci: add `.github/workflows/nightly-hardening.yml` for nightly Miri and AddressSanitizer checks
+- cli: add `coordinatordb ping --live` and `coordinatordb ping --ready` health probe modes
+- cli: add `coordinatordb reload` subcommand to trigger configuration reloads on a running server
+- http: add unauthenticated `/livez` and `/readyz` endpoints with `Starting -> Ready -> Draining` lifecycle tracking
+- logging: add JSON Lines output (`<logger><format>`) and independent `stderr` log level (`<logger><console_level>`)
+- metrics: add `coordinatordb_query_worker_panics_total` counter for recovered SQL worker panics
+- metrics: add `coordinatordb_server_ready` gauge for server readiness state
+- metrics: add Prometheus reload counters and native TLS certificate expiration gauges
+- server: add `<limits><shutdown_drain_ms>` graceful shutdown drain window and early recovery probe listener
+- server: add automatic PEM watcher (`<native><tls><reload_interval_sec>`) for native TLS certificate rotation
+- server: add zero-downtime configuration hot reload via `SIGHUP` with transactional rollback and `logrotate` support
+- sql: add `SYSTEM RELOAD CONFIG` and `SYSTEM RELOAD TLS` statements
 
 ### Changed
 
-- docker: switch container `HEALTHCHECK` commands in `Dockerfile`, `Dockerfile.release`, and `docker-compose.yml` to `coordinatordb ping --ready`
-- reliability: enforce `#![cfg_attr(not(test), deny(clippy::unwrap_used))]` across all 30 workspace crates (verified by `scripts/check-repo-hygiene.sh`), enable workspace-wide `clippy::undocumented_unsafe_blocks = "warn"` with `// SAFETY:` documentation on all `unsafe` blocks, and replace production `.unwrap()`, `.unwrap_err()`, and lock/writer `.expect()` calls with typed errors or panic-free handling:
-  - `coordinator`
-  - `coordinator-arrow`
-  - `coordinator-blocks`
-  - `coordinator-catalog`
-  - `coordinator-cli`
-  - `coordinator-cluster`
-  - `coordinator-collation`
-  - `coordinator-collation-gen`
-  - `coordinator-columns`
-  - `coordinator-engine`
-  - `coordinator-exec`
-  - `coordinator-expr`
-  - `coordinator-fileformat`
-  - `coordinator-files`
-  - `coordinator-functions`
-  - `coordinator-memory`
-  - `coordinator-metastore`
-  - `coordinator-object-store`
-  - `coordinator-output`
-  - `coordinator-plan`
-  - `coordinator-playground`
-  - `coordinator-replication`
-  - `coordinator-snapshot`
-  - `coordinator-sql`
-  - `coordinator-storage`
-  - `coordinator-storage-columnstore`
-  - `coordinator-storage-memorystore`
-  - `coordinator-storage-vectorstore`
-  - `coordinator-system`
-  - `coordinator-types`
+- build: enforce `clippy::unwrap_used` denial in production code across all 30 workspace crates and document all `unsafe` blocks
+- docker: switch container `HEALTHCHECK` commands to `coordinatordb ping --ready`
 
 ### Fixed
 
-- logging: apply `<logger><level>` to `stderr` output (and skip disabled-level formatting and SQL secret redaction on the query hot path) so container and server deployments configured at `information` or higher no longer emit per-query `Debug` records to `stderr`
-- server: log caught `QueryWorkerPool` panic payloads to the server error log instead of silently discarding them
+- logging: enforce `<logger><level>` on `stderr` and skip formatting and redaction for disabled log levels
+- security: continue SQL secret redaction past non-SQL log prefixes
+- server: log caught `QueryWorkerPool` panic payloads to the server error log
 
 ## [0.1.48] - 2026-12-31
 
 ### Added
 
-- security: add automatic size-based rotation for `<security><audit_log>` with startup path-clash checks against `<logger><log>` and `<logger><errorlog>`:
-  - `<audit_log_size>` (default `100M`)
-  - `<audit_log_count>` (default `10`, `0` truncates in place)
+- security: add size-based rotation for `<security><audit_log>` via `<audit_log_size>` and `<audit_log_count>`
+- security: reject overlapping paths between `<security><audit_log>` and server log files at startup
 
 ### Changed
 
-- architecture: split oversized Rust modules (5,000+ lines) into cohesive domain submodules with no behavior changes:
-  - `crates/coordinator-catalog/src/atomic.rs` into `src/atomic/`
-  - `crates/coordinator-cli/src/cluster_transport.rs` into `src/cluster_transport/`
-  - `crates/coordinator-cli/src/protocol.rs` into `src/protocol/`
-  - `crates/coordinator-cli/src/server.rs` into `src/server/`
-  - `crates/coordinator-cli/tests/cli.rs` into `tests/cli/`
-  - `crates/coordinator-cluster/src/coordinator.rs` into `src/coordinator/`
-  - `crates/coordinator-expr/src/block_eval.rs` into `src/block_eval/`
-  - `crates/coordinator-functions/src/documentation.rs` into `src/documentation/`
-  - `crates/coordinator-functions/src/names.rs` into `src/names/`
-  - `crates/coordinator-output/src/chart/svg.rs` into `src/chart/svg/`
-  - `crates/coordinator-plan/src/compile/from.rs` into `src/compile/from/`
-  - `crates/coordinator-plan/src/distributed.rs` into `src/distributed/`
-  - `crates/coordinator-storage-columnstore/src/scan.rs` into `src/scan/`
-  - `crates/coordinator-storage-vectorstore/src/payload_index.rs` into `src/payload_index/`
-- build: centralize 31 shared external dependencies under `[workspace.dependencies]` in `Cargo.toml` and enforce workspace inheritance in `scripts/check-repo-hygiene.sh`
+- architecture: split 14 oversized Rust modules into domain submodules
+- build: centralize shared dependencies under `[workspace.dependencies]` and enforce inheritance in `scripts/check-repo-hygiene.sh`
 - repo: add `/crates/coordinator-cli/src/protocol/` ownership rule to `.github/CODEOWNERS`
 
 ## [0.1.47] - 2026-12-31
