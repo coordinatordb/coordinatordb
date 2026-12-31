@@ -1054,6 +1054,16 @@ pub fn decode_hello(body: &[u8]) -> Option<ServerHello<'_>> {
             cluster_version: None,
         });
     }
+    if protocol > PROTOCOL_VERSION {
+        return Some(ServerHello {
+            protocol,
+            max_message_size,
+            version,
+            database: "",
+            capabilities: WireCapabilities::EMPTY,
+            cluster_version: None,
+        });
+    }
     let (db_len, rest) = rest.split_first_chunk::<2>()?;
     let (database, rest) = rest.split_at_checked(usize::from(u16::from_be_bytes(*db_len)))?;
     let database = std::str::from_utf8(database).ok()?;
@@ -1413,28 +1423,25 @@ pub(super) fn decode_hello_request(body: &[u8]) -> Result<Request<'_>, Error> {
         .ok_or_else(|| invalid("invalid hello request"))?;
 
     let (database, min_protocol, capabilities) = if protocol >= 24 {
-        let (db_len, rest) = rest
-            .split_first_chunk::<2>()
-            .ok_or_else(|| invalid("invalid hello request"))?;
-        let (database, rest) = rest
-            .split_at_checked(u16::from_be_bytes(*db_len) as usize)
-            .ok_or_else(|| invalid("invalid hello request"))?;
-        let (min_proto_bytes, rest) = rest
-            .split_first_chunk::<4>()
-            .ok_or_else(|| invalid("invalid hello request"))?;
-        let min_protocol = u32::from_be_bytes(*min_proto_bytes);
-        let (cap_bytes, rest) = rest
-            .split_first_chunk::<8>()
-            .ok_or_else(|| invalid("invalid hello request"))?;
-        let capabilities = WireCapabilities::from_bits(u64::from_be_bytes(*cap_bytes));
-        let (ext_count_bytes, mut tail) = rest
-            .split_first_chunk::<2>()
-            .ok_or_else(|| invalid("invalid hello request"))?;
-        for _ in 0..u16::from_be_bytes(*ext_count_bytes) {
-            let _k = read_short_str(&mut tail).ok_or_else(|| invalid("invalid hello request"))?;
-            let _v = read_short_str(&mut tail).ok_or_else(|| invalid("invalid hello request"))?;
+        let parsed_v24 = (|| -> Option<(&[u8], u32, WireCapabilities)> {
+            let (db_len, rest) = rest.split_first_chunk::<2>()?;
+            let (database, rest) = rest.split_at_checked(u16::from_be_bytes(*db_len) as usize)?;
+            let (min_proto_bytes, rest) = rest.split_first_chunk::<4>()?;
+            let min_protocol = u32::from_be_bytes(*min_proto_bytes);
+            let (cap_bytes, rest) = rest.split_first_chunk::<8>()?;
+            let capabilities = WireCapabilities::from_bits(u64::from_be_bytes(*cap_bytes));
+            let (ext_count_bytes, mut tail) = rest.split_first_chunk::<2>()?;
+            for _ in 0..u16::from_be_bytes(*ext_count_bytes) {
+                let _k = read_short_str(&mut tail)?;
+                let _v = read_short_str(&mut tail)?;
+            }
+            Some((database, min_protocol, capabilities))
+        })();
+        match parsed_v24 {
+            Some(decoded) => decoded,
+            None if protocol > PROTOCOL_VERSION => (&[][..], protocol, WireCapabilities::EMPTY),
+            None => return Err(invalid("invalid hello request")),
         }
-        (database, min_protocol, capabilities)
     } else {
         (
             rest,
