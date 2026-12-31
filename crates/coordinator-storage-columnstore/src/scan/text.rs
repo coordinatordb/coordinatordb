@@ -1,8 +1,31 @@
 /*! Full-text candidate tasks with loaded-block statistics and exact fallback reads. */
 
-use super::*;
+use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::Ordering as AtomicOrder;
+
+use coordinator_catalog::SkippingIndexKind;
+use coordinator_files::FileStore;
+use coordinator_memory::{MemoryTracker, Reservation};
+use coordinator_storage::{
+    Bm25TermStats, IndexFilter, OwnedTextScan, RowLocator, ScanCursor, ScanMetrics, ScanMorsels,
+    VectorAddress, VectorCandidateCursor, VectorMaterialization, VectorScanMorsels,
+};
+use coordinator_types::Result;
+use roaring::RoaringTreemap;
+
+use crate::cache::PartSource;
+use crate::observer::Observer;
+use crate::parts::PartEntry;
 use crate::text_index::{CorpusStats, LoadedTextIndex, TextBuilder};
-use coordinator_storage::{Bm25TermStats, OwnedTextScan};
+use crate::tx::TxOverlay;
+
+use super::addressed::{AddressSnapshot, AddressedCursor, AnnCandidates};
+use super::cursor::{PartSelection, PartsCursor};
+use super::metrics::PartTracker;
+use super::pruning::{OwnedRange, may_hold, primary_ranges};
+use super::{ReadSchema, table_block_schema};
 
 /**
  * Accumulate exact BM25 corpus statistics over unmaterialized or transaction-invalidated

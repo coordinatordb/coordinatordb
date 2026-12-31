@@ -81,6 +81,7 @@
 # Public contracts, wire protocol, and backup/restore (narrow overrides)
 # ---------------------------------------------------------------------------
 /crates/coordinator-cli/src/protocol.rs     @liamka
+/crates/coordinator-cli/src/protocol/       @liamka
 /crates/coordinator-cli/src/backup.rs       @liamka
 /crates/coordinator-engine/src/backup/      @liamka
 /crates/coordinator-types/src/error_code.rs @liamka
