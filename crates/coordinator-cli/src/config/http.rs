@@ -1,8 +1,9 @@
 /*! `<native>`, `<tls>`, `<http>`, `<security>`, and `<client_history>` XML configuration types and parsers. */
 
 use super::{
-    DEFAULT_HOST, DEFAULT_HTTP_PORT, DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_PORT, File,
-    MIN_MESSAGE_SIZE, name, parse_bool, parse_count, parse_port, parse_size,
+    DEFAULT_AUDIT_LOG_COUNT, DEFAULT_AUDIT_LOG_SIZE, DEFAULT_HOST, DEFAULT_HTTP_PORT,
+    DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_PORT, File, MIN_MESSAGE_SIZE, name, parse_bool, parse_count,
+    parse_port, parse_size,
 };
 use crate::CliResult;
 use roxmltree::Node;
@@ -110,10 +111,25 @@ impl Default for HttpConfig {
 }
 
 /** Shared security and audit settings (`<security>`). */
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SecurityConfig {
     /** Optional structured security audit in JSON Lines format. */
     pub audit_log: Option<PathBuf>,
+    /** `<audit_log_size>`: maximum audit log size in bytes before rotation, at least 1. */
+    pub audit_log_size: u64,
+    /** `<audit_log_count>`: maximum rotated archives kept (`.1` is newest); 0 truncates in place. */
+    pub audit_log_count: usize,
+}
+
+impl Default for SecurityConfig {
+    /** No audit file, [`DEFAULT_AUDIT_LOG_SIZE`] (100 MiB), [`DEFAULT_AUDIT_LOG_COUNT`] (10). */
+    fn default() -> Self {
+        Self {
+            audit_log: None,
+            audit_log_size: DEFAULT_AUDIT_LOG_SIZE,
+            audit_log_count: DEFAULT_AUDIT_LOG_COUNT,
+        }
+    }
 }
 
 impl<'a, 'input> File<'a, 'input> {
@@ -358,6 +374,28 @@ impl<'a, 'input> File<'a, 'input> {
             match key {
                 "audit_log" => {
                     config.audit_log = Some(self.file_path(option, value)?);
+                }
+                "audit_log_size" => {
+                    config.audit_log_size = parse_size(value).ok_or_else(|| {
+                        self.invalid(
+                            option,
+                            format_args!(
+                                "<audit_log_size> must be a positive byte count below 2^64 with an optional unit \
+                                 (B, K, KB, KiB, M, MB, MiB, G, GB, GiB), not \"{value}\""
+                            ),
+                        )
+                    })?;
+                }
+                "audit_log_count" => {
+                    config.audit_log_count = parse_count(value).ok_or_else(|| {
+                        self.invalid(
+                            option,
+                            format_args!(
+                                "<audit_log_count> must be an integer from 0 to {}, not \"{value}\"",
+                                usize::MAX
+                            ),
+                        )
+                    })?;
                 }
                 _ => {
                     return Err(self.invalid(
