@@ -591,6 +591,9 @@ impl<'a, 'input> File<'a, 'input> {
                 "rpc_timeout_ms" => {
                     cfg.rpc_timeout_ms = parse_timeout_ms(self, option, value)?;
                 }
+                "auto_finalize_upgrade" => {
+                    cfg.auto_finalize_upgrade = parse_bool(self, option, value)?;
+                }
                 _ => {
                     return Err(self.invalid(
                         option,

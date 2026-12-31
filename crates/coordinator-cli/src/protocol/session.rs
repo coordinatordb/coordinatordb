@@ -9,14 +9,17 @@ use super::wire::{
     take_str_ref, take_u8, write_parts,
 };
 use super::{
-    ClientMetadata, MAX_FRAME, MIN_FRAME, PROTOCOL_VERSION, REQUEST_COMPLETE, REQUEST_DEALLOCATE,
-    REQUEST_EXECUTE, REQUEST_HELLO, REQUEST_HISTORY_APPEND, REQUEST_HISTORY_LOAD, REQUEST_IMPORT,
-    REQUEST_INSERT, REQUEST_INSERT_DATA, REQUEST_INSERT_END, REQUEST_NODE_STATUS, REQUEST_PREPARE,
-    REQUEST_QUERY, REQUEST_QUERY_PARAMS, REQUEST_QUERY_SETTINGS, REQUEST_QUERY_STREAM,
+    ClientMetadata, HELLO_FLAG_CAPABILITIES, MAX_FRAME, MIN_FRAME, MIN_PROTOCOL_VERSION,
+    PROTOCOL_VERSION, REQUEST_COMPLETE, REQUEST_DEALLOCATE, REQUEST_EXECUTE, REQUEST_HELLO,
+    REQUEST_HISTORY_APPEND, REQUEST_HISTORY_LOAD, REQUEST_IMPORT, REQUEST_INSERT,
+    REQUEST_INSERT_DATA, REQUEST_INSERT_END, REQUEST_NODE_STATUS, REQUEST_PREPARE, REQUEST_QUERY,
+    REQUEST_QUERY_PARAMS, REQUEST_QUERY_SETTINGS, REQUEST_QUERY_STREAM,
     REQUEST_QUERY_STREAM_SETTINGS, REQUEST_SHARD_INSERT, REQUEST_SHARD_QUERY,
     REQUEST_SHARD_QUERY_STREAM, Request, STATUS_OK, ServerHello,
 };
-use coordinator::{DataType, Error, ErrorCode, ParamValue, QueryParams, Value};
+use coordinator::{
+    ClusterVersion, DataType, Error, ErrorCode, ParamValue, QueryParams, Value, WireCapabilities,
+};
 use coordinator_fileformat::value_codec;
 use std::io::{self, Write};
 
@@ -574,10 +577,102 @@ pub fn write_hello_with_metadata(
     )
 }
 
-/** Write a hello with explicit session `flags` (e.g. [`HELLO_FLAG_LOCAL_ONLY`]). */
+/**
+ * Select the highest mutually supported protocol version in `[client_min..=client_max] ∩
+ * [server_min..=server_max]`, or `None` when the ranges do not overlap.
+ */
+pub const fn negotiate_protocol(
+    client_min: u32,
+    client_max: u32,
+    server_min: u32,
+    server_max: u32,
+) -> Option<u32> {
+    if client_min > client_max || server_min > server_max {
+        return None;
+    }
+    let lo = if client_min > server_min {
+        client_min
+    } else {
+        server_min
+    };
+    let hi = if client_max < server_max {
+        client_max
+    } else {
+        server_max
+    };
+    if lo <= hi { Some(hi) } else { None }
+}
+
+/**
+ * Write a v24+ negotiated hello with explicit session `flags` (e.g. [`HELLO_FLAG_LOCAL_ONLY`]).
+ *
+ * Automatically sets [`HELLO_FLAG_CAPABILITIES`] and appends `min_protocol`,
+ * `capabilities`, and a forward-compatible empty TLV extension count.
+ */
 #[allow(clippy::too_many_arguments)]
 pub fn write_hello_with_flags(
     writer: &mut impl Write,
+    flags: u8,
+    client_name: &str,
+    client_version: &str,
+    user: &str,
+    password: &str,
+    database: &str,
+    metadata: ClientMetadata<'_>,
+) -> io::Result<()> {
+    write_hello_versioned(
+        writer,
+        PROTOCOL_VERSION,
+        MIN_PROTOCOL_VERSION,
+        WireCapabilities::CURRENT,
+        flags | HELLO_FLAG_CAPABILITIES,
+        client_name,
+        client_version,
+        user,
+        password,
+        database,
+        metadata,
+    )
+}
+
+/**
+ * Write a legacy protocol v23 (`0.1.49`) hello with explicit session `flags`.
+ *
+ * Used automatically as a one-step downgrade fallback when a v24 client or cluster peer
+ * connects to a pre-negotiation v23 server during a rolling upgrade.
+ */
+#[allow(clippy::too_many_arguments)]
+pub fn write_hello_v23_with_flags(
+    writer: &mut impl Write,
+    flags: u8,
+    client_name: &str,
+    client_version: &str,
+    user: &str,
+    password: &str,
+    database: &str,
+    metadata: ClientMetadata<'_>,
+) -> io::Result<()> {
+    write_hello_versioned(
+        writer,
+        23,
+        23,
+        WireCapabilities::V23_DEFAULT,
+        flags & !HELLO_FLAG_CAPABILITIES,
+        client_name,
+        client_version,
+        user,
+        password,
+        database,
+        metadata,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_hello_versioned(
+    writer: &mut impl Write,
+    protocol: u32,
+    min_protocol: u32,
+    capabilities: WireCapabilities,
     flags: u8,
     client_name: &str,
     client_version: &str,
@@ -598,9 +693,9 @@ pub fn write_hello_with_flags(
     let agent_len = length(metadata.client_agent, "Client agent")?;
     let user_len = length(user, "User")?;
     let password_len = length(password, "Password")?;
-    let mut body = Vec::with_capacity(65 + user.len() + password.len() + database.len());
+    let mut body = Vec::with_capacity(84 + user.len() + password.len() + database.len());
     body.push(REQUEST_HELLO);
-    body.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+    body.extend_from_slice(&protocol.to_be_bytes());
     body.push(flags);
     body.extend_from_slice(&version_len);
     body.extend_from_slice(client_version.as_bytes());
@@ -617,7 +712,17 @@ pub fn write_hello_with_flags(
     body.extend_from_slice(user.as_bytes());
     body.extend_from_slice(&password_len);
     body.extend_from_slice(password.as_bytes());
-    body.extend_from_slice(database.as_bytes());
+    if protocol >= 24 {
+        let db_len = length(database, "Database")?;
+        body.extend_from_slice(&db_len);
+        body.extend_from_slice(database.as_bytes());
+        body.extend_from_slice(&min_protocol.to_be_bytes());
+        body.extend_from_slice(&capabilities.bits().to_be_bytes());
+        // Zero TLV extension pairs in protocol v24; reserved for forward-compatible additions.
+        body.extend_from_slice(&0u16.to_be_bytes());
+    } else {
+        body.extend_from_slice(database.as_bytes());
+    }
     write_parts(writer, &[&body], ErrorCode::RequestTooLarge, MAX_FRAME)
 }
 
@@ -786,6 +891,8 @@ pub(super) fn decode_query_settings(
 pub const NODE_STATUS_VERSION: u8 = 1;
 /** Flag bit in [`NodeStatusPayload`]: this server is currently read-only. */
 pub const NODE_STATUS_FLAG_READONLY: u8 = 0x01;
+/** Flag bit in [`NodeStatusPayload`]: this server is draining for graceful shutdown or upgrade. */
+pub const NODE_STATUS_FLAG_DRAINING: u8 = 0x02;
 
 /** Extensible status payload returned in response to [`REQUEST_NODE_STATUS`]. */
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -793,9 +900,10 @@ pub struct NodeStatusPayload {
     pub free_bytes: u64,
     pub total_bytes: u64,
     pub readonly: bool,
+    pub draining: bool,
     pub node_id: String,
     pub server_version: String,
-    /** Forward-compatible extension key/value pairs (e.g. zone, cpu_load). */
+    /** Forward-compatible extension key/value pairs (e.g. zone, protocol/cluster versions). */
     pub extra: Vec<(String, String)>,
 }
 
@@ -808,11 +916,13 @@ pub fn node_status_response(status: &NodeStatusPayload) -> Vec<u8> {
     payload.push(NODE_STATUS_VERSION);
     payload.extend_from_slice(&status.free_bytes.to_be_bytes());
     payload.extend_from_slice(&status.total_bytes.to_be_bytes());
-    let flags = if status.readonly {
-        NODE_STATUS_FLAG_READONLY
-    } else {
-        0
-    };
+    let mut flags = 0u8;
+    if status.readonly {
+        flags |= NODE_STATUS_FLAG_READONLY;
+    }
+    if status.draining {
+        flags |= NODE_STATUS_FLAG_DRAINING;
+    }
     payload.push(flags);
     push_short_str(&mut payload, &status.node_id);
     push_short_str(&mut payload, &status.server_version);
@@ -855,6 +965,7 @@ pub fn decode_node_status(body: &[u8]) -> Option<NodeStatusPayload> {
         free_bytes,
         total_bytes,
         readonly: (flags & NODE_STATUS_FLAG_READONLY) != 0,
+        draining: (flags & NODE_STATUS_FLAG_DRAINING) != 0,
         node_id,
         server_version,
         extra,
@@ -862,67 +973,113 @@ pub fn decode_node_status(body: &[u8]) -> Option<NodeStatusPayload> {
 }
 
 /**
- * Build the success response to a [`REQUEST_HELLO`]: [`STATUS_OK`],
- * [`PROTOCOL_VERSION`], `max_message_size`, the length-prefixed `server_version`,
- * and `database`.
- *
- * # Panics
- *
- * When `server_version` is longer than 65535 bytes; it is the server's own release
- * string, a few bytes long.
- *
- * # Examples
- *
- * ```text
- * hello_response("0.1.0", "default", 16 * 1024 * 1024)
- *     -> 00  00 00 00 06  01 00 00 00  00 05 "0.1.0"  "default"
- * ```
+ * Build a success response to [`REQUEST_HELLO`] using the current [`PROTOCOL_VERSION`]
+ * and [`WireCapabilities::CURRENT`].
  */
+#[cfg(test)]
 pub fn hello_response(server_version: &str, database: &str, max_message_size: u32) -> Vec<u8> {
-    let length = u16::try_from(server_version.len()).expect("a release string is short");
-    let mut payload = Vec::with_capacity(11 + server_version.len() + database.len());
+    hello_response_negotiated(
+        PROTOCOL_VERSION,
+        WireCapabilities::CURRENT,
+        None,
+        server_version,
+        database,
+        max_message_size,
+    )
+}
+
+/**
+ * Build a version-negotiated success response to [`REQUEST_HELLO`].
+ *
+ * When `negotiated_protocol < 24` (e.g. legacy v23 clients/peers), emits the exact
+ * legacy wire layout so existing v23 decoders parse it without modification. When
+ * `negotiated_protocol >= 24`, emits length-prefixed `database`, the negotiated
+ * capability mask, the optional active `cluster_version`, and a forward-compatible TLV
+ * extension count.
+ */
+pub fn hello_response_negotiated(
+    negotiated_protocol: u32,
+    capabilities: WireCapabilities,
+    cluster_version: Option<ClusterVersion>,
+    server_version: &str,
+    database: &str,
+    max_message_size: u32,
+) -> Vec<u8> {
+    let ver_len = u16::try_from(server_version.len()).unwrap_or(u16::MAX);
+    let ver_bytes = &server_version.as_bytes()[..usize::from(ver_len)];
+    let mut payload = Vec::with_capacity(32 + ver_bytes.len() + database.len());
     payload.push(STATUS_OK);
-    payload.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+    payload.extend_from_slice(&negotiated_protocol.to_be_bytes());
     payload.extend_from_slice(&max_message_size.to_be_bytes());
-    payload.extend_from_slice(&length.to_be_bytes());
-    payload.extend_from_slice(server_version.as_bytes());
-    payload.extend_from_slice(database.as_bytes());
+    payload.extend_from_slice(&ver_len.to_be_bytes());
+    payload.extend_from_slice(ver_bytes);
+    if negotiated_protocol >= 24 {
+        let db_len = u16::try_from(database.len()).unwrap_or(u16::MAX);
+        let db_bytes = &database.as_bytes()[..usize::from(db_len)];
+        payload.extend_from_slice(&db_len.to_be_bytes());
+        payload.extend_from_slice(db_bytes);
+        payload.extend_from_slice(&capabilities.bits().to_be_bytes());
+        let cv_text = cluster_version.map(|v| v.to_string()).unwrap_or_default();
+        push_short_str(&mut payload, &cv_text);
+        // Zero TLV extension pairs in protocol v24; reserved for forward-compatible additions.
+        payload.extend_from_slice(&0u16.to_be_bytes());
+    } else {
+        payload.extend_from_slice(database.as_bytes());
+    }
     payload
 }
 
 /**
  * Decode the body of a successful hello response (everything after the
- * [`STATUS_OK`] byte).
- *
- * # Returns
- *
- * The server's protocol version, release, and database name, or `None` when the
- * body is truncated or not UTF-8.
- *
- * # Examples
- *
- * ```text
- * decode_hello(b"\x00\x00\x00\x06\x01\x00\x00\x00\x00\x050.1.0default")
- *     -> Some(ServerHello {
- *         protocol: 6, max_message_size: 16 * 1024 * 1024,
- *         version: "0.1.0", database: "default"
- *     })
- * ```
+ * [`STATUS_OK`] byte), supporting both legacy v23 and negotiated v24+ layouts.
  */
 pub fn decode_hello(body: &[u8]) -> Option<ServerHello<'_>> {
     let (protocol, body) = body.split_first_chunk::<4>()?;
+    let protocol = u32::from_be_bytes(*protocol);
     let (max_message_size, body) = body.split_first_chunk::<4>()?;
     let max_message_size = u32::from_be_bytes(*max_message_size);
     if (max_message_size as usize) < MIN_FRAME {
         return None;
     }
     let (length, body) = body.split_first_chunk::<2>()?;
-    let (version, database) = body.split_at_checked(usize::from(u16::from_be_bytes(*length)))?;
+    let (version, rest) = body.split_at_checked(usize::from(u16::from_be_bytes(*length)))?;
+    let version = std::str::from_utf8(version).ok()?;
+    if protocol < 24 {
+        return Some(ServerHello {
+            protocol,
+            max_message_size,
+            version,
+            database: std::str::from_utf8(rest).ok()?,
+            capabilities: WireCapabilities::default_for_protocol(protocol),
+            cluster_version: None,
+        });
+    }
+    let (db_len, rest) = rest.split_first_chunk::<2>()?;
+    let (database, rest) = rest.split_at_checked(usize::from(u16::from_be_bytes(*db_len)))?;
+    let database = std::str::from_utf8(database).ok()?;
+    let (cap_bits, rest) = rest.split_first_chunk::<8>()?;
+    let capabilities = WireCapabilities::from_bits(u64::from_be_bytes(*cap_bits));
+    let (cv_len, rest) = rest.split_first_chunk::<2>()?;
+    let (cv_bytes, mut rest) = rest.split_at_checked(usize::from(u16::from_be_bytes(*cv_len)))?;
+    let cv_text = std::str::from_utf8(cv_bytes).ok()?;
+    let cluster_version = if cv_text.is_empty() {
+        None
+    } else {
+        Some(ClusterVersion::parse_str(cv_text).ok()?)
+    };
+    let (ext_count, tail) = rest.split_first_chunk::<2>()?;
+    rest = tail;
+    for _ in 0..u16::from_be_bytes(*ext_count) {
+        let _k = read_short_str(&mut rest)?;
+        let _v = read_short_str(&mut rest)?;
+    }
     Some(ServerHello {
-        protocol: u32::from_be_bytes(*protocol),
+        protocol,
         max_message_size,
-        version: std::str::from_utf8(version).ok()?,
-        database: std::str::from_utf8(database).ok()?,
+        version,
+        database,
+        capabilities,
+        cluster_version,
     })
 }
 
@@ -1186,9 +1343,11 @@ pub(super) fn decode_hello_request(body: &[u8]) -> Result<Request<'_>, Error> {
         .split_first_chunk::<4>()
         .ok_or_else(|| invalid("invalid hello request"))?;
     let protocol = u32::from_be_bytes(*protocol);
-    if protocol != PROTOCOL_VERSION {
+    if protocol < MIN_PROTOCOL_VERSION {
         return Ok(Request::Hello {
             protocol,
+            min_protocol: protocol,
+            capabilities: WireCapabilities::EMPTY,
             flags: 0,
             client_version: "",
             client_name: "",
@@ -1249,11 +1408,45 @@ pub(super) fn decode_hello_request(body: &[u8]) -> Result<Request<'_>, Error> {
     let (password_len, body) = body
         .split_first_chunk::<2>()
         .ok_or_else(|| invalid("invalid hello request"))?;
-    let (password, database) = body
+    let (password, rest) = body
         .split_at_checked(u16::from_be_bytes(*password_len) as usize)
         .ok_or_else(|| invalid("invalid hello request"))?;
+
+    let (database, min_protocol, capabilities) = if protocol >= 24 {
+        let (db_len, rest) = rest
+            .split_first_chunk::<2>()
+            .ok_or_else(|| invalid("invalid hello request"))?;
+        let (database, rest) = rest
+            .split_at_checked(u16::from_be_bytes(*db_len) as usize)
+            .ok_or_else(|| invalid("invalid hello request"))?;
+        let (min_proto_bytes, rest) = rest
+            .split_first_chunk::<4>()
+            .ok_or_else(|| invalid("invalid hello request"))?;
+        let min_protocol = u32::from_be_bytes(*min_proto_bytes);
+        let (cap_bytes, rest) = rest
+            .split_first_chunk::<8>()
+            .ok_or_else(|| invalid("invalid hello request"))?;
+        let capabilities = WireCapabilities::from_bits(u64::from_be_bytes(*cap_bytes));
+        let (ext_count_bytes, mut tail) = rest
+            .split_first_chunk::<2>()
+            .ok_or_else(|| invalid("invalid hello request"))?;
+        for _ in 0..u16::from_be_bytes(*ext_count_bytes) {
+            let _k = read_short_str(&mut tail).ok_or_else(|| invalid("invalid hello request"))?;
+            let _v = read_short_str(&mut tail).ok_or_else(|| invalid("invalid hello request"))?;
+        }
+        (database, min_protocol, capabilities)
+    } else {
+        (
+            rest,
+            protocol,
+            WireCapabilities::default_for_protocol(protocol),
+        )
+    };
+
     Ok(Request::Hello {
         protocol,
+        min_protocol,
+        capabilities,
         flags,
         client_version,
         client_name,

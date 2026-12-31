@@ -66,12 +66,16 @@ pub struct NodeStatusInfo {
     pub free_bytes: u64,
     pub total_bytes: u64,
     pub readonly: bool,
+    pub draining: bool,
     pub node_id: String,
     pub server_version: String,
     pub epoch: u64,
     pub applied_lsn: u64,
     pub lag_ms: u64,
     pub replication_state: String,
+    pub protocol_version: u32,
+    pub min_cluster_version: String,
+    pub max_cluster_version: String,
 }
 
 /** An open streaming formatted `INSERT` session targeting one remote node. */

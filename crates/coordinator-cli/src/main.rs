@@ -208,6 +208,7 @@ fn main() -> ExitCode {
         } => daemon::stop(db, config, timeout, force),
         Command::Status { db, config } => daemon::status(db, config),
         Command::Reload { db, config } => daemon::reload(db, config),
+        Command::Drain { db, config } => daemon::drain(db, config),
         Command::Ping {
             target,
             timeout_secs,

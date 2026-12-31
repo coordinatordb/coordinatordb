@@ -534,6 +534,8 @@ error_codes! {
     TooManyUnexpectedDataParts = 2003, "TOO_MANY_UNEXPECTED_DATA_PARTS";
     /** A backup manifest has an unsupported format or version, malformed JSON, a missing referenced file, or a size/CRC32C checksum mismatch. */
     BackupCorrupted = 2004, "BACKUP_CORRUPTED";
+    /** A persistent database or table file was written by an incompatible newer or retired CoordinatorDB format version. */
+    IncompatibleFormatVersion = 2005, "INCOMPATIBLE_FORMAT_VERSION";
 
     // 3000–3999: input/output.
 
@@ -591,6 +593,10 @@ error_codes! {
     AccountDisabled = 5013, "ACCOUNT_DISABLED";
     /** A server-side pinned search snapshot lease expired or was evicted before Phase-2 locator fetch. */
     SearchSnapshotExpired = 5014, "SEARCH_SNAPSHOT_EXPIRED";
+    /** A native client or cluster peer advertised a wire protocol version outside the supported range. */
+    IncompatibleProtocolVersion = 5015, "INCOMPATIBLE_PROTOCOL_VERSION";
+    /** Cluster upgrade finalization or a version-gated operation cannot proceed until all cluster nodes upgrade. */
+    ClusterUpgradeBlocked = 5016, "CLUSTER_UPGRADE_BLOCKED";
 
     // 6000–6999: resource limits.
 
@@ -875,6 +881,9 @@ mod tests {
         (6013, "TOO_MANY_CONCURRENT_QUERIES"),
         (6014, "READ_ROWS_LIMIT_EXCEEDED"),
         (6015, "RESULT_ROWS_LIMIT_EXCEEDED"),
+        (2005, "INCOMPATIBLE_FORMAT_VERSION"),
+        (5015, "INCOMPATIBLE_PROTOCOL_VERSION"),
+        (5016, "CLUSTER_UPGRADE_BLOCKED"),
     ];
 
     #[test]

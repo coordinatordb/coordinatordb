@@ -261,6 +261,37 @@ impl SqlEngine {
                     })?
                     .reload_tls();
             }
+            SystemAction::UpgradeClusterFinalize { target } => {
+                let parsed = target
+                    .as_deref()
+                    .map(coordinator_types::ClusterVersion::parse_str)
+                    .transpose()?;
+                let _ = self
+                    .metastore_admin
+                    .as_ref()
+                    .and_then(|a| a.upgrade())
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::UnsupportedFeature,
+                            "SYSTEM UPGRADE CLUSTER FINALIZE requires cluster Raft metastore to be enabled",
+                        )
+                    })?
+                    .finalize_cluster_upgrade(parsed)?;
+                return Ok(());
+            }
+            SystemAction::Drain => {
+                return self
+                    .reload_admin
+                    .as_ref()
+                    .and_then(|a| a.upgrade())
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::UnsupportedFeature,
+                            "SYSTEM DRAIN is supported only on a running CoordinatorDB server",
+                        )
+                    })?
+                    .drain_node();
+            }
             SystemAction::FlushAsyncInsertQueue => {
                 if let Some(table) = table {
                     let db = self.alter_target_db(table)?;
@@ -349,7 +380,9 @@ impl SqlEngine {
             | SystemAction::DropFilesystemCache { .. }
             | SystemAction::SyncStorageMetadata { .. }
             | SystemAction::ReloadConfig
-            | SystemAction::ReloadTls => unreachable!("handled above"),
+            | SystemAction::ReloadTls
+            | SystemAction::UpgradeClusterFinalize { .. }
+            | SystemAction::Drain => unreachable!("handled above"),
         }
 
         Ok(())

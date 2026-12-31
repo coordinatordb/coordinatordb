@@ -54,7 +54,7 @@ Every reload validates the entire configuration and pre-opens all target files b
 | `<native><max_message_size>` | `<http><enabled>`, `<host>`, `<port>`, `<playground><enabled>` |
 | `<logger>` (`<level>`, `<console_level>`, `<format>`, `<log>`, `<errorlog>`, `<size>`, `<count>`) | `<storage>` (`data_dir`, disks, volumes, policies, PITR journal) |
 | `<security>` (`<audit_log>`, `<audit_log_size>`, `<audit_log_count>`) | `<limits><io_threads>`, `<query_workers>` |
-| `<limits><max_server_memory>`, `<max_clients>`, `<max_running_queries>`, `<max_query_time_sec>`, `<max_sort_memory>`, `<max_group_by_memory>`, `<shutdown_drain_ms>` | `<cache>`, `<background>`, `<client_history>`, `<query_log>`, `<async_insert>`, `<backups>`, `<cluster>` |
+| `<limits><max_server_memory>`, `<max_clients>`, `<max_running_queries>`, `<max_query_time_sec>`, `<max_sort_memory>`, `<max_group_by_memory>`, `<shutdown_drain_ms>`, `<shutdown_handover_timeout_ms>` | `<cache>`, `<background>`, `<client_history>`, `<query_log>`, `<async_insert>`, `<backups>`, `<cluster>` |
 | `<http><playground><max_upload_size>`, `<http><sessions>` | `<metrics><prometheus><enabled>`, `<host>`, `<port>`, `<path>` |
 | `<metrics><collect_connections>`, `<metrics><prometheus><require_auth>`, `<include_tables>` | — |
 
@@ -193,7 +193,7 @@ All server-wide settings live under `<coordinator>` in `config.xml` (unknown tag
 | `<native>` | `<host>` (`127.0.0.1`), `<port>` (`24700`), `<max_message_size>` (`16M`), `<tls><enabled>/<certificate>/<private_key>` | [Server Setup](../../server/setup.mdx), [Security](../security/overview.mdx) |
 | `<http>` | `<enabled>` (`true`), `<host>` (`127.0.0.1`, loopback-only), `<port>` (`24702`), `<playground><enabled>/<max_upload_size>` (`1G`), `<sessions><default_timeout>/<max_timeout>/<max_sessions>` (`60`/`3600`/`1024`) | [HTTP API](../../server/http-api.mdx), [Playground](../../server/playground.mdx) |
 | `<security>` | `<audit_log>`, `<audit_log_size>` (`100M`), `<audit_log_count>` (`10`) | [Security](../security/overview.mdx), [Logging](../logging.mdx) |
-| `<limits>` | `<max_server_memory>`, `<max_clients>`, `<max_running_queries>`, `<max_query_time_sec>`, `<max_sort_memory>`, `<max_group_by_memory>`, `<io_threads>`, `<query_workers>` | [Limits](../limits.mdx), [Server Setup](../../server/setup.mdx) |
+| `<limits>` | `<max_server_memory>`, `<max_clients>`, `<max_running_queries>`, `<max_query_time_sec>`, `<max_sort_memory>`, `<max_group_by_memory>`, `<io_threads>`, `<query_workers>`, `<shutdown_drain_ms>`, `<shutdown_handover_timeout_ms>` | [Limits](../limits.mdx), [Rolling Upgrades](../../cluster/rolling-upgrades.mdx) |
 | `<cache>` | `<part_cache_size>` (`64M`), `<uncompressed_cache_size>` (`0`) | [Out-of-Memory](../performance/out-of-memory.mdx) |
 | `<background>` | `<threads>` (`16`), `<tasks_per_thread>` (`2`) | [Server Setup](../../server/setup.mdx) |
 | `<metrics>` | `<collect_connections>` (`true`), `<prometheus><enabled>` (`false`), `<host>` (`127.0.0.1`), `<port>` (`24703`), `<path>` (`/metrics`), `<require_auth>` (`false`), `<include_tables>` (`false`) | [Prometheus Metrics](../metrics.mdx), [Server Setup](../../server/setup.mdx) |

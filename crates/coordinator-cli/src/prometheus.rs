@@ -25,6 +25,7 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::Response;
 use coordinator::{AccessStore, ConnectionSource, Error, ErrorCode, ServerContext};
+use coordinator_cluster::NodeCoordinator;
 use coordinator_files::DiskType;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -85,6 +86,7 @@ pub(crate) struct PrometheusState {
     pub(crate) access: Arc<AccessStore>,
     pub(crate) health: Arc<ServerHealth>,
     pub(crate) metastore: Option<Arc<MetastoreHost>>,
+    pub(crate) nodes: Option<Arc<NodeCoordinator>>,
     pub(crate) connections: Arc<Connections>,
     pub(crate) admission: Admission,
     pub(crate) auth_counters: Arc<ServerAuthCounters>,
@@ -724,6 +726,93 @@ pub(crate) fn render_metrics(state: &PrometheusState) -> String {
         enc.sample_f64(
             "coordinatordb_tls_certificate_not_after_timestamp_seconds",
             not_after as f64,
+        );
+    }
+
+    let handover = state.health.handover_metrics().snapshot();
+    enc.begin_family(
+        "coordinatordb_shutdown_handover_total",
+        MetricType::Counter,
+        "Total proactive Raft leader and shard primary handover attempts during graceful drain or shutdown.",
+    );
+    enc.sample_u64_labeled(
+        "coordinatordb_shutdown_handover_total",
+        &[("kind", "raft"), ("outcome", "ok")],
+        handover.raft_ok,
+    );
+    enc.sample_u64_labeled(
+        "coordinatordb_shutdown_handover_total",
+        &[("kind", "raft"), ("outcome", "skipped")],
+        handover.raft_skipped,
+    );
+    enc.sample_u64_labeled(
+        "coordinatordb_shutdown_handover_total",
+        &[("kind", "raft"), ("outcome", "failed")],
+        handover.raft_failed,
+    );
+    enc.sample_u64_labeled(
+        "coordinatordb_shutdown_handover_total",
+        &[("kind", "shard"), ("outcome", "ok")],
+        handover.shard_ok,
+    );
+    enc.sample_u64_labeled(
+        "coordinatordb_shutdown_handover_total",
+        &[("kind", "shard"), ("outcome", "skipped")],
+        handover.shard_skipped,
+    );
+    enc.sample_u64_labeled(
+        "coordinatordb_shutdown_handover_total",
+        &[("kind", "shard"), ("outcome", "failed")],
+        handover.shard_failed,
+    );
+
+    if let Some(metastore) = &state.metastore {
+        let (active, target, upgrade_state, meta_mixed) = metastore.upgrade_metrics_snapshot();
+        let topo_mixed = state.nodes.as_ref().is_some_and(|n| n.has_mixed_versions());
+        enc.begin_family(
+            "coordinatordb_cluster_version_info",
+            MetricType::Gauge,
+            "Active and target cluster compatibility version during rolling upgrades (always 1).",
+        );
+        enc.sample_u64_labeled(
+            "coordinatordb_cluster_version_info",
+            &[
+                ("active", &active),
+                ("target", &target),
+                ("state", upgrade_state),
+            ],
+            1,
+        );
+        enc.begin_family(
+            "coordinatordb_cluster_mixed_versions",
+            MetricType::Gauge,
+            "Whether cluster nodes currently report mixed binary or compatibility versions (1) or are uniform (0).",
+        );
+        enc.sample_u64(
+            "coordinatordb_cluster_mixed_versions",
+            u64::from(meta_mixed || topo_mixed),
+        );
+    } else if let Some(nodes) = &state.nodes {
+        enc.begin_family(
+            "coordinatordb_cluster_mixed_versions",
+            MetricType::Gauge,
+            "Whether cluster nodes currently report mixed binary or compatibility versions (1) or are uniform (0).",
+        );
+        enc.sample_u64(
+            "coordinatordb_cluster_mixed_versions",
+            u64::from(nodes.has_mixed_versions()),
+        );
+    }
+
+    if let Some(nodes) = &state.nodes {
+        enc.begin_family(
+            "coordinatordb_cluster_dag_mixed_version_fallbacks_total",
+            MetricType::Counter,
+            "Total distributed multi-stage DAG queries routed to Level-2 fallback during mixed-version rolling upgrades.",
+        );
+        enc.sample_u64(
+            "coordinatordb_cluster_dag_mixed_version_fallbacks_total",
+            nodes.dag_mixed_version_fallbacks(),
         );
     }
 
@@ -2166,6 +2255,7 @@ mod tests {
             access: AccessStore::new_in_memory(),
             health,
             metastore: None,
+            nodes: None,
             connections: Connections::new(true),
             admission: Admission {
                 connections: crate::server::Counter::new_connections(64),
@@ -2221,6 +2311,7 @@ mod tests {
         assert_eq!(seen_help, seen_type);
         assert!(seen_type.contains("coordinatordb_build_info"));
         assert!(seen_type.contains("coordinatordb_server_ready"));
+        assert!(seen_type.contains("coordinatordb_shutdown_handover_total"));
         assert!(seen_type.contains("coordinatordb_config_reloads_total"));
         assert!(seen_type.contains("coordinatordb_config_last_reload_success"));
         assert!(seen_type.contains("coordinatordb_config_last_reload_timestamp_seconds"));

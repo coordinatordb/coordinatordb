@@ -71,15 +71,40 @@ pub trait MetastoreAdmin: Send + Sync {
 
     /** Gracefully transfer Raft metastore leadership (`SYSTEM STEP DOWN METASTORE`). */
     fn step_down_metastore(&self) -> Result<()>;
+
+    /**
+     * Atomically finalize the cluster compatibility version via Raft consensus
+     * (`SYSTEM UPGRADE CLUSTER FINALIZE [TO '<major>.<minor>']`).
+     */
+    fn finalize_cluster_upgrade(
+        &self,
+        _target: Option<coordinator_types::ClusterVersion>,
+    ) -> Result<coordinator_types::ClusterVersion> {
+        Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            "SYSTEM UPGRADE CLUSTER FINALIZE requires cluster Raft metastore to be enabled",
+        ))
+    }
 }
 
-/** Server-owned live configuration and TLS reload hooks invoked by `SYSTEM RELOAD` statements. */
+/** Server-owned live configuration and TLS reload hooks invoked by `SYSTEM RELOAD` and `SYSTEM DRAIN` statements. */
 pub trait ReloadAdmin: Send + Sync {
     /** Validate and apply hot-reloadable configuration and TLS changes (`SYSTEM RELOAD CONFIG`). */
     fn reload_config(&self) -> Result<()>;
 
     /** Validate and hot-reload native TLS certificates and private key (`SYSTEM RELOAD TLS`). */
     fn reload_tls(&self) -> Result<()>;
+
+    /**
+     * Mark this server draining (`/readyz` -> `503`) and proactively transfer Raft/shard
+     * leadership (`SYSTEM DRAIN`) in preparation for a zero-downtime rolling restart.
+     */
+    fn drain_node(&self) -> Result<()> {
+        Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            "SYSTEM DRAIN is supported only on a running CoordinatorDB server",
+        ))
+    }
 }
 
 /** Shared late-bound holder for [`ReloadAdmin`] controls. */

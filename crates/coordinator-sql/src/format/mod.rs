@@ -156,6 +156,22 @@ pub fn format_statement(stmt: &Statement, layout: Layout) -> Option<String> {
         } => {
             w.push("SYSTEM RELOAD TLS");
         }
+        Statement::System {
+            action: crate::ast_stmt::SystemAction::UpgradeClusterFinalize { target },
+            ..
+        } => {
+            w.push("SYSTEM UPGRADE CLUSTER FINALIZE");
+            if let Some(version) = target {
+                w.push(" TO ");
+                w.push(&quote_string(version.as_bytes()));
+            }
+        }
+        Statement::System {
+            action: crate::ast_stmt::SystemAction::Drain,
+            ..
+        } => {
+            w.push("SYSTEM DRAIN");
+        }
         Statement::Explain { options, statement } => {
             let formatted = format_statement(statement, layout)?;
             w.explain_prefix(options);

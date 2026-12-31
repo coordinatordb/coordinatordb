@@ -116,18 +116,18 @@ pub use search::{
 };
 pub use session::{
     NodeStatusPayload, completion_response_with_limit, decode_completion, decode_hello,
-    decode_history, decode_node_status, hello_response, history_append_response,
-    history_response_with_limit, node_status_response, write_completion_request_with_limit,
-    write_hello_with_flags, write_hello_with_metadata, write_history_append_with_limit,
-    write_history_load_with_limit, write_import_with_limit, write_insert_data, write_insert_end,
-    write_insert_with_limit, write_node_status, write_query_settings_with_limit,
-    write_query_stream_settings_with_limit, write_query_stream_with_limit, write_query_with_limit,
-    write_shard_insert_with_limit, write_shard_query_stream_with_limit,
-    write_shard_query_with_limit,
+    decode_history, decode_node_status, hello_response_negotiated, history_append_response,
+    history_response_with_limit, negotiate_protocol, node_status_response,
+    write_completion_request_with_limit, write_hello_v23_with_flags, write_hello_with_flags,
+    write_hello_with_metadata, write_history_append_with_limit, write_history_load_with_limit,
+    write_import_with_limit, write_insert_data, write_insert_end, write_insert_with_limit,
+    write_node_status, write_query_settings_with_limit, write_query_stream_settings_with_limit,
+    write_query_stream_with_limit, write_query_with_limit, write_shard_insert_with_limit,
+    write_shard_query_stream_with_limit, write_shard_query_with_limit,
 };
 #[cfg(test)]
 pub use session::{
-    completion_response, write_completion_request, write_deallocate_with_limit,
+    completion_response, hello_response, write_completion_request, write_deallocate_with_limit,
     write_execute_with_limit, write_prepare_with_limit, write_query, write_query_params_with_limit,
 };
 pub(crate) use wire::{binary_size, message_size};
@@ -138,7 +138,7 @@ pub use wire::{
 #[cfg(test)]
 pub use wire::{error_response, write_frame};
 
-use coordinator::{Error, ErrorCode, QueryParams};
+use coordinator::{ClusterVersion, Error, ErrorCode, QueryParams, WireCapabilities};
 use coordinator_cluster::{
     DagStageScatterRequest, DagStageStreamRequest, FetchByLocatorRequest, SearchScatterRequest,
     SearchTermStatsRequest, ShardBackupRequest, ShardRestoreRequest, ShufflePrepareRequest,
@@ -151,25 +151,28 @@ pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 pub const MIN_FRAME: usize = 1024;
 
 /**
- * The protocol version this build speaks. It changes whenever a frame layout or the
- * meaning of a kind or status byte changes; client and server must speak the same
- * version. Version 22 adds distributed hybrid search inter-node RPCs over
- * [`HELLO_FLAG_LOCAL_ONLY`] ([`REQUEST_SEARCH_TERM_STATS`], [`REQUEST_SEARCH_SCATTER`],
- * [`REQUEST_FETCH_BY_LOCATOR`], [`REQUEST_SEARCH_RELEASE_SNAPSHOT`]) and `Float64`
- * query setting wire encoding.
+ * Oldest native wire protocol version this build accepts during rolling upgrades.
  *
- * Version 23 adds end-user [`coordinator::ExecutionIdentity`] propagation across
- * inter-node shard RPCs ([`REQUEST_SHARD_QUERY`], [`REQUEST_SHARD_QUERY_STREAM`],
- * [`REQUEST_SHARD_INSERT`], [`REQUEST_DAG_STAGE_SCATTER`], [`REQUEST_DAG_STAGE_STREAM`],
- * [`REQUEST_TX_QUERY`], [`REQUEST_TX_QUERY_STREAM`], [`REQUEST_TX_INSERT`],
- * [`REQUEST_SEARCH_SCATTER`]) so row policies and settings profiles are enforced
- * identically on remote shards.
- *
- * Keep the error response layout (see [`error_response`]) in every later version:
- * a server refuses a hello of another version with an error response, and the
- * client can print that refusal only if it can still read it.
+ * Version 23 is the CoordinatorDB 0.1.49 protocol (with end-user
+ * [`coordinator::ExecutionIdentity`] propagation on inter-node shard RPCs). Accepting
+ * `[MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION]` lets existing 0.1.49 clients and cluster
+ * peers interoperate cleanly with 0.1.50+ nodes during zero-downtime rolling upgrades.
  */
-pub const PROTOCOL_VERSION: u32 = 23;
+pub const MIN_PROTOCOL_VERSION: u32 = 23;
+
+/**
+ * Newest native wire protocol version this build speaks.
+ *
+ * Version 24 adds bidirectional protocol-range negotiation (`min_protocol`, `capabilities`
+ * bitmask, extensible TLV trailers) and `cluster_version` advertisement in HELLO, plus
+ * [`NODE_STATUS_FLAG_DRAINING`] and cluster-version metadata in `REQUEST_NODE_STATUS`.
+ * Peers outside `[MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION]` receive
+ * [`ErrorCode::IncompatibleProtocolVersion`].
+ *
+ * Keep the error response layout (see [`error_response`]) in every later version so
+ * mismatched peers can always decode and display the refusal.
+ */
+pub const PROTOCOL_VERSION: u32 = 24;
 
 /** Maximum allowed byte length of one full-text query string in `REQUEST_SEARCH_TERM_STATS`. */
 pub const MAX_SEARCH_PROBE_QUERY_BYTES: usize = 64 * 1024;
@@ -180,6 +183,8 @@ pub const HELLO_FLAG_LOCAL_ONLY: u8 = 0x01;
 pub const HELLO_FLAG_REPLICATION: u8 = 0x02;
 /** HELLO session flag: open an async Raft metastore RPC session (bypasses SQL worker pool). */
 pub const HELLO_FLAG_METASTORE: u8 = 0x04;
+/** HELLO session flag: payload carries v24+ range negotiation (`min_protocol`, `capabilities`, TLV). */
+pub const HELLO_FLAG_CAPABILITIES: u8 = 0x08;
 
 /** Request kind: run SQL; the rest of the payload is the SQL text. */
 pub const REQUEST_QUERY: u8 = 0;
@@ -584,6 +589,10 @@ pub enum Request<'a> {
      */
     Hello {
         protocol: u32,
+        /** Oldest protocol version accepted by the client (`== protocol` for legacy v23). */
+        min_protocol: u32,
+        /** Capability bitmask advertised by the client (`V23_DEFAULT` for legacy v23). */
+        capabilities: WireCapabilities,
         flags: u8,
         client_version: &'a str,
         client_name: &'a str,
@@ -600,14 +609,18 @@ pub enum Request<'a> {
 /** The body of a successful hello response. The text borrows from the payload. */
 #[derive(Debug, PartialEq)]
 pub struct ServerHello<'a> {
-    /** The protocol version the server speaks. */
+    /** The negotiated protocol version agreed upon by client and server. */
     pub protocol: u32,
     /** The largest frame payload the server accepts and sends. */
     pub max_message_size: u32,
-    /** The server release (`0.1.0`). */
+    /** The server release (`0.1.50`). */
     pub version: &'a str,
     /** The session's selected database name, as accepted by the server. */
     pub database: &'a str,
+    /** Mutually agreed wire capability bitmask (`V23_DEFAULT` for legacy v23 servers). */
+    pub capabilities: WireCapabilities,
+    /** Authoritative active cluster compatibility version advertised by v24+ servers. */
+    pub cluster_version: Option<ClusterVersion>,
 }
 
 /**

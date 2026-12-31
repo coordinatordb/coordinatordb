@@ -133,6 +133,10 @@ All exported metrics use the `coordinatordb_` prefix.
 | `coordinatordb_config_last_reload_success` | Gauge | — | Whether the most recent configuration or TLS reload succeeded (`1`) or failed (`0`). |
 | `coordinatordb_config_last_reload_timestamp_seconds` | Gauge | — | Unix timestamp (seconds) of the most recent successful configuration or TLS reload (`0` before the first reload). |
 | `coordinatordb_tls_certificate_not_after_timestamp_seconds` | Gauge | — | Unix timestamp (seconds) when the active native TLS leaf certificate expires (emitted only when native TLS is enabled). |
+| `coordinatordb_shutdown_handover_total` | Counter | `kind`, `outcome` | Total proactive leadership handover attempts during graceful drain or shutdown by `kind` (`raft` or `shard`) and `outcome` (`ok`, `skipped`, or `failed`). |
+| `coordinatordb_cluster_version_info` | Gauge | `active`, `target`, `state` | Active and target cluster compatibility version during rolling upgrades (constant value `1`; emitted when the Raft metastore is enabled). |
+| `coordinatordb_cluster_mixed_versions` | Gauge | — | Whether cluster nodes currently report mixed binary or compatibility versions (`1`) or are uniform (`0`). |
+| `coordinatordb_cluster_dag_mixed_version_fallbacks_total` | Counter | — | Total multi-stage distributed DAG queries routed to Level-2 streaming fallback while cluster nodes run mixed versions. |
 
 ### 2. OS Process Resources
 

@@ -76,6 +76,7 @@ mod text;
 pub mod time;
 mod value;
 mod vector;
+mod version;
 
 pub use access::{
     ActiveRoleSet, ExecutionIdentity, GrantObjectKind, Privilege, RowPolicyDecision, RowPolicyOp,
@@ -94,6 +95,10 @@ pub use value::{QueryResult, Row, Value, value_bytes};
 pub use vector::{
     VectorIndexDef, VectorMetric, VectorQuantization, vector_distance, vector_metric_uses_f32,
     vector_uses_f32,
+};
+pub use version::{
+    CONTAINER_FORMAT_WINDOW, ClusterVersion, FormatVersionWindow, PART_META_FORMAT_WINDOW,
+    WireCapabilities,
 };
 
 pub use error::{ConstraintKind, Error, Result};

@@ -16,8 +16,81 @@
 use crate::metastore::MetastoreHost;
 use crate::replication::ReplicationService;
 use coordinator_replication::ReplicationState;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+
+/** Explicit sub-phase inside [`LifecyclePhase::Draining`] during zero-downtime rolling restarts. */
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DrainSubPhase {
+    /** Server is not draining. */
+    None = 0,
+    /** Proactively transferring Raft leadership and shard primary ownership to healthy peers. */
+    HandingOverLeadership = 1,
+    /** Waiting for in-flight SQL queries and active 2PC transactions to complete cleanly. */
+    WaitingInFlightQueries = 2,
+    /** Closing listeners, flushing async inserts/logs, and stopping Raft/storage. */
+    ClosingSubsystems = 3,
+}
+
+/** Outcome label recorded for proactive rolling-upgrade leadership handover attempts. */
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HandoverOutcome {
+    Ok,
+    Skipped,
+    Failed,
+}
+
+/** Lock-free Prometheus counters for proactive Raft and shard primary handover attempts. */
+#[derive(Default)]
+pub(crate) struct HandoverMetrics {
+    raft_ok: AtomicU64,
+    raft_skipped: AtomicU64,
+    raft_failed: AtomicU64,
+    shard_ok: AtomicU64,
+    shard_skipped: AtomicU64,
+    shard_failed: AtomicU64,
+}
+
+/** Point-in-time snapshot of [`HandoverMetrics`] exported on `/metrics`. */
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct HandoverMetricsSnapshot {
+    pub(crate) raft_ok: u64,
+    pub(crate) raft_skipped: u64,
+    pub(crate) raft_failed: u64,
+    pub(crate) shard_ok: u64,
+    pub(crate) shard_skipped: u64,
+    pub(crate) shard_failed: u64,
+}
+
+impl HandoverMetrics {
+    pub(crate) fn record_raft(&self, outcome: HandoverOutcome) {
+        match outcome {
+            HandoverOutcome::Ok => self.raft_ok.fetch_add(1, Ordering::Relaxed),
+            HandoverOutcome::Skipped => self.raft_skipped.fetch_add(1, Ordering::Relaxed),
+            HandoverOutcome::Failed => self.raft_failed.fetch_add(1, Ordering::Relaxed),
+        };
+    }
+
+    pub(crate) fn record_shard(&self, outcome: HandoverOutcome) {
+        match outcome {
+            HandoverOutcome::Ok => self.shard_ok.fetch_add(1, Ordering::Relaxed),
+            HandoverOutcome::Skipped => self.shard_skipped.fetch_add(1, Ordering::Relaxed),
+            HandoverOutcome::Failed => self.shard_failed.fetch_add(1, Ordering::Relaxed),
+        };
+    }
+
+    pub(crate) fn snapshot(&self) -> HandoverMetricsSnapshot {
+        HandoverMetricsSnapshot {
+            raft_ok: self.raft_ok.load(Ordering::Relaxed),
+            raft_skipped: self.raft_skipped.load(Ordering::Relaxed),
+            raft_failed: self.raft_failed.load(Ordering::Relaxed),
+            shard_ok: self.shard_ok.load(Ordering::Relaxed),
+            shard_skipped: self.shard_skipped.load(Ordering::Relaxed),
+            shard_failed: self.shard_failed.load(Ordering::Relaxed),
+        }
+    }
+}
 
 /** Explicit lifecycle phase of the running CoordinatorDB server process. */
 #[repr(u8)]
@@ -116,6 +189,8 @@ struct ReadinessSources {
  */
 pub(crate) struct ServerHealth {
     phase: AtomicU8,
+    drain_sub_phase: AtomicU8,
+    handover: HandoverMetrics,
     sources: OnceLock<ReadinessSources>,
 }
 
@@ -124,6 +199,8 @@ impl ServerHealth {
     pub(crate) fn new() -> Self {
         Self {
             phase: AtomicU8::new(LifecyclePhase::Starting as u8),
+            drain_sub_phase: AtomicU8::new(DrainSubPhase::None as u8),
+            handover: HandoverMetrics::default(),
             sources: OnceLock::new(),
         }
     }
@@ -131,6 +208,21 @@ impl ServerHealth {
     /** Current explicit lifecycle phase. */
     pub(crate) fn phase(&self) -> LifecyclePhase {
         LifecyclePhase::from_u8(self.phase.load(Ordering::Acquire))
+    }
+
+    /** Return whether this server has entered [`LifecyclePhase::Draining`]. */
+    pub(crate) fn is_draining(&self) -> bool {
+        self.phase() == LifecyclePhase::Draining
+    }
+
+    /** Advance the explicit [`DrainSubPhase`] for diagnostics during rolling shutdown. */
+    pub(crate) fn set_drain_sub_phase(&self, sub: DrainSubPhase) {
+        self.drain_sub_phase.store(sub as u8, Ordering::Release);
+    }
+
+    /** Access lock-free proactive handover counters exported on `/metrics`. */
+    pub(crate) fn handover_metrics(&self) -> &HandoverMetrics {
+        &self.handover
     }
 
     /**
