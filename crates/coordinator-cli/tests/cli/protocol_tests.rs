@@ -108,14 +108,14 @@ fn server_refuses_sessions_without_a_matching_hello() {
 
     let mut socket = server.raw_socket();
     let peer = socket.local_addr().unwrap();
-    let (status, body) = hello(&mut socket, PROTOCOL_VERSION + 1);
+    let other = 99u32;
+    let (status, body) = hello(&mut socket, other);
     assert_eq!(status, 1);
-    let other = PROTOCOL_VERSION + 1;
     let expected = format!(
-        "CoordinatorDB::Exception [code=5001 name=PROTOCOL_ERROR]: \
-         unsupported protocol version {other} (the server speaks {PROTOCOL_VERSION})"
+        "CoordinatorDB::Exception [code=5015 name=INCOMPATIBLE_PROTOCOL_VERSION]: \
+         unsupported protocol version {other} (client min {other}; server supports 23..=24)"
     );
-    assert_eq!(error_of(&body), (5001, expected.clone()));
+    assert_eq!(error_of(&body), (5015, expected.clone()));
     assert_eq!(server.handler_error(), format!("{expected} (from {peer})"));
     assert_closed(socket);
 
@@ -561,10 +561,9 @@ fn client_reports_what_a_server_answers_to_its_hello() {
     other.extend_from_slice(&[0, 5]);
     other.extend_from_slice(b"9.9.9data");
     let address = fake_server(Some(other));
-    let expected = format!(
-        "CoordinatorDB::Exception [code=5001 name=PROTOCOL_ERROR]: \
-         the server speaks protocol version 99, this client speaks {PROTOCOL_VERSION}\n"
-    );
+    let expected = "CoordinatorDB::Exception [code=5015 name=INCOMPATIBLE_PROTOCOL_VERSION]: \
+         the server speaks protocol version 99, this client supports 23..=24\n"
+        .to_owned();
     assert_eq!(query_against(&address), (Some(1), expected));
 
     // A response that breaks the protocol: an unknown status byte.
