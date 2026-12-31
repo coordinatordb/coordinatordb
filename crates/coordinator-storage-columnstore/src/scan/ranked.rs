@@ -1,9 +1,27 @@
-use super::*;
-use coordinator_expr::{EvalExpr, SortKey};
-use coordinator_storage::{RankTraversal, RankVisitor, RankedScan, RowAddress, ScanRequest};
-use coordinator_types::Collation;
 use std::borrow::Cow;
-use std::sync::OnceLock;
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+use std::ops::Range;
+use std::sync::{Arc, OnceLock};
+
+use coordinator_catalog::SkippingIndexKind;
+use coordinator_columns::{Block as ColumnBlock, BlockSchema as ColumnBlockSchema};
+use coordinator_expr::{EvalExpr, SortKey};
+use coordinator_memory::{MemoryTracker, Reservation};
+use coordinator_storage::{RankTraversal, RankVisitor, RankedScan, RowAddress, ScanRequest};
+use coordinator_types::{Collation, DataType, Result, Value};
+use roaring::RoaringTreemap;
+
+use crate::cache::PartSource;
+use crate::key::compare_keys;
+use crate::part::reader::SharedFiles;
+
+use super::addressed::AddressSnapshot;
+use super::cursor::{PartSelection, PartsCursor, TaskLease};
+use super::granule::{GranuleDecision, RankSelection, prepare_granule, scan_block};
+use super::metrics::record_projection_used;
+use super::pruning::{OwnedRange, may_hold, primary_ranges, row_granule_ranges};
+use super::table_block_schema;
 
 struct ProjectedPart {
     id: u128,
@@ -774,8 +792,8 @@ impl RankedScan for RankedParts {
 mod tests {
     use super::*;
     use crate::ColumnStoreEngine;
-    use coordinator_catalog::{ColumnDef, ConstraintDefs, ProjectionDef, StorageBinding};
-    use coordinator_files::MemFiles;
+    use coordinator_catalog::{ColumnDef, ConstraintDefs, ProjectionDef, StorageBinding, TableDef};
+    use coordinator_files::{FileStore, MemFiles};
     use coordinator_storage::{EngineState, ReadCtx, StorageEngine, WriteCtx};
     use coordinator_types::table_data_path;
 
