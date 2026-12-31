@@ -668,3 +668,149 @@ fn constants<T>(expr: &EvalExpr, read: impl Fn(&Value) -> Option<T>) -> Option<V
         _ => None,
     }
 }
+
+/** Evaluate arithmetic lambdas on fixed arrays of source columns. Each array position
+is a column, so a reduction needs one running result per input row. */
+pub(super) fn fixed_array_reduction(
+    expr: &EvalExpr,
+    count: bool,
+    ty: &DataType,
+    block: &Block,
+    ctx: &mut dyn EvalContext,
+) -> Result<Option<Column>> {
+    let EvalExpr::HigherOrderFunc {
+        kernel,
+        args,
+        lambdas,
+        ..
+    } = expr
+    else {
+        return Ok(None);
+    };
+    let [lambda] = lambdas.as_slice() else {
+        return Ok(None);
+    };
+    let Some((name, _, _)) = kernel.signature() else {
+        return Ok(None);
+    };
+    // A first-match search may skip later elements. Only evaluate all positions
+    // together when the comparison has no conversion or execution errors.
+    let first_index = count
+        && name.eq_ignore_ascii_case("array_first_index")
+        && matches!(&lambda.body, EvalExpr::Compare { call, .. }
+            if call.arg_types().iter().all(|ty| number_kind(ty).is_some()));
+    if !(first_index || name.eq_ignore_ascii_case(if count { "array_count" } else { "array_map" }))
+    {
+        return Ok(None);
+    }
+    let simple_argument =
+        |expr: &EvalExpr| matches!(expr, EvalExpr::Literal(_) | EvalExpr::Column(_));
+    let simple_body = match &lambda.body {
+        EvalExpr::Arith {
+            op: ArithmeticOp::Plus | ArithmeticOp::Minus | ArithmeticOp::Multiply,
+            left,
+            right,
+            ..
+        }
+        | EvalExpr::Compare { left, right, .. } => simple_argument(left) && simple_argument(right),
+        _ => false,
+    };
+    if !lambda.deterministic
+        || !simple_body
+        || (count
+            && (*ty != DataType::UInt32
+                || !matches!(lambda.return_type, DataType::UInt8 | DataType::Bool)))
+        || (!count && (*ty != DataType::Float64 || lambda.return_type != DataType::Float64))
+    {
+        return Ok(None);
+    }
+    let Some(arrays) = args
+        .iter()
+        .map(|arg| match arg {
+            EvalExpr::Array(items)
+                if items
+                    .iter()
+                    .all(|v| matches!(v, EvalExpr::Column(_) | EvalExpr::Literal(_))) =>
+            {
+                Some(items)
+            }
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    let Some(first) = arrays.first() else {
+        return Ok(None);
+    };
+    if arrays.len() != lambda.parameters || arrays.iter().any(|items| items.len() != first.len()) {
+        return Ok(None);
+    }
+    let mut sums = if count {
+        Vec::new()
+    } else {
+        vec![0.0; block.rows()]
+    };
+    let mut counts = if count {
+        vec![0u64; block.rows()]
+    } else {
+        Vec::new()
+    };
+    for i in 0..first.len() {
+        let mut body = lambda.body.clone();
+        crate::replace_columns(&mut body, &mut |r| {
+            r.checked_sub(lambda.parameter_base)
+                .and_then(|p| arrays.get(p))
+                .map(|items| items[i].clone())
+        });
+        let term = eval_block(&body, &lambda.return_type, block, ctx)?;
+        if count {
+            if let Some((values, selection)) = term.buffer()
+                && let ColumnView::UInt8(mask) = values.view().values
+                && let Some(mask) = match selection {
+                    RowSelection::All => Some(mask),
+                    RowSelection::Range { start, end } => {
+                        Some(&mask[*start as usize..*end as usize])
+                    }
+                    _ => None,
+                }
+            {
+                if first_index {
+                    for (n, &byte) in counts.iter_mut().zip(mask) {
+                        if *n == 0 && byte != 0 {
+                            *n = i as u64 + 1;
+                        }
+                    }
+                } else {
+                    for (n, &byte) in counts.iter_mut().zip(mask) {
+                        *n += u64::from(byte != 0);
+                    }
+                }
+            } else {
+                for (r, n) in counts.iter_mut().enumerate() {
+                    if term.as_u64(r).unwrap_or(0) != 0 {
+                        if !first_index {
+                            *n += 1;
+                        } else if *n == 0 {
+                            *n = i as u64 + 1;
+                        }
+                    }
+                }
+            }
+        } else if let Some(values) = dense_f64(&term) {
+            for (sum, &value) in sums.iter_mut().zip(values) {
+                *sum += value;
+            }
+        } else {
+            for (r, sum) in sums.iter_mut().enumerate() {
+                *sum += term.as_f64(r).expect("Float64 lambda result");
+            }
+        }
+    }
+    let output = if count {
+        ColumnBuffer::from_unsigned(ty, counts)?
+    } else {
+        ColumnBuffer::from_f64(sums)
+    };
+    Ok(Some(Column::new(Arc::new(output))))
+}
