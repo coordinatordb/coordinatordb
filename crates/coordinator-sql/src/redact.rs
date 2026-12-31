@@ -59,195 +59,217 @@ pub fn redact_sql_secrets(sql: &str) -> Cow<'_, str> {
         return Cow::Borrowed(sql);
     }
 
-    let lossy = tokenize_lossy(sql);
-    let tokens = &lossy.tokens;
     let mut replacements: Vec<(usize, usize, Cow<'static, str>)> = Vec::new();
-    let mut i = 0;
-    let mut at_stmt_start = true;
+    let mut offset = 0usize;
     let mut in_backup_or_restore = false;
 
-    while i < tokens.len() {
-        if matches!(tokens[i].kind, TokenKind::Semicolon) {
-            at_stmt_start = true;
-            in_backup_or_restore = false;
-            i += 1;
-            continue;
-        }
+    while offset < sql.len() {
+        let slice = &sql[offset..];
+        let lossy = tokenize_lossy(slice);
+        let tokens = &lossy.tokens;
+        let mut i = 0;
+        let mut at_stmt_start = offset == 0;
 
-        if at_stmt_start {
-            if matches!(tokens[i].kind, TokenKind::Keyword(Keyword::Explain)) {
+        while i < tokens.len() {
+            if matches!(tokens[i].kind, TokenKind::Semicolon) {
+                at_stmt_start = true;
+                in_backup_or_restore = false;
                 i += 1;
-                if i < tokens.len()
-                    && matches!(tokens[i].kind, TokenKind::Keyword(Keyword::Analyze))
-                {
-                    i += 1;
-                }
-                if i < tokens.len() && matches!(tokens[i].kind, TokenKind::LParen) {
-                    i = skip_balanced_parens(tokens, i);
-                }
                 continue;
             }
-            if matches!(tokens[i].kind, TokenKind::Keyword(Keyword::Prepare)) {
-                i += 1;
-                // Skip statement name identifier.
-                if i < tokens.len()
-                    && matches!(
-                        tokens[i].kind,
-                        TokenKind::Ident | TokenKind::QuotedIdent { .. } | TokenKind::Keyword(_)
-                    )
-                {
+
+            if at_stmt_start {
+                if matches!(tokens[i].kind, TokenKind::Keyword(Keyword::Explain)) {
                     i += 1;
-                }
-                // Skip optional `(Type1, Type2, ...)` parameter type list.
-                if i < tokens.len() && matches!(tokens[i].kind, TokenKind::LParen) {
-                    i = skip_balanced_parens(tokens, i);
-                }
-                // Skip `AS`, staying at statement start so `BACKUP` / `RESTORE` is recognized.
-                if i < tokens.len() && matches!(tokens[i].kind, TokenKind::Keyword(Keyword::As)) {
-                    i += 1;
+                    if i < tokens.len()
+                        && matches!(tokens[i].kind, TokenKind::Keyword(Keyword::Analyze))
+                    {
+                        i += 1;
+                    }
+                    if i < tokens.len() && matches!(tokens[i].kind, TokenKind::LParen) {
+                        i = skip_balanced_parens(tokens, i);
+                    }
                     continue;
                 }
-            }
-            if matches!(tokens[i].kind, TokenKind::Ident) {
-                let word = &sql[tokens[i].start..tokens[i].end];
-                if word.eq_ignore_ascii_case("backup") || word.eq_ignore_ascii_case("restore") {
-                    in_backup_or_restore = true;
+                if matches!(tokens[i].kind, TokenKind::Keyword(Keyword::Prepare)) {
+                    i += 1;
+                    // Skip statement name identifier.
+                    if i < tokens.len()
+                        && matches!(
+                            tokens[i].kind,
+                            TokenKind::Ident
+                                | TokenKind::QuotedIdent { .. }
+                                | TokenKind::Keyword(_)
+                        )
+                    {
+                        i += 1;
+                    }
+                    // Skip optional `(Type1, Type2, ...)` parameter type list.
+                    if i < tokens.len() && matches!(tokens[i].kind, TokenKind::LParen) {
+                        i = skip_balanced_parens(tokens, i);
+                    }
+                    // Skip `AS`, staying at statement start so `BACKUP` / `RESTORE` is recognized.
+                    if i < tokens.len() && matches!(tokens[i].kind, TokenKind::Keyword(Keyword::As))
+                    {
+                        i += 1;
+                        continue;
+                    }
                 }
+                if matches!(tokens[i].kind, TokenKind::Ident) {
+                    let word = &slice[tokens[i].start..tokens[i].end];
+                    if word.eq_ignore_ascii_case("backup") || word.eq_ignore_ascii_case("restore") {
+                        in_backup_or_restore = true;
+                    }
+                }
+                at_stmt_start = false;
             }
-            at_stmt_start = false;
-        }
 
-        // Recognize `BACKUP/RESTORE {TABLE|DATABASE|ALL}` even when preceded by log prefixes,
-        // error wrappers (`(in query: BACKUP ...)`), or procedure/`DO` block wrappers.
-        if !in_backup_or_restore
-            && i + 1 < tokens.len()
-            && is_unquoted_ident_eq_any(sql, &tokens[i], &["backup", "restore"])
-            && matches!(
-                tokens[i + 1].kind,
-                TokenKind::Keyword(Keyword::Table | Keyword::Database | Keyword::All)
-            )
-        {
-            in_backup_or_restore = true;
-        }
-
-        // 0. `PASSWORD '<pw>'` and `PASSWORD HASH '<phc>'` in CREATE USER / ALTER USER.
-        if is_unquoted_ident_eq_any(sql, &tokens[i], &["password"]) {
-            if i + 1 < tokens.len() && matches!(tokens[i + 1].kind, TokenKind::Str(_)) {
-                replacements.push((
-                    tokens[i + 1].start,
-                    tokens[i + 1].end,
-                    Cow::Borrowed("'***'"),
-                ));
-                i += 2;
-                continue;
-            }
-            if i + 2 < tokens.len()
-                && is_unquoted_ident_eq_any(sql, &tokens[i + 1], &["hash"])
-                && matches!(tokens[i + 2].kind, TokenKind::Str(_))
+            // Recognize `BACKUP/RESTORE {TABLE|DATABASE|ALL}` even when preceded by log prefixes,
+            // error wrappers (`(in query: BACKUP ...)`), or procedure/`DO` block wrappers.
+            if !in_backup_or_restore
+                && i + 1 < tokens.len()
+                && is_unquoted_ident_eq_any(slice, &tokens[i], &["backup", "restore"])
+                && matches!(
+                    tokens[i + 1].kind,
+                    TokenKind::Keyword(Keyword::Table | Keyword::Database | Keyword::All)
+                )
             {
-                replacements.push((
-                    tokens[i + 2].start,
-                    tokens[i + 2].end,
-                    Cow::Borrowed("'***'"),
-                ));
-                i += 3;
-                continue;
+                in_backup_or_restore = true;
             }
-        }
 
-        // 1. Named `secret_access_key = '...'` and `session_token = '...'` assignments.
-        if i + 2 < tokens.len()
-            && matches!(tokens[i + 1].kind, TokenKind::Eq)
-            && matches!(tokens[i + 2].kind, TokenKind::Str(_))
-        {
-            if is_ident_eq_any(sql, &tokens[i], &["secret_access_key", "session_token"]) {
-                replacements.push((
-                    tokens[i + 2].start,
-                    tokens[i + 2].end,
-                    Cow::Borrowed("'***'"),
-                ));
-                i += 3;
-                continue;
-            }
-            if in_backup_or_restore
-                && is_ident_eq_any(sql, &tokens[i], &["base_backup"])
-                && let TokenKind::Str(inner) = &tokens[i + 2].kind
-                && let Cow::Owned(redacted_inner) = redact_destination_text(inner)
-            {
-                replacements.push((
-                    tokens[i + 2].start,
-                    tokens[i + 2].end,
-                    Cow::Owned(quote_string(redacted_inner.as_bytes())),
-                ));
-                i += 3;
-                continue;
-            }
-        }
-
-        // 2. Positional `S3(url, ak, sk[, token])` / `R2(url, ak, sk[, token])` inside BACKUP / RESTORE.
-        if in_backup_or_restore
-            && i + 1 < tokens.len()
-            && is_unquoted_ident_eq_any(sql, &tokens[i], &["s3", "r2"])
-            && matches!(tokens[i + 1].kind, TokenKind::LParen)
-            && let Some((close_idx, secret_spans)) =
-                collect_object_dest_secret_spans(tokens, i + 1, lossy.error_start, sql.len())
-        {
-            for (start, end) in secret_spans {
-                replacements.push((start, end, Cow::Borrowed("'***'")));
-            }
-            i = close_idx + 1;
-            continue;
-        }
-
-        // 3. Recursively redact secrets inside dollar-quoted bodies (`DO $$ ... $$`,
-        //    `CREATE PROCEDURE/FUNCTION ... AS $$ ... $$`).
-        if let TokenKind::Str(inner) = &tokens[i].kind {
-            let raw = &sql[tokens[i].start..tokens[i].end];
-            if raw.starts_with('$')
-                && let Some(close) = raw[1..].find('$')
-            {
-                let tag_len = close + 2;
-                if raw.len() >= tag_len * 2
-                    && raw[..tag_len] == raw[raw.len() - tag_len..]
-                    && let Cow::Owned(redacted_inner) = redact_sql_secrets(inner)
+            // 0. `PASSWORD '<pw>'` and `PASSWORD HASH '<phc>'` in CREATE USER / ALTER USER.
+            if is_unquoted_ident_eq_any(slice, &tokens[i], &["password"]) {
+                if i + 1 < tokens.len() && matches!(tokens[i + 1].kind, TokenKind::Str(_)) {
+                    replacements.push((
+                        offset + tokens[i + 1].start,
+                        offset + tokens[i + 1].end,
+                        Cow::Borrowed("'***'"),
+                    ));
+                    i += 2;
+                    continue;
+                }
+                if i + 2 < tokens.len()
+                    && is_unquoted_ident_eq_any(slice, &tokens[i + 1], &["hash"])
+                    && matches!(tokens[i + 2].kind, TokenKind::Str(_))
                 {
                     replacements.push((
-                        tokens[i].start + tag_len,
-                        tokens[i].end - tag_len,
-                        Cow::Owned(redacted_inner),
+                        offset + tokens[i + 2].start,
+                        offset + tokens[i + 2].end,
+                        Cow::Borrowed("'***'"),
                     ));
-                    i += 1;
+                    i += 3;
                     continue;
                 }
             }
+
+            // 1. Named `secret_access_key = '...'` and `session_token = '...'` assignments.
+            if i + 2 < tokens.len()
+                && matches!(tokens[i + 1].kind, TokenKind::Eq)
+                && matches!(tokens[i + 2].kind, TokenKind::Str(_))
+            {
+                if is_ident_eq_any(slice, &tokens[i], &["secret_access_key", "session_token"]) {
+                    replacements.push((
+                        offset + tokens[i + 2].start,
+                        offset + tokens[i + 2].end,
+                        Cow::Borrowed("'***'"),
+                    ));
+                    i += 3;
+                    continue;
+                }
+                if in_backup_or_restore
+                    && is_ident_eq_any(slice, &tokens[i], &["base_backup"])
+                    && let TokenKind::Str(inner) = &tokens[i + 2].kind
+                    && let Cow::Owned(redacted_inner) = redact_destination_text(inner)
+                {
+                    replacements.push((
+                        offset + tokens[i + 2].start,
+                        offset + tokens[i + 2].end,
+                        Cow::Owned(quote_string(redacted_inner.as_bytes())),
+                    ));
+                    i += 3;
+                    continue;
+                }
+            }
+
+            // 2. Positional `S3(url, ak, sk[, token])` / `R2(url, ak, sk[, token])` inside BACKUP / RESTORE.
+            if in_backup_or_restore
+                && i + 1 < tokens.len()
+                && is_unquoted_ident_eq_any(slice, &tokens[i], &["s3", "r2"])
+                && matches!(tokens[i + 1].kind, TokenKind::LParen)
+                && let Some((close_idx, secret_spans)) =
+                    collect_object_dest_secret_spans(tokens, i + 1, lossy.error_start, slice.len())
+            {
+                for (start, end) in secret_spans {
+                    replacements.push((offset + start, offset + end, Cow::Borrowed("'***'")));
+                }
+                i = close_idx + 1;
+                continue;
+            }
+
+            // 3. Recursively redact secrets inside dollar-quoted bodies (`DO $$ ... $$`,
+            //    `CREATE PROCEDURE/FUNCTION ... AS $$ ... $$`).
+            if let TokenKind::Str(inner) = &tokens[i].kind {
+                let raw = &slice[tokens[i].start..tokens[i].end];
+                if raw.starts_with('$')
+                    && let Some(close) = raw[1..].find('$')
+                {
+                    let tag_len = close + 2;
+                    if raw.len() >= tag_len * 2
+                        && raw[..tag_len] == raw[raw.len() - tag_len..]
+                        && let Cow::Owned(redacted_inner) = redact_sql_secrets(inner)
+                    {
+                        replacements.push((
+                            offset + tokens[i].start + tag_len,
+                            offset + tokens[i].end - tag_len,
+                            Cow::Owned(redacted_inner),
+                        ));
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+
+            i += 1;
         }
 
-        i += 1;
-    }
-
-    // If lexing stopped at an error (for example an unterminated string literal that triggers
-    // `INCOMPLETE_INPUT`) right after `PASSWORD`, `PASSWORD HASH`, `secret_access_key =`,
-    // `session_token =`, or `base_backup =`, redact the remaining tail starting at `err_start`
-    // so truncated credentials never leak into logs or query_log.
-    if let Some(err_start) = lossy.error_start
-        && err_start < sql.len()
-    {
-        let trailing_password = tokens
-            .last()
-            .is_some_and(|tok| is_unquoted_ident_eq_any(sql, tok, &["password"]))
-            || (tokens.len() >= 2
-                && is_unquoted_ident_eq_any(sql, &tokens[tokens.len() - 2], &["password"])
-                && is_unquoted_ident_eq_any(sql, &tokens[tokens.len() - 1], &["hash"]));
-        let trailing_named_secret = tokens.len() >= 2
-            && matches!(tokens[tokens.len() - 1].kind, TokenKind::Eq)
-            && (is_ident_eq_any(
-                sql,
-                &tokens[tokens.len() - 2],
-                &["secret_access_key", "session_token"],
-            ) || (in_backup_or_restore
-                && is_ident_eq_any(sql, &tokens[tokens.len() - 2], &["base_backup"])));
-        if trailing_password || trailing_named_secret {
-            replacements.push((err_start, sql.len(), Cow::Borrowed("'***'")));
+        // If lexing stopped at an error (for example an unterminated string literal that triggers
+        // `INCOMPLETE_INPUT`) right after `PASSWORD`, `PASSWORD HASH`, `secret_access_key =`,
+        // `session_token =`, or `base_backup =`, redact the remaining tail starting at `err_start`
+        // so truncated credentials never leak into logs or query_log.
+        if let Some(err_start) = lossy.error_start
+            && err_start < slice.len()
+        {
+            if replacements
+                .last()
+                .is_some_and(|(_, end, _)| *end >= sql.len())
+            {
+                break;
+            }
+            let trailing_password = tokens
+                .last()
+                .is_some_and(|tok| is_unquoted_ident_eq_any(slice, tok, &["password"]))
+                || (tokens.len() >= 2
+                    && is_unquoted_ident_eq_any(slice, &tokens[tokens.len() - 2], &["password"])
+                    && is_unquoted_ident_eq_any(slice, &tokens[tokens.len() - 1], &["hash"]));
+            let trailing_named_secret = tokens.len() >= 2
+                && matches!(tokens[tokens.len() - 1].kind, TokenKind::Eq)
+                && (is_ident_eq_any(
+                    slice,
+                    &tokens[tokens.len() - 2],
+                    &["secret_access_key", "session_token"],
+                ) || (in_backup_or_restore
+                    && is_ident_eq_any(slice, &tokens[tokens.len() - 2], &["base_backup"])));
+            if trailing_password || trailing_named_secret {
+                replacements.push((offset + err_start, sql.len(), Cow::Borrowed("'***'")));
+                break;
+            }
+            // Non-SQL prefix or log/error wrapper (e.g. `(from 127.0.0.1:53366)` or
+            // `Exception [...]: ...`): advance past the offending character and keep
+            // scanning the remainder so embedded SQL is still redacted.
+            let step = slice[err_start..].chars().next().map_or(1, char::len_utf8);
+            offset += err_start + step;
+        } else {
+            break;
         }
     }
 
@@ -723,5 +745,24 @@ mod tests {
             redact_sql_secrets(trunc_base_backup),
             "BACKUP ALL TO S3('prod', 'inc') SETTINGS base_backup = '***'"
         );
+    }
+
+    #[test]
+    fn redacts_secrets_after_non_sql_log_and_error_prefixes() {
+        let debug_msg = "(from 127.0.0.1:53366)\nSELECT * FROM r2('r2://b/a.parquet', SETTINGS secret_access_key = 'top-secret-value')";
+        assert_eq!(
+            redact_sql_secrets(debug_msg),
+            "(from 127.0.0.1:53366)\nSELECT * FROM r2('r2://b/a.parquet', SETTINGS secret_access_key = '***')"
+        );
+
+        let err_msg = "CoordinatorDB::Exception [code=1012 name=INVALID_ARGUMENT]: r2() with an inline r2:// URL requires SETTINGS account_id = '...' (from 127.0.0.1:53366) (in query: SELECT * FROM r2('r2://b/a.parquet', SETTINGS secret_access_key = 'top-secret-value')) (elapsed: 0.001 sec)";
+        let redacted = redact_sql_secrets(err_msg);
+        assert!(!redacted.contains("top-secret-value"), "{redacted}");
+        assert!(redacted.contains("secret_access_key = '***'"), "{redacted}");
+
+        let prefixed_pw = "2026.12.31 14:42:21.811698 [ 24733 ] {} <Debug> executeQuery: (from 127.0.0.1:53366)\nCREATE USER alice WITH PASSWORD 'hunter2'";
+        let redacted = redact_sql_secrets(prefixed_pw);
+        assert!(!redacted.contains("hunter2"), "{redacted}");
+        assert!(redacted.contains("PASSWORD '***'"), "{redacted}");
     }
 }
