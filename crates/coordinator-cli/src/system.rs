@@ -50,6 +50,26 @@ pub fn local_time(time: SystemTime) -> LocalTime {
 }
 
 /**
+ * Break `time` down in UTC alongside its Unix timestamp in nanoseconds.
+ *
+ * Uses pure calendar arithmetic without `localtime_r`, avoiding C-library
+ * time-zone locks on high-throughput JSON logging paths. A time before 1970 is
+ * clamped to the Unix epoch.
+ *
+ * # Examples
+ *
+ * ```text
+ * let (utc, ns) = utc_time(SystemTime::now());
+ * ```
+ */
+pub fn utc_time(time: SystemTime) -> (LocalTime, u128) {
+    let since_epoch = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let mut calendar = utc(since_epoch.as_secs());
+    calendar.microsecond = since_epoch.subsec_micros();
+    (calendar, since_epoch.as_nanos())
+}
+
+/**
  * `seconds` since the epoch in the C library's local time zone, or `None` when
  * `localtime_r` fails (a time outside `time_t` or the C library's year range).
  * The microseconds are left at 0.
@@ -341,6 +361,28 @@ mod tests {
         assert_eq!(
             local_time(UNIX_EPOCH - Duration::from_micros(1)),
             local_time(UNIX_EPOCH)
+        );
+    }
+
+    #[test]
+    fn utc_time_returns_calendar_and_nanoseconds() {
+        let (calendar, ns) = utc_time(UNIX_EPOCH + Duration::new(951_782_400, 123_456_789));
+        assert_eq!(
+            calendar,
+            LocalTime {
+                year: 2000,
+                month: 2,
+                day: 29,
+                hour: 0,
+                minute: 0,
+                second: 0,
+                microsecond: 123_456,
+            }
+        );
+        assert_eq!(ns, 951_782_400_123_456_789);
+        assert_eq!(
+            utc_time(UNIX_EPOCH - Duration::from_micros(1)),
+            utc_time(UNIX_EPOCH)
         );
     }
 

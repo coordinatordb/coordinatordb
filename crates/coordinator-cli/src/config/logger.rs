@@ -2,30 +2,42 @@
 
 use super::{DEFAULT_COUNT, DEFAULT_SIZE, File, name, parse_count, parse_size};
 use crate::CliResult;
-use crate::log::Level;
+use crate::log::{Level, LogFormat};
 use roxmltree::Node;
 use std::path::PathBuf;
 
 /**
- * `<logger>`: which records the server writes to its log files, where, and how the
- * files rotate (see `log::init`). The console gets every record whatever these
- * options say.
+ * `<logger>`: which records the server writes to `stderr` and its log files,
+ * their encoding format, where files live, and how they rotate (see `log::init`).
  */
 #[derive(Debug, PartialEq)]
 pub struct LoggerConfig {
     /**
-     * `<level>`: the least important level written to the files, from `fatal`
-     * (Fatal only) to `debug` (everything, the default). `None` is `none`: no file is
-     * opened or written.
+     * `<level>`: the least important level written to log files and, unless
+     * `<console_level>` overrides it, to `stderr`. Ranges from `fatal` (Fatal only)
+     * to `debug` (everything, the default). `None` is `none`: no files are opened or
+     * written, and `stderr` is silenced unless `<console_level>` enables it.
      */
     pub level: Option<Level>,
     /**
-     * `<log>`: the file that gets every record the level lets through. `None` when
+     * `<console_level>`: optional override for the least important level written to
+     * `stderr`. `None` means omitted (inherit `<level>`); `Some(None)` is `none`
+     * (silence `stderr` while keeping file logging intact); `Some(Some(level))` sets
+     * an explicit console threshold independent of `<level>`.
+     */
+    pub console_level: Option<Option<Level>>,
+    /**
+     * `<format>`: record encoding for both `stderr` and log files (`text` by default,
+     * or `json` for single-line JSON Lines).
+     */
+    pub format: LogFormat,
+    /**
+     * `<log>`: the file that gets every record `<level>` lets through. `None` when
      * the option is left out: no such file is written.
      */
     pub log: Option<PathBuf>,
     /**
-     * `<errorlog>`: the file that gets only the `Error` and `Fatal` records the level
+     * `<errorlog>`: the file that gets only the `Error` and `Fatal` records `<level>`
      * lets through; they reach `log` as well. `None` when the option is left out.
      */
     pub errorlog: Option<PathBuf>,
@@ -35,11 +47,23 @@ pub struct LoggerConfig {
     pub count: usize,
 }
 
+impl LoggerConfig {
+    /**
+     * Effective minimum importance written to `stderr`: `<console_level>` when
+     * explicitly configured, otherwise `<level>`.
+     */
+    pub fn effective_console_level(&self) -> Option<Level> {
+        self.console_level.unwrap_or(self.level)
+    }
+}
+
 impl Default for LoggerConfig {
-    /** Debug level, no files, [`DEFAULT_SIZE`], [`DEFAULT_COUNT`]. */
+    /** Debug level, console inheriting `<level>`, text format, no files, [`DEFAULT_SIZE`], [`DEFAULT_COUNT`]. */
     fn default() -> Self {
         Self {
             level: Some(Level::Debug),
+            console_level: None,
+            format: LogFormat::Text,
             log: None,
             errorlog: None,
             size: DEFAULT_SIZE,
@@ -53,14 +77,16 @@ impl<'a, 'input> File<'a, 'input> {
     pub(super) fn logger(&self, logger: Node<'a, 'input>) -> CliResult<LoggerConfig> {
         self.no_attributes(logger)?;
         let mut config = LoggerConfig::default();
-        let mut seen = [false; 5];
+        let mut seen = [false; 7];
         for option in self.elements(logger)? {
             let slot = match option.tag_name().name() {
                 "level" => 0,
-                "log" => 1,
-                "errorlog" => 2,
-                "size" => 3,
-                "count" => 4,
+                "console_level" => 1,
+                "format" => 2,
+                "log" => 3,
+                "errorlog" => 4,
+                "size" => 5,
+                "count" => 6,
                 _ => {
                     return Err(self.invalid(
                         option,
@@ -83,9 +109,27 @@ impl<'a, 'input> File<'a, 'input> {
                         )
                     })?;
                 }
-                1 => config.log = Some(self.file_path(option, value)?),
-                2 => config.errorlog = Some(self.file_path(option, value)?),
-                3 => {
+                1 => {
+                    config.console_level = Some(parse_level(value).ok_or_else(|| {
+                        self.invalid(
+                            option,
+                            format_args!(
+                                "<console_level> must be none, fatal, error, warning, information, or debug, not \"{value}\""
+                            ),
+                        )
+                    })?);
+                }
+                2 => {
+                    config.format = parse_format(value).ok_or_else(|| {
+                        self.invalid(
+                            option,
+                            format_args!("<format> must be text or json, not \"{value}\""),
+                        )
+                    })?;
+                }
+                3 => config.log = Some(self.file_path(option, value)?),
+                4 => config.errorlog = Some(self.file_path(option, value)?),
+                5 => {
                     config.size = parse_size(value).ok_or_else(|| {
                         self.invalid(
                             option,
@@ -121,6 +165,14 @@ pub(super) fn parse_level(value: &str) -> Option<Option<Level>> {
         "warning" => Some(Some(Level::Warning)),
         "information" => Some(Some(Level::Information)),
         "debug" => Some(Some(Level::Debug)),
+        _ => None,
+    }
+}
+
+pub(super) fn parse_format(value: &str) -> Option<LogFormat> {
+    match value {
+        "text" => Some(LogFormat::Text),
+        "json" => Some(LogFormat::Json),
         _ => None,
     }
 }

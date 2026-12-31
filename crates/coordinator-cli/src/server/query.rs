@@ -117,13 +117,13 @@ pub(super) fn run_query(
     let db = &mut *scoped.db;
     db.begin_query(id, req_client, cancellation);
     // Only the log drops the trailing whitespace; the engine runs the SQL as sent.
-    let logged = coordinator_sql::redact_sql_secrets(sql.trim_end());
-    let logged = logged.as_ref();
-    EXECUTE_QUERY.write(
-        Level::Debug,
-        Some(&id),
-        format_args!("(from {peer})\n{}", KeepLines(logged)),
-    );
+    if EXECUTE_QUERY.is_enabled(Level::Debug) {
+        EXECUTE_QUERY.write(
+            Level::Debug,
+            Some(&id),
+            format_args!("(from {peer})\n{}", KeepLines(sql.trim_end())),
+        );
+    }
     let started = Instant::now();
     let parsed = coordinator_sql::parse(sql);
     let statement = parsed
@@ -237,16 +237,18 @@ pub(super) fn run_query(
             payload
         }
         Err(error) => reject(&error, max_message_size, |line| {
-            EXECUTE_QUERY.write(
-                Level::Error,
-                Some(&id),
-                format_args!(
-                    "{} (from {peer}) (in query: {}) (elapsed: {:.3} sec)",
-                    OneLine(line),
-                    OneLine(logged),
-                    elapsed.as_secs_f64()
-                ),
-            );
+            if EXECUTE_QUERY.is_enabled(Level::Error) {
+                EXECUTE_QUERY.write(
+                    Level::Error,
+                    Some(&id),
+                    format_args!(
+                        "{} (from {peer}) (in query: {}) (elapsed: {:.3} sec)",
+                        OneLine(line),
+                        OneLine(sql.trim_end()),
+                        elapsed.as_secs_f64()
+                    ),
+                );
+            }
         }),
     }
 }
@@ -277,13 +279,13 @@ pub(super) fn run_query_params(
         .as_ref()
         .map(|connection| connection.start_query(id));
     db.begin_query(id, process_client.clone(), cancellation);
-    let logged = coordinator_sql::redact_sql_secrets(sql.trim_end());
-    let logged = logged.as_ref();
-    EXECUTE_QUERY.write(
-        Level::Debug,
-        Some(&id),
-        format_args!("(from {peer})\n{}", KeepLines(logged)),
-    );
+    if EXECUTE_QUERY.is_enabled(Level::Debug) {
+        EXECUTE_QUERY.write(
+            Level::Debug,
+            Some(&id),
+            format_args!("(from {peer})\n{}", KeepLines(sql.trim_end())),
+        );
+    }
     let started = Instant::now();
     let parsed = coordinator_sql::parse(sql);
     let statement = parsed
@@ -402,16 +404,18 @@ pub(super) fn run_query_params(
             payload
         }
         Err(error) => reject(&error, max_message_size, |line| {
-            EXECUTE_QUERY.write(
-                Level::Error,
-                Some(&id),
-                format_args!(
-                    "{} (from {peer}) (in query: {}) (elapsed: {:.3} sec)",
-                    OneLine(line),
-                    OneLine(logged),
-                    elapsed.as_secs_f64()
-                ),
-            );
+            if EXECUTE_QUERY.is_enabled(Level::Error) {
+                EXECUTE_QUERY.write(
+                    Level::Error,
+                    Some(&id),
+                    format_args!(
+                        "{} (from {peer}) (in query: {}) (elapsed: {:.3} sec)",
+                        OneLine(line),
+                        OneLine(sql.trim_end()),
+                        elapsed.as_secs_f64()
+                    ),
+                );
+            }
         }),
     }
 }
@@ -570,13 +574,13 @@ pub(super) fn run_query_stream(
     );
     let db = &mut *scoped.db;
     db.begin_query(id, req_client, cancellation);
-    let logged = coordinator_sql::redact_sql_secrets(sql.trim_end());
-    let logged = logged.as_ref();
-    EXECUTE_QUERY.write(
-        Level::Debug,
-        Some(&id),
-        format_args!("(stream from {peer})\n{}", KeepLines(logged)),
-    );
+    if EXECUTE_QUERY.is_enabled(Level::Debug) {
+        EXECUTE_QUERY.write(
+            Level::Debug,
+            Some(&id),
+            format_args!("(stream from {peer})\n{}", KeepLines(sql.trim_end())),
+        );
+    }
     let started = Instant::now();
     let parsed = coordinator_sql::parse(sql);
     let statement = parsed
@@ -724,16 +728,18 @@ pub(super) fn run_query_stream(
                 ));
             }
             let payload = reject(&error, max_message_size, |line| {
-                EXECUTE_QUERY.write(
-                    Level::Error,
-                    Some(&id),
-                    format_args!(
-                        "{} (from {peer}) (in stream query: {}) (elapsed: {:.3} sec)",
-                        OneLine(line),
-                        OneLine(logged),
-                        elapsed.as_secs_f64()
-                    ),
-                );
+                if EXECUTE_QUERY.is_enabled(Level::Error) {
+                    EXECUTE_QUERY.write(
+                        Level::Error,
+                        Some(&id),
+                        format_args!(
+                            "{} (from {peer}) (in stream query: {}) (elapsed: {:.3} sec)",
+                            OneLine(line),
+                            OneLine(sql.trim_end()),
+                            elapsed.as_secs_f64()
+                        ),
+                    );
+                }
             });
             let _ = out_tx.blocking_send(payload);
             Ok(())

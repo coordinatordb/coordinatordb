@@ -55,6 +55,7 @@
  *   </client_history>
  *   <logger>
  *     <level>debug</level>
+ *     <format>text</format>
  *     <log>logs/coordinator-server.log</log>
  *     <errorlog>logs/coordinator-server.err.log</errorlog>
  *     <size>1000M</size>
@@ -1299,6 +1300,8 @@ pub(super) mod tests {
                 cluster: ClusterConfig::default(),
                 logger: LoggerConfig {
                     level: Some(Level::Debug),
+                    console_level: None,
+                    format: crate::log::LogFormat::Text,
                     log: Some("/etc/coordinator/logs/coordinator-server.log".into()),
                     errorlog: Some("/etc/coordinator/logs/coordinator-server.err.log".into()),
                     size: 1000 << 20,
@@ -1315,6 +1318,9 @@ pub(super) mod tests {
         assert_eq!(logger("").unwrap(), LoggerConfig::default());
         let defaults = LoggerConfig::default();
         assert_eq!(defaults.level, Some(Level::Debug));
+        assert_eq!(defaults.console_level, None);
+        assert_eq!(defaults.effective_console_level(), Some(Level::Debug));
+        assert_eq!(defaults.format, crate::log::LogFormat::Text);
         assert_eq!((defaults.log, defaults.errorlog), (None, None));
         assert_eq!((defaults.size, defaults.count), (100 * 1024 * 1024, 1));
     }
@@ -1585,6 +1591,80 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn console_levels_override_level_when_specified() {
+        for (name, level) in [
+            ("none", None),
+            ("fatal", Some(Level::Fatal)),
+            ("error", Some(Level::Error)),
+            ("warning", Some(Level::Warning)),
+            ("information", Some(Level::Information)),
+            ("debug", Some(Level::Debug)),
+        ] {
+            let parsed = logger(&format!(
+                "<level>information</level><console_level> {name}\n</console_level>"
+            ))
+            .unwrap();
+            assert_eq!(parsed.level, Some(Level::Information));
+            assert_eq!(parsed.console_level, Some(level), "{name}");
+            assert_eq!(parsed.effective_console_level(), level, "{name}");
+        }
+        // Omitting `<console_level>` inherits `<level>`, including `none`.
+        assert_eq!(
+            logger("<level>warning</level>")
+                .unwrap()
+                .effective_console_level(),
+            Some(Level::Warning)
+        );
+        assert_eq!(
+            logger("<level>none</level>")
+                .unwrap()
+                .effective_console_level(),
+            None
+        );
+        for bad in ["Debug", "trace", "info"] {
+            let message = logger_error(&format!("<console_level>{bad}</console_level>"));
+            assert!(
+                message.contains("<console_level> must be none, fatal, "),
+                "{message}"
+            );
+            assert!(
+                message.ends_with(&format!("not \"{bad}\" at 1:22")),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn log_formats_are_text_or_json() {
+        assert_eq!(
+            logger("<format> text </format>").unwrap().format,
+            crate::log::LogFormat::Text
+        );
+        assert_eq!(
+            logger("<format>\njson\n</format>").unwrap().format,
+            crate::log::LogFormat::Json
+        );
+        for bad in ["JSON", "Text", "jsonl", "logfmt", ""] {
+            let message = logger_error(&format!("<format>{bad}</format>"));
+            if bad.is_empty() {
+                assert!(
+                    message.contains("<format> must hold one value"),
+                    "{message}"
+                );
+            } else {
+                assert!(
+                    message.contains("<format> must be text or json"),
+                    "{message}"
+                );
+                assert!(
+                    message.ends_with(&format!("not \"{bad}\" at 1:22")),
+                    "{message}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn sizes_use_binary_units_in_any_case() {
         for (text, bytes) in [
             ("1", 1),
@@ -1684,6 +1764,14 @@ pub(super) mod tests {
             (
                 "<level>debug</level><level>error</level>",
                 "<level> is repeated at 1:42",
+            ),
+            (
+                "<console_level>error</console_level><console_level>debug</console_level>",
+                "<console_level> is repeated at 1:58",
+            ),
+            (
+                "<format>text</format><format>json</format>",
+                "<format> is repeated at 1:43",
             ),
             (
                 "<sise>1K</sise>",

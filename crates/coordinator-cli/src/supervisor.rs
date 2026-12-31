@@ -37,7 +37,7 @@ use crate::daemon::{
 };
 use crate::daemon::{ReadyNotifier, SUPERVISOR_READY_FD_ENV};
 #[cfg(unix)]
-use crate::system::{local_time, thread_id};
+use crate::log::{Level as LogLevel, format_standalone_record};
 use coordinator::{Error, ErrorCode};
 #[cfg(unix)]
 use std::fs::OpenOptions;
@@ -52,7 +52,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 #[cfg(unix)]
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
@@ -258,11 +258,7 @@ fn run_loop(
         }
         match phase {
             SupervisorPhase::Stopping => {
-                log_supervisor(
-                    launch.supervisor_log.as_deref(),
-                    "Information",
-                    "Supervisor stopped.",
-                );
+                log_supervisor(launch, LogLevel::Information, "Supervisor stopped.");
                 return Ok(true);
             }
             SupervisorPhase::InitialStart | SupervisorPhase::Restarting => {
@@ -277,7 +273,7 @@ fn run_loop(
                             return Ok(false);
                         }
                         let reason = format!("cannot spawn server: {}", error.message());
-                        log_supervisor(launch.supervisor_log.as_deref(), "Error", &reason);
+                        log_supervisor(launch, LogLevel::Error, &reason);
                         restarts = restarts.saturating_add(1);
                         last_restart_reason = Some(reason);
                         update_supervisor_state(
@@ -331,8 +327,8 @@ fn run_loop(
                                 notifier.notify_ready(&meta);
                             }
                             log_supervisor(
-                                launch.supervisor_log.as_deref(),
-                                "Information",
+                                launch,
+                                LogLevel::Information,
                                 &format!(
                                     "Supervising CoordinatorDB (pid {}, watchdog every {}s, {} failures -> restart).",
                                     meta.pid,
@@ -342,8 +338,8 @@ fn run_loop(
                             );
                         } else {
                             log_supervisor(
-                                launch.supervisor_log.as_deref(),
-                                "Information",
+                                launch,
+                                LogLevel::Information,
                                 &format!(
                                     "Restarted CoordinatorDB (pid {}, restart #{restarts}).",
                                     meta.pid
@@ -369,8 +365,8 @@ fn run_loop(
                         }
                         let reason = format!("restart failed: {}", error.message());
                         log_supervisor(
-                            launch.supervisor_log.as_deref(),
-                            "Error",
+                            launch,
+                            LogLevel::Error,
                             &format!("{reason}; retrying in {}s.", backoff.as_secs()),
                         );
                         restarts = restarts.saturating_add(1);
@@ -418,8 +414,8 @@ fn run_loop(
                             return Ok(false);
                         }
                         log_supervisor(
-                            launch.supervisor_log.as_deref(),
-                            "Error",
+                            launch,
+                            LogLevel::Error,
                             &format!("{detail}; retrying in {}s.", backoff.as_secs()),
                         );
                         restarts = restarts.saturating_add(1);
@@ -460,8 +456,8 @@ fn run_loop(
                             return Ok(false);
                         }
                         log_supervisor(
-                            launch.supervisor_log.as_deref(),
-                            "Error",
+                            launch,
+                            LogLevel::Error,
                             &format!("{detail}; retrying in {}s.", backoff.as_secs()),
                         );
                         restarts = restarts.saturating_add(1);
@@ -525,8 +521,8 @@ fn run_loop(
                             last_server_meta.as_ref(),
                         );
                         log_supervisor(
-                            launch.supervisor_log.as_deref(),
-                            "Information",
+                            launch,
+                            LogLevel::Information,
                             &format!(
                                 "Received stop signal; stopping CoordinatorDB (pid {child_pid})."
                             ),
@@ -540,8 +536,8 @@ fn run_loop(
                         restarts = restarts.saturating_add(1);
                         last_restart_reason = Some(reason.clone());
                         log_supervisor(
-                            launch.supervisor_log.as_deref(),
-                            "Warning",
+                            launch,
+                            LogLevel::Warning,
                             &format!(
                                 "CoordinatorDB (pid {child_pid}) {reason}; restarting in {}s (restart #{restarts}).",
                                 backoff.as_secs()
@@ -567,8 +563,8 @@ fn run_loop(
                         restarts = restarts.saturating_add(1);
                         last_restart_reason = Some(reason.clone());
                         log_supervisor(
-                            launch.supervisor_log.as_deref(),
-                            "Warning",
+                            launch,
+                            LogLevel::Warning,
                             &format!(
                                 "CoordinatorDB (pid {child_pid}) {reason}; terminating and restarting (restart #{restarts})."
                             ),
@@ -951,12 +947,29 @@ fn update_supervisor_state(
     let _ = guard.update(&meta);
 }
 
-/** Append one engine-formatted log line for `Supervisor` to `log_file` (when configured). */
+/**
+ * Append one `Supervisor` log record to the active log file using the configured
+ * `<logger><format>` and respecting `<logger><level>`.
+ */
 #[cfg(unix)]
-fn log_supervisor(log_file: Option<&Path>, level: &str, message: &str) {
-    let Some(path) = log_file else {
+fn log_supervisor(launch: &SupervisorLaunch, level: LogLevel, message: &str) {
+    let Some(path) = launch.supervisor_log.as_deref() else {
         return;
     };
+    let defaults = crate::config::LoggerConfig::default();
+    let logger = launch
+        .target
+        .config
+        .as_ref()
+        .map_or(&defaults, |c| &c.logger);
+    let threshold = if logger.log.is_some() {
+        logger.level
+    } else {
+        logger.effective_console_level()
+    };
+    if !threshold.is_some_and(|limit| level <= limit) {
+        return;
+    }
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -965,13 +978,8 @@ fn log_supervisor(log_file: Option<&Path>, level: &str, message: &str) {
     let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) else {
         return;
     };
-    let time = local_time(SystemTime::now());
-    let tid = thread_id();
-    let _ = writeln!(
-        file,
-        "{:04}.{:02}.{:02} {:02}:{:02}:{:02}.{:06} [ {tid} ] {{}} <{level}> Supervisor: {message}",
-        time.year, time.month, time.day, time.hour, time.minute, time.second, time.microsecond
-    );
+    let line = format_standalone_record(logger.format, level, "Supervisor", message);
+    let _ = file.write_all(line.as_bytes());
 }
 
 /** Human-readable description of a child `ExitStatus` including Unix signal numbers. */

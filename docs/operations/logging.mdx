@@ -1,6 +1,6 @@
 ---
 title: "Logging"
-description: "Configure server log files, log levels, rotation, and the JSON Lines security audit log."
+description: "Configure server log levels for stderr and files, structured JSON Lines output, log rotation, and the security audit log."
 language: en
 navigation:
   label: "Logging"
@@ -8,11 +8,11 @@ navigation:
 
 # Logging
 
-CoordinatorDB prints server events (startup, client connections, queries, and errors) to the terminal (`stderr`) by default. You can also write logs to disk in `config.xml` and turn on a separate JSON Lines security audit log.
+CoordinatorDB writes server events (startup, client connections, queries, and errors) to `stderr` by default, and can also write them to rotating files on disk. Both `stderr` and log files support human-readable text lines (`text`, default) or structured single-line JSON (`json`) for log collectors such as Loki, Elasticsearch, Datadog, Vector, and Fluent Bit.
 
-> Diagnostic server logs include SQL query text at `debug` and `error` levels. Protect log files accordingly. If you need logs without SQL text or passwords, use the [security audit log](#security-audit-log).
+> Diagnostic server logs include SQL query text at `debug` and `error` levels (with password and cloud-credential literals redacted to `'***'`). Protect log files accordingly. If you need logs without SQL text at all, use the [security audit log](#security-audit-log).
 
-## File Logging
+## Configuring `<logger>`
 
 Add a `<logger>` block to `config.xml` (or generate a starter `config.xml` with `coordinatordb init`):
 
@@ -20,6 +20,7 @@ Add a `<logger>` block to `config.xml` (or generate a starter `config.xml` with 
 <coordinator>
   <logger>
     <level>information</level>
+    <format>text</format>
     <log>logs/coordinator-server.log</log>
     <errorlog>logs/coordinator-server.err.log</errorlog>
     <size>1000M</size>
@@ -28,24 +29,55 @@ Add a `<logger>` block to `config.xml` (or generate a starter `config.xml` with 
 </coordinator>
 ```
 
+For Docker and Kubernetes deployments that ship `stderr` directly to a log collector, omit `<log>` and switch `<format>` to `json`:
+
+```xml
+<coordinator>
+  <logger>
+    <level>information</level>
+    <format>json</format>
+  </logger>
+</coordinator>
+```
+
 Relative paths start from the folder that holds `config.xml`. Missing parent folders are created automatically when the server starts.
 
 ## Log Levels
 
-`<level>` controls how much detail is written to `<log>` and `<errorlog>` (it does not filter terminal output):
+`<level>` controls the minimum severity written to `<log>`, `<errorlog>`, **and `stderr`** (unless `<console_level>` overrides `stderr` separately). Events below both active thresholds are skipped before formatting or secret redaction, avoiding per-query logging overhead in production.
 
-| Level | Written to `<log>` | Written to `<errorlog>` |
+| Level | Written to `stderr` (default) and `<log>` | Written to `<errorlog>` |
 | --- | --- | --- |
-| `none` | Nothing (no files opened) | Nothing |
+| `none` | Nothing (no files opened; `stderr` silent) | Nothing |
 | `fatal` | Fatal errors only | Fatal errors only |
 | `error` | Errors and fatal errors | Errors and fatal errors |
 | `warning` | Warnings, errors, and fatal errors | Errors and fatal errors |
 | `information` | General events, warnings, errors, and fatal errors | Errors and fatal errors |
 | `debug` (default) | Everything, including each query and its elapsed time | Errors and fatal errors |
 
-## Log Format
+### Separating Console and File Levels (`<console_level>`)
 
-Each line contains the local timestamp, thread ID, query ID in `{}` (empty outside a query), level, component name, and message:
+By default, `stderr` inherits `<level>`. Set `<console_level>` when you want different verbosity on `stderr` than in `<log>` / `<errorlog>` — for example, keeping full `debug` records in a rotating file while showing only `warning` and above on `stderr`, or setting `<console_level>none</console_level>` to silence `stderr` completely:
+
+```xml
+<coordinator>
+  <logger>
+    <level>debug</level>
+    <console_level>warning</console_level>
+    <log>logs/coordinator-server.log</log>
+  </logger>
+</coordinator>
+```
+
+`<console_level>` accepts the same values as `<level>`: `none`, `fatal`, `error`, `warning`, `information`, and `debug`.
+
+## Log Formats (`<format>`)
+
+Set `<format>` to `text` (default) or `json`. The chosen format applies uniformly to `stderr`, `<log>`, `<errorlog>`, and background supervisor entries.
+
+### Text Format (`<format>text</format>`)
+
+Each record contains the local timestamp, thread ID, query ID in `{}` (empty outside a query), level, component name, and message:
 
 ```text
 2026.12.12 16:38:08.655244 [ 34484017 ] {} <Information> TCPServer: (from 127.0.0.1:62537) Client connected.
@@ -53,6 +85,26 @@ Each line contains the local timestamp, thread ID, query ID in `{}` (empty outsi
 SELECT * FROM missing_table
 2026.12.12 16:38:08.656789 [ 34484017 ] {efdb32fc-109a-4882-8126-1edf4951c013} <Error> executeQuery: CoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: Unknown table missing_table (from 127.0.0.1:62537) (in query: SELECT * FROM missing_table) (elapsed: 0.001 sec)
 ```
+
+### JSON Lines Format (`<format>json</format>`)
+
+Each record is emitted as one compact, newline-terminated JSON object (multiline SQL statements stay inside the escaped `"message"` string so log shippers never split a record across lines):
+
+```json
+{"timestamp":"2026-12-12T16:38:08.655244Z","timestamp_ns":1797093488655244000,"level":"information","source":"TCPServer","thread_id":34484017,"message":"(from 127.0.0.1:62537) Client connected."}
+{"timestamp":"2026-12-12T16:38:08.655480Z","timestamp_ns":1797093488655480000,"level":"debug","source":"executeQuery","thread_id":34484017,"query_id":"efdb32fc-109a-4882-8126-1edf4951c013","message":"(from 127.0.0.1:62537)\nSELECT * FROM missing_table"}
+{"timestamp":"2026-12-12T16:38:08.656789Z","timestamp_ns":1797093488656789000,"level":"error","source":"executeQuery","thread_id":34484017,"query_id":"efdb32fc-109a-4882-8126-1edf4951c013","message":"CoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: Unknown table missing_table (from 127.0.0.1:62537) (in query: SELECT * FROM missing_table) (elapsed: 0.001 sec)"}
+```
+
+| Field | Present on | Description |
+| --- | --- | --- |
+| `timestamp` | All | UTC timestamp in RFC 3339 format with microsecond precision (`YYYY-MM-DDTHH:MM:SS.ffffffZ`). |
+| `timestamp_ns` | All | Unix timestamp in nanoseconds (matches `<security><audit_log>` for cross-log correlation). |
+| `level` | All | Lowercase severity (`"fatal"`, `"error"`, `"warning"`, `"information"`, or `"debug"`). |
+| `source` | All | Server component name (for example `"Application"`, `"TCPServer"`, `"HTTPServer"`, `"executeQuery"`, or `"Supervisor"`). |
+| `thread_id` | All | Operating-system thread ID. |
+| `query_id` | Query records | Query UUID matching `system.query_log` and `<security><audit_log>`. Omitted outside a query. |
+| `message` | All | Secret-redacted log message. |
 
 ## Log Rotation
 

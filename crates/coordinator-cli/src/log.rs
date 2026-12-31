@@ -1,7 +1,9 @@
 /*!
- * The server log: one record per write, in the line format of the engine
- * server log, on the console (stderr) and in the log files of `<logger>` (see
- * `config`).
+ * The server log: one record per write, on the console (`stderr`) and in the log
+ * files of `<logger>` (see `config`), encoded as either human-readable text or
+ * single-line JSON Lines (`<format>text|json</format>`).
+ *
+ * Text format (default):
  *
  * ```text
  * 2026.10.22 18:44:22.729326 [ 37071306 ] {} <Information> Application: Starting CoordinatorDB 0.1.0
@@ -10,19 +12,22 @@
  * 2026.10.22 18:44:45.093110 [ 37071967 ] {78cd5982-ba08-4b81-b973-d68deb491850} <Debug> executeQuery: Query finished: 1 row in set. Elapsed: 0.001 sec. (from 127.0.0.1:53304)
  * ```
  *
- * The fields, in order: the local time to the microsecond, the id the operating
- * system gives the writing thread (see `system::thread_id`), the query id between
- * braces (empty outside a query; see [`QueryId`]), the level, the source (the part
- * of the server that writes the record), and the message. A message may span lines,
- * such as the SQL of a query start, which keeps its own line breaks; a record ends
- * where the next line starts with a time stamp.
+ * JSON Lines format (`<format>json</format>`):
  *
- * Where a record goes:
+ * ```json
+ * {"timestamp":"2026-10-22T18:44:22.729326Z","timestamp_ns":1792694662729326000,"level":"information","source":"Application","thread_id":37071306,"message":"Starting CoordinatorDB 0.1.0"}
+ * {"timestamp":"2026-10-22T18:44:45.092030Z","timestamp_ns":1792694685092030000,"level":"debug","source":"executeQuery","thread_id":37071967,"query_id":"78cd5982-ba08-4b81-b973-d68deb491850","message":"(from 127.0.0.1:53304)\nSELECT 1 AS connected"}
+ * ```
  *
- * * the console gets every record, whatever the configured level;
- * * after [`init`], the `log` file gets every record at or above the configured
- *   level, and the `errorlog` file gets the `Error` and `Fatal` records among them.
+ * Where a record goes after [`init`]:
  *
+ * * `stderr` gets every record at or above `<console_level>` (which inherits
+ *   `<level>` when omitted);
+ * * `<log>` gets every record at or above `<level>`;
+ * * `<errorlog>` gets the `Error` and `Fatal` records at or above `<level>`.
+ *
+ * Records below both active thresholds return in a single atomic load before
+ * reading the clock, formatting arguments, or running SQL secret redaction.
  * The files are written before the console, so a record seen on the console is
  * already in its files. Each file rotates by size into numbered archives (see
  * [`Destination`]).
@@ -30,7 +35,7 @@
 
 use crate::CliResult;
 use crate::config::LoggerConfig;
-use crate::system::{LocalTime, local_time, thread_id};
+use crate::system::{LocalTime, local_time, thread_id, utc_time};
 pub use coordinator::QueryId;
 use coordinator::{Error, ErrorCode};
 use std::cell::RefCell;
@@ -39,13 +44,27 @@ use std::fmt::{self, Write as _};
 use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::SystemTime;
 
 /**
- * How important a record is; its name is printed between `<` and `>`. The order is
- * importance: `Fatal` is the most important, `Debug` the least, so a configured
- * level lets through every record that compares `<=` to it.
+ * Output encoding for server diagnostic records written to `stderr` and log files.
+ */
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LogFormat {
+    /** Classic human-readable server log lines with local timestamps (default). */
+    #[default]
+    Text,
+    /** One compact RFC 8259 JSON object per line with UTC RFC 3339 and nanosecond timestamps. */
+    Json,
+}
+
+/**
+ * How important a record is; its name is printed between `<` and `>` in text logs
+ * and as a lowercase `"level"` string in JSON logs. The order is importance:
+ * `Fatal` is the most important, `Debug` the least, so a configured threshold lets
+ * through every record that compares `<=` to it.
  */
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
@@ -62,7 +81,7 @@ pub enum Level {
 }
 
 impl Level {
-    /** The name in the record: `Fatal`, `Error`, `Warning`, `Information`, `Debug`. */
+    /** The title-case name used in text records: `Fatal`, `Error`, `Warning`, `Information`, `Debug`. */
     fn name(self) -> &'static str {
         match self {
             Self::Fatal => "Fatal",
@@ -72,14 +91,89 @@ impl Level {
             Self::Debug => "Debug",
         }
     }
+
+    /** The canonical lowercase name used in JSON records and `<logger><level>`. */
+    fn lowercase_name(self) -> &'static str {
+        match self {
+            Self::Fatal => "fatal",
+            Self::Error => "error",
+            Self::Warning => "warning",
+            Self::Information => "information",
+            Self::Debug => "debug",
+        }
+    }
+
+    /** Numeric rank (`1..=5`) used by the lock-free [`MAX_ENABLED_RANK`] fast path (`0` = disabled). */
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Fatal => 1,
+            Self::Error => 2,
+            Self::Warning => 3,
+            Self::Information => 4,
+            Self::Debug => 5,
+        }
+    }
+
+    /** Convert an optional level threshold into a numeric rank (`None` -> `0`). */
+    const fn option_rank(level: Option<Self>) -> u8 {
+        match level {
+            None => 0,
+            Some(level) => level.rank(),
+        }
+    }
+}
+
+/**
+ * Highest numeric [`Level::rank`] accepted by either `stderr` or any configured log file.
+ *
+ * Defaults to `Debug` before [`init`] runs so early startup diagnostics always reach
+ * `stderr`. Updated once by [`init`] with `Release` ordering so disabled levels skip
+ * formatting and secret redaction via a single `Acquire` load.
+ */
+static MAX_ENABLED_RANK: AtomicU8 = AtomicU8::new(Level::Debug.rank());
+
+/**
+ * Return `true` when at least one active destination (`stderr` or a configured log file)
+ * will accept a record at `level`.
+ *
+ * Callers on hot paths (such as per-query `Debug` logging) can check this before
+ * allocating or pre-redacting arguments that would otherwise be discarded.
+ */
+#[inline]
+pub fn is_enabled(level: Level) -> bool {
+    level.rank() <= MAX_ENABLED_RANK.load(Ordering::Acquire)
+}
+
+/** Reusable per-thread scratch buffers so logging performs zero heap allocations once warmed. */
+struct ThreadBuffers {
+    /** Raw formatted message body prior to SQL secret redaction. */
+    message: String,
+    /** Final formatted record (text or JSON) ready for a single `write_all`. */
+    line: String,
+}
+
+impl ThreadBuffers {
+    fn new() -> Self {
+        Self {
+            message: String::with_capacity(KEPT_CAPACITY),
+            line: String::with_capacity(KEPT_CAPACITY),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.message.clear();
+        self.message.shrink_to(KEPT_CAPACITY);
+        self.line.clear();
+        self.line.shrink_to(KEPT_CAPACITY);
+    }
 }
 
 thread_local! {
-    /** The buffer each record of this thread is formatted into, reused between records. */
-    static LINE: RefCell<String> = RefCell::new(String::with_capacity(KEPT_CAPACITY));
+    /** Scratch buffers reused across log records on this thread. */
+    static BUFFERS: RefCell<ThreadBuffers> = RefCell::new(ThreadBuffers::new());
 }
 
-/** The capacity [`LINE`] keeps between records. */
+/** The capacity each thread-local buffer keeps between records. */
 const KEPT_CAPACITY: usize = 4096;
 
 /**
@@ -106,6 +200,12 @@ impl Logger {
         Self { source }
     }
 
+    /** Return `true` if any active destination accepts `level`. */
+    #[inline]
+    pub fn is_enabled(&self, level: Level) -> bool {
+        is_enabled(level)
+    }
+
     /** Write `message` as a [`Level::Fatal`] record outside any query (see [`Logger::write`]). */
     pub fn fatal(&self, message: fmt::Arguments<'_>) {
         self.write(Level::Fatal, None, message);
@@ -127,47 +227,175 @@ impl Logger {
     }
 
     /**
-     * Write one record with the current time and thread: to the log files [`init`]
-     * opened, as their level allows, then to the console.
+     * Write one record with the current time and thread to the active destinations
+     * that accept `level` (log files first, then `stderr`).
      *
-     * The record is formatted once, into this thread's reused buffer, and written to
-     * each destination with one call under that destination's lock, so records of
-     * different threads never interleave. A failed console write is dropped: there
-     * is nowhere else to report it, and a closed stderr must not stop the server. A
-     * failed file write is reported on the console (see [`Destination::write`]).
+     * When `level` is below both the console threshold and the file threshold, returns
+     * immediately without reading the clock, formatting `message`, or running SQL
+     * secret redaction. Otherwise, formats `message`, redacts SQL secrets before
+     * encoding (so JSON escaping remains valid after redaction), renders the record
+     * into this thread's reused buffer, and writes it with one `write_all` per
+     * destination so records from different threads never interleave.
      *
      * # Parameters
      *
      * * `level` - how important the record is.
-     * * `query` - the query the record is about, or `None` (printed as `{}`).
-     * * `message` - the text after `<Source>: `; it may span lines.
+     * * `query` - the query the record is about, or `None`.
+     * * `message` - the text of the record; may span multiple lines.
      */
     pub fn write(&self, level: Level, query: Option<&QueryId>, message: fmt::Arguments<'_>) {
-        LINE.with_borrow_mut(|line| {
-            line.clear();
-            format_record(
-                line,
-                &local_time(SystemTime::now()),
-                thread_id(),
+        if !is_enabled(level) {
+            return;
+        }
+        let (format, write_console, files) = match RUNTIME.get() {
+            Some(runtime) => (
+                runtime.format,
+                runtime.accepts_console(level),
+                runtime.files_for(level),
+            ),
+            None => (LogFormat::Text, true, None),
+        };
+        if !write_console && files.is_none() {
+            return;
+        }
+        let now = SystemTime::now();
+        let tid = thread_id();
+        BUFFERS.with_borrow_mut(|buffers| {
+            buffers.message.clear();
+            // Writing to a `String` cannot fail.
+            let _ = buffers.message.write_fmt(message);
+            let redacted = coordinator_sql::redact_sql_secrets(&buffers.message);
+            buffers.line.clear();
+            format_record_with(
+                &mut buffers.line,
+                format,
+                now,
+                tid,
                 level,
                 query,
                 self.source,
-                message,
+                redacted.as_ref(),
             );
-            let redacted = coordinator_sql::redact_sql_secrets(line);
-            let bytes = redacted.as_bytes();
-            if let Some(files) = FILES.get() {
+            let bytes = buffers.line.as_bytes();
+            if let Some(files) = files {
                 files.write(level, bytes);
             }
-            let _ = io::stderr().lock().write_all(bytes);
-            line.clear();
-            line.shrink_to(KEPT_CAPACITY);
+            if write_console {
+                let _ = io::stderr().lock().write_all(bytes);
+            }
+            buffers.reset();
         });
     }
 }
 
 /**
- * Append one record, with its newline, to `out`.
+ * Append `value` as a quoted JSON string to `out`, escaping `"`, `\`, and every ASCII
+ * control byte (`0x00..=0x1f`) while preserving valid UTF-8.
+ *
+ * Scans raw bytes and copies unescaped spans in bulk so plain ASCII/UTF-8 text is
+ * copied with a single slice append instead of per-character branching.
+ */
+pub(crate) fn write_json_str(out: &mut String, value: &str) {
+    out.push('"');
+    let bytes = value.as_bytes();
+    let mut start = 0;
+    for (index, &byte) in bytes.iter().enumerate() {
+        let escaped = match byte {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            0x08 => Some("\\b"),
+            0x0c => Some("\\f"),
+            0x00..=0x1f => None,
+            _ => continue,
+        };
+        if start < index {
+            out.push_str(&value[start..index]);
+        }
+        if let Some(sequence) = escaped {
+            out.push_str(sequence);
+        } else {
+            // Writing to a `String` cannot fail.
+            let _ = write!(out, "\\u{byte:04x}");
+        }
+        start = index + 1;
+    }
+    if start < value.len() {
+        out.push_str(&value[start..]);
+    }
+    out.push('"');
+}
+
+/**
+ * Format one standalone log record (with SQL secret redaction applied) in `format`.
+ *
+ * Used by auxiliary processes (such as the background watchdog supervisor) so their
+ * entries match the server's configured `<logger><format>`.
+ */
+#[cfg(unix)]
+pub(crate) fn format_standalone_record(
+    format: LogFormat,
+    level: Level,
+    source: &str,
+    message: &str,
+) -> String {
+    let redacted = coordinator_sql::redact_sql_secrets(message);
+    let mut out = String::with_capacity(redacted.len() + 128);
+    format_record_with(
+        &mut out,
+        format,
+        SystemTime::now(),
+        thread_id(),
+        level,
+        None,
+        source,
+        redacted.as_ref(),
+    );
+    out
+}
+
+/**
+ * Format one already-redacted record into `out` according to `format`.
+ *
+ * In `LogFormat::Json` mode uses pure-Rust UTC calendar conversion (`utc_time`),
+ * avoiding `localtime_r` time-zone locks on multi-threaded workloads.
+ */
+#[allow(clippy::too_many_arguments)]
+fn format_record_with(
+    out: &mut String,
+    format: LogFormat,
+    now: SystemTime,
+    thread: u64,
+    level: Level,
+    query: Option<&QueryId>,
+    source: &str,
+    message: &str,
+) {
+    match format {
+        LogFormat::Text => {
+            let time = local_time(now);
+            format_text_record(out, &time, thread, level, query, source, message);
+        }
+        LogFormat::Json => {
+            let (time, timestamp_ns) = utc_time(now);
+            format_json_record(
+                out,
+                &time,
+                timestamp_ns,
+                thread,
+                level,
+                query,
+                source,
+                message,
+            );
+        }
+    }
+}
+
+/**
+ * Append one text-format record, with its trailing newline, to `out`.
  *
  * # Parameters
  *
@@ -180,18 +408,18 @@ impl Logger {
  * # Examples
  *
  * ```text
- * format_record(&mut line, &time, 37071306, Level::Information, None, "Application", format_args!("Ready for connections."));
+ * format_text_record(&mut line, &time, 37071306, Level::Information, None, "Application", "Ready for connections.");
  * // line: "2026.10.22 18:44:22.772922 [ 37071306 ] {} <Information> Application: Ready for connections.\n"
  * ```
  */
-fn format_record(
+fn format_text_record(
     out: &mut String,
     time: &LocalTime,
     thread: u64,
     level: Level,
     query: Option<&QueryId>,
     source: &str,
-    message: fmt::Arguments<'_>,
+    message: &str,
 ) {
     let LocalTime {
         year,
@@ -213,8 +441,74 @@ fn format_record(
     let _ = writeln!(out, "}} <{}> {source}: {message}", level.name());
 }
 
-/** The log files, set once by [`init`]; until then records go to the console only. */
-static FILES: OnceLock<Files> = OnceLock::new();
+/**
+ * Append one single-line JSON Lines record, terminated by `\n`, to `out`.
+ *
+ * Fields emitted: `timestamp` (RFC 3339 UTC with microseconds), `timestamp_ns`
+ * (Unix nanoseconds, matching `<security><audit_log>`), `level` (lowercase),
+ * `source`, `thread_id`, optional `query_id`, and `message`.
+ */
+#[allow(clippy::too_many_arguments)]
+fn format_json_record(
+    out: &mut String,
+    time: &LocalTime,
+    timestamp_ns: u128,
+    thread: u64,
+    level: Level,
+    query: Option<&QueryId>,
+    source: &str,
+    message: &str,
+) {
+    let LocalTime {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        microsecond,
+    } = *time;
+    // Writing to a `String` cannot fail.
+    let _ = write!(
+        out,
+        "{{\"timestamp\":\"{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{microsecond:06}Z\",\
+         \"timestamp_ns\":{timestamp_ns},\"level\":\"{}\",\"source\":",
+        level.lowercase_name()
+    );
+    write_json_str(out, source);
+    let _ = write!(out, ",\"thread_id\":{thread}");
+    if let Some(query) = query {
+        let _ = write!(out, ",\"query_id\":\"{query}\"");
+    }
+    out.push_str(",\"message\":");
+    write_json_str(out, message);
+    out.push_str("}\n");
+}
+
+/** Active logging configuration set once by [`init`]; until then text records go to `stderr` at `Debug`. */
+static RUNTIME: OnceLock<LogRuntime> = OnceLock::new();
+
+/** Immutable logging dispatch state initialized once at server startup. */
+struct LogRuntime {
+    /** Encoding for both `stderr` and log files. */
+    format: LogFormat,
+    /** Least important level written to `stderr`, or `None` when console logging is disabled. */
+    console_level: Option<Level>,
+    /** Configured rotating log files, when `<level>` is not `none` and a file path is set. */
+    files: Option<Files>,
+}
+
+impl LogRuntime {
+    #[inline]
+    fn accepts_console(&self, level: Level) -> bool {
+        self.console_level.is_some_and(|limit| level <= limit)
+    }
+
+    #[inline]
+    fn files_for(&self, level: Level) -> Option<&Files> {
+        self.files.as_ref().filter(|files| level <= files.level)
+    }
+}
 
 /**
  * The log files of `<logger>` and the level they take.
@@ -223,7 +517,7 @@ static FILES: OnceLock<Files> = OnceLock::new();
  * does not delay records that only go to the general log.
  */
 struct Files {
-    /** The least important level written; records below it go to the console only. */
+    /** The least important level written to the files. */
     level: Level,
     /** `<log>`: every record at or above `level`. */
     log: Option<Mutex<Destination>>,
@@ -249,14 +543,15 @@ impl Files {
 }
 
 /**
- * Open the log files `config` names, so that every later record also goes to them.
+ * Configure server log formatting, console filtering, and rotating log files from
+ * `config`.
  *
- * Nothing is opened when the level is `none` or no file is named. For each file the
- * parent directories are created, archives numbered above `<count>` are deleted
- * (so lowering the count takes effect at once), and the file is opened for
- * appending: a restarted server continues the file it left, rotating it when the
- * next record does not fit. Only the first call takes effect; the server makes it
- * once, before its first record.
+ * Always installs `<format>` and `<console_level>` (inheriting `<level>` when
+ * omitted), even when no log files are configured or `<level>` is `none`. When
+ * `<level>` is not `none` and `<log>` or `<errorlog>` is named, parent directories
+ * are created, archives numbered above `<count>` are deleted, and each file is
+ * opened for appending. Only the first successful call takes effect; the server
+ * makes it once before its first record.
  *
  * # Errors
  *
@@ -272,26 +567,38 @@ impl Files {
  * ```text
  * log::init(&config.logger)?;
  * APPLICATION.information(format_args!("Ready for connections."));
- * // also appended to coordinator-server.log
+ * // respects <level>, <console_level>, and <format> across stderr and files
  * ```
  */
 pub fn init(config: &LoggerConfig) -> CliResult<()> {
-    let Some(level) = config.level else {
-        return Ok(());
+    let files = if let Some(level) = config.level {
+        let log = config.log.as_deref().map(resolve).transpose()?;
+        let errorlog = config.errorlog.as_deref().map(resolve).transpose()?;
+        if let (Some(log), Some(errorlog)) = (&log, &errorlog) {
+            check_path_clash("<log>", log, "<errorlog>", errorlog)?;
+        }
+        let open =
+            |path: PathBuf| Destination::open(path, config.size, config.count).map(Mutex::new);
+        let opened = Files {
+            level,
+            log: log.map(open).transpose()?,
+            errorlog: errorlog.map(open).transpose()?,
+        };
+        (opened.log.is_some() || opened.errorlog.is_some()).then_some(opened)
+    } else {
+        None
     };
-    let log = config.log.as_deref().map(resolve).transpose()?;
-    let errorlog = config.errorlog.as_deref().map(resolve).transpose()?;
-    if let (Some(log), Some(errorlog)) = (&log, &errorlog) {
-        check_path_clash("<log>", log, "<errorlog>", errorlog)?;
-    }
-    let open = |path: PathBuf| Destination::open(path, config.size, config.count).map(Mutex::new);
-    let files = Files {
-        level,
-        log: log.map(open).transpose()?,
-        errorlog: errorlog.map(open).transpose()?,
+
+    let console_level = config.effective_console_level();
+    let max_rank =
+        Level::option_rank(console_level).max(files.as_ref().map_or(0, |f| f.level.rank()));
+    let runtime = LogRuntime {
+        format: config.format,
+        console_level,
+        files,
     };
-    if files.log.is_some() || files.errorlog.is_some() {
-        let _ = FILES.set(files);
+    if RUNTIME.set(runtime).is_ok() {
+        MAX_ENABLED_RANK.store(max_rank, Ordering::Release);
     }
     Ok(())
 }
@@ -561,28 +868,29 @@ impl Destination {
 
     /**
      * Report `error` on the console unless a failure is already reported. The
-     * record is formatted into its own buffer and skips the files: this runs inside
-     * [`Logger::write`], which holds the thread's buffer, and the files are what
-     * failed.
+     * record is formatted into its own buffer using the active [`LogFormat`] and
+     * skips the files: this runs inside [`Logger::write`], which holds the thread's
+     * buffer, and the files are what failed.
      */
     fn report(&mut self, what: &str, error: &io::Error) {
         if std::mem::replace(&mut self.failing, true) {
             return;
         }
-        let mut line = String::new();
+        let format = RUNTIME.get().map_or(LogFormat::Text, |r| r.format);
         let error = Error::new(
             ErrorCode::IoError,
             format!("{what} {} {}: {error}", self.kind, self.path.display()),
         );
-        let time = local_time(SystemTime::now());
-        format_record(
+        let mut line = String::with_capacity(256);
+        format_record_with(
             &mut line,
-            &time,
+            format,
+            SystemTime::now(),
             thread_id(),
             Level::Error,
             None,
             self.source,
-            format_args!("{error}"),
+            &error.to_string(),
         );
         let _ = io::stderr().lock().write_all(line.as_bytes());
     }
@@ -682,14 +990,14 @@ mod tests {
         };
         let mut line = String::new();
         let peer = "127.0.0.1:64360";
-        format_record(
+        format_text_record(
             &mut line,
             &time,
             37071967,
             Level::Information,
             None,
             "TCPServer",
-            format_args!("(from {peer}) Client connected."),
+            &format!("(from {peer}) Client connected."),
         );
         assert_eq!(
             line,
@@ -700,20 +1008,170 @@ mod tests {
         // A query record: the id between the braces, the SQL on its own lines.
         let id = QueryId::from_bits(0x78cd_5982_ba08_4b81_b973_d68d_eb49_1850);
         line.clear();
-        format_record(
+        format_text_record(
             &mut line,
             &time,
             22031840,
             Level::Debug,
             Some(&id),
             "executeQuery",
-            format_args!("(from {peer})\nSELECT 1\nFROM t"),
+            &format!("(from {peer})\nSELECT 1\nFROM t"),
         );
         assert_eq!(
             line,
             "2026.01.02 03:04:05.000006 [ 22031840 ] {78cd5982-ba08-4b81-b973-d68deb491850} <Debug> executeQuery: \
              (from 127.0.0.1:64360)\nSELECT 1\nFROM t\n"
         );
+    }
+
+    #[test]
+    fn json_records_are_valid_single_line_json_with_expected_fields() {
+        let time = LocalTime {
+            year: 2026,
+            month: 1,
+            day: 2,
+            hour: 3,
+            minute: 4,
+            second: 5,
+            microsecond: 6,
+        };
+        let timestamp_ns = 1_767_323_045_000_006_000u128;
+
+        // Without query_id: field is omitted rather than null.
+        let mut line = String::new();
+        format_json_record(
+            &mut line,
+            &time,
+            timestamp_ns,
+            37071967,
+            Level::Information,
+            None,
+            "TCPServer",
+            "(from 127.0.0.1:64360) Client connected.",
+        );
+        assert!(line.ends_with('\n'));
+        assert_eq!(line.lines().count(), 1, "{line}");
+        let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(parsed["timestamp"], "2026-01-02T03:04:05.000006Z");
+        assert_eq!(parsed["timestamp_ns"], timestamp_ns as u64);
+        assert_eq!(parsed["level"], "information");
+        assert_eq!(parsed["source"], "TCPServer");
+        assert_eq!(parsed["thread_id"], 37071967);
+        assert!(parsed.get("query_id").is_none());
+        assert_eq!(
+            parsed["message"],
+            "(from 127.0.0.1:64360) Client connected."
+        );
+
+        // With query_id, multiline SQL, quotes, backslashes, and UTF-8.
+        let id = QueryId::from_bits(0x78cd_5982_ba08_4b81_b973_d68d_eb49_1850);
+        line.clear();
+        let message = "(from 127.0.0.1:64360)\nSELECT \"a\\b\", 'привет'\nFROM t";
+        format_json_record(
+            &mut line,
+            &time,
+            timestamp_ns,
+            22031840,
+            Level::Debug,
+            Some(&id),
+            "executeQuery",
+            message,
+        );
+        assert_eq!(
+            line.lines().count(),
+            1,
+            "multiline SQL must stay one JSON line: {line}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(parsed["level"], "debug");
+        assert_eq!(parsed["query_id"], "78cd5982-ba08-4b81-b973-d68deb491850");
+        assert_eq!(parsed["message"], message);
+    }
+
+    #[test]
+    fn write_json_str_escapes_control_characters_and_preserves_utf8() {
+        let mut raw = String::from("a\"b\\c\nd\re\tf\u{0008}g\u{000c}h");
+        for code in 0u8..=0x1f {
+            raw.push(code as char);
+        }
+        raw.push_str("—тест🚀");
+        let mut encoded = String::new();
+        write_json_str(&mut encoded, &raw);
+        let decoded: String = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, raw);
+    }
+
+    #[test]
+    fn standalone_json_record_redacts_sql_secrets_before_escaping() {
+        #[cfg(unix)]
+        {
+            let line = format_standalone_record(
+                LogFormat::Json,
+                Level::Warning,
+                "Supervisor",
+                "CREATE USER alice WITH PASSWORD 'super\"secret'\nnext line",
+            );
+            assert_eq!(line.lines().count(), 1, "{line}");
+            let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(parsed["level"], "warning");
+            assert_eq!(parsed["source"], "Supervisor");
+            let msg = parsed["message"].as_str().unwrap();
+            assert!(!msg.contains("super\"secret"), "{msg}");
+            assert!(msg.contains("PASSWORD '***'"), "{msg}");
+            assert!(msg.contains('\n'), "{msg}");
+        }
+    }
+
+    #[test]
+    fn log_runtime_filters_console_and_files_independently() {
+        let all = [
+            Level::Fatal,
+            Level::Error,
+            Level::Warning,
+            Level::Information,
+            Level::Debug,
+        ];
+        // Console inherits level when console_level is None.
+        let cfg = LoggerConfig {
+            level: Some(Level::Information),
+            ..LoggerConfig::default()
+        };
+        assert_eq!(cfg.effective_console_level(), Some(Level::Information));
+
+        // Explicit console_level overrides file level in both directions.
+        let quiet_console = LoggerConfig {
+            level: Some(Level::Debug),
+            console_level: Some(Some(Level::Warning)),
+            ..LoggerConfig::default()
+        };
+        let runtime = LogRuntime {
+            format: LogFormat::Json,
+            console_level: quiet_console.effective_console_level(),
+            files: Some(Files {
+                level: Level::Debug,
+                log: None,
+                errorlog: None,
+            }),
+        };
+        for level in all {
+            assert_eq!(
+                runtime.accepts_console(level),
+                level <= Level::Warning,
+                "{level:?}"
+            );
+            assert!(runtime.files_for(level).is_some(), "{level:?}");
+        }
+
+        // Silenced console (`none`) rejects every level on stderr.
+        let muted = LogRuntime {
+            format: LogFormat::Text,
+            console_level: None,
+            files: None,
+        };
+        for level in all {
+            assert!(!muted.accepts_console(level), "{level:?}");
+            assert!(muted.files_for(level).is_none(), "{level:?}");
+        }
     }
 
     #[test]
@@ -937,7 +1395,7 @@ mod tests {
             error.message().contains(" must be different files"),
             "{error}"
         );
-        assert!(FILES.get().is_none());
+        assert!(RUNTIME.get().is_none());
         fs::remove_dir_all(&directory).unwrap();
     }
 }
