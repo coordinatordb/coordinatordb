@@ -260,7 +260,7 @@ impl Default for MetricsConfig {
 }
 
 /** The whole configuration file. */
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     /** `<storage>`: data directory, segment sizing, PITR journal, disks, volumes, and policies. */
     pub storage: StorageSection,

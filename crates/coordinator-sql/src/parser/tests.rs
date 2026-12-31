@@ -1532,11 +1532,37 @@ fn system_stop_and_start_merges() {
             table: None
         }
     );
+    assert_eq!(
+        one("SYSTEM RELOAD CONFIG"),
+        Statement::System {
+            action: SystemAction::ReloadConfig,
+            table: None
+        }
+    );
+    assert_eq!(
+        one("SYSTEM RELOAD TLS"),
+        Statement::System {
+            action: SystemAction::ReloadTls,
+            table: None
+        }
+    );
     assert_eq!(parse_code("SYSTEM"), ErrorCode::IncompleteInput);
     assert_eq!(parse_code("SYSTEM STOP"), ErrorCode::IncompleteInput);
     assert_eq!(parse_code("SYSTEM FLUSH"), ErrorCode::IncompleteInput);
+    assert_eq!(parse_code("SYSTEM RELOAD"), ErrorCode::IncompleteInput);
+    assert_eq!(
+        parse_code("SYSTEM RELOAD DICTIONARIES"),
+        ErrorCode::SyntaxError
+    );
+    assert_eq!(
+        parse_code("SYSTEM RELOAD CONFIG extra"),
+        ErrorCode::SyntaxError
+    );
+    assert_eq!(
+        parse_code("SYSTEM RELOAD TLS extra"),
+        ErrorCode::SyntaxError
+    );
     assert_eq!(parse_code("SYSTEM FLUSH CACHES"), ErrorCode::SyntaxError);
-    assert_eq!(parse_code("SYSTEM RELOAD CONFIG"), ErrorCode::SyntaxError);
     assert_eq!(parse_code("SYSTEM STOP FETCHES"), ErrorCode::SyntaxError);
     assert_eq!(parse_code("SYSTEM STOP MERGES t u"), ErrorCode::SyntaxError);
     assert_eq!(

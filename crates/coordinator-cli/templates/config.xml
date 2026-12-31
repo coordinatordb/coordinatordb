@@ -42,10 +42,14 @@
     <max_message_size>16M</max_message_size>
     <!-- Optional native TLS. When enabled, every native client uses tls=true.
          PEM paths start in this file's directory. Playground trusts certificate automatically.
+         Set reload_interval_sec > 0 to poll PEM files for automatic zero-downtime rotation
+         (0 disables polling; certificates also reload via SIGHUP, coordinatordb reload,
+         SYSTEM RELOAD TLS, and SYSTEM RELOAD CONFIG).
     <tls>
       <enabled>true</enabled>
       <certificate>server-cert.pem</certificate>
       <private_key>server-key.pem</private_key>
+      <reload_interval_sec>0</reload_interval_sec>
     </tls>
     -->
   </native>

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 #[derive(Clone)]
 pub(crate) struct Counter {
-    limit: usize,
+    limit: Arc<AtomicUsize>,
     active: Arc<AtomicUsize>,
     rejected: Arc<AtomicU64>,
     count_rejections_on_acquire: bool,
@@ -16,7 +16,7 @@ pub(crate) struct Counter {
 impl Counter {
     pub(crate) fn new_connections(limit: usize) -> Self {
         Self {
-            limit,
+            limit: Arc::new(AtomicUsize::new(limit)),
             active: Arc::new(AtomicUsize::new(0)),
             rejected: Arc::new(AtomicU64::new(0)),
             count_rejections_on_acquire: false,
@@ -25,7 +25,7 @@ impl Counter {
 
     pub(crate) fn new_queries(limit: usize) -> Self {
         Self {
-            limit,
+            limit: Arc::new(AtomicUsize::new(limit)),
             active: Arc::new(AtomicUsize::new(0)),
             rejected: Arc::new(AtomicU64::new(0)),
             count_rejections_on_acquire: true,
@@ -33,7 +33,16 @@ impl Counter {
     }
 
     pub(crate) fn limit(&self) -> usize {
-        self.limit
+        self.limit.load(Ordering::Acquire)
+    }
+
+    /**
+     * Dynamically update this admission limit (`0` = unlimited) for subsequent acquisitions.
+     *
+     * Existing permits remain valid and release normally when dropped.
+     */
+    pub(crate) fn set_limit(&self, limit: usize) {
+        self.limit.store(limit, Ordering::Release);
     }
 
     pub(crate) fn active(&self) -> usize {
@@ -49,7 +58,8 @@ impl Counter {
     }
 
     pub(crate) fn acquire(&self) -> Option<Permit> {
-        if self.limit == 0 {
+        let limit = self.limit.load(Ordering::Acquire);
+        if limit == 0 {
             self.active.fetch_add(1, Ordering::AcqRel);
             return Some(Permit {
                 active: Arc::clone(&self.active),
@@ -58,7 +68,7 @@ impl Counter {
         }
         let mut current = self.active.load(Ordering::Acquire);
         loop {
-            if current >= self.limit {
+            if current >= limit {
                 if self.count_rejections_on_acquire {
                     self.record_rejection();
                 }

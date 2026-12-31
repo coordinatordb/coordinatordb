@@ -10,7 +10,7 @@ use std::path::PathBuf;
  * `<logger>`: which records the server writes to `stderr` and its log files,
  * their encoding format, where files live, and how they rotate (see `log::init`).
  */
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LoggerConfig {
     /**
      * `<level>`: the least important level written to log files and, unless

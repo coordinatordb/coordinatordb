@@ -861,11 +861,22 @@ impl SqlEngine {
             let _ = with_settings(session_base.clone(), request)?;
             validate_settings_against_profile(&profile, request)?;
         }
+        let defaults = self.current_request_defaults();
+        let mut live_session_base = session_base.clone();
+        if !self.overridden_settings.contains("max_query_time") {
+            live_session_base.max_query_time = defaults.max_query_time;
+        }
+        if !self.overridden_settings.contains("max_sort_memory") {
+            live_session_base.max_sort_memory = defaults.max_sort_memory;
+        }
+        if !self.overridden_settings.contains("max_group_by_memory") {
+            live_session_base.max_group_by_memory = defaults.max_group_by_memory;
+        }
         let baseline = apply_profile_defaults_full(
-            session_base.clone(),
+            live_session_base,
             &profile,
             &self.overridden_settings,
-            &self.request_defaults,
+            &defaults,
         )?;
         let applied = if request.is_empty() {
             baseline

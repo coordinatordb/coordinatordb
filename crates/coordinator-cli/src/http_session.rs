@@ -15,7 +15,7 @@ use coordinator_cluster::NodeCoordinator;
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 /** Maximum length of an HTTP `session_id` query parameter. */
@@ -82,7 +82,7 @@ pub(crate) fn validate_session_id(id: &str) -> Result<(), Error> {
 pub(crate) struct HttpSessionStore {
     context: Arc<ServerContext>,
     nodes: Option<Arc<NodeCoordinator>>,
-    config: HttpSessionsConfig,
+    config: RwLock<HttpSessionsConfig>,
     entries: Mutex<HashMap<String, SessionEntry>>,
     active_sessions: AtomicUsize,
 }
@@ -97,10 +97,23 @@ impl HttpSessionStore {
         Arc::new(Self {
             context,
             nodes,
-            config,
+            config: RwLock::new(config),
             entries: Mutex::new(HashMap::new()),
             active_sessions: AtomicUsize::new(0),
         })
+    }
+
+    /** Snapshot the current HTTP sessions configuration. */
+    fn current_config(&self) -> HttpSessionsConfig {
+        self.config
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /** Dynamically update HTTP session limits and timeouts for new sessions. */
+    pub(crate) fn update_config(&self, config: HttpSessionsConfig) {
+        *self.config.write().unwrap_or_else(PoisonError::into_inner) = config;
     }
 
     /** Number of currently tracked stateful HTTP sessions (lock-free atomic read). */
@@ -116,17 +129,18 @@ impl HttpSessionStore {
      * Returns `INVALID_ARGUMENT` when `requested` is `0` or exceeds `max_timeout`.
      */
     pub(crate) fn resolve_timeout(&self, requested: Option<u64>) -> Result<Duration, Error> {
+        let cfg = self.current_config();
         match requested {
-            None => Ok(Duration::from_secs(self.config.default_timeout)),
+            None => Ok(Duration::from_secs(cfg.default_timeout)),
             Some(0) => Err(Error::new(
                 ErrorCode::InvalidArgument,
                 "HTTP session_timeout must be a positive number of seconds",
             )),
-            Some(seconds) if seconds > self.config.max_timeout => Err(Error::new(
+            Some(seconds) if seconds > cfg.max_timeout => Err(Error::new(
                 ErrorCode::InvalidArgument,
                 format!(
                     "HTTP session_timeout ({seconds}s) exceeds maximum allowed ({}s)",
-                    self.config.max_timeout
+                    cfg.max_timeout
                 ),
             )),
             Some(seconds) => Ok(Duration::from_secs(seconds)),
@@ -153,11 +167,12 @@ impl HttpSessionStore {
         requested_timeout: Option<u64>,
         session_check: bool,
     ) -> Result<(SessionReservation, Vec<Connection>), Error> {
+        let cfg = self.current_config();
         let explicit_timeout = match requested_timeout {
             Some(seconds) => Some(self.resolve_timeout(Some(seconds))?),
             None => None,
         };
-        let default_timeout = Duration::from_secs(self.config.default_timeout);
+        let default_timeout = Duration::from_secs(cfg.default_timeout);
         let now = Instant::now();
 
         let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
@@ -212,14 +227,14 @@ impl HttpSessionStore {
             ));
         }
 
-        if map.len() >= self.config.max_sessions {
+        if map.len() >= cfg.max_sessions {
             drop(map);
             self.drop_connections_detached(expired);
             return Err(Error::new(
                 ErrorCode::TooManyConnections,
                 format!(
                     "Too many simultaneous HTTP sessions. Maximum: {}",
-                    self.config.max_sessions
+                    cfg.max_sessions
                 ),
             ));
         }

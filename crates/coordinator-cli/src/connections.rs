@@ -10,13 +10,14 @@ use crate::protocol::ClientMetadata;
 use coordinator::{ClientInfo, ConnectionSource, INTERFACE_HTTP, INTERFACE_TCP, SystemConnection};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /** The open client connections of one `coordinatordb serve` process. */
 pub(crate) struct Connections {
     /** Whether registration and per-query updates are enabled. */
-    enabled: bool,
+    enabled: AtomicBool,
     /** Current rows by their random connection UUID. */
     rows: RwLock<BTreeMap<u128, SystemConnection>>,
 }
@@ -25,14 +26,19 @@ impl Connections {
     /** Create a registry; a disabled one returns no rows and does no per-query work. */
     pub(crate) fn new(enabled: bool) -> Arc<Self> {
         Arc::new(Self {
-            enabled,
+            enabled: AtomicBool::new(enabled),
             rows: RwLock::new(BTreeMap::new()),
         })
     }
 
     /** Whether per-connection tracking (`collect_connections`) is enabled. */
     pub(crate) fn is_enabled(&self) -> bool {
-        self.enabled
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    /** Dynamically enable or disable connection collection on hot config reload. */
+    pub(crate) fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
     }
 
     /**
@@ -80,7 +86,7 @@ impl Connections {
         client: (&str, &str),
         connected_time: u64,
     ) -> Option<ConnectionGuard> {
-        if !self.enabled {
+        if !self.is_enabled() {
             return None;
         }
         let id = QueryId::random().bits();
@@ -118,7 +124,7 @@ impl Connections {
 
 impl ConnectionSource for Connections {
     fn snapshot(&self) -> Vec<SystemConnection> {
-        if !self.enabled {
+        if !self.is_enabled() {
             return Vec::new();
         }
         self.rows

@@ -18,6 +18,7 @@ coordinatordb serve [--addr HOST:PORT | [-h HOST] [-p PORT]] [--path PATH] [--co
 coordinatordb start [--addr HOST:PORT | [-h HOST] [-p PORT]] [--path PATH] [--config PATH] [--timeout SECONDS]
                      [--no-watchdog | --watchdog-interval SECONDS --watchdog-failures COUNT]
 coordinatordb stop [--path PATH] [--config PATH] [--timeout SECONDS] [--force]
+coordinatordb reload [--path PATH] [--config PATH]
 coordinatordb status [--path PATH] [--config PATH]
 coordinatordb ping [--url URL | --addr HOST:PORT [--tcp] | [-h HOST] [-p PORT] [--tcp] | --config PATH [--tcp]] [--timeout SECONDS]
 coordinatordb backup [--path PATH] [--config PATH] --to DIRECTORY
@@ -34,8 +35,8 @@ coordinatordb [--tcp] [CONNECTION_STRING | [-h HOST] [-p PORT]] [--query SQL | -
 
 | Flag | Commands | Default | Description |
 | --- | --- | --- | --- |
-| `--path PATH` | `init`, `serve`, `start`, `stop`, `status`, `backup`, `restore` | — | Target directory for `init`, or database directory (overrides `<storage><data_dir>`). |
-| `--config PATH` | `serve`, `start`, `stop`, `status`, `ping`, `backup`, `restore` | — | Explicit path to `config.xml`. In `ping`, auto-detects HTTP `/ping` when `<http><enabled>` is `true` or native TCP otherwise (or when `--tcp` is passed). |
+| `--path PATH` | `init`, `serve`, `start`, `stop`, `reload`, `status`, `backup`, `restore` | — | Target directory for `init`, or database directory (overrides `<storage><data_dir>`). |
+| `--config PATH` | `serve`, `start`, `stop`, `reload`, `status`, `ping`, `backup`, `restore` | — | Explicit path to `config.xml`. In `ping`, auto-detects HTTP `/ping` when `<http><enabled>` is `true` or native TCP otherwise (or when `--tcp` is passed). |
 | `-h, --host HOST` | `serve`, `start`, `ping`, `client`, query | `127.0.0.1` | Hostname or IP address (IPv6 literals may be unbracketed or bracketed). Overrides `<native><host>` in `serve`/`start` without replacing `<native><port>`. Cannot combine with `--addr`, `--url`, `--config` (in `ping`), or `CONNECTION_STRING`. |
 | `-p, --port PORT` | `serve`, `start`, `ping`, `client`, query | `24700` (`serve`/`start`/`client`/query/`ping --tcp`), `24702` (`ping`) | TCP port (`0`–`65535` in `serve`/`start` where `0` picks an ephemeral port; `1`–`65535` in `ping`, `client`, and query). Overrides `<native><port>` in `serve`/`start` without replacing `<native><host>` or `<http>`. Cannot combine with `--addr`, `--url`, `--config` (in `ping`), or `CONNECTION_STRING`. |
 | `--addr HOST:PORT` | `serve`, `start`, `ping` | `127.0.0.1:24700` | Native TCP listen address for `serve`/`start` (port `0` selects an ephemeral port; does not override `<http>`), or target `HOST:PORT` (port `1`–`65535`) for `ping`. Cannot combine with `-h`/`--host` or `-p`/`--port`. |

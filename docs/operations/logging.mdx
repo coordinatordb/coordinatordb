@@ -114,6 +114,10 @@ CoordinatorDB rotates `<log>` and `<errorlog>` automatically by file size:
 - `<count>` — how many rotated files (`.1`, `.2`, ...) to keep (default `1`). Set `0` to clear the file in place without keeping archives.
 - `<log>` and `<errorlog>` must point to different files.
 
+### Hot-Reloading Logging and External `logrotate`
+
+Sending `SIGHUP`, running `coordinatordb reload`, or executing `SYSTEM RELOAD CONFIG;` reloads `<level>`, `<console_level>`, `<format>`, `<size>`, `<count>`, `<log>`, `<errorlog>`, and `<security><audit_log>` without restarting the server. Even when paths are unchanged, every configured log and audit file is reopened cleanly so external `logrotate` workflows can move files aside and signal `SIGHUP` with zero lost records. Configuration and TLS reload attempts are also recorded as `"event":"reload"` entries in `<security><audit_log>`.
+
 ## Security Audit Log
 
 Add `<audit_log>` inside `<security>` in `config.xml` to record every login attempt and every finished statement as one JSON object per line:

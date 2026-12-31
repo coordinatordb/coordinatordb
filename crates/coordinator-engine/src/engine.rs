@@ -48,6 +48,9 @@ pub struct SqlEngine {
     pub(crate) executor: StreamingExecutor,
     pub(crate) rt: Runtime,
     pub(crate) request_defaults: coordinator_exec::QuerySettings,
+    /** Live server-wide default settings shared with [`ServerContext`] for hot reload. */
+    pub(crate) shared_request_defaults:
+        Option<Arc<std::sync::RwLock<coordinator_exec::QuerySettings>>>,
     pub(crate) overridden_settings: HashSet<String>,
     /**
      * Saved pre-statement session `QuerySettings` while a statement-scoped settings
@@ -82,6 +85,8 @@ pub struct SqlEngine {
     pub(crate) replication_admin: Option<Arc<crate::context::SharedReplicationAdmin>>,
     /** Late-bound server Raft metastore administration controller (absent on standalone/embedded). */
     pub(crate) metastore_admin: Option<Arc<crate::context::SharedMetastoreAdmin>>,
+    /** Late-bound server config/TLS hot-reload controller (absent on embedded connections). */
+    pub(crate) reload_admin: Option<Arc<crate::context::SharedReloadAdmin>>,
     /** Internal server session (`apply_replicated_ddl` / system logs): bypasses replica read-only guard and log emission. */
     pub(crate) bypass_replication_guards: bool,
     /** Skip quota and per-user concurrency accounting on shard-forwarded inter-node requests. */
@@ -428,6 +433,7 @@ impl SqlEngine {
             executor: StreamingExecutor,
             rt,
             request_defaults,
+            shared_request_defaults: None,
             overridden_settings: HashSet::new(),
             statement_session_settings: None,
             maintenance: Vec::new(),
@@ -443,6 +449,7 @@ impl SqlEngine {
             block_private_url_networks: config.block_private_url_networks,
             replication_admin: Some(replication_admin),
             metastore_admin: None,
+            reload_admin: None,
             bypass_replication_guards: false,
             skip_quota_and_concurrency: false,
             defer_batch_governance: false,
@@ -477,7 +484,12 @@ impl SqlEngine {
         let current_name: Arc<str> = Arc::from("default");
         let snapshot = snapshot.in_database(current, Arc::clone(&current_name));
         let session = StorageSession::new(Arc::clone(&shared.registry), Arc::clone(&shared.files));
-        let mut rt = Runtime::with_config(crate::memory::server_memory(), shared.settings.clone());
+        let initial_defaults = shared
+            .settings
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mut rt = Runtime::with_config(crate::memory::server_memory(), initial_defaults.clone());
         rt.set_server_started_at(shared.started_at);
         if let Some(root) = &shared.spill_root {
             rt.set_spill_root(root);
@@ -530,7 +542,8 @@ impl SqlEngine {
             active_roles: ActiveRoleSet::All,
             executor: StreamingExecutor,
             rt,
-            request_defaults: shared.settings.clone(),
+            request_defaults: initial_defaults,
+            shared_request_defaults: Some(Arc::clone(&shared.settings)),
             overridden_settings: HashSet::new(),
             statement_session_settings: None,
             maintenance: Vec::new(),
@@ -555,6 +568,7 @@ impl SqlEngine {
             block_private_url_networks: shared.block_private_url_networks,
             replication_admin: Some(Arc::clone(&shared.replication_admin)),
             metastore_admin: Some(Arc::clone(&shared.metastore_admin)),
+            reload_admin: Some(Arc::clone(&shared.reload_admin)),
             bypass_replication_guards: false,
             skip_quota_and_concurrency: false,
             defer_batch_governance: false,
@@ -626,6 +640,7 @@ impl SqlEngine {
             executor: StreamingExecutor,
             rt,
             request_defaults,
+            shared_request_defaults: None,
             overridden_settings: HashSet::new(),
             statement_session_settings: None,
             maintenance: Vec::new(),
@@ -641,6 +656,7 @@ impl SqlEngine {
             block_private_url_networks: true,
             replication_admin: None,
             metastore_admin: None,
+            reload_admin: None,
             bypass_replication_guards: true,
             skip_quota_and_concurrency: true,
             defer_batch_governance: false,
@@ -1027,7 +1043,8 @@ impl SqlEngine {
         // Keep session base at server defaults; `resolve_statement_base_settings` overlays the
         // live `EffectiveProfile` on every statement so role switches (`SET ROLE`) and profile
         // edits take effect immediately without stale defaults lingering in session state.
-        self.rt.set_query_settings(self.request_defaults.clone());
+        let defaults = self.current_request_defaults();
+        self.rt.set_query_settings(defaults);
         for entry in self.prepared.values_mut() {
             entry.cached_plan = None;
         }
@@ -2316,6 +2333,18 @@ impl SqlEngine {
         self.rt.reset_sequence_session();
     }
 
+    /** Return the current live server-wide default [`QuerySettings`]. */
+    pub(crate) fn current_request_defaults(&self) -> coordinator_exec::QuerySettings {
+        if let Some(shared) = &self.shared_request_defaults {
+            shared
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        } else {
+            self.request_defaults.clone()
+        }
+    }
+
     pub(crate) fn reset_for_request(
         &mut self,
         database: Option<&str>,
@@ -2326,7 +2355,9 @@ impl SqlEngine {
         self.session.abort_statement();
         self.session.end_statement();
         self.session.unpin_snapshot();
-        self.rt.reset_for_request(self.request_defaults.clone());
+        let defaults = self.current_request_defaults();
+        self.request_defaults = defaults.clone();
+        self.rt.reset_for_request(defaults);
         self.input_batch = None;
         self.active_query_log = None;
         self.batch_log = crate::query_log::BatchLogState::Idle;

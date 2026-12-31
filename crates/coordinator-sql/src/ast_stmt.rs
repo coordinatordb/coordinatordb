@@ -519,6 +519,10 @@ pub enum SystemAction {
     DropFilesystemCache { disk: Option<String> },
     /** `SYNC STORAGE METADATA ['<disk>']` (upload remote `_meta/` snapshot for all or one object disk). */
     SyncStorageMetadata { disk: Option<String> },
+    /** `RELOAD CONFIG` (validate and hot-reload reloadable server configuration and TLS certificates). */
+    ReloadConfig,
+    /** `RELOAD TLS` (validate and hot-reload native TLS certificate chain and private key). */
+    ReloadTls,
 }
 
 /**
