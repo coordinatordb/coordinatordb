@@ -26,7 +26,7 @@ coordinator-fileformat = { path = "../coordinator-fileformat" }
 coordinator-files = { path = "../coordinator-files" }
 
 [target.'cfg(unix)'.dependencies]
-libc = { version = "0.2.191", default-features = false }
+libc = { workspace = true }
 
 [dev-dependencies]
 

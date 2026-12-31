@@ -14,17 +14,17 @@ path = "src/lib.rs"
 coordinator-types = { path = "../coordinator-types" }
 coordinator-sql = { path = "../coordinator-sql" }
 coordinator-memory = { path = "../coordinator-memory" }
-flate2 = "1"
-zstd = "0.13"
+flate2 = { workspace = true }
+zstd = { workspace = true }
 rmp = "=0.8.15"
 protobuf = "=3.7.2"
 protobuf-parse = "=3.7.2"
-tempfile = "=3.27.0"
+tempfile = { workspace = true }
 # Pure-Rust spreadsheet and archive readers (XLSX, ZIP, TAR, 7Z).
 calamine = { version = "0.40", default-features = false, features = ["dates"] }
-zip = { version = "9", default-features = false, features = ["deflate", "zstd"] }
-tar = { version = "0.4", default-features = false }
-sevenz-rust2 = { version = "0.27", default-features = false, features = ["bzip2", "deflate"] }
+zip = { workspace = true }
+tar = { workspace = true }
+sevenz-rust2 = { workspace = true }
 
 # RowBinary encode/decode throughput; std only, a plain `fn main`.
 [[bench]]

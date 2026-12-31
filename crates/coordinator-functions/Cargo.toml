@@ -20,20 +20,20 @@ coordinator-columns = { path = "../coordinator-columns" }
 coordinator-arrow = { path = "../coordinator-arrow" }
 coordinator-memory = { path = "../coordinator-memory" }
 # Blocking HTTP(S) transport; response decompression stays in coordinator-fileformat.
-ureq = { version = "=3.5.1", default-features = false, features = ["rustls"] }
-url = "2.5"
+ureq = { workspace = true, features = ["rustls"] }
+url = { workspace = true }
 # The locale collation of `ORDER BY ... COLLATE 'locale'` (`LocaleSortKey`).
 coordinator-collation = { path = "../coordinator-collation" }
 # RFC 4648 Base64 with permissive whitespace and trailing-bit decoding.
-base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
+base64 = { workspace = true, features = ["alloc"] }
 # Standard digest and non-cryptographic hash algorithms; specialized variants stay native.
 md-5 = { version = "0.10.6", default-features = false }
 sha1 = { version = "0.10.6", default-features = false }
-sha2 = { version = "0.10.9", default-features = false }
-siphasher = { version = "1.0.1", default-features = false }
+sha2 = { workspace = true }
+siphasher = { workspace = true }
 twox-hash = { version = "2.1.2", default-features = false, features = ["xxhash64"] }
 # CRC32C used by approximate distinct-count correction.
-crc32c = { version = "0.6.8", default-features = false }
+crc32c = { workspace = true }
 # Pure-Rust geospatial primitives, WKT/GeoJSON codecs, and H3 hexagonal indexing.
 geo = { version = "0.34", default-features = false, features = ["earcut", "spade"] }
 wkt = { version = "0.15", default-features = false, features = ["geo-types"] }
@@ -41,22 +41,22 @@ geojson = { version = "1.0", default-features = false, features = ["geo-types"] 
 h3o = { version = "0.11", default-features = false, features = ["std"] }
 # Pure-Rust IEEE 754 special math functions (`erf`, `erfc`, `tgamma`, `lgamma`, `fmod`, `nextafter`).
 libm = "0.2.16"
-roaring = "0.11.5"
+roaring = { workspace = true }
 rand_pcg = "0.10"
-memchr = "2"
-hashbrown = "0.17"
-itoa = "1"
+memchr = { workspace = true }
+hashbrown = { workspace = true }
+itoa = { workspace = true }
 smallvec = "1"
 
 [target.'cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))'.dependencies]
-sha2 = { version = "0.10.9", default-features = false, features = ["asm"] }
+sha2 = { workspace = true, features = ["asm"] }
 
 [dev-dependencies]
-arrow = { version = "=60.2.0", default-features = false, features = ["ipc", "ipc_compression"] }
-rustls = "0.23"
+arrow = { workspace = true }
+rustls = { workspace = true, default-features = true }
 rcgen = "0.14"
-flate2 = "1"
-zstd = "0.13"
+flate2 = { workspace = true }
+zstd = { workspace = true }
 
 [lints]
 workspace = true

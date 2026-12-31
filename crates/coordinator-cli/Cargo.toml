@@ -36,7 +36,7 @@ coordinator-columns = { path = "../coordinator-columns" }
 coordinator-memory = { path = "../coordinator-memory" }
 coordinator-collation = { path = "../coordinator-collation" }
 coordinator-arrow = { path = "../coordinator-arrow" }
-tempfile = "=3.27.0"
+tempfile = { workspace = true }
 # Line editing, Tab completion, and the history file (see `history`) of the
 # interactive client. Of the default features only `with-file-history` is on, and it
 # adds no crate (it uses only rustyline's own dependencies: memchr, and nix on
@@ -50,27 +50,27 @@ roxmltree = { version = "0.21.1", default-features = false, features = ["std", "
 # axum/tokio accept and serve Native TCP, HTTP, and inter-shard cluster connections;
 # bounded channels keep blocking queries and encoded output outside async I/O threads.
 axum = { version = "0.8.8", default-features = false, features = ["http1", "tokio", "ws"] }
-tokio = { version = "1.48.0", features = ["net", "rt", "rt-multi-thread", "signal", "sync", "time", "io-util"] }
+tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "signal", "sync", "time", "io-util"] }
 tokio-rustls = { version = "0.26.2", default-features = false, features = ["ring", "tls12"] }
 # Real consoles for the browser run on pseudo-terminals through the maintained
 # cross-platform PTY implementation; no terminal behavior is reimplemented in JavaScript.
 portable-pty = "0.9.0"
 # Strict URL form decoding and adaptation of bounded channels to HTTP body streams.
 form_urlencoded = "1.2.2"
-futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+futures-util = { workspace = true }
 # Basic credentials and SHA-256 comparison without an early exit.
-base64 = "0.22.1"
-sha2 = "0.10.9"
+base64 = { workspace = true, default-features = true }
+sha2 = { workspace = true, default-features = true }
 subtle = { version = "2.6.1", default-features = false }
-crc32c = "0.6.8"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+crc32c = { workspace = true, default-features = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 # Shared connection-string parsing, strict component decoding, and TTY-only password input.
-url = "2.5.9"
+url = { workspace = true }
 percent-encoding = "2.3.2"
 rpassword = "7.4.0"
 # TLS for the blocking native protocol; PEM parsing covers operator-provided certificates.
-rustls = { version = "0.23.46", default-features = false, features = ["std", "ring", "tls12"] }
+rustls = { workspace = true, features = ["std", "ring", "tls12"] }
 webpki-roots = "1.0.11"
 time = { version = "0.3.47", features = ["parsing"] }
 
@@ -78,11 +78,11 @@ time = { version = "0.3.47", features = ["parsing"] }
 # the kernel thread id, the OS name, and the physical memory. rustyline already
 # depends on it on Unix, so it adds no new crate to the build.
 [target.'cfg(unix)'.dependencies]
-libc = { version = "0.2.191", default-features = false }
+libc = { workspace = true }
 
 [dev-dependencies]
-bytes = "=1.12.1"
-parquet = { version = "=60.2.0", default-features = false, features = ["arrow", "flate2-rust_backend", "zstd"] }
+bytes = { workspace = true }
+parquet = { workspace = true }
 
 [lints]
 workspace = true

@@ -12,4 +12,4 @@ pre-commit:
       glob: '{Dockerfile,Dockerfile.release,rust-toolchain.toml,.node-version,.github/requirements-ci.txt,.github/workflows/*.yml,scripts/check-versions.sh}'
     - name: hygiene
       run: ./scripts/check-repo-hygiene.sh
-      glob: '{Cargo.toml,crates/*/Cargo.toml,.github/CODEOWNERS,.github/PULL_REQUEST_TEMPLATE.md,.github/dependabot.yml,README.md,CONTRIBUTING.md,SECURITY.md,CODE_OF_CONDUCT.md,CHANGELOG.md,docs/dev/*.mdx,docs/get-started/installation/from-source.mdx,scripts/check-repo-hygiene.sh}'
+      glob: '{Cargo.toml,crates/*/Cargo.toml,benchmarks/Cargo.toml,.github/CODEOWNERS,.github/PULL_REQUEST_TEMPLATE.md,.github/dependabot.yml,README.md,CONTRIBUTING.md,SECURITY.md,CODE_OF_CONDUCT.md,CHANGELOG.md,docs/dev/*.mdx,docs/get-started/installation/from-source.mdx,scripts/check-repo-hygiene.sh}'

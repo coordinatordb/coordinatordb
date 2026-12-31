@@ -19,6 +19,7 @@
   - `crates/coordinator-plan/src/distributed.rs` into `src/distributed/`
   - `crates/coordinator-storage-columnstore/src/scan.rs` into `src/scan/`
   - `crates/coordinator-storage-vectorstore/src/payload_index.rs` into `src/payload_index/`
+- build: centralize 31 shared external dependencies under `[workspace.dependencies]` in `Cargo.toml` and enforce workspace inheritance in `scripts/check-repo-hygiene.sh`
 - repo: add `/crates/coordinator-cli/src/protocol/` ownership rule to `.github/CODEOWNERS`
 
 ## [0.1.47] - 2026-12-31
