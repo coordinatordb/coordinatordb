@@ -1564,27 +1564,33 @@ impl LoggedWorkSql {
             return;
         }
         match self {
-            Self::Sql(sql) => EXECUTE_QUERY.write(
-                Level::Error,
-                Some(&id),
-                format_args!(
-                    "{} (from {peer}) (in query: {}) (elapsed: {:.3} sec)",
-                    OneLine(error),
-                    OneLine(sql.trim_end()),
-                    elapsed.as_secs_f64()
-                ),
-            ),
-            Self::Insert { prefix, format } => EXECUTE_QUERY.write(
-                Level::Error,
-                Some(&id),
-                format_args!(
-                    "{} (from {peer}) (in query: {} FORMAT {}) (elapsed: {:.3} sec)",
-                    OneLine(error),
-                    OneLine(prefix),
-                    OneLine(format),
-                    elapsed.as_secs_f64()
-                ),
-            ),
+            Self::Sql(sql) => {
+                let logged = coordinator_sql::redact_sql_secrets(sql.trim_end());
+                EXECUTE_QUERY.write(
+                    Level::Error,
+                    Some(&id),
+                    format_args!(
+                        "{} (from {peer}) (in query: {}) (elapsed: {:.3} sec)",
+                        OneLine(error),
+                        OneLine(logged.as_ref()),
+                        elapsed.as_secs_f64()
+                    ),
+                );
+            }
+            Self::Insert { prefix, format } => {
+                let logged = coordinator_sql::redact_sql_secrets(prefix);
+                EXECUTE_QUERY.write(
+                    Level::Error,
+                    Some(&id),
+                    format_args!(
+                        "{} (from {peer}) (in query: {} FORMAT {}) (elapsed: {:.3} sec)",
+                        OneLine(error),
+                        OneLine(logged.as_ref()),
+                        OneLine(format),
+                        elapsed.as_secs_f64()
+                    ),
+                );
+            }
         }
     }
 }
@@ -1623,16 +1629,25 @@ fn log_worker_debug_start(work: &RequestWork, id: QueryId, peer: &SocketAddr) {
         return;
     }
     match work {
-        RequestWork::Query { sql, .. } | RequestWork::Transaction { sql } => EXECUTE_QUERY.write(
-            Level::Debug,
-            Some(&id),
-            format_args!("(from {peer})\n{}", KeepLines(sql.trim_end())),
-        ),
-        RequestWork::Insert { prefix, format } => EXECUTE_QUERY.write(
-            Level::Debug,
-            Some(&id),
-            format_args!("(from {peer})\n{} FORMAT {format}", KeepLines(prefix)),
-        ),
+        RequestWork::Query { sql, .. } | RequestWork::Transaction { sql } => {
+            let logged = coordinator_sql::redact_sql_secrets(sql.trim_end());
+            EXECUTE_QUERY.write(
+                Level::Debug,
+                Some(&id),
+                format_args!("(from {peer})\n{}", KeepLines(logged.as_ref())),
+            );
+        }
+        RequestWork::Insert { prefix, format } => {
+            let logged = coordinator_sql::redact_sql_secrets(prefix);
+            EXECUTE_QUERY.write(
+                Level::Debug,
+                Some(&id),
+                format_args!(
+                    "(from {peer})\n{} FORMAT {format}",
+                    KeepLines(logged.as_ref())
+                ),
+            );
+        }
     }
 }
 
