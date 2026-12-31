@@ -19,8 +19,12 @@ fn murmur128(bytes: &[u8], seed: u64) -> (u64, u64) {
     let mut h2 = seed;
     let (chunks, tail) = bytes.as_chunks::<16>();
     for chunk in chunks {
-        let mut k1 = u64::from_le_bytes(chunk[..8].try_into().unwrap());
-        let mut k2 = u64::from_le_bytes(chunk[8..].try_into().unwrap());
+        let mut k1 = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        let mut k2 = u64::from_le_bytes([
+            chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15],
+        ]);
         k1 = k1.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
         h1 ^= k1;
         h1 = h1

@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 use coordinator_types::{DataType, QueryResult, Result};
 use std::path::Path;
 use std::sync::Arc;

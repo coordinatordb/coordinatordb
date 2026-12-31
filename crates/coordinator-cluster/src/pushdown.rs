@@ -305,7 +305,7 @@ fn format_key_ranges_sql(
         branches.push(format!("({})", parts.join(" AND ")));
     }
     if branches.len() == 1 {
-        Some(branches.pop().unwrap())
+        branches.pop()
     } else {
         Some(format!("({})", branches.join(" OR ")))
     }

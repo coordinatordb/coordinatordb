@@ -547,8 +547,10 @@ impl SortedUnsignedGroups {
             let before = heap.capacity();
             heap.push(value);
             self.slots += heap.capacity() - before;
-        } else if value < *heap.peek().expect("positive sorted array size") {
-            *heap.peek_mut().unwrap() = value;
+        } else if let Some(mut top) = heap.peek_mut()
+            && value < *top
+        {
+            *top = value;
         }
     }
 }
@@ -584,7 +586,11 @@ impl GroupAggregate for SortedUnsignedGroups {
                     // decrease. A value above all the heap roots cannot enter any group.
                     if cutoff.is_none() && self.heaps.len() <= groups.len() / 16 {
                         cutoff = self.heaps.iter().try_fold(0u64, |bound, heap| {
-                            (heap.len() == self.max).then(|| bound.max(*heap.peek().unwrap()))
+                            if heap.len() == self.max {
+                                heap.peek().map(|&top| bound.max(top))
+                            } else {
+                                None
+                            }
                         });
                     }
                     if let Some(bound) = cutoff {

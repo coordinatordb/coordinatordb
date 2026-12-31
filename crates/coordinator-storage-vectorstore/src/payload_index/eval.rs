@@ -787,7 +787,10 @@ fn eval_filter_with_restrict(
                     .signature()
                     .is_some_and(|(name, _, _)| matches!(name, "starts_with" | "ends_with")) =>
         {
-            let is_ends_with = kernel.signature().unwrap().0 == "ends_with";
+            let Some((fn_name, _, _)) = kernel.signature() else {
+                return Ok(None);
+            };
+            let is_ends_with = fn_name == "ends_with";
             let Some(col) = extract_column(&args[0]) else {
                 return Ok(None);
             };
@@ -848,7 +851,9 @@ fn eval_filter_with_restrict(
                     )
                 }) =>
         {
-            let name = kernel.signature().unwrap().0;
+            let Some((name, _, _)) = kernel.signature() else {
+                return Ok(None);
+            };
             let Some(col) = extract_column(&args[0]) else {
                 return Ok(None);
             };
@@ -909,7 +914,10 @@ fn eval_filter_with_restrict(
                     .signature()
                     .is_some_and(|(name, _, _)| matches!(name, "is_empty" | "is_not_empty")) =>
         {
-            let want_empty = kernel.signature().unwrap().0 == "is_empty";
+            let Some((fn_name, _, _)) = kernel.signature() else {
+                return Ok(None);
+            };
+            let want_empty = fn_name == "is_empty";
             let Some(col) = extract_column(&args[0]) else {
                 return Ok(None);
             };
@@ -920,10 +928,14 @@ fn eval_filter_with_restrict(
             };
             eval_array_len_compare(source, col, op, &Value::UInt64(0), restrict)
         }
-        EvalExpr::Func { .. } if extract_point_in_polygon_call(expr).is_some() => {
-            let (kernel, lon_col, lat_col, bbox, poly_args) =
-                extract_point_in_polygon_call(expr).unwrap();
-            eval_point_in_polygon(source, kernel, lon_col, lat_col, bbox, &poly_args, restrict)
+        EvalExpr::Func { .. } => {
+            if let Some((kernel, lon_col, lat_col, bbox, poly_args)) =
+                extract_point_in_polygon_call(expr)
+            {
+                eval_point_in_polygon(source, kernel, lon_col, lat_col, bbox, &poly_args, restrict)
+            } else {
+                Ok(None)
+            }
         }
         _ => Ok(None),
     }
@@ -1149,15 +1161,6 @@ fn expr_may_be_nullable(source: &dyn SegmentFilterSource, expr: &EvalExpr) -> bo
                     .is_none_or(|(_, m)| m.data_type.is_nullable())
             })
         }
-        EvalExpr::Func { .. } if extract_point_in_polygon_call(expr).is_some() => {
-            let (_, lon_col, lat_col, _, _) = extract_point_in_polygon_call(expr).unwrap();
-            source
-                .column_meta(lon_col)
-                .is_none_or(|(_, m)| m.data_type.is_nullable())
-                || source
-                    .column_meta(lat_col)
-                    .is_none_or(|(_, m)| m.data_type.is_nullable())
-        }
         EvalExpr::Func { kernel, args, .. }
             if args.len() == 2
                 && kernel
@@ -1166,32 +1169,38 @@ fn expr_may_be_nullable(source: &dyn SegmentFilterSource, expr: &EvalExpr) -> bo
         {
             expr_may_be_nullable(source, &args[0]) || expr_may_be_nullable(source, &args[1])
         }
-        EvalExpr::Func { .. } if extract_case_folded_column(expr).is_some() => {
-            let (c, _) = extract_case_folded_column(expr).unwrap();
-            source
-                .column_meta(c)
-                .is_none_or(|(_, m)| m.data_type.is_nullable())
-        }
-        EvalExpr::Func { .. } if extract_position_call(expr).is_some() => {
-            let (c, _, _) = extract_position_call(expr).unwrap();
-            source
-                .column_meta(c)
-                .is_none_or(|(_, m)| m.data_type.is_nullable())
-        }
-        EvalExpr::Func { .. } if extract_geo_distance_call(expr).is_some() => {
-            let (_, lon_col, lat_col, _, _, _, _, _) = extract_geo_distance_call(expr).unwrap();
-            source
-                .column_meta(lon_col)
-                .is_none_or(|(_, m)| m.data_type.is_nullable())
-                || source
-                    .column_meta(lat_col)
+        EvalExpr::Func { .. } => {
+            if let Some((_, lon_col, lat_col, _, _)) = extract_point_in_polygon_call(expr) {
+                source
+                    .column_meta(lon_col)
                     .is_none_or(|(_, m)| m.data_type.is_nullable())
-        }
-        EvalExpr::Func { .. } if extract_map_subscript(expr).is_some() => {
-            let (c, _) = extract_map_subscript(expr).unwrap();
-            !source
-                .column_meta(c)
-                .is_some_and(|(_, m)| is_indexable_string_map(&m.data_type))
+                    || source
+                        .column_meta(lat_col)
+                        .is_none_or(|(_, m)| m.data_type.is_nullable())
+            } else if let Some((c, _)) = extract_case_folded_column(expr) {
+                source
+                    .column_meta(c)
+                    .is_none_or(|(_, m)| m.data_type.is_nullable())
+            } else if let Some((c, _, _)) = extract_position_call(expr) {
+                source
+                    .column_meta(c)
+                    .is_none_or(|(_, m)| m.data_type.is_nullable())
+            } else if let Some((_, lon_col, lat_col, _, _, _, _, _)) =
+                extract_geo_distance_call(expr)
+            {
+                source
+                    .column_meta(lon_col)
+                    .is_none_or(|(_, m)| m.data_type.is_nullable())
+                    || source
+                        .column_meta(lat_col)
+                        .is_none_or(|(_, m)| m.data_type.is_nullable())
+            } else if let Some((c, _)) = extract_map_subscript(expr) {
+                !source
+                    .column_meta(c)
+                    .is_some_and(|(_, m)| is_indexable_string_map(&m.data_type))
+            } else {
+                true
+            }
         }
         EvalExpr::And(a, b) | EvalExpr::Or(a, b) => {
             expr_may_be_nullable(source, a) || expr_may_be_nullable(source, b)
@@ -1318,7 +1327,7 @@ pub(super) fn at_least_k_bitmaps(bitmaps: &[RoaringBitmap], k: usize) -> Roaring
         }
         at_least[0] |= bm;
     }
-    at_least.pop().unwrap()
+    at_least.pop().unwrap_or_default()
 }
 
 fn eval_bool_sum_compare(

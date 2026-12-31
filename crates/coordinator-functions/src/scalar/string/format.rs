@@ -421,6 +421,9 @@ impl Program {
                     macro_rules! render {
                         ($value:expr) => {{
                             let value = $value;
+                            // SAFETY: `c_format` is a NUL-terminated format string with one
+                            // validated conversion specifier matching `value`'s C type; passing a
+                            // null buffer with size 0 measures the required output length only.
                             let length = unsafe {
                                 snprintf(std::ptr::null_mut(), 0, c_format.as_ptr().cast(), value)
                             };
@@ -439,6 +442,8 @@ impl Program {
                                 )
                             })?;
                             out.resize(end + 1, 0);
+                            // SAFETY: `out[start..]` has length `length + 1`, sufficient for the
+                            // formatted output plus trailing NUL, and `c_format` matches `value`.
                             unsafe {
                                 snprintf(
                                     out[start..].as_mut_ptr().cast(),

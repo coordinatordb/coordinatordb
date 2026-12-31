@@ -164,6 +164,7 @@ Emitted when reported by the host OS (Linux and macOS):
 | `coordinatordb_query_workers` | Gauge | `lane` | Configured SQL worker threads (`lane="main"` or `lane="internal"`). |
 | `coordinatordb_query_workers_active` | Gauge | `lane` | Busy SQL worker threads currently executing statements. |
 | `coordinatordb_query_workers_queued` | Gauge | `lane` | Pending SQL jobs waiting in the worker queue. |
+| `coordinatordb_query_worker_panics_total` | Counter | `lane` | Total recovered panics caught inside SQL worker threads by execution lane (`lane="main"` or `lane="internal"`). |
 | `coordinatordb_admission_rejections_total` | Counter | `resource` | Total requests rejected by concurrency limits (`resource="connections"` or `resource="queries"`). |
 | `coordinatordb_auth_failures_total` | Counter | `interface` | Total authentication and authorization failures (`native`, `http`, `node`, `prometheus`). |
 

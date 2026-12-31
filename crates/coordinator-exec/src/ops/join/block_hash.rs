@@ -1846,13 +1846,13 @@ impl ParallelProbe {
                     _ => usize::MAX,
                 }
             } else {
-                let (table, _) = self.packed.as_ref().unwrap();
-                table.probe(
-                    packed_keys.as_ref().unwrap().iter(),
-                    row,
-                    &mut scratch,
-                    filter,
-                )?
+                let (table, _) = self.packed.as_ref().ok_or_else(|| {
+                    coordinator_types::Error::internal("packed join table missing")
+                })?;
+                let keys = packed_keys.as_ref().ok_or_else(|| {
+                    coordinator_types::Error::internal("packed join keys missing")
+                })?;
+                table.probe(keys.iter(), row, &mut scratch, filter)?
             };
             let unmatched = current == usize::MAX;
             if !unmatched && matches!(self.join_type, JoinType::Anti) {

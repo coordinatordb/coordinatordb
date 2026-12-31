@@ -1603,6 +1603,7 @@ fn masked_float_sum(
 }
 
 fn sum_u64_values(values: &[u64]) -> u64 {
+    // SAFETY: NEON is baseline and always available on `aarch64`.
     #[cfg(target_arch = "aarch64")]
     unsafe {
         return sum_u64_neon(values);
@@ -1618,9 +1619,11 @@ fn sum_u64_values(values: &[u64]) -> u64 {
 unsafe fn sum_u64_neon(values: &[u64]) -> u64 {
     use std::arch::aarch64::{vaddq_u64, vgetq_lane_u64, vld1q_dup_u64, vld1q_u64};
 
+    // SAFETY: `&0` is a valid, aligned `u64` reference and NEON is enabled on this function.
     let mut lanes = unsafe { vld1q_dup_u64(&0) };
     let (chunks, remainder) = values.as_chunks::<2>();
     for chunk in chunks {
+        // SAFETY: `chunk` is a valid `&[u64; 2]`, so `chunk.as_ptr()` points to two readable `u64`s.
         unsafe {
             lanes = vaddq_u64(lanes, vld1q_u64(chunk.as_ptr()));
         }

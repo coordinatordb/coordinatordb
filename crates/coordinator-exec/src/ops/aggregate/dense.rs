@@ -647,11 +647,13 @@ impl DenseGroups {
                 if matches!(&self.index, Some(GroupTable::Direct { .. }))
                     && inputs.iter().filter(|v| v.is_some()).count() == 1 =>
             {
-                let (position, values) = inputs
+                let Some((position, values)) = inputs
                     .iter()
                     .enumerate()
                     .find_map(|(i, v)| v.map(|values| (i, values)))
-                    .unwrap();
+                else {
+                    unreachable!("checked single Some input")
+                };
                 let Some(GroupTable::Direct {
                     keys: known, null, ..
                 }) = &self.index

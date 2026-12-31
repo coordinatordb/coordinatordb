@@ -131,6 +131,8 @@ fn reopen_terminal_input() -> io::Result<()> {
         let _ = tty.into_raw_fd();
         return Ok(());
     }
+    // SAFETY: `fd` is an open file descriptor owned by `tty`, and duplicating onto fd 0 is valid
+    // on Unix; any OS error is returned via `last_os_error`.
     if unsafe { libc::dup2(fd, 0) } < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -1247,6 +1249,8 @@ fn prompt_password() -> CliResult<String> {
     }
     impl Drop for EchoGuard {
         fn drop(&mut self) {
+            // SAFETY: `self.fd` stays open until `terminal` drops after `_guard`, and
+            // `self.original` was populated by `tcgetattr` on that same descriptor.
             unsafe {
                 libc::tcsetattr(self.fd, libc::TCSANOW, &self.original);
             }
@@ -1259,12 +1263,16 @@ fn prompt_password() -> CliResult<String> {
         .open("/dev/tty")?;
     let fd = terminal.as_raw_fd();
     let mut original = std::mem::MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: `fd` is an open TTY descriptor and `original.as_mut_ptr()` is valid for writing a
+    // `libc::termios` struct.
     if unsafe { libc::tcgetattr(fd, original.as_mut_ptr()) } != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
+    // SAFETY: `tcgetattr` returned 0 above, so `original` is fully initialized.
     let original = unsafe { original.assume_init() };
     let mut hidden = original;
     hidden.c_lflag &= !(libc::ECHO | libc::ECHONL);
+    // SAFETY: `fd` is an open TTY descriptor and `hidden` is a valid initialized `libc::termios`.
     if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &hidden) } != 0 {
         return Err(std::io::Error::last_os_error().into());
     }

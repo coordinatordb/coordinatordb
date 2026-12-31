@@ -15,6 +15,8 @@
  * - [`format`] — the SQL text of an AST.
  */
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod ast_backup;
 pub mod ast_ddl;
 pub mod ast_dml;

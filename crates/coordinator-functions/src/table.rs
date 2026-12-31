@@ -111,7 +111,7 @@ impl InferenceCache {
     ) -> Option<(InputSchema, Option<InputFormat>)> {
         self.entries
             .lock()
-            .expect("inference cache lock")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&InferenceKey {
                 url: url.to_owned(),
                 format,
@@ -151,19 +151,22 @@ impl InferenceCache {
             + options.retained_bytes()) as u64;
         let mut held = Reservation::new(memory);
         held.grow(bytes)?;
-        self.entries.lock().expect("inference cache lock").insert(
-            InferenceKey {
-                url: url.to_owned(),
-                format,
-                config,
-                options: options.clone(),
-            },
-            InferenceEntry {
-                schema,
-                inferred_format,
-                _held: held,
-            },
-        );
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                InferenceKey {
+                    url: url.to_owned(),
+                    format,
+                    config,
+                    options: options.clone(),
+                },
+                InferenceEntry {
+                    schema,
+                    inferred_format,
+                    _held: held,
+                },
+            );
         Ok(())
     }
 }

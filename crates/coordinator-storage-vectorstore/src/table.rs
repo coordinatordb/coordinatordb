@@ -146,7 +146,11 @@ impl VectorStoreTable {
             new_rows.push(upd.new_row);
         }
 
-        let _write_guard = self.shared.write_lock.lock().unwrap();
+        let _write_guard = self
+            .shared
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let cur = self.shared.current();
 
         if do_truncate {

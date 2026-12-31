@@ -1238,16 +1238,16 @@ impl<'a> Parser<'a> {
                 } else if self.at_ident_eq("weight") {
                     self.bump();
                     let n = self.expect_u64_lit("WEIGHT")?;
-                    let w = u32::try_from(n)
-                        .map_err(|_| self.error::<()>("WEIGHT must fit in UInt32").unwrap_err())?;
+                    let Ok(w) = u32::try_from(n) else {
+                        return self.error("WEIGHT must fit in UInt32");
+                    };
                     weight = Some(w);
                 } else if self.at_ident_eq("max_disk_usage_percent") {
                     self.bump();
                     let n = self.expect_u64_lit("MAX_DISK_USAGE_PERCENT")?;
-                    let p = u8::try_from(n).map_err(|_| {
-                        self.error::<()>("MAX_DISK_USAGE_PERCENT must be between 1 and 99")
-                            .unwrap_err()
-                    })?;
+                    let Ok(p) = u8::try_from(n) else {
+                        return self.error("MAX_DISK_USAGE_PERCENT must be between 1 and 99");
+                    };
                     max_disk_usage_percent = Some(p);
                 } else if self.at_ident_eq("tls") {
                     self.bump();

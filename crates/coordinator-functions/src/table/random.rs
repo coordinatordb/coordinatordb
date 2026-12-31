@@ -490,10 +490,10 @@ fn random_column(
             for _ in 0..rows {
                 let low = rng.next_u64();
                 let high = rng.next_u64();
-                let bytes = [low.to_le_bytes(), high.to_le_bytes()].concat();
-                values.push(Value::from_u128(u128::from_be_bytes(
-                    bytes.try_into().unwrap(),
-                )));
+                let mut bytes = [0u8; 16];
+                bytes[..8].copy_from_slice(&low.to_le_bytes());
+                bytes[8..].copy_from_slice(&high.to_le_bytes());
+                values.push(Value::from_u128(u128::from_be_bytes(bytes)));
             }
         }
         DataType::Enum8(def) | DataType::Enum16(def) => {

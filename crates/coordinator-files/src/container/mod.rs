@@ -329,7 +329,9 @@ fn detect_fd_cache_limit() -> usize {
         rlim_cur: 0,
         rlim_max: 0,
     };
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
+    // SAFETY: `limit` is a valid writable `libc::rlimit` struct for `getrlimit`.
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    if rc == 0 {
         let cur = limit.rlim_cur as usize;
         (cur / 4).clamp(64, 2048)
     } else {
@@ -2605,8 +2607,11 @@ fn statvfs_space(dir: &Path) -> Result<Option<DiskSpace>> {
             ),
         )
     })?;
+    // SAFETY: `libc::statvfs` is a C POD struct where an all-zero bit pattern is valid.
     let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(path.as_ptr(), &mut stats) } != 0 {
+    // SAFETY: `path` is NUL-terminated and `stats` is a valid writable `libc::statvfs`.
+    let rc = unsafe { libc::statvfs(path.as_ptr(), &mut stats) };
+    if rc != 0 {
         return Err(fs_io_error(
             "inspect disk space",
             dir,

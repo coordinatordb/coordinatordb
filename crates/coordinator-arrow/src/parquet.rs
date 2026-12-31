@@ -560,7 +560,9 @@ impl<'a> ParquetWriter<'a> {
         let batch = to_record_batch(batch.columns, batch.rows)?;
         self.inner
             .as_mut()
-            .expect("open Parquet writer")
+            .ok_or_else(|| {
+                Error::new(ErrorCode::InternalError, "Parquet writer is already closed")
+            })?
             .write(&batch)
             .map_err(map_write_error)
     }
@@ -575,7 +577,9 @@ impl OutputWriter for ParquetWriter<'_> {
         self.state.finish_once(|| {
             self.inner
                 .take()
-                .expect("open Parquet writer")
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::InternalError, "Parquet writer is already closed")
+                })?
                 .close()
                 .map(|_| ())
                 .map_err(map_write_error)

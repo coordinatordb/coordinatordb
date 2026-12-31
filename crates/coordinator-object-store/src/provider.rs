@@ -266,7 +266,7 @@ impl ObjectConnectionRegistry {
         };
         self.connections
             .write()
-            .expect("connection registry lock")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(name, RegisteredConnection { snapshot, backend });
     }
 
@@ -274,7 +274,7 @@ impl ObjectConnectionRegistry {
     pub fn get(&self, name: &str) -> Option<RegisteredConnection> {
         self.connections
             .read()
-            .expect("connection registry lock")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(name)
             .cloned()
     }
@@ -283,7 +283,7 @@ impl ObjectConnectionRegistry {
     pub fn snapshots(&self) -> Vec<ConnectionSnapshot> {
         self.connections
             .read()
-            .expect("connection registry lock")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
             .map(|entry| entry.snapshot.clone())
             .collect()

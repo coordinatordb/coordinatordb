@@ -9,11 +9,13 @@ const K3: W<u64> = W(0xc949d7c7509e6557);
 const KMUL: W<u64> = W(0x9ddfea08eb382d69);
 
 fn fetch64(input: &[u8]) -> W<u64> {
-    W(u64::from_le_bytes(input[..8].try_into().unwrap()))
+    W(u64::from_le_bytes([
+        input[0], input[1], input[2], input[3], input[4], input[5], input[6], input[7],
+    ]))
 }
 
 fn fetch32(input: &[u8]) -> W<u64> {
-    W(u32::from_le_bytes(input[..4].try_into().unwrap()) as u64)
+    W(u32::from_le_bytes([input[0], input[1], input[2], input[3]]) as u64)
 }
 
 fn rotate(value: W<u64>, shift: u32) -> W<u64> {

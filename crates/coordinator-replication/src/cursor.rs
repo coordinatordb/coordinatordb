@@ -362,24 +362,30 @@ fn take_u8(input: &mut &[u8]) -> Result<u8> {
     Ok(take_exact(input, 1)?[0])
 }
 
+fn take_array<const N: usize>(input: &mut &[u8]) -> Result<[u8; N]> {
+    let bytes = take_exact(input, N)?;
+    bytes.try_into().map_err(|_| {
+        Error::new(
+            ErrorCode::FormatError,
+            "truncated replication entry payload",
+        )
+    })
+}
+
 fn take_u32(input: &mut &[u8]) -> Result<u32> {
-    let bytes = take_exact(input, 4)?;
-    Ok(u32::from_be_bytes(bytes.try_into().unwrap()))
+    Ok(u32::from_be_bytes(take_array(input)?))
 }
 
 fn take_u64(input: &mut &[u8]) -> Result<u64> {
-    let bytes = take_exact(input, 8)?;
-    Ok(u64::from_be_bytes(bytes.try_into().unwrap()))
+    Ok(u64::from_be_bytes(take_array(input)?))
 }
 
 fn take_u128(input: &mut &[u8]) -> Result<u128> {
-    let bytes = take_exact(input, 16)?;
-    Ok(u128::from_be_bytes(bytes.try_into().unwrap()))
+    Ok(u128::from_be_bytes(take_array(input)?))
 }
 
 fn take_i128(input: &mut &[u8]) -> Result<i128> {
-    let bytes = take_exact(input, 16)?;
-    Ok(i128::from_be_bytes(bytes.try_into().unwrap()))
+    Ok(i128::from_be_bytes(take_array(input)?))
 }
 
 fn take_bytes(input: &mut &[u8]) -> Result<Vec<u8>> {

@@ -212,7 +212,20 @@ for rel in doc_files:
             if not resolved.exists():
                 fail(f"{rel}:{lineno}: broken relative link {href!r}")
 
-# 5. Ensure no local logs, database files, OS junk, or secret files are tracked in Git
+# 5. Ensure every workspace crate denies production `.unwrap()` via clippy::unwrap_used
+unwrap_guard = "#![cfg_attr(not(test), deny(clippy::unwrap_used))]"
+for crate in workspace_crates:
+    src_dir = root / "crates" / crate / "src"
+    root_rs = src_dir / "lib.rs" if (src_dir / "lib.rs").is_file() else src_dir / "main.rs"
+    if not root_rs.is_file():
+        fail(f"crates/{crate}/src/: missing lib.rs or main.rs")
+        continue
+    if unwrap_guard not in root_rs.read_text(encoding="utf-8"):
+        fail(
+            f"{root_rs.relative_to(root)}: missing `{unwrap_guard}` panic-hardening lint guard"
+        )
+
+# 6. Ensure no local logs, database files, OS junk, or secret files are tracked in Git
 forbidden_tracked_re = re.compile(
     r"(?:^|/)(?:\.DS_Store|\.env(?:\.[^/]+)?|.*\.log(?:\.\d+)?|.*\.cdb|.*\.swp|.*\.pem|.*\.key)$"
 )

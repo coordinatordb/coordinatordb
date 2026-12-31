@@ -18,11 +18,9 @@ pub(super) fn filter_restricted_int_compare(
     target: i128,
 ) -> Result<RoaringBitmap> {
     let mut out = RoaringBitmap::new();
-    if restrict.is_empty() {
+    let (Some(min_doc), Some(max_doc)) = (restrict.min(), restrict.max()) else {
         return Ok(out);
-    }
-    let min_doc = restrict.min().unwrap();
-    let max_doc = restrict.max().unwrap();
+    };
     let span_bytes = ((max_doc - min_doc + 1) as usize).saturating_mul(width);
     let max_dense_bytes = (restrict.len() as usize).saturating_mul(512);
     if restrict.len() >= 16 && span_bytes <= (2 << 20) && span_bytes <= max_dense_bytes {
@@ -60,11 +58,9 @@ pub(super) fn filter_restricted_int_range(
     hi_inc: bool,
 ) -> Result<RoaringBitmap> {
     let mut out = RoaringBitmap::new();
-    if restrict.is_empty() {
+    let (Some(min_doc), Some(max_doc)) = (restrict.min(), restrict.max()) else {
         return Ok(out);
-    }
-    let min_doc = restrict.min().unwrap();
-    let max_doc = restrict.max().unwrap();
+    };
     let span_bytes = ((max_doc - min_doc + 1) as usize).saturating_mul(width);
     let max_dense_bytes = (restrict.len() as usize).saturating_mul(512);
     if restrict.len() >= 16 && span_bytes <= (2 << 20) && span_bytes <= max_dense_bytes {
@@ -102,11 +98,9 @@ pub(super) fn filter_restricted_float_compare(
     target: f64,
 ) -> Result<RoaringBitmap> {
     let mut out = RoaringBitmap::new();
-    if restrict.is_empty() {
+    let (Some(min_doc), Some(max_doc)) = (restrict.min(), restrict.max()) else {
         return Ok(out);
-    }
-    let min_doc = restrict.min().unwrap();
-    let max_doc = restrict.max().unwrap();
+    };
     let span_bytes = ((max_doc - min_doc + 1) as usize).saturating_mul(width);
     let max_dense_bytes = (restrict.len() as usize).saturating_mul(512);
     if restrict.len() >= 16 && span_bytes <= (2 << 20) && span_bytes <= max_dense_bytes {
@@ -143,11 +137,9 @@ pub(super) fn filter_restricted_float_range(
     hi_inc: bool,
 ) -> Result<RoaringBitmap> {
     let mut out = RoaringBitmap::new();
-    if restrict.is_empty() {
+    let (Some(min_doc), Some(max_doc)) = (restrict.min(), restrict.max()) else {
         return Ok(out);
-    }
-    let min_doc = restrict.min().unwrap();
-    let max_doc = restrict.max().unwrap();
+    };
     let span_bytes = ((max_doc - min_doc + 1) as usize).saturating_mul(width);
     let max_dense_bytes = (restrict.len() as usize).saturating_mul(512);
     if restrict.len() >= 16 && span_bytes <= (2 << 20) && span_bytes <= max_dense_bytes {
@@ -156,7 +148,16 @@ pub(super) fn filter_restricted_float_range(
         if width == 8 && lo_inc && hi_inc {
             for doc in restrict.iter() {
                 let off = ((doc - min_doc) as usize) * 8;
-                let v = f64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
+                let v = f64::from_le_bytes([
+                    buf[off],
+                    buf[off + 1],
+                    buf[off + 2],
+                    buf[off + 3],
+                    buf[off + 4],
+                    buf[off + 5],
+                    buf[off + 6],
+                    buf[off + 7],
+                ]);
                 if v >= lo && v <= hi {
                     out.insert(doc);
                 }
@@ -365,11 +366,9 @@ pub(super) fn scan_fixed_int_in_set(
     if let Some(r) = restrict
         && r.len() <= RESTRICTED_SCAN_LIMIT
     {
-        if r.is_empty() {
+        let (Some(min_doc), Some(max_doc)) = (r.min(), r.max()) else {
             return Ok(bm);
-        }
-        let min_doc = r.min().unwrap();
-        let max_doc = r.max().unwrap();
+        };
         let span_bytes = ((max_doc - min_doc + 1) as usize).saturating_mul(width);
         if r.len() >= 16 && span_bytes <= (2 << 20) {
             let mut buf = vec![0u8; span_bytes];
@@ -667,14 +666,24 @@ fn decode_int_le(bytes: &[u8], signed: bool) -> i128 {
     match (bytes.len(), signed) {
         (1, false) => bytes[0] as i128,
         (1, true) => (bytes[0] as i8) as i128,
-        (2, false) => u16::from_le_bytes(bytes.try_into().unwrap()) as i128,
-        (2, true) => i16::from_le_bytes(bytes.try_into().unwrap()) as i128,
-        (4, false) => u32::from_le_bytes(bytes.try_into().unwrap()) as i128,
-        (4, true) => i32::from_le_bytes(bytes.try_into().unwrap()) as i128,
-        (8, false) => u64::from_le_bytes(bytes.try_into().unwrap()) as i128,
-        (8, true) => i64::from_le_bytes(bytes.try_into().unwrap()) as i128,
-        (16, false) => u128::from_le_bytes(bytes.try_into().unwrap()) as i128,
-        (16, true) => i128::from_le_bytes(bytes.try_into().unwrap()),
+        (2, false) => u16::from_le_bytes([bytes[0], bytes[1]]) as i128,
+        (2, true) => i16::from_le_bytes([bytes[0], bytes[1]]) as i128,
+        (4, false) => u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as i128,
+        (4, true) => i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as i128,
+        (8, false) => u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]) as i128,
+        (8, true) => i64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]) as i128,
+        (16, false) => u128::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]) as i128,
+        (16, true) => i128::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]),
         _ => 0,
     }
 }
@@ -682,8 +691,10 @@ fn decode_int_le(bytes: &[u8], signed: bool) -> i128 {
 #[inline]
 pub(super) fn decode_float_le(bytes: &[u8]) -> f64 {
     match bytes.len() {
-        4 => f32::from_le_bytes(bytes.try_into().unwrap()) as f64,
-        8 => f64::from_le_bytes(bytes.try_into().unwrap()),
+        4 => f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64,
+        8 => f64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]),
         _ => f64::NAN,
     }
 }

@@ -1,4 +1,7 @@
 /*! Atomic metadata catalog and typed table definitions. */
+
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod access;
 mod alter_columns;
 mod alter_rewrite;

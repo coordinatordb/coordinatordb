@@ -19,6 +19,8 @@
  * This root is a thin re-export hub — the real code lives in the submodules.
  */
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 mod agg;
 mod bitmap;
 mod block;

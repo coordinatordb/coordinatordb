@@ -279,7 +279,9 @@ pub(super) fn prepare_granule(
             scan.computed_inputs = computed_inputs(&scan.columns);
             scan.stages[stage].opened = Some(start..scan.values.len());
         }
-        let range = scan.stages[stage].opened.clone().unwrap();
+        let range = scan.stages[stage].opened.clone().ok_or_else(|| {
+            coordinator_types::Error::internal("column scan stage was not opened")
+        })?;
         let sparse = ((stage != 0 || rank.is_none())
             && !scan.stages[stage].has_filter()
             && selection.len(physical) <= physical / 16)

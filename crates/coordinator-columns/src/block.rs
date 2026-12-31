@@ -141,8 +141,9 @@ impl RowSelection {
             && ranges
                 .windows(2)
                 .all(|pair| pair[0].0.end == pair[1].0.start)
+            && let Some((last, _)) = ranges.last()
         {
-            return Self::range(0..ranges.last().unwrap().0.end);
+            return Self::range(0..last.end);
         }
         let len = ranges
             .iter()
@@ -179,11 +180,15 @@ impl RowSelection {
         match self {
             Self::All => row,
             Self::Range { start, .. } => *start as usize + row,
-            Self::Indices(RowIndices::Repeated(rows)) if rows.regular.is_some() => {
-                assert!(row < rows.len);
-                rows.regular.as_ref().unwrap().source_row(row)
+            Self::Indices(indices) => {
+                if let RowIndices::Repeated(rows) = indices
+                    && let Some(regular) = rows.regular.as_ref()
+                {
+                    assert!(row < rows.len);
+                    return regular.source_row(row);
+                }
+                indices[row] as usize
             }
-            Self::Indices(indices) => indices[row] as usize,
         }
     }
 

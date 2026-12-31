@@ -3297,12 +3297,16 @@ impl MarksReader<'_> {
             return Ok(&[]);
         }
         let page = granule / MARKS_PER_BLOCK;
-        if self.current.as_ref().is_none_or(|(n, _)| *n != page) {
-            let marks = self.load_page(page)?;
-            self.current = Some((page, marks));
-        }
+        let marks = match &self.current {
+            Some((n, _)) if *n == page => self.current.as_ref(),
+            _ => {
+                let loaded = self.load_page(page)?;
+                Some(&*self.current.insert((page, loaded)))
+            }
+        };
         let at = (granule % MARKS_PER_BLOCK) as usize * self.streams;
-        Ok(&self.current.as_ref().unwrap().1[at..at + self.streams])
+        let (_, marks) = marks.ok_or_else(|| Error::internal("marks page missing after load"))?;
+        Ok(&marks[at..at + self.streams])
     }
 
     fn load_page(&mut self, page: u64) -> Result<Arc<[Mark]>> {
@@ -3342,8 +3346,13 @@ impl MarksReader<'_> {
                 .0
                 .iter()
                 .map(|mark| Mark {
-                    block: u64::from_le_bytes(mark[..8].try_into().unwrap()),
-                    offset: u64::from_le_bytes(mark[8..].try_into().unwrap()),
+                    block: u64::from_le_bytes([
+                        mark[0], mark[1], mark[2], mark[3], mark[4], mark[5], mark[6], mark[7],
+                    ]),
+                    offset: u64::from_le_bytes([
+                        mark[8], mark[9], mark[10], mark[11], mark[12], mark[13], mark[14],
+                        mark[15],
+                    ]),
                 })
                 .collect();
             Ok(IndexPage::Marks(marks.into()))

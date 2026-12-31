@@ -400,14 +400,14 @@ pub(super) fn read_stages(
     // all filter stages complete.
     let filter_count = stages.len();
     for i in 0..filter_count {
-        if stages[i].positions.len() != 1
-            || stages[i].predicate.is_none()
-            || !stages[i].runtime_filters.is_empty()
-        {
+        if stages[i].positions.len() != 1 || !stages[i].runtime_filters.is_empty() {
             continue;
         }
+        let Some(predicate) = stages[i].predicate.as_ref() else {
+            continue;
+        };
         let col = stages[i].positions[0];
-        let pred_refs = coordinator_expr::column_refs(stages[i].predicate.as_ref().unwrap());
+        let pred_refs = coordinator_expr::column_refs(predicate);
         if pred_refs.is_empty() || pred_refs.iter().any(|&r| r != col) {
             continue;
         }

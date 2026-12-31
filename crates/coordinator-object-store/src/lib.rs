@@ -5,6 +5,8 @@
  * replication support.
  */
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod backend;
 pub mod backup;
 pub mod cache;

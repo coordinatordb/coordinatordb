@@ -72,10 +72,14 @@ impl RowCursor for AggregateCursor<'_> {
             }
             return Ok(None);
         }
-        if self.output.is_none() {
-            self.output = Some(self.build(rt)?);
-        }
-        self.output.as_mut().unwrap().next_row(rt)
+        let output = match self.output.as_mut() {
+            Some(output) => output,
+            None => {
+                let built = self.build(rt)?;
+                self.output.insert(built)
+            }
+        };
+        output.next_row(rt)
     }
 }
 
@@ -1324,13 +1328,13 @@ fn step_touched_groups<C: EvalContext>(
         } else {
             Cow::Owned(ids.iter().map(|id| id - first).collect())
         };
-        (first..=*ids.last().unwrap(), Vec::new(), local)
+        (first..=*ids.last().unwrap_or(&first), Vec::new(), local)
     } else {
         let mut touched = ids.to_vec();
         touched.sort_unstable();
         touched.dedup();
         let first = touched[0];
-        let last = *touched.last().unwrap();
+        let last = *touched.last().unwrap_or(&first);
         let span = (last - first) as usize + 1;
         let remapped = if span == touched.len() {
             ids.iter().map(|id| id - first).collect()

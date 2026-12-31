@@ -6,6 +6,8 @@
  * and LZ4-compressed snapshots.
  */
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod failover;
 pub mod service;
 pub mod state_machine;

@@ -100,12 +100,22 @@ impl VectorScalar {
     pub fn read_f64(self, bytes: &[u8], dim: usize) -> f64 {
         let off = dim * self.width();
         match self {
-            Self::F32 => f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as f64,
-            Self::F64 => f64::from_le_bytes(bytes[off..off + 8].try_into().unwrap()),
-            Self::F16 => f16_to_f64(u16::from_le_bytes(bytes[off..off + 2].try_into().unwrap())),
-            Self::BF16 => {
-                bf16_to_f32(u16::from_le_bytes(bytes[off..off + 2].try_into().unwrap())) as f64
+            Self::F32 => {
+                f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+                    as f64
             }
+            Self::F64 => f64::from_le_bytes([
+                bytes[off],
+                bytes[off + 1],
+                bytes[off + 2],
+                bytes[off + 3],
+                bytes[off + 4],
+                bytes[off + 5],
+                bytes[off + 6],
+                bytes[off + 7],
+            ]),
+            Self::F16 => f16_to_f64(u16::from_le_bytes([bytes[off], bytes[off + 1]])),
+            Self::BF16 => bf16_to_f32(u16::from_le_bytes([bytes[off], bytes[off + 1]])) as f64,
         }
     }
 
@@ -113,12 +123,21 @@ impl VectorScalar {
     pub fn read_f32(self, bytes: &[u8], dim: usize) -> f32 {
         let off = dim * self.width();
         match self {
-            Self::F32 => f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()),
-            Self::F64 => f64::from_le_bytes(bytes[off..off + 8].try_into().unwrap()) as f32,
-            Self::F16 => {
-                f16_to_f64(u16::from_le_bytes(bytes[off..off + 2].try_into().unwrap())) as f32
+            Self::F32 => {
+                f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
             }
-            Self::BF16 => bf16_to_f32(u16::from_le_bytes(bytes[off..off + 2].try_into().unwrap())),
+            Self::F64 => f64::from_le_bytes([
+                bytes[off],
+                bytes[off + 1],
+                bytes[off + 2],
+                bytes[off + 3],
+                bytes[off + 4],
+                bytes[off + 5],
+                bytes[off + 6],
+                bytes[off + 7],
+            ]) as f32,
+            Self::F16 => f16_to_f64(u16::from_le_bytes([bytes[off], bytes[off + 1]])) as f32,
+            Self::BF16 => bf16_to_f32(u16::from_le_bytes([bytes[off], bytes[off + 1]])),
         }
     }
 
@@ -264,7 +283,10 @@ impl SegmentMeta {
             return Err(Error::format("invalid VectorStore segment meta magic"));
         };
         let payload = &bytes[..bytes.len() - 4];
-        let want_crc = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap());
+        let want_crc_bytes: [u8; 4] = bytes[bytes.len() - 4..]
+            .try_into()
+            .map_err(|_| Error::format("truncated VectorStore segment meta trailer"))?;
+        let want_crc = u32::from_le_bytes(want_crc_bytes);
         if crc32c::crc32c(payload) != want_crc {
             return Err(Error::new(
                 ErrorCode::ChecksumDoesntMatch,
@@ -533,8 +555,8 @@ impl OpenColumnFile {
             Self::PlainString { off, dat } => {
                 let mut pair = [0u8; 16];
                 off.read_exact_at(&mut pair, u64::from(doc_id) * 8)?;
-                let start = u64::from_le_bytes(pair[..8].try_into().unwrap());
-                let end = u64::from_le_bytes(pair[8..].try_into().unwrap());
+                let start = le_u64_at(&pair, 0);
+                let end = le_u64_at(&pair, 8);
                 let len = (end - start) as usize;
                 let mut out = vec![0u8; len];
                 if len > 0 {
@@ -545,8 +567,8 @@ impl OpenColumnFile {
             Self::VarCodec { off, dat, ty } => {
                 let mut pair = [0u8; 16];
                 off.read_exact_at(&mut pair, u64::from(doc_id) * 8)?;
-                let start = u64::from_le_bytes(pair[..8].try_into().unwrap());
-                let end = u64::from_le_bytes(pair[8..].try_into().unwrap());
+                let start = le_u64_at(&pair, 0);
+                let end = le_u64_at(&pair, 8);
                 let len = (end - start) as usize;
                 scratch.resize(len, 0);
                 if len > 0 {
@@ -569,8 +591,8 @@ impl OpenColumnFile {
             Self::PlainString { off, dat } => {
                 let mut pair = [0u8; 16];
                 off.read_exact_at(&mut pair, u64::from(doc_id) * 8)?;
-                let start = u64::from_le_bytes(pair[..8].try_into().unwrap());
-                let end = u64::from_le_bytes(pair[8..].try_into().unwrap());
+                let start = le_u64_at(&pair, 0);
+                let end = le_u64_at(&pair, 8);
                 let len = (end - start) as usize;
                 if len != target.len() {
                     return Ok(false);
@@ -594,8 +616,8 @@ impl OpenColumnFile {
             {
                 let mut disk = [0u8; 16];
                 file.read_exact_at(&mut disk, u64::from(doc_id) * 16)?;
-                let high = u64::from_le_bytes(disk[..8].try_into().unwrap());
-                let low = u64::from_le_bytes(disk[8..16].try_into().unwrap());
+                let high = le_u64_at(&disk, 0);
+                let low = le_u64_at(&disk, 8);
                 let be = coordinator_types::u128_from_limbs([low, high]).to_be_bytes();
                 Ok(be.as_slice() == target)
             }
@@ -681,9 +703,8 @@ impl OpenColumnFile {
                 if docs.len() >= 16 && off_bytes <= max_off {
                     let mut off_buf = vec![0u8; off_bytes];
                     off.read_exact_at(&mut off_buf, u64::from(min_doc) * 8)?;
-                    let first_off = u64::from_le_bytes(off_buf[..8].try_into().unwrap());
-                    let last_off =
-                        u64::from_le_bytes(off_buf[off_bytes - 8..off_bytes].try_into().unwrap());
+                    let first_off = le_u64_at(&off_buf, 0);
+                    let last_off = le_u64_at(&off_buf, off_bytes - 8);
                     let dat_span = last_off.saturating_sub(first_off) as usize;
                     if dat_span <= MAX_BULK_BYTES {
                         let mut dat_buf = vec![0u8; dat_span];
@@ -692,9 +713,8 @@ impl OpenColumnFile {
                         }
                         for &d in docs {
                             let idx = (d - min_doc) as usize * 8;
-                            let s = u64::from_le_bytes(off_buf[idx..idx + 8].try_into().unwrap());
-                            let e =
-                                u64::from_le_bytes(off_buf[idx + 8..idx + 16].try_into().unwrap());
+                            let s = le_u64_at(&off_buf, idx);
+                            let e = le_u64_at(&off_buf, idx + 8);
                             let rel_s = (s - first_off) as usize;
                             let rel_e = (e - first_off) as usize;
                             push(Value::String(dat_buf[rel_s..rel_e].into()))?;
@@ -703,8 +723,8 @@ impl OpenColumnFile {
                     }
                     for &d in docs {
                         let idx = (d - min_doc) as usize * 8;
-                        let s = u64::from_le_bytes(off_buf[idx..idx + 8].try_into().unwrap());
-                        let e = u64::from_le_bytes(off_buf[idx + 8..idx + 16].try_into().unwrap());
+                        let s = le_u64_at(&off_buf, idx);
+                        let e = le_u64_at(&off_buf, idx + 8);
                         let len = (e - s) as usize;
                         let mut out = vec![0u8; len];
                         if len > 0 {
@@ -720,9 +740,8 @@ impl OpenColumnFile {
                 if docs.len() >= 16 && off_bytes <= MAX_OFF_BYTES {
                     let mut off_buf = vec![0u8; off_bytes];
                     off.read_exact_at(&mut off_buf, u64::from(min_doc) * 8)?;
-                    let first_off = u64::from_le_bytes(off_buf[..8].try_into().unwrap());
-                    let last_off =
-                        u64::from_le_bytes(off_buf[off_bytes - 8..off_bytes].try_into().unwrap());
+                    let first_off = le_u64_at(&off_buf, 0);
+                    let last_off = le_u64_at(&off_buf, off_bytes - 8);
                     let dat_span = last_off.saturating_sub(first_off) as usize;
                     if dat_span <= MAX_BULK_BYTES {
                         let mut dat_buf = vec![0u8; dat_span];
@@ -731,9 +750,8 @@ impl OpenColumnFile {
                         }
                         for &d in docs {
                             let idx = (d - min_doc) as usize * 8;
-                            let s = u64::from_le_bytes(off_buf[idx..idx + 8].try_into().unwrap());
-                            let e =
-                                u64::from_le_bytes(off_buf[idx + 8..idx + 16].try_into().unwrap());
+                            let s = le_u64_at(&off_buf, idx);
+                            let e = le_u64_at(&off_buf, idx + 8);
                             let mut rest =
                                 &dat_buf[(s - first_off) as usize..(e - first_off) as usize];
                             push(read_value(ty, &mut rest)?)?;
@@ -743,8 +761,8 @@ impl OpenColumnFile {
                     let mut scratch = Vec::new();
                     for &d in docs {
                         let idx = (d - min_doc) as usize * 8;
-                        let s = u64::from_le_bytes(off_buf[idx..idx + 8].try_into().unwrap());
-                        let e = u64::from_le_bytes(off_buf[idx + 8..idx + 16].try_into().unwrap());
+                        let s = le_u64_at(&off_buf, idx);
+                        let e = le_u64_at(&off_buf, idx + 8);
                         let len = (e - s) as usize;
                         scratch.resize(len, 0);
                         if len > 0 {
@@ -790,9 +808,8 @@ impl OpenColumnFile {
                 if docs.len() >= 16 && off_bytes <= max_off {
                     let mut off_buf = vec![0u8; off_bytes];
                     off.read_exact_at(&mut off_buf, u64::from(min_doc) * 8)?;
-                    let first_off = u64::from_le_bytes(off_buf[..8].try_into().unwrap());
-                    let last_off =
-                        u64::from_le_bytes(off_buf[off_bytes - 8..off_bytes].try_into().unwrap());
+                    let first_off = le_u64_at(&off_buf, 0);
+                    let last_off = le_u64_at(&off_buf, off_bytes - 8);
                     let dat_span = last_off.saturating_sub(first_off) as usize;
                     if dat_span <= MAX_BULK_BYTES {
                         let mut dat_buf = vec![0u8; dat_span];
@@ -801,9 +818,8 @@ impl OpenColumnFile {
                         }
                         for &d in docs {
                             let idx = (d - min_doc) as usize * 8;
-                            let s = u64::from_le_bytes(off_buf[idx..idx + 8].try_into().unwrap());
-                            let e =
-                                u64::from_le_bytes(off_buf[idx + 8..idx + 16].try_into().unwrap());
+                            let s = le_u64_at(&off_buf, idx);
+                            let e = le_u64_at(&off_buf, idx + 8);
                             let rel_s = (s - first_off) as usize;
                             let rel_e = (e - first_off) as usize;
                             out.push_bytes(&dat_buf[rel_s..rel_e])?;
@@ -813,8 +829,8 @@ impl OpenColumnFile {
                     let mut scratch = Vec::new();
                     for &d in docs {
                         let idx = (d - min_doc) as usize * 8;
-                        let s = u64::from_le_bytes(off_buf[idx..idx + 8].try_into().unwrap());
-                        let e = u64::from_le_bytes(off_buf[idx + 8..idx + 16].try_into().unwrap());
+                        let s = le_u64_at(&off_buf, idx);
+                        let e = le_u64_at(&off_buf, idx + 8);
                         let len = (e - s) as usize;
                         scratch.resize(len, 0);
                         if len > 0 {
@@ -845,63 +861,64 @@ impl OpenColumnFile {
                         DataType::UInt16 => {
                             for &d in docs {
                                 let p = (d - min_doc) as usize * 2;
-                                out.push_u64(u64::from(u16::from_le_bytes(
-                                    buf[p..p + 2].try_into().unwrap(),
-                                )))?;
+                                out.push_u64(u64::from(u16::from_le_bytes([buf[p], buf[p + 1]])))?;
                             }
                             return Ok(());
                         }
                         DataType::UInt32 => {
                             for &d in docs {
                                 let p = (d - min_doc) as usize * 4;
-                                out.push_u64(u64::from(u32::from_le_bytes(
-                                    buf[p..p + 4].try_into().unwrap(),
-                                )))?;
+                                out.push_u64(u64::from(u32::from_le_bytes([
+                                    buf[p],
+                                    buf[p + 1],
+                                    buf[p + 2],
+                                    buf[p + 3],
+                                ])))?;
                             }
                             return Ok(());
                         }
                         DataType::UInt64 => {
                             for &d in docs {
                                 let p = (d - min_doc) as usize * 8;
-                                out.push_u64(u64::from_le_bytes(
-                                    buf[p..p + 8].try_into().unwrap(),
-                                ))?;
+                                out.push_u64(le_u64_at(&buf, p))?;
                             }
                             return Ok(());
                         }
                         DataType::Int32 => {
                             for &d in docs {
                                 let p = (d - min_doc) as usize * 4;
-                                out.push_i64(i64::from(i32::from_le_bytes(
-                                    buf[p..p + 4].try_into().unwrap(),
-                                )))?;
+                                out.push_i64(i64::from(i32::from_le_bytes([
+                                    buf[p],
+                                    buf[p + 1],
+                                    buf[p + 2],
+                                    buf[p + 3],
+                                ])))?;
                             }
                             return Ok(());
                         }
                         DataType::Int64 => {
                             for &d in docs {
                                 let p = (d - min_doc) as usize * 8;
-                                out.push_i64(i64::from_le_bytes(
-                                    buf[p..p + 8].try_into().unwrap(),
-                                ))?;
+                                out.push_i64(le_u64_at(&buf, p) as i64)?;
                             }
                             return Ok(());
                         }
                         DataType::Float32 => {
                             for &d in docs {
                                 let p = (d - min_doc) as usize * 4;
-                                out.push_f64(f64::from(f32::from_le_bytes(
-                                    buf[p..p + 4].try_into().unwrap(),
-                                )))?;
+                                out.push_f64(f64::from(f32::from_le_bytes([
+                                    buf[p],
+                                    buf[p + 1],
+                                    buf[p + 2],
+                                    buf[p + 3],
+                                ])))?;
                             }
                             return Ok(());
                         }
                         DataType::Float64 => {
                             for &d in docs {
                                 let p = (d - min_doc) as usize * 8;
-                                out.push_f64(f64::from_le_bytes(
-                                    buf[p..p + 8].try_into().unwrap(),
-                                ))?;
+                                out.push_f64(f64::from_bits(le_u64_at(&buf, p)))?;
                             }
                             return Ok(());
                         }
@@ -973,19 +990,39 @@ fn read_u8(buf: &[u8], pos: &mut usize) -> Result<u8> {
     Ok(b)
 }
 
+#[inline(always)]
+fn le_u64_at(buf: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+        buf[off + 4],
+        buf[off + 5],
+        buf[off + 6],
+        buf[off + 7],
+    ])
+}
+
 fn read_u32(buf: &[u8], pos: &mut usize) -> Result<u32> {
-    let s = read_slice(buf, pos, 4)?;
-    Ok(u32::from_le_bytes(s.try_into().unwrap()))
+    let raw: [u8; 4] = read_slice(buf, pos, 4)?
+        .try_into()
+        .map_err(|_| Error::format("unexpected EOF in segment meta"))?;
+    Ok(u32::from_le_bytes(raw))
 }
 
 fn read_u64(buf: &[u8], pos: &mut usize) -> Result<u64> {
-    let s = read_slice(buf, pos, 8)?;
-    Ok(u64::from_le_bytes(s.try_into().unwrap()))
+    let raw: [u8; 8] = read_slice(buf, pos, 8)?
+        .try_into()
+        .map_err(|_| Error::format("unexpected EOF in segment meta"))?;
+    Ok(u64::from_le_bytes(raw))
 }
 
 fn read_u128(buf: &[u8], pos: &mut usize) -> Result<u128> {
-    let s = read_slice(buf, pos, 16)?;
-    Ok(u128::from_le_bytes(s.try_into().unwrap()))
+    let raw: [u8; 16] = read_slice(buf, pos, 16)?
+        .try_into()
+        .map_err(|_| Error::format("unexpected EOF in segment meta"))?;
+    Ok(u128::from_le_bytes(raw))
 }
 
 fn read_var_u64(buf: &[u8], pos: &mut usize) -> Result<u64> {

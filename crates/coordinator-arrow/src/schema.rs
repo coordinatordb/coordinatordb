@@ -900,22 +900,42 @@ fn decode_value(array: &ArrayRef, index: usize, ty: &DataType, depth: usize) -> 
                 TimeUnit::Second => array
                     .as_any()
                     .downcast_ref::<TimestampSecondArray>()
-                    .unwrap()
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::InternalError,
+                            "Arrow timestamp array type mismatch (expected second)",
+                        )
+                    })?
                     .value(index),
                 TimeUnit::Millisecond => array
                     .as_any()
                     .downcast_ref::<TimestampMillisecondArray>()
-                    .unwrap()
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::InternalError,
+                            "Arrow timestamp array type mismatch (expected millisecond)",
+                        )
+                    })?
                     .value(index),
                 TimeUnit::Microsecond => array
                     .as_any()
                     .downcast_ref::<TimestampMicrosecondArray>()
-                    .unwrap()
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::InternalError,
+                            "Arrow timestamp array type mismatch (expected microsecond)",
+                        )
+                    })?
                     .value(index),
                 TimeUnit::Nanosecond => array
                     .as_any()
                     .downcast_ref::<TimestampNanosecondArray>()
-                    .unwrap()
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::InternalError,
+                            "Arrow timestamp array type mismatch (expected nanosecond)",
+                        )
+                    })?
                     .value(index),
             };
             if matches!(ty.base(), DataType::DateTime(_)) {

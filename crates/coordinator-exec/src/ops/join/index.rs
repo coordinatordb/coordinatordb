@@ -212,7 +212,11 @@ impl DenseJoinGrid {
         if count == 0 {
             return Ok(None);
         }
-        let decode = |key: &[u8]| u64::from_le_bytes(key[..8].try_into().unwrap());
+        let decode = |key: &[u8]| {
+            u64::from_le_bytes([
+                key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
+            ])
+        };
         let mut low0 = u64::MAX;
         let mut high0 = 0u64;
         let mut low1 = u64::MAX;
@@ -299,7 +303,11 @@ impl DenseJoinPair {
         if count == 0 {
             return Ok(None);
         }
-        let decode = |key: &[u8]| u64::from_le_bytes(key[..8].try_into().unwrap());
+        let decode = |key: &[u8]| {
+            u64::from_le_bytes([
+                key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
+            ])
+        };
         let mut low = u64::MAX;
         let mut high = 0;
         for bin in bins {
@@ -409,8 +417,14 @@ impl PackedJoinIndex {
                                 check.check()?;
                             }
                             let keys = [
-                                u64::from_le_bytes(pair[..8].try_into().unwrap()),
-                                u64::from_le_bytes(pair[8..].try_into().unwrap()),
+                                u64::from_le_bytes([
+                                    pair[0], pair[1], pair[2], pair[3], pair[4], pair[5], pair[6],
+                                    pair[7],
+                                ]),
+                                u64::from_le_bytes([
+                                    pair[8], pair[9], pair[10], pair[11], pair[12], pair[13],
+                                    pair[14], pair[15],
+                                ]),
                             ];
                             if let Some(entry) = table.find_mut(hash, |entry| entry.keys == keys) {
                                 duplicates.push((entry.last, row));
@@ -619,14 +633,22 @@ impl PackedJoinIndex {
     pub(super) fn first(&self, hash: u64, key: &[u8], filter: bool) -> usize {
         if let Some(grid) = &self.grid {
             return grid.first(
-                u64::from_le_bytes(key[..8].try_into().unwrap()),
-                u64::from_le_bytes(key[8..].try_into().unwrap()),
+                u64::from_le_bytes([
+                    key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
+                ]),
+                u64::from_le_bytes([
+                    key[8], key[9], key[10], key[11], key[12], key[13], key[14], key[15],
+                ]),
             );
         }
         if let Some(pair) = &self.pair {
             return pair.first(
-                u64::from_le_bytes(key[..8].try_into().unwrap()),
-                u64::from_le_bytes(key[8..].try_into().unwrap()),
+                u64::from_le_bytes([
+                    key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
+                ]),
+                u64::from_le_bytes([
+                    key[8], key[9], key[10], key[11], key[12], key[13], key[14], key[15],
+                ]),
             );
         }
         if filter
@@ -639,8 +661,12 @@ impl PackedJoinIndex {
         }
         if !self.flat_pairs.is_empty() {
             let keys = [
-                u64::from_le_bytes(key[..8].try_into().unwrap()),
-                u64::from_le_bytes(key[8..].try_into().unwrap()),
+                u64::from_le_bytes([
+                    key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
+                ]),
+                u64::from_le_bytes([
+                    key[8], key[9], key[10], key[11], key[12], key[13], key[14], key[15],
+                ]),
             ];
             return self.flat_pairs[hash as usize % self.flat_pairs.len()]
                 .find(hash, |entry| entry.keys == keys)

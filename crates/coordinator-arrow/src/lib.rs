@@ -6,6 +6,8 @@
  * It does not depend on table functions, the CLI, planner, executor, or system tables.
  */
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 mod batch;
 pub mod ipc;
 pub mod parquet;

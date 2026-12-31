@@ -458,13 +458,19 @@ fn encode_state(value: i128, is_called: bool, generation: u64) -> [u8; STATE_LEN
 }
 
 fn decode_state(buf: &[u8]) -> Result<(i128, bool, u64)> {
-    if buf.len() != STATE_LEN || &buf[0..8] != STATE_MAGIC {
+    let Ok(buf) = <[u8; STATE_LEN]>::try_from(buf) else {
+        return Err(Error::new(
+            ErrorCode::FormatError,
+            "corrupt sequence state.bin header",
+        ));
+    };
+    if &buf[0..8] != STATE_MAGIC {
         return Err(Error::new(
             ErrorCode::FormatError,
             "corrupt sequence state.bin header",
         ));
     }
-    let expected = u32::from_be_bytes(buf[36..40].try_into().unwrap());
+    let expected = u32::from_be_bytes([buf[36], buf[37], buf[38], buf[39]]);
     let actual = crc32c::crc32c(&buf[0..36]);
     if expected != actual {
         return Err(Error::new(
@@ -472,9 +478,14 @@ fn decode_state(buf: &[u8]) -> Result<(i128, bool, u64)> {
             "sequence state.bin CRC32C mismatch",
         ));
     }
-    let value = i128::from_be_bytes(buf[8..24].try_into().unwrap());
+    let value = i128::from_be_bytes([
+        buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15], buf[16], buf[17],
+        buf[18], buf[19], buf[20], buf[21], buf[22], buf[23],
+    ]);
     let is_called = buf[24] != 0;
-    let generation = u64::from_be_bytes(buf[28..36].try_into().unwrap());
+    let generation = u64::from_be_bytes([
+        buf[28], buf[29], buf[30], buf[31], buf[32], buf[33], buf[34], buf[35],
+    ]);
     Ok((value, is_called, generation))
 }
 
