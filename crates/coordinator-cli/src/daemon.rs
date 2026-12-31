@@ -1420,6 +1420,103 @@ fn print_stop_outcome(outcome: StopOutcome, label: &str) {
 }
 
 /**
+ * Trigger a zero-downtime configuration and TLS certificate reload on a running
+ * CoordinatorDB server by sending `SIGHUP` (directly to `serve` or via its watchdog
+ * supervisor).
+ *
+ * # Returns
+ *
+ * `Ok(true)` (exit code `0`) when `SIGHUP` was delivered to a live server or supervisor.
+ *
+ * # Errors
+ *
+ * * `IO_ERROR` if the server is not running or `SIGHUP` cannot be delivered.
+ * * `UNSUPPORTED_FEATURE` on non-Unix platforms where `SIGHUP` is unavailable.
+ */
+pub(crate) fn reload(database: Option<PathBuf>, config: Option<PathBuf>) -> CliResult<bool> {
+    #[cfg(not(unix))]
+    {
+        let _ = (database, config);
+        return Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            "signal-based server reload is supported on Unix systems only; use SQL SYSTEM RELOAD CONFIG or SYSTEM RELOAD TLS",
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        let target = ResolvedTarget::resolve(database, config)?;
+        match inspect_daemon(&target.data_dir)? {
+            DaemonState::NotRunning | DaemonState::Stale { .. } => Err(Error::new(
+                ErrorCode::IoError,
+                format!(
+                    "CoordinatorDB is not running ({})",
+                    target.data_dir.display()
+                ),
+            )),
+            DaemonState::Supervised(sup) => match (sup.state, sup.server_pid) {
+                (SupervisorState::Running, Some(server_pid)) => {
+                    let sup_pid = validate_signal_pid(sup.supervisor_pid)?;
+                    if !send_signal_or_already_exited(sup_pid, libc::SIGHUP)? {
+                        return Err(Error::new(
+                            ErrorCode::IoError,
+                            format!(
+                                "CoordinatorDB supervisor (pid {}) exited before reload signal could be delivered",
+                                sup.supervisor_pid
+                            ),
+                        ));
+                    }
+                    println!(
+                        "Sent reload signal (SIGHUP) to CoordinatorDB (pid {server_pid}, supervisor pid {}).",
+                        sup.supervisor_pid
+                    );
+                    Ok(true)
+                }
+                (SupervisorState::Starting | SupervisorState::Restarting, _) => Err(Error::new(
+                    ErrorCode::IoError,
+                    format!(
+                        "CoordinatorDB (supervisor pid {}) is currently {}; retry reload once it is running",
+                        sup.supervisor_pid,
+                        sup.state.as_str()
+                    ),
+                )),
+                (SupervisorState::Stopping, _) => Err(Error::new(
+                    ErrorCode::IoError,
+                    format!(
+                        "CoordinatorDB (supervisor pid {}) is stopping and cannot reload",
+                        sup.supervisor_pid
+                    ),
+                )),
+                (SupervisorState::Running, None) => Err(Error::new(
+                    ErrorCode::IoError,
+                    format!(
+                        "CoordinatorDB supervisor (pid {}) has no active server PID yet; retry shortly",
+                        sup.supervisor_pid
+                    ),
+                )),
+            },
+            DaemonState::Running(meta) => {
+                let raw_pid = validate_signal_pid(meta.pid)?;
+                if !send_signal_or_already_exited(raw_pid, libc::SIGHUP)? {
+                    return Err(Error::new(
+                        ErrorCode::IoError,
+                        format!(
+                            "CoordinatorDB (pid {}) exited before reload signal could be delivered",
+                            meta.pid
+                        ),
+                    ));
+                }
+                println!(
+                    "Sent reload signal (SIGHUP) to CoordinatorDB (pid {}).",
+                    meta.pid
+                );
+                Ok(true)
+            }
+        }
+    }
+}
+
+/**
  * Report whether a CoordinatorDB server (or supervisor) is currently running for the
  * resolved data directory, printing its PID, watchdog status, endpoints, and log path.
  *

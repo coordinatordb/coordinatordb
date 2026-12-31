@@ -56,7 +56,7 @@ pub use backup::{
     ShardBackupReport, ShardRestoreOptions, ShardRestoreReport,
 };
 pub use context::{
-    BootstrapCatalogExport, BootstrapSequenceInfo, BootstrapTableInfo, MetastoreAdmin,
+    BootstrapCatalogExport, BootstrapSequenceInfo, BootstrapTableInfo, MetastoreAdmin, ReloadAdmin,
     ReplicationAdmin, ServerContext,
 };
 pub use coordinator_columns::Block;

@@ -72,6 +72,8 @@ rpassword = "7.4.0"
 # TLS for the blocking native protocol; PEM parsing covers operator-provided certificates.
 rustls = { workspace = true, features = ["std", "ring", "tls12"] }
 webpki-roots = "1.0.11"
+# Leaf X.509 certificate metadata (`notAfter` expiry timestamp for Prometheus alerts).
+x509-parser = { version = "0.18.1", default-features = false }
 time = { version = "0.3.47", features = ["parsing"] }
 
 # The C library calls behind the server log (see `system`): the local time zone,
@@ -83,6 +85,7 @@ libc = { workspace = true }
 [dev-dependencies]
 bytes = { workspace = true }
 parquet = { workspace = true }
+rcgen = { workspace = true }
 
 [lints]
 workspace = true

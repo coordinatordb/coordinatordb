@@ -42,6 +42,12 @@ pub struct TlsConfig {
     pub certificate: Option<PathBuf>,
     /** PEM private key matching the leaf certificate. */
     pub private_key: Option<PathBuf>,
+    /**
+     * Optional automatic certificate file polling interval in seconds (`0` disables
+     * periodic polling; certificates can still be reloaded via `SIGHUP`, `coordinatordb reload`,
+     * `SYSTEM RELOAD TLS`, or `SYSTEM RELOAD CONFIG`).
+     */
+    pub reload_interval_sec: u64,
 }
 
 /** Embedded browser Playground settings nested inside `<http>`. */
@@ -182,12 +188,13 @@ impl<'a, 'input> File<'a, 'input> {
     pub(super) fn tls(&self, tls: Node<'a, 'input>) -> CliResult<TlsConfig> {
         self.no_attributes(tls)?;
         let mut config = TlsConfig::default();
-        let mut seen = [false; 3];
+        let mut seen = [false; 4];
         for option in self.elements(tls)? {
             let slot = match option.tag_name().name() {
                 "enabled" => 0,
                 "certificate" => 1,
                 "private_key" => 2,
+                "reload_interval_sec" => 3,
                 _ => {
                     return Err(self.invalid(
                         option,
@@ -202,7 +209,21 @@ impl<'a, 'input> File<'a, 'input> {
             match slot {
                 0 => config.enabled = parse_bool(self, option, value)?,
                 1 => config.certificate = Some(self.file_path(option, value)?),
-                _ => config.private_key = Some(self.file_path(option, value)?),
+                2 => config.private_key = Some(self.file_path(option, value)?),
+                _ => {
+                    config.reload_interval_sec = value
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|secs| *secs <= 31_536_000)
+                        .ok_or_else(|| {
+                            self.invalid(
+                                option,
+                                format_args!(
+                                    "<reload_interval_sec> must be an integer from 0 to 31536000, not \"{value}\""
+                                ),
+                            )
+                        })?;
+                }
             }
         }
         if config.enabled && (config.certificate.is_none() || config.private_key.is_none()) {

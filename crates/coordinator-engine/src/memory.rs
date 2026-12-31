@@ -30,3 +30,8 @@ pub(crate) fn server_memory() -> MemoryTracker {
         .get_or_init(|| MemoryTracker::new_server(0))
         .clone()
 }
+
+/** Update the process-wide server memory limit at runtime (`0` = unlimited). */
+pub(crate) fn update_limit(limit: u64) {
+    server_memory().set_limit(limit);
+}

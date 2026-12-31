@@ -110,6 +110,7 @@ mod ping;
 mod playground;
 mod prometheus;
 mod protocol;
+mod reload;
 mod render;
 mod replication;
 mod runtime;
@@ -206,6 +207,7 @@ fn main() -> ExitCode {
             force,
         } => daemon::stop(db, config, timeout, force),
         Command::Status { db, config } => daemon::status(db, config),
+        Command::Reload { db, config } => daemon::reload(db, config),
         Command::Ping {
             target,
             timeout_secs,

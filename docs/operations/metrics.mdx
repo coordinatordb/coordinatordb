@@ -129,6 +129,10 @@ All exported metrics use the `coordinatordb_` prefix.
 | `coordinatordb_start_time_seconds` | Gauge | — | Unix timestamp (seconds) when the server process started. |
 | `coordinatordb_uptime_seconds` | Gauge | — | Elapsed seconds since server startup. |
 | `coordinatordb_server_ready` | Gauge | — | Whether the server currently passes readiness checks (`1`) or is starting, draining, or degraded (`0`). |
+| `coordinatordb_config_reloads_total` | Counter | `target`, `result` | Total configuration and TLS hot-reload attempts by `target` (`config` or `tls`) and `result` (`success` or `error`). |
+| `coordinatordb_config_last_reload_success` | Gauge | — | Whether the most recent configuration or TLS reload succeeded (`1`) or failed (`0`). |
+| `coordinatordb_config_last_reload_timestamp_seconds` | Gauge | — | Unix timestamp (seconds) of the most recent successful configuration or TLS reload (`0` before the first reload). |
+| `coordinatordb_tls_certificate_not_after_timestamp_seconds` | Gauge | — | Unix timestamp (seconds) when the active native TLS leaf certificate expires (emitted only when native TLS is enabled). |
 
 ### 2. OS Process Resources
 

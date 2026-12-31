@@ -14,6 +14,7 @@ pub const HELP: &str = "Usage:
   coordinatordb start [--addr HOST:PORT | [-h HOST] [-p PORT]] [--path PATH] [--config PATH] [--timeout SECONDS]
                        [--no-watchdog | --watchdog-interval SECONDS --watchdog-failures COUNT]
   coordinatordb stop [--path PATH] [--config PATH] [--timeout SECONDS] [--force]
+  coordinatordb reload [--path PATH] [--config PATH]
   coordinatordb status [--path PATH] [--config PATH]
   coordinatordb ping [--live | --ready] [--url URL | --addr HOST:PORT [--tcp] | [-h HOST] [-p PORT] [--tcp] | --config PATH [--tcp]] [--timeout SECONDS]
   coordinatordb backup [--path PATH] [--config PATH] --to DIRECTORY
@@ -240,6 +241,10 @@ pub enum Command {
         db: Option<PathBuf>,
         config: Option<PathBuf>,
     },
+    Reload {
+        db: Option<PathBuf>,
+        config: Option<PathBuf>,
+    },
     Ping {
         target: PingTarget,
         timeout_secs: u64,
@@ -294,6 +299,7 @@ enum Mode {
     Serve,
     Start,
     Stop,
+    Reload,
     Status,
     Ping,
     Backup,
@@ -324,6 +330,7 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
         Some("serve") => Mode::Serve,
         Some("start") => Mode::Start,
         Some("stop") => Mode::Stop,
+        Some("reload") => Mode::Reload,
         Some("status") => Mode::Status,
         Some("ping") => Mode::Ping,
         Some("backup") => Mode::Backup,
@@ -533,6 +540,7 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
                     Mode::Serve
                         | Mode::Start
                         | Mode::Stop
+                        | Mode::Reload
                         | Mode::Status
                         | Mode::Ping
                         | Mode::Backup
@@ -758,6 +766,7 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
             timeout,
             force,
         },
+        Mode::Reload => Command::Reload { db, config },
         Mode::Status => Command::Status { db, config },
         Mode::Ping => {
             if ping_live && ping_ready {
@@ -1821,6 +1830,8 @@ mod tests {
             &["ping", "--config", "config.xml", "-p", "25002"][..],
             &["init", "-h", "127.0.0.1"][..],
             &["stop", "-p", "24700"][..],
+            &["reload", "-p", "24700"][..],
+            &["reload", "--force"][..],
             &["status", "-h", "127.0.0.1"][..],
         ] {
             let error = parse_args(invalid.iter().copied().map(OsString::from)).unwrap_err();
@@ -1830,5 +1841,38 @@ mod tests {
                 "{invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn parses_reload_command_options() {
+        let bare = parse_args(["reload"].into_iter().map(OsString::from)).unwrap();
+        assert!(matches!(
+            bare,
+            Command::Reload {
+                db: None,
+                config: None
+            }
+        ));
+
+        let full = parse_args(
+            [
+                "reload",
+                "--path",
+                "/var/lib/cdb",
+                "--config",
+                "/etc/cdb.xml",
+            ]
+            .into_iter()
+            .map(OsString::from),
+        )
+        .unwrap();
+        assert!(matches!(
+            full,
+            Command::Reload {
+                db: Some(ref db),
+                config: Some(ref cfg),
+            } if db == std::path::Path::new("/var/lib/cdb")
+                && cfg == std::path::Path::new("/etc/cdb.xml")
+        ));
     }
 }

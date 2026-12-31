@@ -1016,6 +1016,7 @@ dependencies = [
  "parquet",
  "percent-encoding",
  "portable-pty",
+ "rcgen",
  "roxmltree",
  "rpassword",
  "rustls",
@@ -1030,6 +1031,7 @@ dependencies = [
  "tokio-rustls",
  "url",
  "webpki-roots",
+ "x509-parser",
 ]
 
 [[package]]

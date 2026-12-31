@@ -16,18 +16,24 @@ use crate::http::HttpServer;
 use crate::init::CONFIG_FILE;
 use crate::metastore::MetastoreHost;
 use crate::playground::PlaygroundManager;
-use crate::prometheus::{PrometheusServer, PrometheusState};
+use crate::prometheus::{PrometheusLiveFlags, PrometheusServer, PrometheusState};
 use crate::protocol::binary_size;
+use crate::reload::{
+    ReloadController, ReloadMetrics, ReloadTargets, ReloadTrigger, run_tls_watcher,
+};
 use crate::replication::ReplicationService;
 use crate::runtime::{IoRuntime, ServerRuntime};
+use crate::tls::LiveTlsConfig;
 use crate::{CliResult, PRODUCT, VERSION, bootstrap, config, log, system};
 use coordinator::{
     Connection, DistributedTransactionSource, EngineConfig, Error, ErrorCode, NodeSource,
+    ReloadAdmin,
 };
 use coordinator_cluster::{ClusterConfig, NodeCoordinator};
 use std::net::{IpAddr, SocketAddr, TcpListener, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /** Percentage of free filesystem capacity below which startup emits a low-disk warning. */
@@ -244,6 +250,7 @@ pub fn serve(
         values.limits.io_threads,
         values.limits.query_workers,
         values.limits.shutdown_drain_ms,
+        values.clone(),
         target.config_path.as_deref(),
         &mut ready,
     ) {
@@ -391,6 +398,7 @@ fn listen(
     configured_io_threads: usize,
     configured_query_workers: usize,
     shutdown_drain_ms: u64,
+    startup_config: config::Config,
     config_path: Option<&Path>,
     ready: &mut Option<crate::daemon::ReadyNotifier>,
 ) -> CliResult<()> {
@@ -434,7 +442,13 @@ fn listen(
         Some(path) => path,
         None => default_database()?,
     };
-    let native_tls = crate::tls::server_config(tls)?;
+    let loaded_tls = crate::tls::load_server_config(tls)?;
+    let live_tls = Arc::new(LiveTlsConfig::new(loaded_tls));
+    let max_message_size = Arc::new(AtomicUsize::new(max_message_size));
+    let shutdown_drain_ms = Arc::new(AtomicU64::new(shutdown_drain_ms));
+    let tls_reload_interval_sec = Arc::new(AtomicU64::new(tls.reload_interval_sec));
+    let tls_watcher_notify = Arc::new(tokio::sync::Notify::new());
+    let reload_metrics = Arc::new(ReloadMetrics::new());
     let listener = TcpListener::bind(addr)
         .map_err(|error| Error::from(error).with_context(format!("cannot listen on {addr}")))?;
     let native_address = listener.local_addr()?;
@@ -547,7 +561,7 @@ fn listen(
     } else {
         None
     };
-    let nodes = if nodes_config.has_cluster_nodes() {
+    let (nodes, node_transport) = if nodes_config.has_cluster_nodes() {
         let replica_count: usize = nodes_config.self_node.replicas.len()
             + nodes_config
                 .remote_shards
@@ -563,10 +577,11 @@ fn listen(
             nodes_config.on_node_error,
             nodes_config.max_disk_usage_percent
         ));
+        let transport = Arc::new(NativeNodeTransport::new(runtime.handle()));
         let coordinator = NodeCoordinator::start(
             nodes_config.clone(),
             VERSION,
-            Arc::new(NativeNodeTransport::new(runtime.handle())),
+            Arc::clone(&transport) as Arc<dyn coordinator_cluster::NodeTransport>,
             Arc::new(ServerDiskProbe::new(Arc::clone(&context))),
             cluster_log_hook(),
         );
@@ -587,9 +602,9 @@ fn listen(
         context.set_distributed_transaction_source(Some(
             Arc::downgrade(&dtx_mgr) as std::sync::Weak<dyn DistributedTransactionSource>
         ));
-        Some(coordinator)
+        (Some(coordinator), Some(transport))
     } else {
-        None
+        (None, None)
     };
     let dtx_hub = ParticipantTxHub::start(Arc::clone(&context));
     let metastore = if nodes_config.has_metastore() {
@@ -597,7 +612,7 @@ fn listen(
             runtime.handle(),
             &absolute,
             listener.local_addr()?,
-            native_tls.is_some(),
+            live_tls.is_enabled(),
             nodes_config,
             Arc::clone(&context),
             nodes.clone(),
@@ -655,7 +670,10 @@ fn listen(
         listener.local_addr()?,
         &database,
         Arc::clone(&access),
-        native_tls.as_ref().and_then(|_| tls.certificate.clone()),
+        live_tls
+            .is_enabled()
+            .then(|| tls.certificate.clone())
+            .flatten(),
         http.playground.max_upload_size,
     )?;
     if let Some(server) = http_server.as_mut() {
@@ -673,8 +691,14 @@ fn listen(
             http.sessions.clone(),
         );
     }
-    let _prometheus_server = match prometheus_listener {
-        Some((prom_listener, _)) => Some(PrometheusServer::start(
+    let prometheus_flags = prometheus_listener.is_some().then(|| {
+        Arc::new(PrometheusLiveFlags::new(
+            prometheus.require_auth,
+            prometheus.include_tables,
+        ))
+    });
+    let _prometheus_server = match (prometheus_listener, prometheus_flags.clone()) {
+        (Some((prom_listener, _)), Some(flags)) => Some(PrometheusServer::start(
             &runtime.handle(),
             prom_listener,
             Arc::new(PrometheusState {
@@ -687,14 +711,48 @@ fn listen(
                 auth_counters: Arc::clone(&auth_counters),
                 workers: runtime.workers(),
                 http_sessions: http_server.as_ref().and_then(HttpServer::sessions),
+                reload_metrics: Arc::clone(&reload_metrics),
+                live_tls: Arc::clone(&live_tls),
                 path: prometheus.path.clone(),
-                require_auth: prometheus.require_auth,
-                include_tables: prometheus.include_tables,
+                flags,
                 start_time_seconds,
             }),
         )?),
-        None => None,
+        _ => None,
     };
+    let reload_controller = ReloadController::new(
+        startup_config,
+        ReloadTargets {
+            config_path: config_path.map(Path::to_path_buf),
+            context: Arc::clone(&context),
+            tls: Arc::clone(&live_tls),
+            admission: admission.clone(),
+            connections: Arc::clone(&connections),
+            playground: Arc::clone(&playground),
+            http_sessions: http_server.as_ref().and_then(HttpServer::sessions),
+            prometheus_flags,
+            max_message_size: Arc::clone(&max_message_size),
+            shutdown_drain_ms: Arc::clone(&shutdown_drain_ms),
+            tls_reload_interval_sec: Arc::clone(&tls_reload_interval_sec),
+            tls_watcher_notify: Arc::clone(&tls_watcher_notify),
+            node_transport,
+            metastore: metastore.clone(),
+            apply_process_loggers: true,
+        },
+        reload_metrics,
+    );
+    context.set_reload_admin(Some(
+        Arc::downgrade(&reload_controller) as std::sync::Weak<dyn ReloadAdmin>
+    ));
+    let (tls_watcher_shutdown, tls_watcher_stopped) = tokio::sync::oneshot::channel();
+    if live_tls.is_enabled() {
+        runtime.handle().spawn(run_tls_watcher(
+            Arc::clone(&reload_controller),
+            Arc::clone(&tls_reload_interval_sec),
+            Arc::clone(&tls_watcher_notify),
+            tls_watcher_stopped,
+        ));
+    }
     listener.set_nonblocking(true)?;
     let async_listener = {
         let _enter = runtime.handle().enter();
@@ -725,7 +783,7 @@ fn listen(
         &runtime_metadata,
     )?);
 
-    let native_protocol = if native_tls.is_some() {
+    let native_protocol = if live_tls.is_enabled() {
         "tcp+tls"
     } else {
         "tcp"
@@ -733,7 +791,7 @@ fn listen(
     APPLICATION.information(format_args!(
         "Listening for native protocol ({native_protocol}): {native_address}"
     ));
-    if let Some(warning) = exposed_without_tls_warning(native_address, native_tls.is_some()) {
+    if let Some(warning) = exposed_without_tls_warning(native_address, live_tls.is_enabled()) {
         APPLICATION.warning(format_args!("{warning}"));
     }
     if let Some(address) = http_address {
@@ -771,9 +829,17 @@ fn listen(
     let dtx_hub_shutdown = Arc::clone(&dtx_hub);
     let mut metastore_shutdown = metastore.clone();
     let health_for_loop = Arc::clone(&health);
+    let reload_for_loop = Arc::clone(&reload_controller);
+    let live_tls_for_loop = Arc::clone(&live_tls);
+    let max_message_size_for_loop = Arc::clone(&max_message_size);
+    let shutdown_drain_for_loop = Arc::clone(&shutdown_drain_ms);
+    let context_for_shutdown = Arc::clone(&context);
     runtime.block_on(async move {
         let shutdown = shutdown_signal();
         tokio::pin!(shutdown);
+        #[cfg(unix)]
+        let mut sighup =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
         let mut heartbeat_interval = heartbeat.as_ref().map(|writer| {
             let period = writer.period();
             let mut interval =
@@ -789,6 +855,26 @@ fn listen(
                         "Received {signal}; shutting down."
                     ));
                     break;
+                }
+                _ = async {
+                    #[cfg(unix)]
+                    {
+                        if let Some(stream) = sighup.as_mut() {
+                            stream.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    let ctrl = Arc::clone(&reload_for_loop);
+                    tokio::task::spawn_blocking(move || {
+                        let _ = ctrl.reload_config(ReloadTrigger::Sighup);
+                    });
+                    continue;
                 }
                 _ = async {
                     if let Some(interval) = heartbeat_interval.as_mut() {
@@ -828,7 +914,8 @@ fn listen(
             let connections = Arc::clone(&connections);
             let access = Arc::clone(&access);
             let playground = Arc::clone(&playground);
-            let native_tls = native_tls.clone();
+            let conn_tls = live_tls_for_loop.current();
+            let conn_max_message_size = max_message_size_for_loop.load(Ordering::Acquire);
             let nodes = nodes.clone();
             let dtx_hub = Arc::clone(&dtx_hub);
             let replication = replication.clone();
@@ -848,11 +935,11 @@ fn listen(
                     metastore,
                     self_node_id,
                     self_secret_hash,
-                    max_message_size,
+                    conn_max_message_size,
                     admission,
                     auth_counters,
                     connection_permit,
-                    native_tls,
+                    conn_tls,
                     connections,
                     access,
                     playground,
@@ -868,11 +955,12 @@ fn listen(
         }
         // Stop accepting new native TCP connections while `/readyz` reports `503 draining`.
         drop(async_listener);
-        if shutdown_drain_ms > 0 {
+        let drain_ms = shutdown_drain_for_loop.load(Ordering::Acquire);
+        if drain_ms > 0 {
             APPLICATION.information(format_args!(
-                "Draining readiness probes for {shutdown_drain_ms} ms before closing listeners."
+                "Draining readiness probes for {drain_ms} ms before closing listeners."
             ));
-            let drain = tokio::time::sleep(std::time::Duration::from_millis(shutdown_drain_ms));
+            let drain = tokio::time::sleep(std::time::Duration::from_millis(drain_ms));
             let second_signal = shutdown_signal();
             tokio::select! {
                 _ = drain => {}
@@ -885,9 +973,13 @@ fn listen(
         }
     });
 
-    // Explicit shutdown order: stop HTTP, Prometheus, and async I/O/query workers first, drain any
-    // pending async insert buckets while the engine is still open, then flush WALs and
-    // release `system-head.cdb` via `_owner`, and unlink/unlock `coordinatordb.pid` last.
+    // Explicit shutdown order: stop background TLS watcher, HTTP, Prometheus, and async
+    // I/O/query workers first, drain any pending async insert buckets while the engine is
+    // still open, then flush WALs and release `system-head.cdb` via `_owner`, and unlink/unlock
+    // `coordinatordb.pid` last.
+    context_for_shutdown.set_reload_admin(None);
+    let _ = tls_watcher_shutdown.send(());
+    drop(reload_controller);
     drop(http_server);
     drop(_prometheus_server);
     dtx_hub_shutdown.set_metastore(None);
@@ -1041,7 +1133,7 @@ fn executable_directory(option: &str) -> CliResult<PathBuf> {
  * * `CONFIGURATION_ERROR` when any pair of rotating log files overlaps.
  * * `IO_ERROR` when a configured log directory cannot be created or canonicalized.
  */
-fn validate_log_paths(
+pub(crate) fn validate_log_paths(
     logger: &config::LoggerConfig,
     security: &config::SecurityConfig,
 ) -> CliResult<()> {
