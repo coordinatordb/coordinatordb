@@ -358,11 +358,24 @@ fn write_str(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(bytes);
 }
 
+fn read_le_u32(bytes: &[u8], offset: usize, context: &'static str) -> Result<u32> {
+    let raw: [u8; 4] = bytes
+        .get(offset..offset + 4)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| Error::format(context))?;
+    Ok(u32::from_le_bytes(raw))
+}
+
+fn read_le_u64(bytes: &[u8], offset: usize, context: &'static str) -> Result<u64> {
+    let raw: [u8; 8] = bytes
+        .get(offset..offset + 8)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| Error::format(context))?;
+    Ok(u64::from_le_bytes(raw))
+}
+
 fn read_str(bytes: &[u8], pos: &mut usize) -> Result<String> {
-    if *pos + 4 > bytes.len() {
-        return Err(Error::format("Truncated string in catalog tx intent"));
-    }
-    let len = u32::from_le_bytes(bytes[*pos..*pos + 4].try_into().unwrap()) as usize;
+    let len = read_le_u32(bytes, *pos, "Truncated string in catalog tx intent")? as usize;
     *pos += 4;
     if *pos + len > bytes.len() {
         return Err(Error::format("Truncated string body in catalog tx intent"));
@@ -391,7 +404,7 @@ fn decode_catalog_intent(bytes: &[u8]) -> Result<(u64, Vec<CatalogFileOp>)> {
         return Err(Error::format("Invalid catalog transaction intent header"));
     }
     let body_len = bytes.len() - 4;
-    let stored_crc = u32::from_le_bytes(bytes[body_len..].try_into().unwrap());
+    let stored_crc = read_le_u32(bytes, body_len, "Invalid catalog transaction intent CRC")?;
     if checksum_crc32c(&bytes[..body_len]) != stored_crc {
         return Err(Error::new(
             ErrorCode::ChecksumDoesntMatch,
@@ -399,9 +412,9 @@ fn decode_catalog_intent(bytes: &[u8]) -> Result<(u64, Vec<CatalogFileOp>)> {
         ));
     }
     let mut pos = CATX_MAGIC.len();
-    let tx_id = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
+    let tx_id = read_le_u64(bytes, pos, "Invalid catalog transaction intent tx_id")?;
     pos += 8;
-    let count = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+    let count = read_le_u32(bytes, pos, "Invalid catalog transaction intent op count")? as usize;
     pos += 4;
     let mut ops = Vec::with_capacity(count);
     for _ in 0..count {

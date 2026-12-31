@@ -327,9 +327,9 @@ pub fn read_progression<T: bytemuck::Pod>(
     parameters[..data.len()].copy_from_slice(data);
     let skip = (range.start / word) as u64;
     if layout == MODULAR {
-        let first = u64::from_le_bytes(data[10..18].try_into().unwrap());
-        let step = u64::from_le_bytes(data[18..26].try_into().unwrap());
-        let modulus = u64::from_le_bytes(data[26..34].try_into().unwrap());
+        let first = read_le_u64(data, 10)?;
+        let step = read_le_u64(data, 18)?;
+        let modulus = read_le_u64(data, 26)?;
         if modulus > i64::MAX as u64 || first >= modulus || step >= modulus {
             return Err(cannot_decompress("invalid packed numeric block"));
         }
@@ -337,13 +337,31 @@ pub fn read_progression<T: bytemuck::Pod>(
             % u128::from(modulus)) as u64;
         parameters[10..18].copy_from_slice(&offset.to_le_bytes());
     } else {
-        let base = u64::from_le_bytes(data[2..10].try_into().unwrap());
-        let step = u64::from_le_bytes(data[10..18].try_into().unwrap());
+        let base = read_le_u64(data, 2)?;
+        let step = read_le_u64(data, 10)?;
         parameters[2..10]
             .copy_from_slice(&base.wrapping_add(step.wrapping_mul(skip)).to_le_bytes());
     }
     unpack(&parameters[..data.len()], range.len(), out)?;
     Ok(true)
+}
+
+#[inline(always)]
+fn read_le_u64(slice: &[u8], offset: usize) -> Result<u64> {
+    let raw: [u8; 8] = slice
+        .get(offset..offset + 8)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| cannot_decompress("invalid packed numeric block"))?;
+    Ok(u64::from_le_bytes(raw))
+}
+
+#[inline(always)]
+fn read_le_i64(slice: &[u8], offset: usize) -> Result<i64> {
+    let raw: [u8; 8] = slice
+        .get(offset..offset + 8)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| cannot_decompress("invalid packed numeric block"))?;
+    Ok(i64::from_le_bytes(raw))
 }
 
 /**
@@ -392,22 +410,22 @@ pub fn read_progression_indices(
     {
         return Ok(false);
     }
-    let base = i64::from_le_bytes(data[2..10].try_into().unwrap());
+    let base = read_le_i64(data, 2)?;
     out.reserve(indices.len() * word);
 
     macro_rules! emit_words {
         ($emit:expr) => {{
             let mut emit = $emit;
             if layout == 0 {
-                let step = i64::from_le_bytes(data[10..18].try_into().unwrap());
+                let step = read_le_i64(data, 10)?;
                 for &idx in indices {
                     let pos = (base_word + idx as usize) as i64;
                     emit(base.wrapping_add(step.wrapping_mul(pos)));
                 }
             } else {
-                let first = u64::from_le_bytes(data[10..18].try_into().unwrap());
-                let step = u64::from_le_bytes(data[18..26].try_into().unwrap());
-                let modulus = u64::from_le_bytes(data[26..34].try_into().unwrap());
+                let first = read_le_u64(data, 10)?;
+                let step = read_le_u64(data, 18)?;
+                let modulus = read_le_u64(data, 26)?;
                 if modulus == 0 || modulus > i64::MAX as u64 || first >= modulus || step >= modulus
                 {
                     return Err(cannot_decompress("invalid packed numeric block"));
@@ -498,16 +516,16 @@ pub(super) fn unpack<T: bytemuck::Pod>(data: &[u8], size: usize, out: &mut Vec<T
     {
         return Err(bad());
     }
-    let base = i64::from_le_bytes(data[2..10].try_into().unwrap());
+    let base = read_le_i64(data, 2)?;
     let payload = &data[10..];
     let mut lanes = [0u64; 8];
     let mut stride = 0;
     let mut modulus = 0;
     let mut run_step = 0i64;
     if width == MODULAR {
-        let first = u64::from_le_bytes(payload[..8].try_into().unwrap());
-        let step = u64::from_le_bytes(payload[8..16].try_into().unwrap());
-        modulus = u64::from_le_bytes(payload[16..].try_into().unwrap());
+        let first = read_le_u64(payload, 0)?;
+        let step = read_le_u64(payload, 8)?;
+        modulus = read_le_u64(payload, 16)?;
         if modulus > i64::MAX as u64 || first >= modulus || step >= modulus {
             return Err(bad());
         }
@@ -543,7 +561,7 @@ pub(super) fn unpack<T: bytemuck::Pod>(data: &[u8], size: usize, out: &mut Vec<T
             let restore = $value;
             match width {
                 0 => {
-                    let step = i64::from_le_bytes(payload.try_into().unwrap());
+                    let step = read_le_i64(payload, 0)?;
                     for (i, dst) in dest.iter_mut().enumerate() {
                         dst.write(restore(base.wrapping_add(step.wrapping_mul(i as i64))));
                     }
@@ -613,8 +631,8 @@ pub(super) fn unpack<T: bytemuck::Pod>(data: &[u8], size: usize, out: &mut Vec<T
                     }
                 }
                 DELTA_BITS => {
-                    let step = i64::from_le_bytes(payload[..8].try_into().unwrap());
-                    let alternate = i64::from_le_bytes(payload[8..16].try_into().unwrap());
+                    let step = read_le_i64(payload, 0)?;
+                    let alternate = read_le_i64(payload, 8)?;
                     let difference = alternate.wrapping_sub(step);
                     dest[0].write(restore(base));
                     let mut anchor = base;

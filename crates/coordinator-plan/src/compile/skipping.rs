@@ -199,8 +199,11 @@ fn collect_filters(
                 return;
             }
             // A single index can evaluate both predicates from one decoded block.
-            if lhs.len() == 1 && rhs.len() == 1 {
-                match (lhs.pop().unwrap(), rhs.pop().unwrap()) {
+            if lhs.len() == 1
+                && rhs.len() == 1
+                && let (Some(a), Some(b)) = (lhs.pop(), rhs.pop())
+            {
+                match (a, b) {
                     (
                         IndexFilter::Probe { id, predicate: a },
                         IndexFilter::Probe {

@@ -468,7 +468,9 @@ pub fn can_evaluate_filter_inline(
                     )
                 }) =>
         {
-            let name = kernel.signature().unwrap().0;
+            let Some((name, _, _)) = kernel.signature() else {
+                return false;
+            };
             let Some(c) = extract_column(&args[0]) else {
                 return false;
             };
@@ -534,8 +536,10 @@ pub fn can_evaluate_filter_inline(
                         .is_some_and(|cd| is_indexable_array(&cd.data_type))
             })
         }
-        EvalExpr::Func { .. } if extract_point_in_polygon_call(expr).is_some() => {
-            let (_, lon_col, lat_col, _, _) = extract_point_in_polygon_call(expr).unwrap();
+        EvalExpr::Func { .. } => {
+            let Some((_, lon_col, lat_col, _, _)) = extract_point_in_polygon_call(expr) else {
+                return false;
+            };
             col_indexed_in_all(lon_col, true)
                 && col_indexed_in_all(lat_col, true)
                 && table.columns.get(lon_col).is_some_and(|c| {
@@ -584,17 +588,6 @@ fn table_expr_nullable(table: &coordinator_catalog::TableDef, expr: &EvalExpr) -
                     .is_none_or(|cd| cd.data_type.is_nullable())
             })
         }
-        EvalExpr::Func { .. } if extract_point_in_polygon_call(expr).is_some() => {
-            let (_, lon_col, lat_col, _, _) = extract_point_in_polygon_call(expr).unwrap();
-            table
-                .columns
-                .get(lon_col)
-                .is_none_or(|cd| cd.data_type.is_nullable())
-                || table
-                    .columns
-                    .get(lat_col)
-                    .is_none_or(|cd| cd.data_type.is_nullable())
-        }
         EvalExpr::Func { kernel, args, .. }
             if args.len() == 2
                 && kernel
@@ -603,37 +596,45 @@ fn table_expr_nullable(table: &coordinator_catalog::TableDef, expr: &EvalExpr) -
         {
             table_expr_nullable(table, &args[0]) || table_expr_nullable(table, &args[1])
         }
-        EvalExpr::Func { .. } if extract_case_folded_column(expr).is_some() => {
-            let (c, _) = extract_case_folded_column(expr).unwrap();
-            table
-                .columns
-                .get(c)
-                .is_none_or(|cd| cd.data_type.is_nullable())
-        }
-        EvalExpr::Func { .. } if extract_position_call(expr).is_some() => {
-            let (c, _, _) = extract_position_call(expr).unwrap();
-            table
-                .columns
-                .get(c)
-                .is_none_or(|cd| cd.data_type.is_nullable())
-        }
-        EvalExpr::Func { .. } if extract_geo_distance_call(expr).is_some() => {
-            let (_, lon_col, lat_col, _, _, _, _, _) = extract_geo_distance_call(expr).unwrap();
-            table
-                .columns
-                .get(lon_col)
-                .is_none_or(|cd| cd.data_type.is_nullable())
-                || table
+        EvalExpr::Func { .. } => {
+            if let Some((_, lon_col, lat_col, _, _)) = extract_point_in_polygon_call(expr) {
+                table
                     .columns
-                    .get(lat_col)
+                    .get(lon_col)
                     .is_none_or(|cd| cd.data_type.is_nullable())
-        }
-        EvalExpr::Func { .. } if extract_map_subscript(expr).is_some() => {
-            let (c, _) = extract_map_subscript(expr).unwrap();
-            !table
-                .columns
-                .get(c)
-                .is_some_and(|cd| is_indexable_string_map(&cd.data_type))
+                    || table
+                        .columns
+                        .get(lat_col)
+                        .is_none_or(|cd| cd.data_type.is_nullable())
+            } else if let Some((c, _)) = extract_case_folded_column(expr) {
+                table
+                    .columns
+                    .get(c)
+                    .is_none_or(|cd| cd.data_type.is_nullable())
+            } else if let Some((c, _, _)) = extract_position_call(expr) {
+                table
+                    .columns
+                    .get(c)
+                    .is_none_or(|cd| cd.data_type.is_nullable())
+            } else if let Some((_, lon_col, lat_col, _, _, _, _, _)) =
+                extract_geo_distance_call(expr)
+            {
+                table
+                    .columns
+                    .get(lon_col)
+                    .is_none_or(|cd| cd.data_type.is_nullable())
+                    || table
+                        .columns
+                        .get(lat_col)
+                        .is_none_or(|cd| cd.data_type.is_nullable())
+            } else if let Some((c, _)) = extract_map_subscript(expr) {
+                !table
+                    .columns
+                    .get(c)
+                    .is_some_and(|cd| is_indexable_string_map(&cd.data_type))
+            } else {
+                true
+            }
         }
         EvalExpr::And(a, b) | EvalExpr::Or(a, b) => {
             table_expr_nullable(table, a) || table_expr_nullable(table, b)

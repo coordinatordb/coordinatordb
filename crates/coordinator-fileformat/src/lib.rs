@@ -1,4 +1,7 @@
 /*! Reusable input formats, streaming decompression, archives, and binary value codecs. */
+
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod archive;
 pub mod binary_rows;
 pub mod compression;

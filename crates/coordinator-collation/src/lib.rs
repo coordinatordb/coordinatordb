@@ -67,6 +67,8 @@
  * U+1037, U+1038, and U+0E4D.
  */
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 mod blob;
 mod ce;
 mod data;

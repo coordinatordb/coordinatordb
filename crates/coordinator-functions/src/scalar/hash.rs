@@ -72,9 +72,11 @@ fn hash_any(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
                 });
             }
             let value = combined.unwrap_or_else(|| vec![0; 8]);
-            Ok(Value::UInt64(u64::from_le_bytes(
-                value[..8].try_into().unwrap(),
-            )))
+            let bytes: [u8; 8] = value
+                .get(..8)
+                .and_then(|s| s.try_into().ok())
+                .unwrap_or([0; 8]);
+            Ok(Value::UInt64(u64::from_le_bytes(bytes)))
         }),
         DataType::UInt64,
     ))
@@ -197,8 +199,12 @@ pub(crate) fn sip_hash64(bytes: &[u8]) -> u64 {
 
 fn combine_hash(kind: HashKind, left: &[u8], right: &[u8]) -> Vec<u8> {
     if matches!(kind, HashKind::City | HashKind::Xx) {
-        let left = u64::from_le_bytes(left[..8].try_into().unwrap());
-        let right = u64::from_le_bytes(right[..8].try_into().unwrap());
+        let left = u64::from_le_bytes([
+            left[0], left[1], left[2], left[3], left[4], left[5], left[6], left[7],
+        ]);
+        let right = u64::from_le_bytes([
+            right[0], right[1], right[2], right[3], right[4], right[5], right[6], right[7],
+        ]);
         return hash128to64(W(left), W(right)).0.to_le_bytes().to_vec();
     }
     hash_bytes(kind, &[left, right].concat())
@@ -288,11 +294,12 @@ pub(crate) fn native_bytes(ty: &DataType, value: &Value) -> Result<Vec<u8>> {
                 | DataType::Interval(_) => 8,
                 DataType::UInt128 | DataType::Int128 => 16,
                 DataType::UInt256 | DataType::Int256 => 32,
-                DataType::Decimal { .. } => match ty.decimal_width().unwrap() {
-                    coordinator_types::DecimalWidth::W32 => 4,
-                    coordinator_types::DecimalWidth::W64 => 8,
-                    coordinator_types::DecimalWidth::W128 => 16,
-                    coordinator_types::DecimalWidth::W256 => 32,
+                DataType::Decimal { .. } => match ty.decimal_width() {
+                    Some(coordinator_types::DecimalWidth::W32) => 4,
+                    Some(coordinator_types::DecimalWidth::W64) => 8,
+                    Some(coordinator_types::DecimalWidth::W128) => 16,
+                    Some(coordinator_types::DecimalWidth::W256) => 32,
+                    None => 0,
                 },
                 _ => 0,
             };

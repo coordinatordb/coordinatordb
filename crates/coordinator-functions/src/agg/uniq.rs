@@ -303,11 +303,11 @@ impl UniqAcc {
 
     fn insert(&mut self, key: u64) {
         match self.kind {
-            UniqAgg::Uniq => self
-                .uniques
-                .as_mut()
-                .unwrap()
-                .insert(key, self.types.len() == 1),
+            UniqAgg::Uniq => {
+                if let Some(uniques) = self.uniques.as_mut() {
+                    uniques.insert(key, self.types.len() == 1);
+                }
+            }
             UniqAgg::Combined | UniqAgg::Combined64 => {
                 let wide = self.is_wide();
                 let key = if wide { key } else { u64::from(key as u32) };
@@ -352,13 +352,22 @@ impl UniqAcc {
                     self.hll.insert(key);
                 }
             }
-            UniqAgg::Theta => self.theta.as_mut().unwrap().insert(key),
+            UniqAgg::Theta => {
+                if let Some(theta) = self.theta.as_mut() {
+                    theta.insert(key);
+                }
+            }
         }
     }
 
     fn write(&self, out: &mut Vec<u8>) -> Result<()> {
         match self.kind {
-            UniqAgg::Uniq => self.uniques.as_ref().unwrap().write(out),
+            UniqAgg::Uniq => {
+                let uniques = self.uniques.as_ref().ok_or_else(|| {
+                    coordinator_types::Error::internal("uniq state missing uniques table")
+                })?;
+                uniques.write(out);
+            }
             UniqAgg::Combined | UniqAgg::Combined64 | UniqAgg::Hll12 => {
                 let wide = self.is_wide();
                 if !self.hll.registers.is_empty() {
@@ -371,7 +380,7 @@ impl UniqAcc {
                         if wide {
                             out.extend_from_slice(&value.to_le_bytes());
                         } else {
-                            out.extend_from_slice(&(u32::try_from(*value).unwrap()).to_le_bytes());
+                            out.extend_from_slice(&(*value as u32).to_le_bytes());
                         }
                     }
                 } else {
@@ -381,19 +390,30 @@ impl UniqAcc {
                         if wide {
                             out.extend_from_slice(&value.to_le_bytes());
                         } else {
-                            out.extend_from_slice(&(u32::try_from(*value).unwrap()).to_le_bytes());
+                            out.extend_from_slice(&(*value as u32).to_le_bytes());
                         }
                     }
                 }
             }
-            UniqAgg::Theta => self.theta.as_ref().unwrap().write(out),
+            UniqAgg::Theta => {
+                let theta = self.theta.as_ref().ok_or_else(|| {
+                    coordinator_types::Error::internal("uniq state missing theta sketch")
+                })?;
+                theta.write(out);
+            }
         }
         Ok(())
     }
 
     fn read(&mut self, input: &mut &[u8]) -> Result<()> {
         match self.kind {
-            UniqAgg::Uniq => self.uniques.as_mut().unwrap().read(input),
+            UniqAgg::Uniq => self
+                .uniques
+                .as_mut()
+                .ok_or_else(|| {
+                    coordinator_types::Error::internal("uniq state missing uniques table")
+                })?
+                .read(input),
             UniqAgg::Combined | UniqAgg::Combined64 | UniqAgg::Hll12 => {
                 let mode = read_array::<1>(input)?[0];
                 let wide = self.is_wide();
@@ -453,7 +473,13 @@ impl UniqAcc {
                     ))
                 }
             }
-            UniqAgg::Theta => self.theta.as_mut().unwrap().read(input),
+            UniqAgg::Theta => self
+                .theta
+                .as_mut()
+                .ok_or_else(|| {
+                    coordinator_types::Error::internal("uniq state missing theta sketch")
+                })?
+                .read(input),
         }
     }
 }
@@ -493,7 +519,7 @@ impl AggregateAccumulator for UniqAcc {
 
     fn finalize(&mut self, _: &mut dyn FnContext) -> Result<Value> {
         Ok(Value::UInt64(match self.kind {
-            UniqAgg::Uniq => self.uniques.as_mut().unwrap().size(),
+            UniqAgg::Uniq => self.uniques.as_mut().map_or(0, |u| u.size()),
             UniqAgg::Combined | UniqAgg::Combined64 if !self.hll.registers.is_empty() => {
                 self.hll.size()
             }
@@ -502,7 +528,7 @@ impl AggregateAccumulator for UniqAcc {
             }
             UniqAgg::Hll12 if !self.hll.registers.is_empty() => self.hll.size(),
             UniqAgg::Hll12 => self.small.len() as u64,
-            UniqAgg::Theta => self.theta.as_mut().unwrap().size(),
+            UniqAgg::Theta => self.theta.as_mut().map_or(0, |t| t.size()),
         }))
     }
 

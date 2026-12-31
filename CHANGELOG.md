@@ -1,5 +1,50 @@
 # Changelog
 
+## [0.1.49] - 2026-12-31
+
+### Added
+
+- ci: add `.github/workflows/nightly-hardening.yml` running nightly Miri and AddressSanitizer checks across core low-level crates
+- metrics: add `coordinatordb_query_worker_panics_total` Prometheus counter tracking recovered panics in `main` and `internal` SQL worker lanes
+
+### Changed
+
+- reliability: enforce `#![cfg_attr(not(test), deny(clippy::unwrap_used))]` across all 30 workspace crates (verified by `scripts/check-repo-hygiene.sh`), enable workspace-wide `clippy::undocumented_unsafe_blocks = "warn"` with `// SAFETY:` documentation on all `unsafe` blocks, and replace production `.unwrap()`, `.unwrap_err()`, and lock/writer `.expect()` calls with typed errors or panic-free handling:
+  - `coordinator`
+  - `coordinator-arrow`
+  - `coordinator-blocks`
+  - `coordinator-catalog`
+  - `coordinator-cli`
+  - `coordinator-cluster`
+  - `coordinator-collation`
+  - `coordinator-collation-gen`
+  - `coordinator-columns`
+  - `coordinator-engine`
+  - `coordinator-exec`
+  - `coordinator-expr`
+  - `coordinator-fileformat`
+  - `coordinator-files`
+  - `coordinator-functions`
+  - `coordinator-memory`
+  - `coordinator-metastore`
+  - `coordinator-object-store`
+  - `coordinator-output`
+  - `coordinator-plan`
+  - `coordinator-playground`
+  - `coordinator-replication`
+  - `coordinator-snapshot`
+  - `coordinator-sql`
+  - `coordinator-storage`
+  - `coordinator-storage-columnstore`
+  - `coordinator-storage-memorystore`
+  - `coordinator-storage-vectorstore`
+  - `coordinator-system`
+  - `coordinator-types`
+
+### Fixed
+
+- server: log caught `QueryWorkerPool` panic payloads to the server error log instead of silently discarding them
+
 ## [0.1.48] - 2026-12-31
 
 ### Added

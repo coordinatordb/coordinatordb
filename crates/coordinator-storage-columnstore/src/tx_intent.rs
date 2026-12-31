@@ -89,6 +89,30 @@ fn encode(tx_id: u64, parts: &[TxCommitPart]) -> Vec<u8> {
     out
 }
 
+fn read_le_u32(bytes: &[u8], offset: usize, context: &'static str) -> Result<u32> {
+    let raw: [u8; 4] = bytes
+        .get(offset..offset + 4)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| Error::format(context))?;
+    Ok(u32::from_le_bytes(raw))
+}
+
+fn read_le_u64(bytes: &[u8], offset: usize, context: &'static str) -> Result<u64> {
+    let raw: [u8; 8] = bytes
+        .get(offset..offset + 8)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| Error::format(context))?;
+    Ok(u64::from_le_bytes(raw))
+}
+
+fn read_le_u128(bytes: &[u8], offset: usize, context: &'static str) -> Result<u128> {
+    let raw: [u8; 16] = bytes
+        .get(offset..offset + 16)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| Error::format(context))?;
+    Ok(u128::from_le_bytes(raw))
+}
+
 fn decode(bytes: &[u8]) -> Result<(u64, Vec<TxCommitPart>)> {
     if bytes.len() < MCT_MAGIC.len() + 8 + 4 + 4 || &bytes[..MCT_MAGIC.len()] != MCT_MAGIC {
         return Err(Error::format(
@@ -96,7 +120,11 @@ fn decode(bytes: &[u8]) -> Result<(u64, Vec<TxCommitPart>)> {
         ));
     }
     let body_len = bytes.len() - 4;
-    let stored_crc = u32::from_le_bytes(bytes[body_len..].try_into().unwrap());
+    let stored_crc = read_le_u32(
+        bytes,
+        body_len,
+        "Invalid ColumnStore transaction intent CRC",
+    )?;
     if checksum_crc32c(&bytes[..body_len]) != stored_crc {
         return Err(Error::new(
             ErrorCode::ChecksumDoesntMatch,
@@ -104,18 +132,18 @@ fn decode(bytes: &[u8]) -> Result<(u64, Vec<TxCommitPart>)> {
         ));
     }
     let mut pos = MCT_MAGIC.len();
-    let tx_id = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
+    let tx_id = read_le_u64(bytes, pos, "Invalid ColumnStore transaction intent tx_id")?;
     pos += 8;
-    let count = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+    let count = read_le_u32(bytes, pos, "Invalid ColumnStore transaction intent count")? as usize;
     pos += 4;
     let mut parts = Vec::with_capacity(count);
     for _ in 0..count {
         if pos + 20 > body_len {
             return Err(Error::format("Truncated ColumnStore tx intent part"));
         }
-        let table_id = u128::from_le_bytes(bytes[pos..pos + 16].try_into().unwrap());
+        let table_id = read_le_u128(bytes, pos, "Truncated ColumnStore tx intent table_id")?;
         pos += 16;
-        let tmp_len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let tmp_len = read_le_u32(bytes, pos, "Truncated ColumnStore tx intent tmp_len")? as usize;
         pos += 4;
         if pos + tmp_len + 4 > body_len {
             return Err(Error::format("Truncated ColumnStore tx intent name"));
@@ -123,7 +151,7 @@ fn decode(bytes: &[u8]) -> Result<(u64, Vec<TxCommitPart>)> {
         let tmp_dir = String::from_utf8(bytes[pos..pos + tmp_len].to_vec())
             .map_err(|_| Error::format("Invalid UTF-8 in ColumnStore tx intent"))?;
         pos += tmp_len;
-        let pid_len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let pid_len = read_le_u32(bytes, pos, "Truncated ColumnStore tx intent pid_len")? as usize;
         pos += 4;
         if pos + pid_len + 28 > body_len {
             return Err(Error::format("Truncated ColumnStore tx intent partition"));
@@ -137,10 +165,10 @@ fn decode(bytes: &[u8]) -> Result<(u64, Vec<TxCommitPart>)> {
         }
         let partition = crate::partition::PartitionId::from_canonical(pid_str);
         pos += pid_len;
-        let min_block = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
-        let max_block = u64::from_le_bytes(bytes[pos + 8..pos + 16].try_into().unwrap());
-        let level = u32::from_le_bytes(bytes[pos + 16..pos + 20].try_into().unwrap());
-        let mutation = u64::from_le_bytes(bytes[pos + 20..pos + 28].try_into().unwrap());
+        let min_block = read_le_u64(bytes, pos, "Truncated ColumnStore tx intent min_block")?;
+        let max_block = read_le_u64(bytes, pos + 8, "Truncated ColumnStore tx intent max_block")?;
+        let level = read_le_u32(bytes, pos + 16, "Truncated ColumnStore tx intent level")?;
+        let mutation = read_le_u64(bytes, pos + 20, "Truncated ColumnStore tx intent mutation")?;
         pos += 28;
         parts.push(TxCommitPart {
             table_id,

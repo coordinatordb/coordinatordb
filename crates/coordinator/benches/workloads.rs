@@ -32,6 +32,7 @@ static LIVE: AtomicUsize = AtomicUsize::new(0);
 /** Highest [`LIVE`] value since the last [`reset_peak_heap`]. */
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 
+// SAFETY: Every allocation call is delegated unchanged to `System`; atomic counters only track sizes.
 unsafe impl GlobalAlloc for CountingAlloc {
     /**
      * Allocate through [`System`] and, while [`COUNTING`], add `layout.size()` to
@@ -42,6 +43,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
      * Same contract as [`GlobalAlloc::alloc`]: `layout` must have a non-zero size.
      */
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: Caller upholds `GlobalAlloc::alloc`'s layout preconditions for `System`.
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() && COUNTING.load(Ordering::Relaxed) {
             let now = LIVE.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
@@ -63,6 +65,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
         if COUNTING.load(Ordering::Relaxed) {
             LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
         }
+        // SAFETY: Caller upholds `GlobalAlloc::dealloc`'s pointer/layout preconditions for `System`.
         unsafe { System.dealloc(ptr, layout) };
     }
 }

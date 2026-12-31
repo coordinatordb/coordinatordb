@@ -194,7 +194,10 @@ pub fn rewrite_all_for_schema(
             }
         };
 
-        let _guard = shared.write_lock.lock().unwrap();
+        let _guard = shared
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if shared.is_gone() {
             let _ = files.remove_dir(&seg_dir);
             return Ok(false);
@@ -323,7 +326,10 @@ pub fn mutate_index_all(
             }
         };
 
-        let _guard = shared.write_lock.lock().unwrap();
+        let _guard = shared
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if shared.is_gone() {
             let _ = files.remove_dir(&seg_dir);
             return Ok(false);
@@ -461,7 +467,10 @@ fn compact_subset(
         }
     };
 
-    let _guard = shared.write_lock.lock().unwrap();
+    let _guard = shared
+        .write_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if shared.is_gone() {
         let _ = files.remove_dir(&seg_dir);
         return Ok(false);

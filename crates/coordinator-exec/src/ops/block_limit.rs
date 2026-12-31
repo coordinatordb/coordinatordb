@@ -272,12 +272,12 @@ impl BlockCursor for BlockLimit<'_> {
                     continue;
                 }
                 let rows = block.rows() as u64;
-                let (in_ties, skip_val, take_val) = match self.state.as_ref().unwrap() {
-                    State::StreamTies {
+                let (in_ties, skip_val, take_val) = match self.state.as_ref() {
+                    Some(State::StreamTies {
                         skip,
                         take,
                         tie_boundary,
-                    } => (tie_boundary.is_some(), *skip, *take),
+                    }) => (tie_boundary.is_some(), *skip, *take),
                     _ => unreachable!(),
                 };
                 if !in_ties {
@@ -319,11 +319,11 @@ impl BlockCursor for BlockLimit<'_> {
                     return Ok(Some(block.slice(start..end)?));
                 } else {
                     let cols = self.eval_tie_columns(rt, &block)?;
-                    let boundary = match self.state.as_ref().unwrap() {
-                        State::StreamTies {
+                    let boundary = match self.state.as_ref() {
+                        Some(State::StreamTies {
                             tie_boundary: Some(b),
                             ..
-                        } => b,
+                        }) => b,
                         _ => unreachable!(),
                     };
                     let mut end = 0;

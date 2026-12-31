@@ -393,14 +393,26 @@ impl VectorScalar {
     fn read(self, bytes: &[u8], index: usize) -> f64 {
         let offset = index * self.size();
         match self {
-            Self::F64 => f64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap()),
-            Self::F32 => f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as f64,
-            Self::BF16 => bf16_to_f32(u16::from_le_bytes(
-                bytes[offset..offset + 2].try_into().unwrap(),
-            )) as f64,
-            Self::F16 => f16_to_f64(u16::from_le_bytes(
-                bytes[offset..offset + 2].try_into().unwrap(),
-            )),
+            Self::F64 => f64::from_le_bytes([
+                bytes[offset],
+                bytes[offset + 1],
+                bytes[offset + 2],
+                bytes[offset + 3],
+                bytes[offset + 4],
+                bytes[offset + 5],
+                bytes[offset + 6],
+                bytes[offset + 7],
+            ]),
+            Self::F32 => f32::from_le_bytes([
+                bytes[offset],
+                bytes[offset + 1],
+                bytes[offset + 2],
+                bytes[offset + 3],
+            ]) as f64,
+            Self::BF16 => {
+                bf16_to_f32(u16::from_le_bytes([bytes[offset], bytes[offset + 1]])) as f64
+            }
+            Self::F16 => f16_to_f64(u16::from_le_bytes([bytes[offset], bytes[offset + 1]])),
         }
     }
 }
@@ -509,14 +521,20 @@ impl MemoryStoreVectorIndex {
         if bytes[4] != scalar.tag() {
             return Err(Error::format("memory vector index scalar mismatch"));
         }
-        let dims = u32::from_le_bytes(bytes[5..9].try_into().unwrap());
+        let dims = u32::from_le_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]);
         if dims != def.dimensions {
             return Err(Error::format("memory vector index dimension mismatch"));
         }
-        let rows = u64::from_le_bytes(bytes[9..17].try_into().unwrap());
-        let content_hash = u64::from_le_bytes(bytes[17..25].try_into().unwrap());
-        let graph_len = usize::try_from(u64::from_le_bytes(bytes[25..33].try_into().unwrap()))
-            .map_err(|_| Error::format("memory vector index graph length overflow"))?;
+        let rows = u64::from_le_bytes([
+            bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15], bytes[16],
+        ]);
+        let content_hash = u64::from_le_bytes([
+            bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23], bytes[24],
+        ]);
+        let graph_len = usize::try_from(u64::from_le_bytes([
+            bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31], bytes[32],
+        ]))
+        .map_err(|_| Error::format("memory vector index graph length overflow"))?;
         let graph_end = 33usize
             .checked_add(graph_len)
             .ok_or_else(|| Error::format("memory vector index graph overflow"))?;
@@ -1614,15 +1632,17 @@ fn read_slice<'a>(bytes: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u
 }
 
 fn read_u32(bytes: &[u8], pos: &mut usize) -> Result<u32> {
-    Ok(u32::from_le_bytes(
-        read_slice(bytes, pos, 4)?.try_into().unwrap(),
-    ))
+    let raw: [u8; 4] = read_slice(bytes, pos, 4)?
+        .try_into()
+        .map_err(|_| Error::format("truncated memory text index payload"))?;
+    Ok(u32::from_le_bytes(raw))
 }
 
 fn read_u64(bytes: &[u8], pos: &mut usize) -> Result<u64> {
-    Ok(u64::from_le_bytes(
-        read_slice(bytes, pos, 8)?.try_into().unwrap(),
-    ))
+    let raw: [u8; 8] = read_slice(bytes, pos, 8)?
+        .try_into()
+        .map_err(|_| Error::format("truncated memory text index payload"))?;
+    Ok(u64::from_le_bytes(raw))
 }
 
 fn read_bounded_count(bytes: &[u8], pos: &mut usize, min_entry_bytes: usize) -> Result<usize> {

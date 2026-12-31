@@ -11,6 +11,8 @@
  * `FileStore`.
  */
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 mod backup;
 mod codec;
 mod compaction;

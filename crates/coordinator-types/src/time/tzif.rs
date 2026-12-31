@@ -302,7 +302,11 @@ impl<'a> Reader<'a> {
     }
 
     fn u32(&mut self) -> Result<u32, TzifError> {
-        Ok(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
+        let raw: [u8; 4] = self
+            .take(4)?
+            .try_into()
+            .map_err(|_| TzifError("truncated TZif file"))?;
+        Ok(u32::from_be_bytes(raw))
     }
 
     fn header(&mut self) -> Result<Header, TzifError> {
@@ -368,24 +372,36 @@ impl<'a> Reader<'a> {
         let indexes = self.take(h.timecnt)?;
         let types = self.take(type_bytes)?;
         self.take(tail_bytes)?;
-        let utoff = |i: usize| i32::from_be_bytes(types[i * 6..i * 6 + 4].try_into().unwrap());
+        let utoff = |i: usize| -> Result<i32, TzifError> {
+            let raw: [u8; 4] = types
+                .get(i * 6..i * 6 + 4)
+                .and_then(|s| s.try_into().ok())
+                .ok_or(TzifError("truncated TZif file"))?;
+            Ok(i32::from_be_bytes(raw))
+        };
         let mut changes = Vec::with_capacity(h.timecnt);
         for i in 0..h.timecnt {
             let raw = &times[i * time_size..(i + 1) * time_size];
             let t = if time_size == 8 {
-                i64::from_be_bytes(raw.try_into().unwrap())
+                let bytes: [u8; 8] = raw
+                    .try_into()
+                    .map_err(|_| TzifError("truncated TZif file"))?;
+                i64::from_be_bytes(bytes)
             } else {
-                i32::from_be_bytes(raw.try_into().unwrap()) as i64
+                let bytes: [u8; 4] = raw
+                    .try_into()
+                    .map_err(|_| TzifError("truncated TZif file"))?;
+                i32::from_be_bytes(bytes) as i64
             };
             let index = indexes[i] as usize;
             if index >= h.typecnt {
                 return Err(TzifError("TZif transition names a missing local time type"));
             }
-            changes.push((t, utoff(index)));
+            changes.push((t, utoff(index)?));
         }
         // RFC 8536: local time before the first transition is the first time type.
         Ok(Block {
-            initial: utoff(0),
+            initial: utoff(0)?,
             changes,
         })
     }

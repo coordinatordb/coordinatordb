@@ -308,6 +308,7 @@ impl VectorGraph {
         let mut ram = vec![0u32; total_u32];
         #[cfg(target_endian = "little")]
         {
+            // SAFETY: `ram` has `total_u32 * 4 == l0_bytes` initialized bytes and `u32` has no invalid bit patterns.
             let byte_slice = unsafe {
                 std::slice::from_raw_parts_mut(ram.as_mut_ptr().cast::<u8>(), l0_bytes as usize)
             };
@@ -500,7 +501,9 @@ impl VectorGraph {
                 let mut edges = Vec::new();
                 for (i, slot) in layer.into_iter().enumerate() {
                     if let Some(mtx) = slot {
-                        let e = mtx.into_inner().unwrap();
+                        let e = mtx
+                            .into_inner()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         nodes.push(i as u32);
                         edges.extend_from_slice(&e);
                         offsets.push(edges.len() as u32);
@@ -541,7 +544,9 @@ impl VectorGraph {
         let mut chunk_buf = Vec::with_capacity(1 << 20);
         let mut write_off = HEADER_LEN as u64;
         for mtx in l0_lists {
-            let edges = mtx.into_inner().unwrap();
+            let edges = mtx
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let deg = edges.len().min(m0) as u32;
             if let Some(ref mut ram) = l0_ram {
                 ram.push(deg);
@@ -626,12 +631,15 @@ impl VectorGraph {
         if &header[0..4] != GMAGIC {
             return Err(Error::format("invalid VectorStore graph magic"));
         }
-        let count = u32::from_le_bytes(header[4..8].try_into().unwrap());
-        let m = u16::from_le_bytes(header[8..10].try_into().unwrap());
-        let m0 = u16::from_le_bytes(header[10..12].try_into().unwrap());
-        let entry_point = u32::from_le_bytes(header[12..16].try_into().unwrap());
+        let count = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+        let m = u16::from_le_bytes([header[8], header[9]]);
+        let m0 = u16::from_le_bytes([header[10], header[11]]);
+        let entry_point = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
         let max_level = header[16];
-        let upper_offset = u64::from_le_bytes(header[17..25].try_into().unwrap());
+        let upper_offset = u64::from_le_bytes([
+            header[17], header[18], header[19], header[20], header[21], header[22], header[23],
+            header[24],
+        ]);
         let l0_stride = (1 + m0 as usize) * 4;
         let l0_bytes = u64::from(count) * (l0_stride as u64);
         let expected_l0_end = (HEADER_LEN as u64)
@@ -648,7 +656,10 @@ impl VectorGraph {
         let mut upper_buf = vec![0u8; upper_len_bytes];
         file.read_exact_at(&mut upper_buf, upper_offset)?;
         let payload = &upper_buf[..upper_len_bytes - 4];
-        let want_crc = u32::from_le_bytes(upper_buf[upper_len_bytes - 4..].try_into().unwrap());
+        let want_crc_bytes: [u8; 4] = upper_buf[upper_len_bytes - 4..]
+            .try_into()
+            .map_err(|_| Error::format("truncated VectorStore graph trailer"))?;
+        let want_crc = u32::from_le_bytes(want_crc_bytes);
         let got_crc = crc32c::crc32c_append(crc32c::crc32c(&header), payload);
         if got_crc != want_crc {
             return Err(Error::new(
@@ -683,6 +694,7 @@ impl VectorGraph {
             let mut ram = vec![0u32; total_u32];
             #[cfg(target_endian = "little")]
             {
+                // SAFETY: `ram` has `total_u32 * 4 == l0_bytes` initialized bytes and `u32` has no invalid bit patterns.
                 let byte_slice = unsafe {
                     std::slice::from_raw_parts_mut(ram.as_mut_ptr().cast::<u8>(), l0_bytes as usize)
                 };
@@ -734,6 +746,7 @@ impl VectorGraph {
         let off = (HEADER_LEN as u64) + u64::from(node) * (stride as u64);
         #[cfg(target_endian = "little")]
         {
+            // SAFETY: `stride == (1 + m0) * 4 <= (MAX_M0 + 1) * 4 == size_of_val(buf)` and `u32` accepts any bit pattern.
             let byte_slice =
                 unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), stride) };
             if self.file.read_exact_at(byte_slice, off).is_err() {
@@ -748,11 +761,13 @@ impl VectorGraph {
             if self.file.read_exact_at(&mut raw[..stride], off).is_err() {
                 return &[];
             }
-            let deg =
-                (u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize).min(self.m0 as usize);
+            let deg = (u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize)
+                .min(self.m0 as usize);
             buf[0] = deg as u32;
             for i in 0..deg {
-                buf[i + 1] = u32::from_le_bytes(raw[(i + 1) * 4..(i + 2) * 4].try_into().unwrap());
+                let off = (i + 1) * 4;
+                buf[i + 1] =
+                    u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
             }
             &buf[1..=deg]
         }
@@ -1281,7 +1296,9 @@ fn insert_node(
                 let Some(mtx) = &upper[lc - 1][ep as usize] else {
                     break;
                 };
-                mtx.lock().unwrap().clone()
+                mtx.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
             };
             let mut changed = false;
             for nb in neighbors {
@@ -1318,9 +1335,12 @@ fn insert_node(
         }
         let selected = select_neighbors_heuristic(&candidates, max_deg, vectors);
         if lc == 0 {
-            *l0[id as usize].lock().unwrap() = selected.clone();
+            *l0[id as usize]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = selected.clone();
         } else if let Some(mtx) = &upper[lc - 1][id as usize] {
-            *mtx.lock().unwrap() = selected.clone();
+            *mtx.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = selected.clone();
         }
         for nb in selected {
             let mtx = if lc == 0 {
@@ -1330,7 +1350,9 @@ fn insert_node(
             } else {
                 continue;
             };
-            let mut guard = mtx.lock().unwrap();
+            let mut guard = mtx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if !guard.contains(&id) {
                 guard.push(id);
                 if guard.len() > max_deg {
@@ -1399,9 +1421,16 @@ fn search_layer_build(
             }
             nb_buf.clear();
             if level == 0 {
-                nb_buf.extend_from_slice(&l0[cur.id as usize].lock().unwrap());
+                nb_buf.extend_from_slice(
+                    &l0[cur.id as usize]
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
             } else if let Some(mtx) = &upper[level - 1][cur.id as usize] {
-                nb_buf.extend_from_slice(&mtx.lock().unwrap());
+                nb_buf.extend_from_slice(
+                    &mtx.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
             }
             for &nb in &nb_buf {
                 if !s.mark_visited(nb) {
@@ -1477,6 +1506,7 @@ fn splitmix_uniform(mut x: u64) -> f64 {
 fn write_u32_slice(slice: &[u32], out: &mut Vec<u8>) {
     #[cfg(target_endian = "little")]
     if !slice.is_empty() {
+        // SAFETY: `slice` is initialized and contiguous; viewing `[u32]` as `size_of_val(slice)` bytes is valid.
         let bytes = unsafe {
             std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice))
         };
@@ -1489,9 +1519,10 @@ fn write_u32_slice(slice: &[u32], out: &mut Vec<u8>) {
 }
 
 fn read_u32(buf: &[u8], pos: &mut usize) -> Result<u32> {
-    Ok(u32::from_le_bytes(
-        read_slice(buf, pos, 4)?.try_into().unwrap(),
-    ))
+    let raw: [u8; 4] = read_slice(buf, pos, 4)?
+        .try_into()
+        .map_err(|_| Error::format("truncated VectorStore graph payload"))?;
+    Ok(u32::from_le_bytes(raw))
 }
 
 fn read_u32_vec(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<u32>> {
@@ -1502,6 +1533,7 @@ fn read_u32_vec(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<u32>> {
     let mut out = vec![0u32; count];
     #[cfg(target_endian = "little")]
     if count > 0 {
+        // SAFETY: `raw` and `out` do not overlap, `raw.len() == count * 4 == size_of_val(out.as_slice())`, and `u32` accepts any bit pattern.
         unsafe {
             std::ptr::copy_nonoverlapping(raw.as_ptr(), out.as_mut_ptr().cast::<u8>(), raw.len());
         }

@@ -12,7 +12,7 @@ use super::{ColumnPayloadIndex, IndexKey};
 pub(super) fn union_bitmaps(mut parts: Vec<RoaringBitmap>) -> RoaringBitmap {
     match parts.len() {
         0 => RoaringBitmap::new(),
-        1 => parts.pop().unwrap(),
+        1 => parts.pop().unwrap_or_default(),
         _ => parts.iter().union(),
     }
 }

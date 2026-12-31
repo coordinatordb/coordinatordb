@@ -190,8 +190,12 @@ fn encode_uuid_limbs(limbs: [u64; 2]) -> [u8; 16] {
 /** Decode a UUID stored in `ColumnBuffer::Fixed` (`[high_le, low_le]`) into comparison-order bytes. */
 #[inline(always)]
 fn encode_uuid_fixed_slice(slice: &[u8]) -> [u8; 16] {
-    let high = u64::from_le_bytes(slice[0..8].try_into().unwrap());
-    let low = u64::from_le_bytes(slice[8..16].try_into().unwrap());
+    let high = u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]);
+    let low = u64::from_le_bytes([
+        slice[8], slice[9], slice[10], slice[11], slice[12], slice[13], slice[14], slice[15],
+    ]);
     encode_uuid_limbs([low, high])
 }
 
@@ -209,19 +213,23 @@ fn encode_i128_order(value: i128) -> [u8; 16] {
 
 /** Decode a 16-byte canonical key back into a [`Value`] for the given [`KeyKind`]. */
 fn decode_fixed16_value(kind: KeyKind, bytes: &[u8]) -> Value {
+    let Ok(raw) = <[u8; 16]>::try_from(bytes) else {
+        return Value::String(bytes.into());
+    };
     match kind {
         KeyKind::Uuid => {
-            let low = u64::from_be_bytes(bytes[0..8].try_into().unwrap());
-            let high = u64::from_be_bytes(bytes[8..16].try_into().unwrap());
+            let low = u64::from_be_bytes([
+                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+            ]);
+            let high = u64::from_be_bytes([
+                raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+            ]);
             Value::UInt128([low, high])
         }
-        KeyKind::IPv6 | KeyKind::UInt128 => {
-            let v = u128::from_be_bytes(bytes[0..16].try_into().unwrap());
-            Value::from_u128(v)
-        }
+        KeyKind::IPv6 | KeyKind::UInt128 => Value::from_u128(u128::from_be_bytes(raw)),
         KeyKind::Int128 => {
-            let raw = u128::from_be_bytes(bytes[0..16].try_into().unwrap());
-            Value::from_i128((raw ^ (1u128 << 127)) as i128)
+            let v = u128::from_be_bytes(raw);
+            Value::from_i128((v ^ (1u128 << 127)) as i128)
         }
         _ => Value::String(bytes.into()),
     }

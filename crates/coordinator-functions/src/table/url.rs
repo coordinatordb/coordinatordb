@@ -254,19 +254,31 @@ enum HttpMethod {
 
 impl UrlSource {
     fn columns(&self) -> Vec<TableFunctionColumn> {
-        self.columns.lock().expect("URL schema lock").clone()
+        self.columns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn set_columns(&self, columns: Vec<TableFunctionColumn>) {
-        *self.columns.lock().expect("URL schema lock") = columns;
+        *self
+            .columns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = columns;
     }
 
     fn format(&self) -> Option<InputFormat> {
-        *self.format.lock().expect("URL format lock")
+        *self
+            .format
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn set_format(&self, format: InputFormat) {
-        *self.format.lock().expect("URL format lock") = Some(format);
+        *self
+            .format
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(format);
     }
 
     fn cache_key(&self) -> String {
@@ -637,7 +649,7 @@ impl TableFunctionSource for UrlSource {
         let protobuf_schema = self
             .protobuf_schema
             .lock()
-            .expect("URL protobuf lock")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         if let Some(spec) = self.archive.clone() {
             let kind_access = spec.kind.access();

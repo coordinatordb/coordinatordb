@@ -81,7 +81,9 @@ where
         return Ok(Collation::Locale(id));
     }
     let collator = build(name)?;
-    let mut guard = registry().write().expect("collation registry lock");
+    let mut guard = registry()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(&id) = guard.by_name.get(name) {
         return Ok(Collation::Locale(id));
     }
@@ -101,7 +103,9 @@ fn with_collator<R>(id: NonZeroU32, f: impl FnOnce(&dyn TextCollator) -> R) -> R
             return f(collator.as_ref());
         }
         let collator = {
-            let guard = registry().read().expect("collation registry lock");
+            let guard = registry()
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             Arc::clone(&guard.collators[(id.get() - 1) as usize])
         };
         let res = f(collator.as_ref());

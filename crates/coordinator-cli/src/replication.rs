@@ -2475,7 +2475,7 @@ fn decode_bootstrap_catalog(mut input: &[u8]) -> Result<BootstrapCatalogExport, 
             let sequence_id = take_u128(&mut input)?;
             let owned = take_exact(&mut input, 1)?[0] != 0;
             let create_sql = take_len_str(&mut input)?;
-            let last_value = i128::from_be_bytes(take_exact(&mut input, 16)?.try_into().unwrap());
+            let last_value = i128::from_be_bytes(take_array(&mut input)?);
             let is_called = take_exact(&mut input, 1)?[0] != 0;
             seqs.push(BootstrapSequenceInfo {
                 db,
@@ -2549,16 +2549,22 @@ fn take_exact<'a>(input: &mut &'a [u8], len: usize) -> Result<&'a [u8], Error> {
     Ok(h)
 }
 
+fn take_array<const N: usize>(input: &mut &[u8]) -> Result<[u8; N], Error> {
+    let bytes = take_exact(input, N)?;
+    bytes.try_into().map_err(|_| {
+        Error::new(
+            ErrorCode::FormatError,
+            "truncated bootstrap catalog payload",
+        )
+    })
+}
+
 fn take_u32(input: &mut &[u8]) -> Result<u32, Error> {
-    Ok(u32::from_be_bytes(
-        take_exact(input, 4)?.try_into().unwrap(),
-    ))
+    Ok(u32::from_be_bytes(take_array(input)?))
 }
 
 fn take_u128(input: &mut &[u8]) -> Result<u128, Error> {
-    Ok(u128::from_be_bytes(
-        take_exact(input, 16)?.try_into().unwrap(),
-    ))
+    Ok(u128::from_be_bytes(take_array(input)?))
 }
 
 fn take_len_str(input: &mut &[u8]) -> Result<String, Error> {

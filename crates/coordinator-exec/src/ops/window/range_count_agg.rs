@@ -807,7 +807,9 @@ impl BlockCursor for ParallelRangeCountAggCursor<'_> {
         if self.output.is_none() {
             self.output = Some(self.execute(rt)?);
         }
-        let schema = self.schema().unwrap();
+        let schema = self
+            .schema()
+            .ok_or_else(|| Error::internal("range count aggregate schema missing"))?;
         let block = self
             .output
             .as_mut()

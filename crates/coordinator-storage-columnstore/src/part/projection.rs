@@ -270,10 +270,10 @@ impl<'a> RealizedProjection<'a> {
 
     pub fn push(&mut self, row: &[Value], address: u64) -> Result<()> {
         self.writer.push(row, address)?;
-        if self.writer.meta.projection_version != 0 {
-            self.bytes = self
-                .bytes
-                .saturating_add(row_bytes(self.writer.records.last().unwrap()));
+        if self.writer.meta.projection_version != 0
+            && let Some(last) = self.writer.records.last()
+        {
+            self.bytes = self.bytes.saturating_add(row_bytes(last));
             if self.bytes >= SORT_RUN_BYTES {
                 self.flush()?;
             }
@@ -494,7 +494,9 @@ fn merge_runs(
             since_check = ORDERED_PAGE_ROWS;
         }
         since_check -= 1;
-        sink.push(run.rows.next().unwrap(), &mut write)?;
+        if let Some(row) = run.rows.next() {
+            sink.push(row, &mut write)?;
+        }
         run.refill(types)?;
     }
     sink.finish(&mut write)?;
