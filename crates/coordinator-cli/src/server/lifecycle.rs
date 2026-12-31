@@ -186,10 +186,11 @@ pub fn serve(
         let target = crate::daemon::ResolvedTarget::resolve(database, config)?;
         let defaults = config::Config::default();
         let values = target.config.as_ref().unwrap_or(&defaults);
-        crate::audit::init(values.security.audit_log.as_deref())?;
+        validate_log_paths(&values.logger, &values.security)?;
         if let Some(config) = &target.config {
             log::init(&config.logger)?;
         }
+        crate::audit::init(&values.security)?;
         Ok(target)
     })();
     let target = match setup {
@@ -998,4 +999,77 @@ fn executable_directory(option: &str) -> CliResult<PathBuf> {
         )
     })?;
     Ok(directory.to_owned())
+}
+
+/**
+ * Verify before opening any rotating file that `<security><audit_log>` does not
+ * resolve to the same file or numbered archive as `<logger><log>` or
+ * `<logger><errorlog>`.
+ *
+ * # Errors
+ *
+ * * `CONFIGURATION_ERROR` when any pair of rotating log files overlaps.
+ * * `IO_ERROR` when a configured log directory cannot be created or canonicalized.
+ */
+fn validate_log_paths(
+    logger: &config::LoggerConfig,
+    security: &config::SecurityConfig,
+) -> CliResult<()> {
+    let Some(audit_raw) = security.audit_log.as_deref() else {
+        return Ok(());
+    };
+    if logger.level.is_none() || (logger.log.is_none() && logger.errorlog.is_none()) {
+        return Ok(());
+    }
+    let audit = log::resolve_path(audit_raw, "audit log")?;
+    if let Some(log_raw) = logger.log.as_deref() {
+        let log_path = log::resolve_path(log_raw, "log")?;
+        log::check_path_clash("<audit_log>", &audit, "<log>", &log_path)?;
+    }
+    if let Some(errorlog_raw) = logger.errorlog.as_deref() {
+        let errorlog_path = log::resolve_path(errorlog_raw, "log")?;
+        log::check_path_clash("<audit_log>", &audit, "<errorlog>", &errorlog_path)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_log_paths_rejects_audit_and_logger_clash() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let log_file = dir.path().join("server.log");
+        let logger = config::LoggerConfig {
+            log: Some(log_file.clone()),
+            errorlog: Some(dir.path().join("error.log")),
+            ..config::LoggerConfig::default()
+        };
+
+        // Direct collision with <log>
+        let same = config::SecurityConfig {
+            audit_log: Some(log_file),
+            ..config::SecurityConfig::default()
+        };
+        let err = validate_log_paths(&logger, &same).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::ConfigurationError);
+        assert!(err.message().contains("<audit_log>"), "{err}");
+
+        // Archive collision with <errorlog>.1
+        let archive = config::SecurityConfig {
+            audit_log: Some(dir.path().join("error.log.1")),
+            ..config::SecurityConfig::default()
+        };
+        let err = validate_log_paths(&logger, &archive).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::ConfigurationError);
+        assert!(err.message().contains("<errorlog>"), "{err}");
+
+        // Separate file is accepted
+        let distinct = config::SecurityConfig {
+            audit_log: Some(dir.path().join("audit.jsonl")),
+            ..config::SecurityConfig::default()
+        };
+        assert!(validate_log_paths(&logger, &distinct).is_ok());
+    }
 }

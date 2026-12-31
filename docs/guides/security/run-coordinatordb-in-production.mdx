@@ -53,6 +53,8 @@ Configure explicit memory, query, connection, and worker limits:
 
   <security>
     <audit_log>/var/log/coordinatordb/audit.jsonl</audit_log>
+    <audit_log_size>100M</audit_log_size>
+    <audit_log_count>10</audit_log_count>
   </security>
 
   <limits>
@@ -99,7 +101,7 @@ Key settings:
 - **`<max_clients>`** (default `4096`): caps total TCP + HTTP connections.
 - **`<max_running_queries>`** (default `0`, unlimited): caps concurrent queries; excess requests return `TOO_MANY_QUERIES` (`6003`).
 - **`<io_threads>`** and **`<query_workers>`**: `0` enables auto-sizing (`io_threads = min(cpus, 8).max(2)`; `query_workers = (cpus * 2).clamp(8, 128)`).
-- **`<logger>`**: `<level>information</level>` avoids per-query debug logs; `<errorlog>` captures errors separately and rotates by `<size>` / `<count>`. `<audit_log>` is append-only; rotate it with `logrotate`.
+- **`<logger>`** and **`<security>`**: `<level>information</level>` avoids per-query debug logs; `<errorlog>` captures errors separately and rotates by `<size>` / `<count>`. `<audit_log>` rotates automatically by `<audit_log_size>` (default `100M`) and `<audit_log_count>` (default `10`).
 
 ## 3. Run Under `systemd` and Wire Health Checks
 

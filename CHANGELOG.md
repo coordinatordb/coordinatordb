@@ -2,6 +2,12 @@
 
 ## [0.1.48] - 2026-12-31
 
+### Added
+
+- security: add automatic size-based rotation for `<security><audit_log>` with startup path-clash checks against `<logger><log>` and `<logger><errorlog>`:
+  - `<audit_log_size>` (default `100M`)
+  - `<audit_log_count>` (default `10`, `0` truncates in place)
+
 ### Changed
 
 - architecture: split oversized Rust modules (5,000+ lines) into cohesive domain submodules with no behavior changes:

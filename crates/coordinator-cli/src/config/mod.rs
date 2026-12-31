@@ -26,6 +26,8 @@
  *   </http>
  *   <security>
  *     <audit_log>logs/coordinator-audit.jsonl</audit_log>
+ *     <audit_log_size>100M</audit_log_size>
+ *     <audit_log_count>10</audit_log_count>
  *   </security>
  *   <limits>
  *     <max_server_memory>0</max_server_memory>
@@ -103,6 +105,17 @@ pub const DEFAULT_SIZE: u64 = 100 << 20;
  * the engine's `logger.count`.
  */
 pub const DEFAULT_COUNT: usize = 1;
+
+/**
+ * The rotation threshold when `<security><audit_log_size>` is left out: 100 MiB.
+ */
+pub const DEFAULT_AUDIT_LOG_SIZE: u64 = DEFAULT_SIZE;
+
+/**
+ * The number of rotated security audit log archives kept when
+ * `<security><audit_log_count>` is left out: 10.
+ */
+pub const DEFAULT_AUDIT_LOG_COUNT: usize = 10;
 
 /** The default native-protocol host. */
 pub const DEFAULT_HOST: &str = "127.0.0.1";
@@ -1256,7 +1269,7 @@ pub(super) mod tests {
                     },
                     sessions: HttpSessionsConfig::default(),
                 },
-                security: SecurityConfig { audit_log: None },
+                security: SecurityConfig::default(),
                 limits: LimitsConfig {
                     max_server_memory: 0,
                     max_clients: 4096,
@@ -1324,6 +1337,8 @@ pub(super) mod tests {
                <metrics><collect_connections>false</collect_connections></metrics>\
                <security>\
                  <audit_log>logs/audit.jsonl</audit_log>\
+                 <audit_log_size>64M</audit_log_size>\
+                 <audit_log_count>5</audit_log_count>\
                </security>\
              </coordinator>",
         )
@@ -1346,10 +1361,28 @@ pub(super) mod tests {
             config.security,
             SecurityConfig {
                 audit_log: Some("/etc/coordinator/logs/audit.jsonl".into()),
+                audit_log_size: 64 << 20,
+                audit_log_count: 5,
             }
         );
 
         for (body, expected) in [
+            (
+                "<security><audit_log_size>0</audit_log_size></security>",
+                "<audit_log_size> must be",
+            ),
+            (
+                "<security><audit_log_size>12X</audit_log_size></security>",
+                "<audit_log_size> must be",
+            ),
+            (
+                "<security><audit_log_count>-1</audit_log_count></security>",
+                "<audit_log_count> must be",
+            ),
+            (
+                "<security><audit_log_size>10M</audit_log_size><audit_log_size>20M</audit_log_size></security>",
+                "<audit_log_size> is repeated",
+            ),
             ("<native><port>65536</port></native>", "<port> must be"),
             (
                 "<limits><max_clients>0</max_clients></limits>",
