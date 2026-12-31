@@ -70,6 +70,8 @@ Add `<audit_log>` inside `<security>` in `config.xml` to record every login atte
 <coordinator>
   <security>
     <audit_log>logs/coordinator-audit.jsonl</audit_log>
+    <audit_log_size>100M</audit_log_size>
+    <audit_log_count>10</audit_log_count>
   </security>
 </coordinator>
 ```
@@ -97,7 +99,11 @@ Example records:
 | `elapsed_ms` | Query | Run time in milliseconds. |
 | `error_code` | Errors only | Error code name (for example `UNKNOWN_TABLE` or `ACCESS_DENIED`). |
 
-`<audit_log>` is append-only and does not rotate automatically. Use a system tool such as `logrotate` if audit logs grow large.
+CoordinatorDB rotates `<audit_log>` automatically by file size using the same numbered archive scheme (`.1`, `.2`, ...) as `<logger>` without splitting a JSON record across files:
+
+- `<audit_log_size>` — maximum size before rotating (default `100M`). Units `B`, `K`, `M`, and `G` use powers of 1024.
+- `<audit_log_count>` — how many rotated archives to keep (default `10`). Set `0` to clear the file in place without keeping archives.
+- `<audit_log>` must not point to the same file or numbered archive as `<logger><log>` or `<logger><errorlog>`.
 
 ## Query Telemetry Table (`system.query_log`)
 

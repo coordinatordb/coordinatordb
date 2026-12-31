@@ -281,18 +281,8 @@ pub fn init(config: &LoggerConfig) -> CliResult<()> {
     };
     let log = config.log.as_deref().map(resolve).transpose()?;
     let errorlog = config.errorlog.as_deref().map(resolve).transpose()?;
-    if let (Some(log), Some(errorlog)) = (&log, &errorlog)
-        && (is_same_or_archive(log, errorlog) || is_same_or_archive(errorlog, log))
-    {
-        return Err(Error::new(
-            ErrorCode::ConfigurationError,
-            format!(
-                "<log> {} and <errorlog> {} must be different files, \
-                 and neither may be a numbered archive of the other",
-                log.display(),
-                errorlog.display()
-            ),
-        ));
+    if let (Some(log), Some(errorlog)) = (&log, &errorlog) {
+        check_path_clash("<log>", log, "<errorlog>", errorlog)?;
     }
     let open = |path: PathBuf| Destination::open(path, config.size, config.count).map(Mutex::new);
     let files = Files {
@@ -307,6 +297,34 @@ pub fn init(config: &LoggerConfig) -> CliResult<()> {
 }
 
 /**
+ * Reject two configured rotating log files when they resolve to the same path
+ * or when either is a numbered archive (`.N`) of the other.
+ *
+ * # Errors
+ *
+ * `CONFIGURATION_ERROR` when the paths overlap.
+ */
+pub(crate) fn check_path_clash(
+    first_label: &str,
+    first: &Path,
+    second_label: &str,
+    second: &Path,
+) -> CliResult<()> {
+    if is_same_or_archive(first, second) || is_same_or_archive(second, first) {
+        return Err(Error::new(
+            ErrorCode::ConfigurationError,
+            format!(
+                "{first_label} {} and {second_label} {} must be different files, \
+                 and neither may be a numbered archive of the other",
+                first.display(),
+                second.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/**
  * Create the parent directories of the log file `path` and return the path with
  * its directory resolved (symbolic links and `..` removed); the file itself may not
  * exist yet.
@@ -316,22 +334,40 @@ pub fn init(config: &LoggerConfig) -> CliResult<()> {
  * `IO_ERROR` `cannot open log <path>: ...`.
  */
 fn resolve(path: &Path) -> CliResult<PathBuf> {
+    resolve_path(path, "log")
+}
+
+/**
+ * Create the parent directories of `path` and return the path with its directory
+ * canonicalized so symbolic links and `..` do not hide clashes with other rotating
+ * log files.
+ *
+ * # Errors
+ *
+ * * `CONFIGURATION_ERROR` when `path` does not name a file.
+ * * `IO_ERROR` `cannot open <kind> <path>: ...` when the parent directory cannot
+ *   be created or canonicalized.
+ */
+pub(crate) fn resolve_path(path: &Path, kind: &str) -> CliResult<PathBuf> {
     let cannot_open = |error: io::Error| {
-        Error::from(error).with_context(format!("cannot open log {}", path.display()))
+        Error::from(error).with_context(format!("cannot open {kind} {}", path.display()))
     };
-    // `config` only accepts absolute paths that end in a file name.
-    let (Some(directory), Some(name)) = (path.parent(), path.file_name()) else {
+    let Some(name) = path.file_name() else {
         return Err(Error::new(
             ErrorCode::ConfigurationError,
             format!("{} does not name a file", path.display()),
         ));
+    };
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
     };
     fs::create_dir_all(directory).map_err(cannot_open)?;
     Ok(fs::canonicalize(directory).map_err(cannot_open)?.join(name))
 }
 
 /** `true` when `other` is `path` itself or one of its archives `<path>.N`. */
-fn is_same_or_archive(path: &Path, other: &Path) -> bool {
+pub(crate) fn is_same_or_archive(path: &Path, other: &Path) -> bool {
     path == other
         || (path.parent() == other.parent()
             && path
@@ -371,17 +407,21 @@ fn archive_number<'a>(base: &OsStr, name: &'a OsStr) -> Option<&'a [u8]> {
  * present are counted once, when the file is opened, so a rotation renames only the
  * archives that exist: a huge `count` costs nothing.
  */
-struct Destination {
+pub(crate) struct Destination {
     path: PathBuf,
     file: File,
     /** The bytes in the file. */
     len: u64,
-    /** `<size>`: the most bytes a file takes before it rotates. */
+    /** Maximum bytes a file takes before it rotates. */
     limit: u64,
-    /** `<count>`: the most archives kept. */
+    /** Maximum numbered archives kept (`.1` is newest); 0 truncates in place. */
     count: usize,
     /** The highest archive number present, at most `count`. */
     archives: usize,
+    /** Log source name reported on console error records (for example `Logger` or `AuditLog`). */
+    source: &'static str,
+    /** Human-readable file kind used in I/O error messages (for example `log` or `audit log`). */
+    kind: &'static str,
     /**
      * `true` once a failure was reported, until the next successful write: a full
      * disk is reported once, not once per record.
@@ -407,8 +447,26 @@ impl Destination {
      * `IO_ERROR` `cannot open log <path>: ...`.
      */
     fn open(path: PathBuf, limit: u64, count: usize) -> CliResult<Self> {
+        Self::open_with_label(path, limit, count, LOGGER.source, "log")
+    }
+
+    /**
+     * Delete archives of `path` numbered above `count`, then open `path` for
+     * appending with custom diagnostic `source` and `kind` labels.
+     *
+     * # Errors
+     *
+     * `IO_ERROR` `cannot open <kind> <path>: ...`.
+     */
+    pub(crate) fn open_with_label(
+        path: PathBuf,
+        limit: u64,
+        count: usize,
+        source: &'static str,
+        kind: &'static str,
+    ) -> CliResult<Self> {
         let cannot_open = |error: io::Error| {
-            Error::from(error).with_context(format!("cannot open log {}", path.display()))
+            Error::from(error).with_context(format!("cannot open {kind} {}", path.display()))
         };
         let archives = prune_archives(&path, count).map_err(cannot_open)?;
         let file = File::options()
@@ -424,6 +482,8 @@ impl Destination {
             limit,
             count,
             archives,
+            source,
+            kind,
             failing: false,
             needs_reopen: false,
         })
@@ -436,9 +496,9 @@ impl Destination {
      * Failures do not stop the server; the record still reaches the console. A
      * failed rotation keeps writing to the current file and is retried after another
      * `limit` bytes, not before every record. The first failure after a success is
-     * reported on the console only, as an `Error` record of the source `Logger`.
+     * reported on the console only, as an `Error` record of `self.source`.
      */
-    fn write(&mut self, record: &[u8]) {
+    pub(crate) fn write(&mut self, record: &[u8]) {
         if self.needs_reopen {
             match File::options().create(true).append(true).open(&self.path) {
                 Ok(file) => {
@@ -447,7 +507,7 @@ impl Destination {
                     self.needs_reopen = false;
                 }
                 Err(error) => {
-                    self.report("cannot reopen log", &error);
+                    self.report("cannot reopen", &error);
                     return;
                 }
             }
@@ -455,7 +515,7 @@ impl Destination {
         let len = record.len() as u64;
         if self.len > 0 && self.len.saturating_add(len) > self.limit {
             if let Err(error) = self.rotate() {
-                self.report("cannot rotate log", &error);
+                self.report("cannot rotate", &error);
                 if self.needs_reopen {
                     return;
                 }
@@ -467,7 +527,7 @@ impl Destination {
                 self.len = self.len.saturating_add(len);
                 self.failing = false;
             }
-            Err(error) => self.report("cannot write log", &error),
+            Err(error) => self.report("cannot write", &error),
         }
     }
 
@@ -512,7 +572,7 @@ impl Destination {
         let mut line = String::new();
         let error = Error::new(
             ErrorCode::IoError,
-            format!("{what} {}: {error}", self.path.display()),
+            format!("{what} {} {}: {error}", self.kind, self.path.display()),
         );
         let time = local_time(SystemTime::now());
         format_record(
@@ -521,7 +581,7 @@ impl Destination {
             thread_id(),
             Level::Error,
             None,
-            LOGGER.source,
+            self.source,
             format_args!("{error}"),
         );
         let _ = io::stderr().lock().write_all(line.as_bytes());
