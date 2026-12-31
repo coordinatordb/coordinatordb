@@ -560,6 +560,8 @@ impl QuantizedVectors {
                 };
                 #[cfg(target_endian = "little")]
                 {
+                    // SAFETY: `words` holds `wpv` initialized `u64`s (`byte_len == wpv * 8`),
+                    // `u8` has alignment 1, and every bit pattern is valid for `u64`.
                     let bytes = unsafe {
                         std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), byte_len)
                     };
@@ -573,8 +575,8 @@ impl QuantizedVectors {
                     if file.read_exact_at(&mut raw, off).is_err() {
                         return f32::INFINITY;
                     }
-                    for (w, c) in words.iter_mut().zip(raw.chunks_exact(8)) {
-                        *w = u64::from_le_bytes(c.try_into().unwrap());
+                    for (w, c) in words.iter_mut().zip(raw.as_chunks::<8>().0) {
+                        *w = u64::from_le_bytes(*c);
                     }
                 }
                 let mut h = 0u32;
@@ -628,6 +630,8 @@ impl QuantizedVectors {
                 };
                 #[cfg(target_endian = "little")]
                 {
+                    // SAFETY: `v` holds `self.dims` initialized `f32`s (`byte_len == dims * 4`),
+                    // `u8` has alignment 1, and every bit pattern is valid for `f32`.
                     let bytes = unsafe {
                         std::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<u8>(), byte_len)
                     };
@@ -641,8 +645,8 @@ impl QuantizedVectors {
                     if file.read_exact_at(&mut raw, off).is_err() {
                         return f32::INFINITY;
                     }
-                    for (dst, c) in v.iter_mut().zip(raw.chunks_exact(4)) {
-                        *dst = f32::from_le_bytes(c.try_into().unwrap());
+                    for (dst, c) in v.iter_mut().zip(raw.as_chunks::<4>().0) {
+                        *dst = f32::from_le_bytes(*c);
                     }
                 }
                 match self.metric {
@@ -872,8 +876,8 @@ impl QuantizedVectors {
             return Err(Error::format("invalid VectorStore quantized file magic"));
         }
         let metric = metric_from_tag(hdr[4])?;
-        let dims = u32::from_le_bytes(hdr[5..9].try_into().unwrap()) as usize;
-        let count = u32::from_le_bytes(hdr[9..13].try_into().unwrap()) as usize;
+        let dims = u32::from_le_bytes([hdr[5], hdr[6], hdr[7], hdr[8]]) as usize;
+        let count = u32::from_le_bytes([hdr[9], hdr[10], hdr[11], hdr[12]]) as usize;
         let kind = hdr[13];
         let mut off = 14u64;
         let mut dummy_crc = 0u32;
@@ -975,8 +979,8 @@ impl QuantizedVectors {
         }
         let mut crc = crc32c::crc32c(&hdr);
         let metric = metric_from_tag(hdr[4])?;
-        let dims = u32::from_le_bytes(hdr[5..9].try_into().unwrap()) as usize;
-        let count = u32::from_le_bytes(hdr[9..13].try_into().unwrap()) as usize;
+        let dims = u32::from_le_bytes([hdr[5], hdr[6], hdr[7], hdr[8]]) as usize;
+        let count = u32::from_le_bytes([hdr[9], hdr[10], hdr[11], hdr[12]]) as usize;
         let kind = hdr[13];
         let mut off = 14u64;
 
@@ -1061,7 +1065,10 @@ impl QuantizedVectors {
             return Err(Error::format("invalid VectorStore quantized file magic"));
         }
         let payload = &bytes[..bytes.len() - 4];
-        let want_crc = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap());
+        let want_crc_bytes: [u8; 4] = bytes[bytes.len() - 4..]
+            .try_into()
+            .map_err(|_| Error::format("truncated VectorStore quantized file trailer"))?;
+        let want_crc = u32::from_le_bytes(want_crc_bytes);
         if crc32c::crc32c(payload) != want_crc {
             return Err(Error::new(
                 coordinator_types::ErrorCode::ChecksumDoesntMatch,
@@ -1069,8 +1076,9 @@ impl QuantizedVectors {
             ));
         }
         let metric = metric_from_tag(payload[4])?;
-        let dims = u32::from_le_bytes(payload[5..9].try_into().unwrap()) as usize;
-        let count = u32::from_le_bytes(payload[9..13].try_into().unwrap()) as usize;
+        let dims = u32::from_le_bytes([payload[5], payload[6], payload[7], payload[8]]) as usize;
+        let count =
+            u32::from_le_bytes([payload[9], payload[10], payload[11], payload[12]]) as usize;
         let kind = payload[13];
         let file_len = bytes.len() as u64;
         let mut pos = 14usize;
@@ -1089,8 +1097,10 @@ impl QuantizedVectors {
                 }
             }
             2 => {
-                let wpv = u32::from_le_bytes(read_bytes(payload, &mut pos, 4)?.try_into().unwrap())
-                    as usize;
+                let wpv_bytes: [u8; 4] = read_bytes(payload, &mut pos, 4)?
+                    .try_into()
+                    .map_err(|_| Error::format("truncated VectorStore BQ header"))?;
+                let wpv = u32::from_le_bytes(wpv_bytes) as usize;
                 let layout = validate_quantized_layout(kind, dims, count, Some(wpv), file_len)?;
                 let means = read_f32_vec(payload, &mut pos, dims)?;
                 let bits = read_u64_vec(payload, &mut pos, layout.elem_count)?;
@@ -1191,7 +1201,8 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
     #[cfg(target_arch = "aarch64")]
     {
-        if a.len() >= 8 {
+        if a.len() >= 8 && a.len() == b.len() {
+            // SAFETY: NEON is baseline on `aarch64`, and `a.len() == b.len()`.
             return unsafe { dot_f32_neon(a, b) };
         }
     }
@@ -1208,6 +1219,8 @@ unsafe fn dot_f32_neon(a: &[f32], b: &[f32]) -> f32 {
     use std::arch::aarch64::*;
     let len = a.len();
     let mut i = 0usize;
+    // SAFETY: Caller guarantees `a.len() == b.len() == len`; every loop guard bounds `i + k <= len`
+    // before reading `k` elements, and the tail loop checks `i < len`.
     unsafe {
         let mut acc0 = vdupq_n_f32(0.0);
         let mut acc1 = vdupq_n_f32(0.0);
@@ -1274,7 +1287,8 @@ pub fn dot_f32_u8(scaled_q: &[f32], code: &[u8]) -> f32 {
     debug_assert_eq!(scaled_q.len(), code.len());
     #[cfg(target_arch = "aarch64")]
     {
-        if scaled_q.len() >= 8 {
+        if scaled_q.len() >= 8 && scaled_q.len() == code.len() {
+            // SAFETY: NEON is baseline on `aarch64`, and `scaled_q.len() == code.len()`.
             return unsafe { dot_f32_u8_neon(scaled_q, code) };
         }
     }
@@ -1291,6 +1305,8 @@ unsafe fn dot_f32_u8_neon(scaled_q: &[f32], code: &[u8]) -> f32 {
     use std::arch::aarch64::*;
     let len = scaled_q.len();
     let mut i = 0usize;
+    // SAFETY: Caller guarantees `scaled_q.len() == code.len() == len`; every loop guard bounds
+    // all SIMD loads and scalar tail accesses within `0..len`.
     unsafe {
         let mut acc0 = vdupq_n_f32(0.0);
         let mut acc1 = vdupq_n_f32(0.0);
@@ -1334,7 +1350,12 @@ unsafe fn dot_f32_u8_neon(scaled_q: &[f32], code: &[u8]) -> f32 {
 fn dot_sq8_pair(mins: &[f32], scales: &[f32], ca: &[u8], cb: &[u8]) -> f32 {
     #[cfg(target_arch = "aarch64")]
     {
-        if mins.len() >= 8 {
+        if mins.len() >= 8
+            && scales.len() == mins.len()
+            && ca.len() == mins.len()
+            && cb.len() == mins.len()
+        {
+            // SAFETY: NEON is baseline on `aarch64`, and all four slices share `mins.len()`.
             return unsafe { dot_sq8_pair_neon(mins, scales, ca, cb) };
         }
     }
@@ -1353,6 +1374,8 @@ unsafe fn dot_sq8_pair_neon(mins: &[f32], scales: &[f32], ca: &[u8], cb: &[u8]) 
     use std::arch::aarch64::*;
     let len = mins.len();
     let mut i = 0usize;
+    // SAFETY: Caller guarantees `mins`, `scales`, `ca`, and `cb` all have length `len`; loop
+    // guards keep every SIMD load and scalar tail index strictly inside `0..len`.
     unsafe {
         let mut acc0 = vdupq_n_f32(0.0);
         let mut acc1 = vdupq_n_f32(0.0);
@@ -1421,7 +1444,8 @@ unsafe fn dot_sq8_pair_neon(mins: &[f32], scales: &[f32], ca: &[u8], cb: &[u8]) 
 fn l2_sq_sq8_pair(scales: &[f32], ca: &[u8], cb: &[u8]) -> f32 {
     #[cfg(target_arch = "aarch64")]
     {
-        if scales.len() >= 8 {
+        if scales.len() >= 8 && ca.len() == scales.len() && cb.len() == scales.len() {
+            // SAFETY: NEON is baseline on `aarch64`, and all three slices share `scales.len()`.
             return unsafe { l2_sq_sq8_pair_neon(scales, ca, cb) };
         }
     }
@@ -1439,6 +1463,8 @@ unsafe fn l2_sq_sq8_pair_neon(scales: &[f32], ca: &[u8], cb: &[u8]) -> f32 {
     use std::arch::aarch64::*;
     let len = scales.len();
     let mut i = 0usize;
+    // SAFETY: Caller guarantees `scales`, `ca`, and `cb` all have length `len`; loop guards keep
+    // all SIMD loads and scalar tail accesses inside `0..len`.
     unsafe {
         let mut acc0 = vdupq_n_f32(0.0);
         let mut acc1 = vdupq_n_f32(0.0);
@@ -1473,7 +1499,8 @@ pub fn l2_sq_f32(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
     #[cfg(target_arch = "aarch64")]
     {
-        if a.len() >= 8 {
+        if a.len() >= 8 && a.len() == b.len() {
+            // SAFETY: NEON is baseline on `aarch64`, and `a.len() == b.len()`.
             return unsafe { l2_sq_f32_neon(a, b) };
         }
     }
@@ -1491,6 +1518,8 @@ unsafe fn l2_sq_f32_neon(a: &[f32], b: &[f32]) -> f32 {
     use std::arch::aarch64::*;
     let len = a.len();
     let mut i = 0usize;
+    // SAFETY: Caller guarantees `a.len() == b.len() == len`; loop guards keep all SIMD loads and
+    // scalar tail accesses inside `0..len`.
     unsafe {
         let mut acc0 = vdupq_n_f32(0.0);
         let mut acc1 = vdupq_n_f32(0.0);
@@ -1530,6 +1559,8 @@ pub fn exact_f32_distance_simd(
     let vec_slice: &[f32] = if raw_bytes.len() == dims * 4
         && (raw_bytes.as_ptr() as usize).is_multiple_of(std::mem::align_of::<f32>())
     {
+        // SAFETY: `raw_bytes` is `f32`-aligned with exact byte length `dims * 4`, little-endian,
+        // and every 4-byte pattern is a valid `f32`.
         unsafe { std::slice::from_raw_parts(raw_bytes.as_ptr().cast::<f32>(), dims) }
     } else {
         return exact_f32_distance_unaligned(metric, raw_bytes, query, query_norm_sq);
@@ -1571,11 +1602,14 @@ pub fn exact_f32_vs_f64_distance_simd(
     if raw_bytes.len() == dims * 4
         && (raw_bytes.as_ptr() as usize).is_multiple_of(std::mem::align_of::<f32>())
     {
+        // SAFETY: `raw_bytes` is `f32`-aligned with exact byte length `dims * 4`, little-endian,
+        // and every 4-byte pattern is a valid `f32`.
         let vec_slice =
             unsafe { std::slice::from_raw_parts(raw_bytes.as_ptr().cast::<f32>(), dims) };
         #[cfg(target_arch = "aarch64")]
         {
             if dims >= 4 {
+                // SAFETY: NEON is baseline on `aarch64`, and `vec_slice.len() == query.len() == dims`.
                 return unsafe { exact_f32_vs_f64_neon(metric, vec_slice, query, query_norm_sq) };
             }
         }
@@ -1653,6 +1687,8 @@ unsafe fn exact_f32_vs_f64_neon(
     use std::arch::aarch64::*;
     let len = a.len();
     let mut i = 0usize;
+    // SAFETY: Caller guarantees `a.len() == b.len() == len`; every `i + 4 <= len` loop loads 4
+    // elements from `a` and two 2-element vectors from `b`, and tail loops check `i < len`.
     unsafe {
         match metric {
             VectorMetric::CosineDistance => {
@@ -1783,7 +1819,9 @@ fn l2_sq_f32_sq8(shifted_q: &[f32], scales: &[f32], code: &[u8]) -> f32 {
     debug_assert_eq!(shifted_q.len(), code.len());
     #[cfg(target_arch = "aarch64")]
     {
-        if shifted_q.len() >= 8 {
+        if shifted_q.len() >= 8 && scales.len() == shifted_q.len() && code.len() == shifted_q.len()
+        {
+            // SAFETY: NEON is baseline on `aarch64`, and all three slices share `shifted_q.len()`.
             return unsafe { l2_sq_f32_sq8_neon(shifted_q, scales, code) };
         }
     }
@@ -1801,6 +1839,8 @@ unsafe fn l2_sq_f32_sq8_neon(shifted_q: &[f32], scales: &[f32], code: &[u8]) -> 
     use std::arch::aarch64::*;
     let len = shifted_q.len();
     let mut i = 0usize;
+    // SAFETY: Caller guarantees `shifted_q`, `scales`, and `code` all have length `len`; loop
+    // guards keep every SIMD load and scalar tail index inside `0..len`.
     unsafe {
         let mut acc0 = vdupq_n_f32(0.0);
         let mut acc1 = vdupq_n_f32(0.0);
@@ -2006,6 +2046,8 @@ fn read_f32_direct(
     if count > 0 {
         #[cfg(target_endian = "little")]
         {
+            // SAFETY: `out` holds `count` initialized `f32`s (`byte_len == count * 4`), `u8` has
+            // alignment 1, and every bit pattern is valid for `f32`.
             let slice =
                 unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), byte_len) };
             file.read_exact_at(slice, *off)?;
@@ -2016,8 +2058,8 @@ fn read_f32_direct(
         #[cfg(not(target_endian = "little"))]
         {
             let raw = read_bytes_direct(file, off, byte_len, crc)?;
-            for (dst, c) in out.iter_mut().zip(raw.chunks_exact(4)) {
-                *dst = f32::from_le_bytes(c.try_into().unwrap());
+            for (dst, c) in out.iter_mut().zip(raw.as_chunks::<4>().0) {
+                *dst = f32::from_le_bytes(*c);
             }
         }
     }
@@ -2037,6 +2079,8 @@ fn read_u16_direct(
     if count > 0 {
         #[cfg(target_endian = "little")]
         {
+            // SAFETY: `out` holds `count` initialized `u16`s (`byte_len == count * 2`), `u8` has
+            // alignment 1, and every bit pattern is valid for `u16`.
             let slice =
                 unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), byte_len) };
             file.read_exact_at(slice, *off)?;
@@ -2047,8 +2091,8 @@ fn read_u16_direct(
         #[cfg(not(target_endian = "little"))]
         {
             let raw = read_bytes_direct(file, off, byte_len, crc)?;
-            for (dst, c) in out.iter_mut().zip(raw.chunks_exact(2)) {
-                *dst = u16::from_le_bytes(c.try_into().unwrap());
+            for (dst, c) in out.iter_mut().zip(raw.as_chunks::<2>().0) {
+                *dst = u16::from_le_bytes(*c);
             }
         }
     }
@@ -2068,6 +2112,8 @@ fn read_u64_direct(
     if count > 0 {
         #[cfg(target_endian = "little")]
         {
+            // SAFETY: `out` holds `count` initialized `u64`s (`byte_len == count * 8`), `u8` has
+            // alignment 1, and every bit pattern is valid for `u64`.
             let slice =
                 unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), byte_len) };
             file.read_exact_at(slice, *off)?;
@@ -2078,8 +2124,8 @@ fn read_u64_direct(
         #[cfg(not(target_endian = "little"))]
         {
             let raw = read_bytes_direct(file, off, byte_len, crc)?;
-            for (dst, c) in out.iter_mut().zip(raw.chunks_exact(8)) {
-                *dst = u64::from_le_bytes(c.try_into().unwrap());
+            for (dst, c) in out.iter_mut().zip(raw.as_chunks::<8>().0) {
+                *dst = u64::from_le_bytes(*c);
             }
         }
     }
@@ -2106,6 +2152,8 @@ fn read_f32_vec(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<f32>> {
     let mut out = vec![0.0f32; count];
     #[cfg(target_endian = "little")]
     if count > 0 {
+        // SAFETY: `raw.len() == count * 4 == out.len() * size_of::<f32>()`, buffers do not
+        // overlap (`out` is freshly allocated), and every bit pattern is valid for `f32`.
         unsafe {
             std::ptr::copy_nonoverlapping(raw.as_ptr(), out.as_mut_ptr().cast::<u8>(), raw.len());
         }
@@ -2125,6 +2173,8 @@ fn read_u16_vec(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<u16>> {
     let mut out = vec![0u16; count];
     #[cfg(target_endian = "little")]
     if count > 0 {
+        // SAFETY: `raw.len() == count * 2 == out.len() * size_of::<u16>()`, buffers do not
+        // overlap (`out` is freshly allocated), and every bit pattern is valid for `u16`.
         unsafe {
             std::ptr::copy_nonoverlapping(raw.as_ptr(), out.as_mut_ptr().cast::<u8>(), raw.len());
         }
@@ -2144,6 +2194,8 @@ fn read_u64_vec(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<u64>> {
     let mut out = vec![0u64; count];
     #[cfg(target_endian = "little")]
     if count > 0 {
+        // SAFETY: `raw.len() == count * 8 == out.len() * size_of::<u64>()`, buffers do not
+        // overlap (`out` is freshly allocated), and every bit pattern is valid for `u64`.
         unsafe {
             std::ptr::copy_nonoverlapping(raw.as_ptr(), out.as_mut_ptr().cast::<u8>(), raw.len());
         }
@@ -2166,6 +2218,8 @@ unsafe fn f16x8_to_f32x4x2(
     use std::arch::aarch64::float32x4_t;
     let lo: float32x4_t;
     let hi: float32x4_t;
+    // SAFETY: `fcvtl`/`fcvtl2` (f16 -> f32 widening) are baseline AdvSIMD instructions on
+    // `aarch64` with pure register-to-register semantics and no memory or stack effects.
     unsafe {
         std::arch::asm!(
             "fcvtl {lo:v}.4s, {src:v}.4h",
@@ -2188,6 +2242,7 @@ unsafe fn bf16x8_to_f32x4x2(
     std::arch::aarch64::float32x4_t,
 ) {
     use std::arch::aarch64::*;
+    // SAFETY: Pure register NEON intrinsics are baseline on `aarch64`.
     unsafe {
         let lo = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(vget_low_u16(src))));
         let hi = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(vget_high_u16(src))));
@@ -2199,7 +2254,8 @@ unsafe fn bf16x8_to_f32x4x2(
 fn dot_f32_f16(q: &[f32], v: &[u16]) -> f32 {
     debug_assert_eq!(q.len(), v.len());
     #[cfg(target_arch = "aarch64")]
-    if q.len() >= 8 {
+    if q.len() >= 8 && q.len() == v.len() {
+        // SAFETY: NEON is baseline on `aarch64`, and `q.len() == v.len()`.
         return unsafe { dot_f32_f16_neon(q, v) };
     }
     let mut acc = 0.0f32;
@@ -2215,6 +2271,8 @@ unsafe fn dot_f32_f16_neon(q: &[f32], v: &[u16]) -> f32 {
     use std::arch::aarch64::*;
     let len = q.len();
     let mut i = 0usize;
+    // SAFETY: Caller guarantees `q.len() == v.len() == len`; loop guards keep all SIMD loads and
+    // scalar tail accesses inside `0..len`.
     unsafe {
         let mut acc0 = vdupq_n_f32(0.0);
         let mut acc1 = vdupq_n_f32(0.0);
@@ -2250,7 +2308,8 @@ unsafe fn dot_f32_f16_neon(q: &[f32], v: &[u16]) -> f32 {
 fn l2_sq_f32_f16(q: &[f32], v: &[u16]) -> f32 {
     debug_assert_eq!(q.len(), v.len());
     #[cfg(target_arch = "aarch64")]
-    if q.len() >= 8 {
+    if q.len() >= 8 && q.len() == v.len() {
+        // SAFETY: NEON is baseline on `aarch64`, and `q.len() == v.len()`.
         return unsafe { l2_sq_f32_f16_neon(q, v) };
     }
     let mut acc = 0.0f32;
@@ -2267,6 +2326,8 @@ unsafe fn l2_sq_f32_f16_neon(q: &[f32], v: &[u16]) -> f32 {
     use std::arch::aarch64::*;
     let len = q.len();
     let mut i = 0usize;
+    // SAFETY: Caller guarantees `q.len() == v.len() == len`; loop guards keep all SIMD loads and
+    // scalar tail accesses inside `0..len`.
     unsafe {
         let mut acc0 = vdupq_n_f32(0.0);
         let mut acc1 = vdupq_n_f32(0.0);
@@ -2292,7 +2353,8 @@ unsafe fn l2_sq_f32_f16_neon(q: &[f32], v: &[u16]) -> f32 {
 fn dot_f16_pair(a: &[u16], b: &[u16]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
     #[cfg(target_arch = "aarch64")]
-    if a.len() >= 8 {
+    if a.len() >= 8 && a.len() == b.len() {
+        // SAFETY: NEON is baseline on `aarch64`, and `a.len() == b.len()`.
         return unsafe { dot_f16_pair_neon(a, b) };
     }
     let mut acc = 0.0f32;
@@ -2308,6 +2370,8 @@ unsafe fn dot_f16_pair_neon(a: &[u16], b: &[u16]) -> f32 {
     use std::arch::aarch64::*;
     let len = a.len();
     let mut i = 0usize;
+    // SAFETY: Caller guarantees `a.len() == b.len() == len`; loop guards keep all SIMD loads and
+    // scalar tail accesses inside `0..len`.
     unsafe {
         let mut acc0 = vdupq_n_f32(0.0);
         let mut acc1 = vdupq_n_f32(0.0);
@@ -2332,7 +2396,8 @@ unsafe fn dot_f16_pair_neon(a: &[u16], b: &[u16]) -> f32 {
 fn l2_sq_f16_pair(a: &[u16], b: &[u16]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
     #[cfg(target_arch = "aarch64")]
-    if a.len() >= 8 {
+    if a.len() >= 8 && a.len() == b.len() {
+        // SAFETY: NEON is baseline on `aarch64`, and `a.len() == b.len()`.
         return unsafe { l2_sq_f16_pair_neon(a, b) };
     }
     let mut acc = 0.0f32;
@@ -2349,6 +2414,8 @@ unsafe fn l2_sq_f16_pair_neon(a: &[u16], b: &[u16]) -> f32 {
     use std::arch::aarch64::*;
     let len = a.len();
     let mut i = 0usize;
+    // SAFETY: Caller guarantees `a.len() == b.len() == len`; loop guards keep all SIMD loads and
+    // scalar tail accesses inside `0..len`.
     unsafe {
         let mut acc0 = vdupq_n_f32(0.0);
         let mut acc1 = vdupq_n_f32(0.0);
@@ -2376,7 +2443,8 @@ unsafe fn l2_sq_f16_pair_neon(a: &[u16], b: &[u16]) -> f32 {
 fn dot_f32_bf16(q: &[f32], v: &[u16]) -> f32 {
     debug_assert_eq!(q.len(), v.len());
     #[cfg(target_arch = "aarch64")]
-    if q.len() >= 8 {
+    if q.len() >= 8 && q.len() == v.len() {
+        // SAFETY: NEON is baseline on `aarch64`, and `q.len() == v.len()`.
         return unsafe { dot_f32_bf16_neon(q, v) };
     }
     let mut acc = 0.0f32;
@@ -2392,6 +2460,8 @@ unsafe fn dot_f32_bf16_neon(q: &[f32], v: &[u16]) -> f32 {
     use std::arch::aarch64::*;
     let len = q.len();
     let mut i = 0usize;
+    // SAFETY: Caller guarantees `q.len() == v.len() == len`; loop guards keep all SIMD loads and
+    // scalar tail accesses inside `0..len`.
     unsafe {
         let mut acc0 = vdupq_n_f32(0.0);
         let mut acc1 = vdupq_n_f32(0.0);
@@ -2414,7 +2484,8 @@ unsafe fn dot_f32_bf16_neon(q: &[f32], v: &[u16]) -> f32 {
 fn l2_sq_f32_bf16(q: &[f32], v: &[u16]) -> f32 {
     debug_assert_eq!(q.len(), v.len());
     #[cfg(target_arch = "aarch64")]
-    if q.len() >= 8 {
+    if q.len() >= 8 && q.len() == v.len() {
+        // SAFETY: NEON is baseline on `aarch64`, and `q.len() == v.len()`.
         return unsafe { l2_sq_f32_bf16_neon(q, v) };
     }
     let mut acc = 0.0f32;
@@ -2431,6 +2502,8 @@ unsafe fn l2_sq_f32_bf16_neon(q: &[f32], v: &[u16]) -> f32 {
     use std::arch::aarch64::*;
     let len = q.len();
     let mut i = 0usize;
+    // SAFETY: Caller guarantees `q.len() == v.len() == len`; loop guards keep all SIMD loads and
+    // scalar tail accesses inside `0..len`.
     unsafe {
         let mut acc0 = vdupq_n_f32(0.0);
         let mut acc1 = vdupq_n_f32(0.0);
@@ -2456,7 +2529,8 @@ unsafe fn l2_sq_f32_bf16_neon(q: &[f32], v: &[u16]) -> f32 {
 fn dot_bf16_pair(a: &[u16], b: &[u16]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
     #[cfg(target_arch = "aarch64")]
-    if a.len() >= 8 {
+    if a.len() >= 8 && a.len() == b.len() {
+        // SAFETY: NEON is baseline on `aarch64`, and `a.len() == b.len()`.
         return unsafe { dot_bf16_pair_neon(a, b) };
     }
     let mut acc = 0.0f32;
@@ -2472,6 +2546,8 @@ unsafe fn dot_bf16_pair_neon(a: &[u16], b: &[u16]) -> f32 {
     use std::arch::aarch64::*;
     let len = a.len();
     let mut i = 0usize;
+    // SAFETY: Caller guarantees `a.len() == b.len() == len`; loop guards keep all SIMD loads and
+    // scalar tail accesses inside `0..len`.
     unsafe {
         let mut acc0 = vdupq_n_f32(0.0);
         let mut acc1 = vdupq_n_f32(0.0);
@@ -2495,7 +2571,8 @@ unsafe fn dot_bf16_pair_neon(a: &[u16], b: &[u16]) -> f32 {
 fn l2_sq_bf16_pair(a: &[u16], b: &[u16]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
     #[cfg(target_arch = "aarch64")]
-    if a.len() >= 8 {
+    if a.len() >= 8 && a.len() == b.len() {
+        // SAFETY: NEON is baseline on `aarch64`, and `a.len() == b.len()`.
         return unsafe { l2_sq_bf16_pair_neon(a, b) };
     }
     let mut acc = 0.0f32;
@@ -2512,6 +2589,8 @@ unsafe fn l2_sq_bf16_pair_neon(a: &[u16], b: &[u16]) -> f32 {
     use std::arch::aarch64::*;
     let len = a.len();
     let mut i = 0usize;
+    // SAFETY: Caller guarantees `a.len() == b.len() == len`; loop guards keep all SIMD loads and
+    // scalar tail accesses inside `0..len`.
     unsafe {
         let mut acc0 = vdupq_n_f32(0.0);
         let mut acc1 = vdupq_n_f32(0.0);

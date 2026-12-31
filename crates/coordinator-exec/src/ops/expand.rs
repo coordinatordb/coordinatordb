@@ -183,7 +183,10 @@ impl Expansion {
         memory: &MemoryTracker,
     ) -> Result<Self> {
         let schema = schema(input.schema(), array)?;
-        let element = schema.types().last().unwrap();
+        let element = schema
+            .types()
+            .last()
+            .ok_or_else(|| Error::internal("expansion schema is empty"))?;
         let mut held = Reservation::new(memory);
         let source = match expr {
             EvalExpr::Array(items) => {
@@ -294,7 +297,12 @@ impl Expansion {
             return Ok((indices, ColumnBuffer::from_f64(elements)));
         }
         let mut indices = Vec::new();
-        let mut elements = ColumnBuffer::new(self.schema.types().last().unwrap());
+        let element = self
+            .schema
+            .types()
+            .last()
+            .ok_or_else(|| Error::internal("expansion schema is empty"))?;
+        let mut elements = ColumnBuffer::new(element);
         while self.row < self.input.rows() && indices.len() < limit {
             let room = limit - indices.len();
             let before = elements.len();
@@ -432,42 +440,48 @@ impl MultiExpansion {
     }
 
     fn read_row_arrays(&mut self, row: usize) -> Result<&[Box<[Value]>]> {
-        if self.cached_row.as_ref().is_none_or(|(r, _)| *r != row) {
-            let mut row_arrays: Vec<Box<[Value]>> = Vec::with_capacity(self.array_cols.len());
-            let mut expected_len: Option<usize> = None;
-            for col in &self.array_cols {
-                let items: Box<[Value]> = if col.is_null(row) {
-                    Box::new([])
-                } else {
-                    match col.value(row)? {
-                        Value::Null => Box::new([]),
-                        Value::Array(items) => items,
-                        _ => {
-                            return Err(Error::internal(
-                                "set-returning expression produced a non-array",
+        let (_, cached) = match &self.cached_row {
+            Some((r, _)) if *r == row => self
+                .cached_row
+                .as_ref()
+                .ok_or_else(|| Error::internal("cached expansion row missing"))?,
+            _ => {
+                let mut row_arrays: Vec<Box<[Value]>> = Vec::with_capacity(self.array_cols.len());
+                let mut expected_len: Option<usize> = None;
+                for col in &self.array_cols {
+                    let items: Box<[Value]> = if col.is_null(row) {
+                        Box::new([])
+                    } else {
+                        match col.value(row)? {
+                            Value::Null => Box::new([]),
+                            Value::Array(items) => items,
+                            _ => {
+                                return Err(Error::internal(
+                                    "set-returning expression produced a non-array",
+                                ));
+                            }
+                        }
+                    };
+                    if let Some(prev) = expected_len {
+                        if items.len() != prev {
+                            return Err(Error::new(
+                                ErrorCode::SizesOfArraysDontMatch,
+                                format!(
+                                    "Sizes of arrays in ARRAY JOIN do not match: {} vs {}",
+                                    prev,
+                                    items.len()
+                                ),
                             ));
                         }
+                    } else {
+                        expected_len = Some(items.len());
                     }
-                };
-                if let Some(prev) = expected_len {
-                    if items.len() != prev {
-                        return Err(Error::new(
-                            ErrorCode::SizesOfArraysDontMatch,
-                            format!(
-                                "Sizes of arrays in ARRAY JOIN do not match: {} vs {}",
-                                prev,
-                                items.len()
-                            ),
-                        ));
-                    }
-                } else {
-                    expected_len = Some(items.len());
+                    row_arrays.push(items);
                 }
-                row_arrays.push(items);
+                &*self.cached_row.insert((row, row_arrays))
             }
-            self.cached_row = Some((row, row_arrays));
-        }
-        Ok(&self.cached_row.as_ref().unwrap().1)
+        };
+        Ok(cached)
     }
 
     fn next(&mut self, memory: &MemoryTracker) -> Result<Option<Block>> {
@@ -502,7 +516,11 @@ impl MultiExpansion {
             let end = start + take;
             indices.resize(indices.len() + take, cur_row as u32);
             {
-                let row_arrays = &self.cached_row.as_ref().unwrap().1;
+                let row_arrays = &self
+                    .cached_row
+                    .as_ref()
+                    .ok_or_else(|| Error::internal("cached expansion row missing"))?
+                    .1;
                 for (b, arr) in builders.iter_mut().zip(row_arrays.iter()) {
                     for val in &arr[start..end] {
                         b.push(val.clone())?;

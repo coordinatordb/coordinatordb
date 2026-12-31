@@ -1,4 +1,7 @@
 /*! Root-relative file access, per-database `<db>-head.cdb` + `<db>-data-N.cdb` storage, shared caches, snapshot pins, and process locking. */
+
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 mod caches;
 mod config;
 pub mod container;

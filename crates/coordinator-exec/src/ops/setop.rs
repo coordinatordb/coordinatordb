@@ -1693,7 +1693,9 @@ impl<'e> ParallelSharedSetCursor<'e> {
                 _held: merged_held,
             });
         }
-        Ok(self.state.as_mut().unwrap())
+        self.state.as_mut().ok_or_else(|| {
+            coordinator_types::Error::internal("shared set state missing after build")
+        })
     }
 }
 
@@ -2323,7 +2325,9 @@ impl BlockCursor for UnionAllAggregateCursor<'_> {
         let next = self
             .output
             .as_mut()
-            .unwrap()
+            .ok_or_else(|| {
+                coordinator_types::Error::internal("union-all aggregate output missing")
+            })?
             .next_block(rt, Arc::clone(&self.schema))?;
         self.done = next.is_none();
         Ok(next)

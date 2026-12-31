@@ -78,7 +78,9 @@ fn limbs(value: &Value, signed: bool) -> [u64; 4] {
 
 /** Convert four limbs back to the bound result type without narrowing intermediate work. */
 fn value_of(ty: &DataType, limbs: [u64; 4]) -> Value {
-    let (width, _) = integer_type(ty).unwrap();
+    let Some((width, _)) = integer_type(ty) else {
+        return Value::UInt64(limbs[0]);
+    };
     let mask = if width >= 64 {
         u64::MAX
     } else {

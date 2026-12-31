@@ -48,7 +48,10 @@ fn merge_pair_grid(
             let Some(GroupTable::NumericPair(table)) = p.index else {
                 unreachable!()
             };
-            (table.into_grid().unwrap().slots, p.first, p.states, p.held)
+            let Some(grid) = table.into_grid() else {
+                unreachable!("grid merge requires grid numeric-pair table")
+            };
+            (grid.slots, p.first, p.states, p.held)
         })
         .collect();
     let sources = Arc::new(sources);
@@ -582,8 +585,7 @@ fn merge_numeric_pairs(
                         }
                         return Ok(output);
                     }
-                    if use_flat_targets {
-                        let slots = flat_slots.unwrap();
+                    if use_flat_targets && let Some(slots) = flat_slots {
                         let mut scratch = Reservation::new(&memory);
                         scratch.grow((slots * size_of::<u32>()) as u64)?;
                         let mut targets = vec![u32::MAX; slots];

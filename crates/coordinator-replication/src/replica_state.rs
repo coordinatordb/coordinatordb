@@ -232,6 +232,22 @@ impl ReplicaStateStore {
     }
 }
 
+fn read_be_u32(slice: &[u8], offset: usize, context: &'static str) -> Result<u32> {
+    let bytes: [u8; 4] = slice
+        .get(offset..offset + 4)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| Error::new(ErrorCode::FormatError, context))?;
+    Ok(u32::from_be_bytes(bytes))
+}
+
+fn read_be_u64(slice: &[u8], offset: usize, context: &'static str) -> Result<u64> {
+    let bytes: [u8; 8] = slice
+        .get(offset..offset + 8)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| Error::new(ErrorCode::FormatError, context))?;
+    Ok(u64::from_be_bytes(bytes))
+}
+
 fn read_replica_meta(path: &Path) -> Result<ReplicaProgress> {
     let bytes = fs::read(path)?;
     if bytes.len() < 8 + 4 + 25 + 4 || &bytes[..8] != REPLICA_META_MAGIC {
@@ -241,14 +257,14 @@ fn read_replica_meta(path: &Path) -> Result<ReplicaProgress> {
         ));
     }
     let body_end = bytes.len() - 4;
-    let stored = u32::from_be_bytes(bytes[body_end..].try_into().unwrap());
+    let stored = read_be_u32(&bytes, body_end, "corrupt replication replica.meta CRC")?;
     if crc32c::crc32c(&bytes[..body_end]) != stored {
         return Err(Error::new(
             ErrorCode::ChecksumDoesntMatch,
             "replication replica.meta CRC32C mismatch",
         ));
     }
-    let id_len = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let id_len = read_be_u32(&bytes, 8, "corrupt replication replica.meta id_len")? as usize;
     let pos = 12 + id_len;
     if pos + 25 != body_end {
         return Err(Error::new(
@@ -258,9 +274,17 @@ fn read_replica_meta(path: &Path) -> Result<ReplicaProgress> {
     }
     let shard_id = String::from_utf8(bytes[12..pos].to_vec())
         .map_err(|_| Error::new(ErrorCode::FormatError, "invalid shard_id in replica.meta"))?;
-    let epoch = u64::from_be_bytes(bytes[pos..pos + 8].try_into().unwrap());
-    let applied_lsn = u64::from_be_bytes(bytes[pos + 8..pos + 16].try_into().unwrap());
-    let last_applied_unix_ms = u64::from_be_bytes(bytes[pos + 16..pos + 24].try_into().unwrap());
+    let epoch = read_be_u64(&bytes, pos, "corrupt replication replica.meta epoch")?;
+    let applied_lsn = read_be_u64(
+        &bytes,
+        pos + 8,
+        "corrupt replication replica.meta applied_lsn",
+    )?;
+    let last_applied_unix_ms = read_be_u64(
+        &bytes,
+        pos + 16,
+        "corrupt replication replica.meta last_applied_unix_ms",
+    )?;
     let promoted = bytes[pos + 24] != 0;
     Ok(ReplicaProgress {
         shard_id,

@@ -535,8 +535,18 @@ fn replay_segment(
     let mut offset = 0usize;
     let mut last_idx = None;
     while offset + FRAME_HEADER_BYTES <= buf.len() {
-        let len = u32::from_be_bytes(buf[offset..offset + 4].try_into().unwrap()) as usize;
-        let expected_crc = u32::from_be_bytes(buf[offset + 4..offset + 8].try_into().unwrap());
+        let len = u32::from_be_bytes([
+            buf[offset],
+            buf[offset + 1],
+            buf[offset + 2],
+            buf[offset + 3],
+        ]) as usize;
+        let expected_crc = u32::from_be_bytes([
+            buf[offset + 4],
+            buf[offset + 5],
+            buf[offset + 6],
+            buf[offset + 7],
+        ]);
         let payload_start = offset + FRAME_HEADER_BYTES;
         let Some(payload_end) = payload_start.checked_add(len) else {
             break;
@@ -635,8 +645,8 @@ pub(crate) fn read_atomic_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
                     format!("corrupt metastore file header: {}", path.display()),
                 ));
             }
-            let len = u32::from_be_bytes(raw[4..8].try_into().unwrap()) as usize;
-            let expected_crc = u32::from_be_bytes(raw[8..12].try_into().unwrap());
+            let len = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
+            let expected_crc = u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]);
             if raw.len() != 12 + len {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,

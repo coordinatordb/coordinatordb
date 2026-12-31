@@ -534,6 +534,22 @@ fn encode_frame(epoch: u64, lsn: u64, timestamp_ms: u64, payload: &[u8]) -> Vec<
     frame
 }
 
+fn read_be_u32(slice: &[u8], offset: usize, context: &'static str) -> Result<u32> {
+    let bytes: [u8; 4] = slice
+        .get(offset..offset + 4)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| Error::new(ErrorCode::FormatError, context))?;
+    Ok(u32::from_be_bytes(bytes))
+}
+
+fn read_be_u64(slice: &[u8], offset: usize, context: &'static str) -> Result<u64> {
+    let bytes: [u8; 8] = slice
+        .get(offset..offset + 8)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| Error::new(ErrorCode::FormatError, context))?;
+    Ok(u64::from_be_bytes(bytes))
+}
+
 fn decode_frame(buf: &[u8]) -> Result<LogRecord> {
     if buf.len() < FRAME_HEADER_LEN + FRAME_CRC_LEN {
         return Err(Error::new(
@@ -542,7 +558,7 @@ fn decode_frame(buf: &[u8]) -> Result<LogRecord> {
         ));
     }
     let body_end = buf.len() - FRAME_CRC_LEN;
-    let stored_crc = u32::from_be_bytes(buf[body_end..].try_into().unwrap());
+    let stored_crc = read_be_u32(buf, body_end, "truncated replication log frame CRC")?;
     let actual_crc = crc32c::crc32c(&buf[..body_end]);
     if stored_crc != actual_crc {
         return Err(Error::new(
@@ -550,16 +566,16 @@ fn decode_frame(buf: &[u8]) -> Result<LogRecord> {
             "replication log frame CRC32C mismatch",
         ));
     }
-    let payload_len = u32::from_be_bytes(buf[0..4].try_into().unwrap()) as usize;
+    let payload_len = read_be_u32(buf, 0, "truncated replication log frame length")? as usize;
     if FRAME_HEADER_LEN + payload_len != body_end {
         return Err(Error::new(
             ErrorCode::FormatError,
             "replication log frame length mismatch",
         ));
     }
-    let epoch = u64::from_be_bytes(buf[4..12].try_into().unwrap());
-    let lsn = u64::from_be_bytes(buf[12..20].try_into().unwrap());
-    let timestamp_ms = u64::from_be_bytes(buf[20..28].try_into().unwrap());
+    let epoch = read_be_u64(buf, 4, "truncated replication log frame epoch")?;
+    let lsn = read_be_u64(buf, 12, "truncated replication log frame lsn")?;
+    let timestamp_ms = read_be_u64(buf, 20, "truncated replication log frame timestamp")?;
     let entry = ReplicationEntry::decode(&buf[FRAME_HEADER_LEN..body_end])?;
     Ok(LogRecord {
         epoch,
@@ -633,7 +649,7 @@ fn scan_segment(
         let mut hdr = [0u8; FRAME_HEADER_LEN];
         file.seek(SeekFrom::Start(offset))?;
         file.read_exact(&mut hdr)?;
-        let payload_len = u32::from_be_bytes(hdr[0..4].try_into().unwrap()) as usize;
+        let payload_len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
         let frame_len = FRAME_HEADER_LEN
             .checked_add(payload_len)
             .and_then(|v| v.checked_add(FRAME_CRC_LEN))
@@ -709,14 +725,14 @@ fn read_state_meta(root: &Path) -> Result<(String, u64, u64, bool)> {
         ));
     }
     let body_end = bytes.len() - 4;
-    let stored = u32::from_be_bytes(bytes[body_end..].try_into().unwrap());
+    let stored = read_be_u32(&bytes, body_end, "corrupt replication state.meta CRC")?;
     if crc32c::crc32c(&bytes[..body_end]) != stored {
         return Err(Error::new(
             ErrorCode::ChecksumDoesntMatch,
             "replication state.meta CRC32C mismatch",
         ));
     }
-    let id_len = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let id_len = read_be_u32(&bytes, 8, "corrupt replication state.meta id_len")? as usize;
     let pos = 12 + id_len;
     if pos + 17 != body_end {
         return Err(Error::new(
@@ -726,8 +742,8 @@ fn read_state_meta(root: &Path) -> Result<(String, u64, u64, bool)> {
     }
     let shard_id = String::from_utf8(bytes[12..pos].to_vec())
         .map_err(|_| Error::new(ErrorCode::FormatError, "invalid shard_id in state.meta"))?;
-    let epoch = u64::from_be_bytes(bytes[pos..pos + 8].try_into().unwrap());
-    let head_lsn = u64::from_be_bytes(bytes[pos + 8..pos + 16].try_into().unwrap());
+    let epoch = read_be_u64(&bytes, pos, "corrupt replication state.meta epoch")?;
+    let head_lsn = read_be_u64(&bytes, pos + 8, "corrupt replication state.meta head_lsn")?;
     let fenced = bytes[pos + 16] != 0;
     Ok((shard_id, epoch, head_lsn, fenced))
 }

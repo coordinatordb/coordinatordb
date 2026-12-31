@@ -20,6 +20,8 @@
  * `locales.txt` lists the collation locales, one per line; each must have a collation bundle of its own.
  */
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 mod dat;
 mod pnames;
 mod res;

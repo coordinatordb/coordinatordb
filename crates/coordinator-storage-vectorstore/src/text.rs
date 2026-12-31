@@ -230,7 +230,12 @@ impl Directory for FileStoreDirectory {
         path: &Path,
     ) -> std::result::Result<Arc<dyn FileHandle>, OpenReadError> {
         let full = self.resolve(path);
-        if let Some(cached) = self.handles.lock().unwrap().get(&full) {
+        if let Some(cached) = self
+            .handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&full)
+        {
             return Ok(Arc::clone(cached));
         }
         let files = self.upgrade_files().map_err(|e| OpenReadError::IoError {
@@ -260,14 +265,17 @@ impl Directory for FileStoreDirectory {
         });
         self.handles
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(full, Arc::clone(&handle));
         Ok(handle)
     }
 
     fn delete(&self, path: &Path) -> std::result::Result<(), DeleteError> {
         let full = self.resolve(path);
-        self.handles.lock().unwrap().remove(&full);
+        self.handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&full);
         let files = self.upgrade_files().map_err(|e| DeleteError::IoError {
             io_error: Arc::new(e),
             filepath: path.to_path_buf(),
@@ -292,7 +300,10 @@ impl Directory for FileStoreDirectory {
 
     fn open_write(&self, path: &Path) -> std::result::Result<WritePtr, OpenWriteError> {
         let full = self.resolve(path);
-        self.handles.lock().unwrap().remove(&full);
+        self.handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&full);
         let files = self.upgrade_files().map_err(|e| OpenWriteError::IoError {
             io_error: Arc::new(e),
             filepath: path.to_path_buf(),
@@ -318,7 +329,10 @@ impl Directory for FileStoreDirectory {
 
     fn atomic_write(&self, path: &Path, data: &[u8]) -> io::Result<()> {
         let full = self.resolve(path);
-        self.handles.lock().unwrap().remove(&full);
+        self.handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&full);
         let files = self.upgrade_files()?;
         let tmp = format!("{full}.tmp");
         let f = files

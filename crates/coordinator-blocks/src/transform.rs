@@ -288,10 +288,11 @@ fn gorilla(input: &[u8], width: usize) -> Result<Vec<u8>> {
 }
 
 fn undo_gorilla(input: &[u8], width: usize, max_output_len: usize) -> Result<Vec<u8>> {
-    if input.len() < 8 {
-        return Err(corrupt("truncated Gorilla header"));
-    }
-    let count = usize::try_from(u64::from_le_bytes(input[..8].try_into().unwrap()))
+    let header: [u8; 8] = input
+        .get(..8)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| corrupt("truncated Gorilla header"))?;
+    let count = usize::try_from(u64::from_le_bytes(header))
         .map_err(|_| corrupt("a Gorilla count overflows"))?;
     if count > input.len() - 8 {
         return Err(corrupt("a Gorilla count exceeds its payload"));

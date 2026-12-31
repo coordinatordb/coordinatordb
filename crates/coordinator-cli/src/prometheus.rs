@@ -835,6 +835,22 @@ pub(crate) fn render_metrics(state: &PrometheusState) -> String {
     );
 
     enc.begin_family(
+        "coordinatordb_query_worker_panics_total",
+        MetricType::Counter,
+        "Recovered panics caught inside SQL query worker threads by execution lane.",
+    );
+    enc.sample_u64_labeled(
+        "coordinatordb_query_worker_panics_total",
+        &[("lane", "main")],
+        workers.main.panics,
+    );
+    enc.sample_u64_labeled(
+        "coordinatordb_query_worker_panics_total",
+        &[("lane", "internal")],
+        workers.internal.panics,
+    );
+
+    enc.begin_family(
         "coordinatordb_admission_rejections_total",
         MetricType::Counter,
         "Total requests rejected due to concurrency limits.",
@@ -2098,6 +2114,7 @@ mod tests {
         assert!(seen_type.contains("coordinatordb_build_info"));
         assert!(seen_type.contains("coordinatordb_memory_tracked_bytes"));
         assert!(seen_type.contains("coordinatordb_query_errors_total"));
+        assert!(seen_type.contains("coordinatordb_query_worker_panics_total"));
         assert!(seen_type.contains("coordinatordb_spill_bytes_total"));
         assert!(!seen_type.contains("coordinatordb_table_rows"));
     }

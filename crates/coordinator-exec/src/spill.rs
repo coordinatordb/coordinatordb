@@ -357,14 +357,16 @@ impl SpillReader {
         if self.exhausted {
             return Ok(None);
         }
-        if self.file.is_none() {
-            let io = io_buffer(&self.memory);
-            self.file = Some((
-                BufReader::with_capacity(io.bytes() as usize, File::open(&self.path)?),
-                io,
-            ));
-        }
-        let (file, _) = self.file.as_mut().unwrap();
+        let (file, _) = match self.file.as_mut() {
+            Some(existing) => existing,
+            None => {
+                let io = io_buffer(&self.memory);
+                self.file.insert((
+                    BufReader::with_capacity(io.bytes() as usize, File::open(&self.path)?),
+                    io,
+                ))
+            }
+        };
         let mut length = [0; 8];
         let mut filled = 0;
         while filled < length.len() {

@@ -347,8 +347,8 @@ impl<'a> AddressedCursor<'a> {
         loop {
             if let Some((part, cursor)) = &mut self.current
                 && cursor.reach_visible_granule(true)?
+                && let Some(scan) = cursor.current.as_mut()
             {
-                let scan = cursor.current.as_mut().unwrap();
                 let visible = scan.visible.clone();
                 let block = scan_block(
                     scan,

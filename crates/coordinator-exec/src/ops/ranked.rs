@@ -1280,8 +1280,9 @@ impl Best {
             }
             true
         };
-        if self.heap.len() == self.retain {
-            let mut worst = self.heap.peek_mut().unwrap();
+        if self.heap.len() == self.retain
+            && let Some(mut worst) = self.heap.peek_mut()
+        {
             if *worst <= item {
                 return Ok(());
             }
@@ -1683,7 +1684,10 @@ impl Best {
                             let mut prev = 0usize;
                             for row in 0..rows {
                                 let end = ends.end(row);
-                                let leading = short_text(&bytes[prev..end]).unwrap() ^ desc;
+                                let Some(raw_leading) = short_text(&bytes[prev..end]) else {
+                                    return Ok(None);
+                                };
+                                let leading = raw_leading ^ desc;
                                 prev = end;
                                 if leading > limit {
                                     continue;
@@ -1697,7 +1701,10 @@ impl Best {
                             let mut prev = if s == 0 { 0 } else { ends.end(s - 1) };
                             for (row, src) in (s..e).enumerate() {
                                 let end_pos = ends.end(src);
-                                let leading = short_text(&bytes[prev..end_pos]).unwrap() ^ desc;
+                                let Some(raw_leading) = short_text(&bytes[prev..end_pos]) else {
+                                    return Ok(None);
+                                };
+                                let leading = raw_leading ^ desc;
                                 prev = end_pos;
                                 if leading > limit {
                                     continue;
@@ -1709,7 +1716,11 @@ impl Best {
                             for (row, &src) in indices.iter().enumerate() {
                                 let src = src as usize;
                                 let lo = if src == 0 { 0 } else { ends.end(src - 1) };
-                                let leading = short_text(&bytes[lo..ends.end(src)]).unwrap() ^ desc;
+                                let Some(raw_leading) = short_text(&bytes[lo..ends.end(src)])
+                                else {
+                                    return Ok(None);
+                                };
+                                let leading = raw_leading ^ desc;
                                 if leading > limit {
                                     continue;
                                 }
@@ -1929,7 +1940,9 @@ impl RankVisitor for Best {
         if self.heap.len() < self.retain {
             return true;
         }
-        let worst = self.heap.peek().unwrap();
+        let Some(worst) = self.heap.peek() else {
+            return true;
+        };
         for ((value, key), other) in bound.iter().zip(self.order.iter()).zip(&worst.key) {
             let candidate = BlockKey::from_value(value.clone(), key.collation);
             let nulls = key.order().null_order();
@@ -2174,8 +2187,9 @@ impl RankVisitor for Best {
             if self.retain == 0 {
                 break;
             }
-            if self.heap.len() == self.retain {
-                let worst = self.heap.peek().unwrap();
+            if self.heap.len() == self.retain
+                && let Some(worst) = self.heap.peek()
+            {
                 let cmp = match &dense {
                     Some(slices) => compare_dense_block_keys(slices, row, &worst.key, &self.order)
                         .map(Ok)
@@ -2344,7 +2358,10 @@ impl<'a> RankedLimit<'a> {
         schema: Arc<BlockSchema>,
         rt: &Runtime,
     ) -> Result<Block> {
-        let source = self.source.as_ref().unwrap();
+        let source = self
+            .source
+            .as_ref()
+            .ok_or_else(|| Error::internal("ranked limit source missing"))?;
         let workers = rt
             .query_settings()
             .workers()
@@ -2796,7 +2813,11 @@ impl<'a> RankedLimit<'a> {
 
     /** Materialize winners once, evaluate the bounded window function, and apply OFFSET/LIMIT. */
     fn build_window_output(&mut self, rt: &mut Runtime) -> Result<Option<Block>> {
-        let all_rows: Vec<RowAddress> = self.winners.take().unwrap().collect();
+        let all_rows: Vec<RowAddress> = self
+            .winners
+            .take()
+            .map(Iterator::collect)
+            .unwrap_or_default();
         if all_rows.is_empty() {
             self.source = None;
             self.charge = None;
@@ -3027,7 +3048,7 @@ impl BlockCursor for RankedLimit<'_> {
         let batch = self
             .winners
             .as_mut()
-            .unwrap()
+            .ok_or_else(|| Error::internal("ranked limit winners iterator missing"))?
             .by_ref()
             .take(8192)
             .collect::<Vec<_>>();

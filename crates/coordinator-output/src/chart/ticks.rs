@@ -494,8 +494,8 @@ impl HeatmapAxisBins {
                         equal_spacing: true,
                     };
                 }
-                if let Some(bins) =
-                    try_small_discrete_multiple(sorted[0], *sorted.last().unwrap(), unit, max_bins)
+                if let (Some(&first), Some(&last)) = (sorted.first(), sorted.last())
+                    && let Some(bins) = try_small_discrete_multiple(first, last, unit, max_bins)
                 {
                     return bins;
                 }

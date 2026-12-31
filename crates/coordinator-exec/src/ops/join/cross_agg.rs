@@ -338,7 +338,9 @@ impl BlockCursor for ParallelCrossAggregateCursor<'_> {
         if self.output.is_none() {
             self.output = Some(self.execute(rt)?);
         }
-        let schema = self.schema().unwrap();
+        let schema = self
+            .schema()
+            .ok_or_else(|| coordinator_types::Error::internal("cross aggregate schema missing"))?;
         let block = self
             .output
             .as_mut()

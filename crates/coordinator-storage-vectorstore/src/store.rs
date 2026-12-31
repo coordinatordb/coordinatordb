@@ -97,24 +97,52 @@ impl Manifest {
             return Err(Error::format("invalid VectorStore manifest magic"));
         }
         let payload = &bytes[..bytes.len() - 4];
-        let want_crc = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap());
+        let want_crc_bytes: [u8; 4] = bytes[bytes.len() - 4..]
+            .try_into()
+            .map_err(|_| Error::format("truncated VectorStore manifest trailer"))?;
+        let want_crc = u32::from_le_bytes(want_crc_bytes);
         if crc32c::crc32c(payload) != want_crc {
             return Err(Error::new(
                 ErrorCode::ChecksumDoesntMatch,
                 "VectorStore manifest checksum mismatch",
             ));
         }
-        let next_seg_id = u64::from_le_bytes(payload[4..12].try_into().unwrap());
-        let generation = u64::from_le_bytes(payload[12..20].try_into().unwrap());
-        let count = u32::from_le_bytes(payload[20..24].try_into().unwrap()) as usize;
+        let next_seg_id = u64::from_le_bytes([
+            payload[4],
+            payload[5],
+            payload[6],
+            payload[7],
+            payload[8],
+            payload[9],
+            payload[10],
+            payload[11],
+        ]);
+        let generation = u64::from_le_bytes([
+            payload[12],
+            payload[13],
+            payload[14],
+            payload[15],
+            payload[16],
+            payload[17],
+            payload[18],
+            payload[19],
+        ]);
+        let count =
+            u32::from_le_bytes([payload[20], payload[21], payload[22], payload[23]]) as usize;
         let mut entries = Vec::with_capacity(count);
         let mut pos = 24usize;
         for _ in 0..count {
-            if pos + 16 > payload.len() {
-                return Err(Error::format("truncated VectorStore manifest"));
-            }
-            let seg_id = u64::from_le_bytes(payload[pos..pos + 8].try_into().unwrap());
-            let tomb_rev = u64::from_le_bytes(payload[pos + 8..pos + 16].try_into().unwrap());
+            let chunk: [u8; 16] = payload
+                .get(pos..pos + 16)
+                .and_then(|s| s.try_into().ok())
+                .ok_or_else(|| Error::format("truncated VectorStore manifest"))?;
+            let seg_id = u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            let tomb_rev = u64::from_le_bytes([
+                chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14],
+                chunk[15],
+            ]);
             pos += 16;
             entries.push(ManifestEntry { seg_id, tomb_rev });
         }

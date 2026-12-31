@@ -1756,27 +1756,36 @@ pub(crate) fn merge_inferred(current: &DataType, candidate: &DataType) -> Result
         (DataType::Array(current), DataType::Array(candidate)) => {
             Ok(DataType::array(merge_inferred(current, candidate)?))
         }
-        (DataType::Tuple(current), DataType::Tuple(candidate))
-            if current.names.is_some() && candidate.names.is_some() =>
+        (DataType::Tuple(current_tuple), DataType::Tuple(candidate_tuple))
+            if current_tuple.names.is_some() && candidate_tuple.names.is_some() =>
         {
-            let mut names: Vec<Box<str>> = current.names.as_ref().unwrap().to_vec();
-            let mut elements = current.elements.to_vec();
-            for name in candidate.names.as_ref().unwrap() {
-                if !names.contains(name) {
-                    names.push(name.clone());
-                    elements.push(DataType::Nothing);
+            if let (Some(current_names), Some(candidate_names)) =
+                (&current_tuple.names, &candidate_tuple.names)
+            {
+                let mut names: Vec<Box<str>> = current_names.to_vec();
+                let mut elements = current_tuple.elements.to_vec();
+                for name in candidate_names {
+                    if !names.contains(name) {
+                        names.push(name.clone());
+                        elements.push(DataType::Nothing);
+                    }
                 }
-            }
-            let candidate_names = candidate.names.as_ref().unwrap();
-            for (index, name) in names.iter().enumerate() {
-                if let Some(other) = candidate_names
-                    .iter()
-                    .position(|candidate| candidate == name)
-                {
-                    elements[index] = merge_inferred(&elements[index], &candidate.elements[other])?;
+                for (index, name) in names.iter().enumerate() {
+                    if let Some(other) = candidate_names
+                        .iter()
+                        .position(|candidate| candidate == name)
+                    {
+                        elements[index] =
+                            merge_inferred(&elements[index], &candidate_tuple.elements[other])?;
+                    }
                 }
+                DataType::tuple(elements, Some(names))
+            } else {
+                Ok(
+                    least_supertype(&[current.clone(), candidate.clone()], SupertypeMode::Strict)
+                        .unwrap_or(DataType::String),
+                )
             }
-            DataType::tuple(elements, Some(names))
         }
         _ => Ok(
             least_supertype(&[current.clone(), candidate.clone()], SupertypeMode::Strict)

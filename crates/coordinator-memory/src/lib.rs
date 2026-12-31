@@ -4,6 +4,8 @@
  * caller's point of view, and every release returns the same bytes to both.
  */
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 

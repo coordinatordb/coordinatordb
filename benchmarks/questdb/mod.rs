@@ -378,10 +378,7 @@ fn normalize_questdb_timestamp(value: &JsonValue) -> JsonValue {
         && trimmed.len() == 19
         && trimmed.as_bytes()[10] == b'T'
     {
-        let mut normalized = trimmed.to_owned();
-        let bytes = unsafe { normalized.as_bytes_mut() };
-        bytes[10] = b' ';
-        return JsonValue::String(normalized);
+        return JsonValue::String(format!("{} {}", &trimmed[..10], &trimmed[11..]));
     }
     value.clone()
 }

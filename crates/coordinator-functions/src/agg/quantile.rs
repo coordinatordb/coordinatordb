@@ -263,13 +263,13 @@ impl AggregateFunction for QuantileAgg {
         _: Collation,
         version: Option<u32>,
     ) -> Result<BoundAggregate> {
-        if self.kind == QuantileKind::Deterministic && version.unwrap_or(0) > 1 {
+        if self.kind == QuantileKind::Deterministic
+            && let Some(v) = version
+            && v > 1
+        {
             return Err(coordinator_types::Error::new(
                 coordinator_types::ErrorCode::InvalidArgument,
-                format!(
-                    "Unsupported quantileDeterministic state version {}",
-                    version.unwrap()
-                ),
+                format!("Unsupported quantileDeterministic state version {v}"),
             ));
         }
         self.bind_version(params, args, version)
@@ -596,8 +596,7 @@ impl ExactFloatGroups {
             for &slot in &order {
                 let index = ((levels[slot] * rows as f64) as usize).min(rows - 1);
                 let relative = index - start;
-                let (_, value, _) = vals[start..]
-                    .select_nth_unstable_by(relative, |a, b| a.partial_cmp(b).unwrap());
+                let (_, value, _) = vals[start..].select_nth_unstable_by(relative, f64::total_cmp);
                 out[slot] = Value::Float64(*value);
                 start = index;
             }
@@ -611,8 +610,7 @@ impl ExactFloatGroups {
         for &slot in &order {
             let index = ((levels[slot] * rows as f64) as usize).min(rows - 1);
             let relative = index - start;
-            let (_, value, _) =
-                flat[start..].select_nth_unstable_by(relative, |a, b| a.partial_cmp(b).unwrap());
+            let (_, value, _) = flat[start..].select_nth_unstable_by(relative, f64::total_cmp);
             out[slot] = Value::Float64(*value);
             start = index;
         }
@@ -768,7 +766,10 @@ impl GroupAggregate for ExactFloatGroups {
         if self.many {
             Ok(Value::Array(values.into()))
         } else {
-            Ok(values.into_iter().next().unwrap())
+            Ok(values
+                .into_iter()
+                .next()
+                .unwrap_or(Value::Float64(f64::NAN)))
         }
     }
 
@@ -1203,14 +1204,15 @@ impl TimingLarge {
 
 impl Timing {
     fn large(&mut self) -> &mut TimingLarge {
-        if self.large.is_none() {
+        let tiny = &mut self.tiny;
+        let medium = &mut self.medium;
+        self.large.get_or_insert_with(|| {
             let mut large = TimingLarge::new();
-            for value in self.tiny.drain(..).chain(self.medium.drain(..)) {
+            for value in tiny.drain(..).chain(medium.drain(..)) {
                 large.insert(u64::from(value), 1);
             }
-            self.large = Some(Box::new(large));
-        }
-        self.large.as_mut().unwrap()
+            Box::new(large)
+        })
     }
 
     fn add(&mut self, value: u64, weight: u64, weighted: bool) {
@@ -1343,8 +1345,13 @@ fn decimal_interpolated(ty: &DataType, left: &Value, right: &Value, fraction: f6
     if fraction == 0.0 {
         return left.clone();
     }
-    let left = left.as_i256().unwrap();
-    let right = right.as_i256().unwrap();
+    let (Some(left_i256), Some(right_i256), Some(width)) =
+        (left.as_i256(), right.as_i256(), ty.decimal_width())
+    else {
+        return left.clone();
+    };
+    let left = left_i256;
+    let right = right_i256;
     let difference = right.wrapping_sub(left);
     let magnitude = difference.unsigned_abs().0;
     let bits = fraction.to_bits();
@@ -1387,10 +1394,7 @@ fn decimal_interpolated(ty: &DataType, left: &Value, right: &Value, fraction: f6
     } else {
         coordinator_types::U256(left.0).wrapping_add(ratio)
     };
-    Value::from_decimal(
-        coordinator_types::I256(result.0),
-        ty.decimal_width().unwrap(),
-    )
+    Value::from_decimal(coordinator_types::I256(result.0), width)
 }
 
 impl QuantileAcc {
@@ -2026,12 +2030,9 @@ fn select_counted_bins(
         positions.push(included + (rank - preceding));
     }
     let size = included + counts[index];
-    let largest = parts
-        .iter()
-        .enumerate()
-        .max_by_key(|(_, part)| part.len())
-        .unwrap()
-        .0;
+    let Some((largest, _)) = parts.iter().enumerate().max_by_key(|(_, part)| part.len()) else {
+        return false;
+    };
     if size > rows / 4 || size > parts[largest].len() {
         return false;
     }
@@ -2047,14 +2048,18 @@ fn select_counted_bins(
         chunks.into_iter()
     });
     parts.swap(0, largest);
-    let (values, rest) = parts.split_first_mut().unwrap();
+    let Some((values, rest)) = parts.split_first_mut() else {
+        return false;
+    };
     let mut kept = 0;
     if let Some(chunks) = &mut chunks {
         let bins: Vec<u8> = (0..=u8::MAX).filter(|&tag| wanted[tag as usize]).collect();
-        visit_tags(chunks.next().unwrap(), &bins, &wanted, |i| {
-            values.swap(kept, i);
-            kept += 1;
-        });
+        if let Some(first_tags) = chunks.next() {
+            visit_tags(first_tags, &bins, &wanted, |i| {
+                values.swap(kept, i);
+                kept += 1;
+            });
+        }
         for (part, tags) in rest.iter_mut().zip(chunks) {
             visit_tags(tags, &bins, &wanted, |i| {
                 std::mem::swap(&mut values[kept], &mut part[i]);

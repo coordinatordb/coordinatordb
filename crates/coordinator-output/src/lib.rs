@@ -1,5 +1,7 @@
 /*! Protocol-independent result formats over schemas and owned bounded batches. */
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 mod chart;
 mod csv;
 mod json_lines;

@@ -8,6 +8,8 @@
  * `system.nodes` snapshots via [`coordinator_system::NodeSource`].
  */
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod backup;
 pub mod coordinator;
 pub mod dag_executor;

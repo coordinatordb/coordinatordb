@@ -511,7 +511,7 @@ impl<'e> ParallelRankFilterAggCursor<'e> {
                     continue;
                 }
                 let mut vals = if chunks.len() == 1 {
-                    chunks.into_iter().next().unwrap()
+                    chunks.into_iter().next().unwrap_or_default()
                 } else {
                     let mut merged = Vec::with_capacity(total_len);
                     for c in chunks {
@@ -751,7 +751,9 @@ impl BlockCursor for ParallelRankFilterAggCursor<'_> {
         if self.output.is_none() {
             self.output = Some(self.execute(rt)?);
         }
-        let schema = self.schema().unwrap();
+        let schema = self.schema().ok_or_else(|| {
+            coordinator_types::Error::internal("rank filter aggregate schema missing")
+        })?;
         let block = self
             .output
             .as_mut()

@@ -196,13 +196,12 @@ impl AggregateFunction for SumMap {
         _: Collation,
         version: Option<u32>,
     ) -> Result<BoundAggregate> {
-        if version.unwrap_or(0) > 1 {
+        if let Some(v) = version
+            && v > 1
+        {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
-                format!(
-                    "Unsupported sumMapWithOverflow state version {}",
-                    version.unwrap()
-                ),
+                format!("Unsupported sumMapWithOverflow state version {v}"),
             ));
         }
         self.bind_version(name, args, version)
