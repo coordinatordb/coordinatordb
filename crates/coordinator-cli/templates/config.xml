@@ -71,7 +71,7 @@
        (optional, defaults to "admin") together with COORDINATORDB_ADMIN_PASSWORD
        or COORDINATORDB_ADMIN_PASSWORD_FILE. Without configured users, loopback
        access is anonymous; once any user exists, authentication is required
-       everywhere except /ping. -->
+       everywhere except /ping, /livez, /readyz, and OPTIONS /. -->
   <security>
     <!-- Optional structured JSON Lines audit of authentication and statement outcomes.
          SQL text and credentials are not written to this file. -->
@@ -91,6 +91,9 @@
     <max_group_by_memory>0</max_group_by_memory>
     <io_threads>0</io_threads>
     <query_workers>0</query_workers>
+    <!-- Optional graceful shutdown drain delay in milliseconds after /readyz switches
+         to 503 draining (0 disables). Useful in Kubernetes / load-balanced deployments. -->
+    <!-- <shutdown_drain_ms>0</shutdown_drain_ms> -->
   </limits>
 
   <!-- Per-database LRU caches. Zero disables a cache; uncompressed block cache

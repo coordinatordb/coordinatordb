@@ -355,6 +355,7 @@ fn prometheus_runs_independently_of_http_and_enforces_path_and_methods() {
     );
     let samples = parse_metric_samples(&get_ok.body);
     assert!(samples.contains_key("coordinatordb_uptime_seconds"));
+    assert_eq!(samples.get("coordinatordb_server_ready"), Some(&1.0));
     assert!(samples.contains_key("coordinatordb_memory_tracked_bytes"));
 
     let head_ok = raw_http_request(prom_addr, "HEAD", "/custom/prom", None, None);

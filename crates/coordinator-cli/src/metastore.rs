@@ -1703,6 +1703,18 @@ impl MetastoreHost {
         Ok(out)
     }
 
+    /**
+     * Non-blocking `(running, has_leader)` Raft readiness status for `/readyz`.
+     *
+     * Returns `(false, false)` immediately once graceful shutdown begins.
+     */
+    pub(crate) fn readiness_status(&self) -> (bool, bool) {
+        if self.shutdown.load(Ordering::Acquire) {
+            return (false, false);
+        }
+        self.service.readiness_status()
+    }
+
     /** Gracefully stop background tasks and the OpenRaft node (non-blocking, safe in `Drop`). */
     pub(crate) fn shutdown(&self) {
         if self.shutdown.swap(true, Ordering::AcqRel) {

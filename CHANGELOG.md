@@ -4,6 +4,11 @@
 
 ### Added
 
+- server: add separate unauthenticated HTTP liveness and readiness probes with explicit `Starting -> Ready -> Draining` lifecycle tracking, early probe listener startup during storage recovery, and optional `<limits><shutdown_drain_ms>` graceful drain window:
+  - `GET` / `HEAD /livez` (`200 Ok.` while alive, recovering, or draining)
+  - `GET` / `HEAD /readyz` (`200 Ok.` when ready; `503 Service Unavailable` with machine-readable reason while starting, draining, missing Raft metastore quorum, or in `fenced` / `bootstrapping` / `error` replication state)
+  - `coordinatordb ping --live` and `coordinatordb ping --ready` CLI probe modes
+  - `coordinatordb_server_ready` Prometheus readiness gauge (`0` or `1`)
 - logging: add structured single-line JSON Lines logging and independent `stderr` level control under `<logger>` in `config.xml`:
   - `<format>` (`text` by default, or `json` with UTC RFC 3339 `timestamp`, `timestamp_ns`, lowercase `level`, `source`, `thread_id`, optional `query_id`, and secret-redacted `message`)
   - `<console_level>` (optional override for `stderr` severity; inherits `<level>` when omitted)
@@ -12,6 +17,7 @@
 
 ### Changed
 
+- docker: switch container `HEALTHCHECK` commands in `Dockerfile`, `Dockerfile.release`, and `docker-compose.yml` to `coordinatordb ping --ready`
 - reliability: enforce `#![cfg_attr(not(test), deny(clippy::unwrap_used))]` across all 30 workspace crates (verified by `scripts/check-repo-hygiene.sh`), enable workspace-wide `clippy::undocumented_unsafe_blocks = "warn"` with `// SAFETY:` documentation on all `unsafe` blocks, and replace production `.unwrap()`, `.unwrap_err()`, and lock/writer `.expect()` calls with typed errors or panic-free handling:
   - `coordinator`
   - `coordinator-arrow`

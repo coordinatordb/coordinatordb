@@ -8,7 +8,7 @@
  * startup latency and memory overhead.
  */
 
-use crate::args::PingTarget;
+use crate::args::{PingProbe, PingTarget};
 use crate::{CliResult, PRODUCT, VERSION};
 use coordinator::{Error, ErrorCode};
 use std::borrow::Cow;
@@ -120,7 +120,11 @@ pub fn ping(target: PingTarget, timeout_secs: u64) -> CliResult<bool> {
     match target {
         PingTarget::HttpUrl(url) => ping_http(&url, deadline),
         PingTarget::TcpAddr(addr) => ping_tcp(&addr, deadline),
-        PingTarget::Config { path, force_tcp } => {
+        PingTarget::Config {
+            path,
+            force_tcp,
+            probe,
+        } => {
             let cfg = crate::config::load(&path)?;
             if !force_tcp && cfg.http.enabled {
                 if cfg.http.port == 0 {
@@ -133,8 +137,17 @@ pub fn ping(target: PingTarget, timeout_secs: u64) -> CliResult<bool> {
                     ));
                 }
                 let host = connect_host(&cfg.http.host);
-                let url = format!("http://{host}:{}/ping", cfg.http.port);
+                let url = format!("http://{host}:{}{}", cfg.http.port, probe.path());
                 ping_http(&url, deadline)
+            } else if probe != PingProbe::Ping {
+                Err(Error::new(
+                    ErrorCode::ConfigurationError,
+                    format!(
+                        "cannot probe {} from {}: <http> is disabled",
+                        probe.path(),
+                        path.display()
+                    ),
+                ))
             } else {
                 if cfg.native.port == 0 {
                     return Err(Error::new(
@@ -491,5 +504,82 @@ mod tests {
         });
         assert!(ping(PingTarget::TcpAddr(addr.to_string()), 2).unwrap());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn ping_config_routes_live_and_ready_and_rejects_disabled_http() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let mut paths = Vec::new();
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut req = [0u8; 512];
+                let n = sock.read(&mut req).unwrap();
+                let first_line = std::str::from_utf8(&req[..n])
+                    .unwrap()
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_owned();
+                paths.push(first_line);
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nOk.\n");
+            }
+            paths
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_enabled = dir.path().join("enabled.xml");
+        std::fs::write(
+            &cfg_enabled,
+            format!(
+                "<coordinator><http><enabled>true</enabled><host>127.0.0.1</host><port>{}</port></http></coordinator>",
+                addr.port()
+            ),
+        )
+        .unwrap();
+        assert!(
+            ping(
+                PingTarget::Config {
+                    path: cfg_enabled.clone(),
+                    force_tcp: false,
+                    probe: PingProbe::Live,
+                },
+                2
+            )
+            .unwrap()
+        );
+        assert!(
+            ping(
+                PingTarget::Config {
+                    path: cfg_enabled,
+                    force_tcp: false,
+                    probe: PingProbe::Ready,
+                },
+                2
+            )
+            .unwrap()
+        );
+        let paths = server.join().unwrap();
+        assert!(paths[0].starts_with("GET /livez HTTP/1.1"), "{paths:?}");
+        assert!(paths[1].starts_with("GET /readyz HTTP/1.1"), "{paths:?}");
+
+        let cfg_disabled = dir.path().join("disabled.xml");
+        std::fs::write(
+            &cfg_disabled,
+            "<coordinator><http><enabled>false</enabled></http></coordinator>",
+        )
+        .unwrap();
+        let err = ping(
+            PingTarget::Config {
+                path: cfg_disabled,
+                force_tcp: false,
+                probe: PingProbe::Ready,
+            },
+            2,
+        )
+        .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::ConfigurationError);
+        assert!(err.message().contains("/readyz"), "{err}");
     }
 }

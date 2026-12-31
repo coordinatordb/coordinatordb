@@ -13,7 +13,7 @@ CoordinatorDB secures every client interface — native TCP, HTTP, Playground, a
 ## Authentication Modes
 
 - **Anonymous mode**: When zero SQL users exist (`access/access.bin` is absent or empty), the server runs in anonymous mode and accepts only the `default` user with an empty password and full access.
-- **Enforced mode**: The moment at least one user exists (either bootstrapped from environment variables on first start or created live via `CREATE USER`), every native TCP connection, HTTP request (except `/ping` and `OPTIONS /`), Playground session, and authenticated Prometheus scrape switches to fail-closed authentication immediately — **no server restart required**.
+- **Enforced mode**: The moment at least one user exists (either bootstrapped from environment variables on first start or created live via `CREATE USER`), every native TCP connection, HTTP request (except `/ping`, `/livez`, `/readyz`, and `OPTIONS /`), Playground session, and authenticated Prometheus scrape switches to fail-closed authentication immediately — **no server restart required**.
 - **Anti-lockout protection**: Creating the first user in anonymous mode requires an active administrator (`ADMIN`), and any later SQL statement that would leave the server with zero active administrators (an active user with `ADMIN` or global `ACCESS`) is rejected with `INVALID_ACCESS_OPERATION` (`1142`).
 
 ## First-Boot Administrator Bootstrap
