@@ -685,7 +685,8 @@
           "pages": [
             "cluster/replication",
             "cluster/metastore",
-            "cluster/distributed-queries"
+            "cluster/distributed-queries",
+            "cluster/rolling-upgrades"
           ]
         },
         {
