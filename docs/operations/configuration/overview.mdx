@@ -14,7 +14,7 @@ Settings are organized into four layers. All setting names are case-sensitive an
 
 | Layer | Where It Lives | Scope | Takes Effect |
 | --- | --- | --- | --- |
-| Server config | `config.xml` + `coordinatordb serve` flags | Whole server process | At server startup |
+| Server config | `config.xml` + `coordinatordb serve` flags | Whole server process | At startup, or live via `SIGHUP` / `coordinatordb reload` / `SYSTEM RELOAD CONFIG` for hot-reloadable sections |
 | Users, roles & governance | SQL RBAC (`USER`, `ROLE`, `GRANT`/`REVOKE`, `ROW POLICY`, `SETTINGS PROFILE`, `QUOTA`) + `COORDINATORDB_ADMIN_*` first-boot env | Auth, RBAC, isolation & quotas | Live without restart |
 | Query settings | `config.xml` defaults, CLI flags, `SET`, `SETTINGS` | Current session or single query | Immediately |
 | Table settings | `CREATE TABLE ... SETTINGS` / `ALTER TABLE ... MODIFY SETTING` | One table | Immediately (except `index_step` and `merge_*` mode settings) |
@@ -29,6 +29,36 @@ From lowest to highest priority:
 4. CLI flags (`coordinatordb --max_workers 4 --query "..."`)
 5. Session `SET` statements (applies to the rest of the TCP session and overrides CLI flags for that setting)
 6. Statement `SETTINGS` clause (`SELECT ... SETTINGS max_workers = 2`) — overrides only that statement
+
+## Zero-Downtime Reload
+
+You can rotate TLS certificates, adjust log levels or formats, reopen log files after external `logrotate`, and tune admission and query limits **without restarting the server or dropping active connections**.
+
+Every reload validates the entire configuration and pre-opens all target files before swapping live state. If anything is invalid — a syntax error in `config.xml`, a mismatched TLS certificate and private key, or clashing log paths — the reload is rejected cleanly and the running server keeps its previous configuration untouched.
+
+### How to Trigger a Reload
+
+| Method | What It Reloads | Notes |
+| --- | --- | --- |
+| `coordinatordb reload [--path PATH] [--config PATH]` | Full `config.xml` + TLS + log reopen | Sends `SIGHUP` safely to `serve` or forwards it through the watchdog supervisor without restarting the server. |
+| `kill -HUP <pid>` (`SIGHUP`) | Full `config.xml` + TLS + log reopen | Standard Unix reload signal; runs off the accept loop so traffic and health probes never stall. |
+| `SYSTEM RELOAD CONFIG;` | Full `config.xml` + TLS + log reopen | Requires `SYSTEM` or `ADMIN` privilege; returns exact validation errors directly to the SQL client. |
+| `SYSTEM RELOAD TLS;` | Native TLS certificate & key only | Requires `SYSTEM` or `ADMIN` privilege; re-reads `<native><tls>` paths and refreshes Playground / cluster TLS caches. |
+| `<native><tls><reload_interval_sec>` | Native TLS certificate & key (automatic) | When `> 0`, polls PEM content fingerprints (handling Kubernetes Secret symlinks and atomic renames) and rotates automatically. |
+
+### Hot-Reloadable vs. Restart-Required Settings
+
+| Hot-Reloadable Immediately | Restart Required (Logged as Warning) |
+| --- | --- |
+| `<native><tls><certificate>`, `<private_key>`, `<reload_interval_sec>` (while TLS is enabled) | `<native><host>`, `<port>`, `<tls><enabled>` (toggling TLS on/off) |
+| `<native><max_message_size>` | `<http><enabled>`, `<host>`, `<port>`, `<playground><enabled>` |
+| `<logger>` (`<level>`, `<console_level>`, `<format>`, `<log>`, `<errorlog>`, `<size>`, `<count>`) | `<storage>` (`data_dir`, disks, volumes, policies, PITR journal) |
+| `<security>` (`<audit_log>`, `<audit_log_size>`, `<audit_log_count>`) | `<limits><io_threads>`, `<query_workers>` |
+| `<limits><max_server_memory>`, `<max_clients>`, `<max_running_queries>`, `<max_query_time_sec>`, `<max_sort_memory>`, `<max_group_by_memory>`, `<shutdown_drain_ms>` | `<cache>`, `<background>`, `<client_history>`, `<query_log>`, `<async_insert>`, `<backups>`, `<cluster>` |
+| `<http><playground><max_upload_size>`, `<http><sessions>` | `<metrics><prometheus><enabled>`, `<host>`, `<port>`, `<path>` |
+| `<metrics><collect_connections>`, `<metrics><prometheus><require_auth>`, `<include_tables>` | — |
+
+Existing connections and in-flight queries finish normally; new connections immediately use the rotated TLS certificate and limits, and non-overridden statements inherit the updated default query limits.
 
 ## Examples
 

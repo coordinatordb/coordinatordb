@@ -45,6 +45,8 @@ mod http_tests;
 mod playground_tests;
 #[path = "cli/protocol_tests.rs"]
 mod protocol_tests;
+#[path = "cli/reload_tests.rs"]
+mod reload_tests;
 #[path = "cli/sessions_tests.rs"]
 mod sessions_tests;
 #[path = "cli/terminal_tests.rs"]

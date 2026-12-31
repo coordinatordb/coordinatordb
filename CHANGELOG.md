@@ -4,6 +4,20 @@
 
 ### Added
 
+- server: add zero-downtime configuration and native TLS certificate hot reload with transactional validate-before-swap staging, automatic rollback on errors, restart-required diff warnings, external `logrotate` file reopening, and structured `"event":"reload"` audit entries:
+  - `SYSTEM RELOAD CONFIG` SQL statement (requires `SYSTEM` or `ADMIN` privilege)
+  - `SYSTEM RELOAD TLS` SQL statement (requires `SYSTEM` or `ADMIN` privilege)
+  - `coordinatordb reload [--path PATH] [--config PATH]` CLI subcommand
+  - Unix `SIGHUP` handling in `coordinatordb serve` and transparent `SIGHUP` forwarding in the watchdog supervisor without restarting the server
+  - `<native><tls><reload_interval_sec>` automatic PEM content-fingerprint polling watcher with Playground CA updates and inter-node `TlsClientCache` invalidation
+  - hot-reloadable `<logger>` settings (`<level>`, `<console_level>`, `<format>`, `<log>`, `<errorlog>`, `<size>`, `<count>`)
+  - hot-reloadable `<security>` audit settings (`<audit_log>`, `<audit_log_size>`, `<audit_log_count>`)
+  - hot-reloadable `<limits>` settings (`<max_server_memory>`, `<max_clients>`, `<max_running_queries>`, `<max_query_time_sec>`, `<max_sort_memory>`, `<max_group_by_memory>`, `<shutdown_drain_ms>`)
+  - hot-reloadable transport and exporter settings (`<native><max_message_size>`, `<http><playground><max_upload_size>`, `<http><sessions>`, `<metrics><collect_connections>`, `<metrics><prometheus><require_auth>`, `<metrics><prometheus><include_tables>`)
+  - `coordinatordb_config_reloads_total` Prometheus counter
+  - `coordinatordb_config_last_reload_success` Prometheus gauge
+  - `coordinatordb_config_last_reload_timestamp_seconds` Prometheus gauge
+  - `coordinatordb_tls_certificate_not_after_timestamp_seconds` Prometheus gauge
 - server: add separate unauthenticated HTTP liveness and readiness probes with explicit `Starting -> Ready -> Draining` lifecycle tracking, early probe listener startup during storage recovery, and optional `<limits><shutdown_drain_ms>` graceful drain window:
   - `GET` / `HEAD /livez` (`200 Ok.` while alive, recovering, or draining)
   - `GET` / `HEAD /readyz` (`200 Ok.` when ready; `503 Service Unavailable` with machine-readable reason while starting, draining, missing Raft metastore quorum, or in `fenced` / `bootstrapping` / `error` replication state)

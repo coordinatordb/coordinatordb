@@ -7,14 +7,16 @@ use coordinator::{Error, ErrorCode};
 use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, StreamOwned};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, Cursor, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use x509_parser::prelude::FromDer;
 
 /** A native client connection, plaintext or authenticated TLS. */
 pub(crate) enum ClientStream {
@@ -236,6 +238,90 @@ impl TlsClientCache {
         let mut map = self.configs.lock().unwrap_or_else(PoisonError::into_inner);
         Ok(Arc::clone(map.entry(key).or_insert(config)))
     }
+
+    /**
+     * Drop all cached client TLS configurations so subsequent outgoing cluster handshakes
+     * reload custom CA bundles from disk.
+     */
+    pub(crate) fn clear(&self) {
+        self.configs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+}
+
+/**
+ * Validated native TLS server identity loaded from PEM files, together with leaf certificate
+ * expiry metadata and a content fingerprint for zero-downtime hot reload.
+ */
+#[derive(Clone, Debug)]
+pub(crate) struct LoadedTlsServer {
+    pub(crate) config: Arc<ServerConfig>,
+    /** Leaf certificate `notAfter` as Unix epoch seconds, if parseable. */
+    pub(crate) not_after_seconds: Option<i64>,
+    /** SHA-256 digest of the exact certificate and private key PEM bytes loaded. */
+    pub(crate) fingerprint: [u8; 32],
+}
+
+/**
+ * Thread-safe hot-swappable native TLS server configuration shared by the accept loop,
+ * Prometheus metrics exporter, and reload controller.
+ *
+ * Existing TLS connections keep the [`Arc<ServerConfig>`] they handshaked with; new
+ * connections immediately pick up the swapped configuration with zero downtime.
+ */
+pub(crate) struct LiveTlsConfig {
+    inner: RwLock<Option<LoadedTlsServer>>,
+}
+
+impl LiveTlsConfig {
+    /** Construct a live TLS holder from an optional startup [`LoadedTlsServer`]. */
+    pub(crate) fn new(loaded: Option<LoadedTlsServer>) -> Self {
+        Self {
+            inner: RwLock::new(loaded),
+        }
+    }
+
+    /** Return whether native TLS is currently enabled on this server. */
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /** Snapshot the current [`Arc<ServerConfig>`] for a new incoming handshake. */
+    pub(crate) fn current(&self) -> Option<Arc<ServerConfig>> {
+        self.inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|loaded| Arc::clone(&loaded.config))
+    }
+
+    /** Return the current leaf certificate's `notAfter` Unix timestamp in seconds, if enabled. */
+    pub(crate) fn not_after_seconds(&self) -> Option<i64> {
+        self.inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|loaded| loaded.not_after_seconds)
+    }
+
+    /** Return the SHA-256 fingerprint of the currently active certificate and key PEM bytes. */
+    pub(crate) fn fingerprint(&self) -> Option<[u8; 32]> {
+        self.inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|loaded| loaded.fingerprint)
+    }
+
+    /** Atomically replace the active [`LoadedTlsServer`] after full validation. */
+    pub(crate) fn swap(&self, loaded: LoadedTlsServer) {
+        *self.inner.write().unwrap_or_else(PoisonError::into_inner) = Some(loaded);
+    }
 }
 
 /** Asynchronously wrap `stream` in TLS targeting `address`, reusing cached [`ClientConfig`]s. */
@@ -299,8 +385,21 @@ fn server_name_for_host(host: &str) -> CliResult<ServerName<'static>> {
     }
 }
 
-/** Load the server's certificate and key once, before accepting native clients. */
-pub(crate) fn server_config(config: &TlsConfig) -> CliResult<Option<Arc<ServerConfig>>> {
+/**
+ * Load and validate the server's PEM certificate chain and private key, returning a
+ * [`LoadedTlsServer`] carrying the [`ServerConfig`], leaf `notAfter` timestamp, and
+ * SHA-256 content fingerprint.
+ *
+ * Reads each file once into memory before parsing so the fingerprint matches the exact
+ * bytes compiled into [`ServerConfig`] even if an external agent rotates files concurrently.
+ *
+ * # Errors
+ *
+ * * `CONFIGURATION_ERROR` when `<certificate>` or `<private_key>` is missing, contains
+ *   invalid PEM, has no certificate/key, or the key does not match the leaf certificate.
+ * * `IO_ERROR` when either PEM file cannot be read.
+ */
+pub(crate) fn load_server_config(config: &TlsConfig) -> CliResult<Option<LoadedTlsServer>> {
     if !config.enabled {
         return Ok(None);
     }
@@ -316,8 +415,22 @@ pub(crate) fn server_config(config: &TlsConfig) -> CliResult<Option<Arc<ServerCo
             "native TLS requires <private_key>",
         )
     })?;
-    let certificates = certificates(certificate_path)?;
-    let key = private_key(key_path)?;
+    let cert_bytes = std::fs::read(certificate_path).map_err(|error| {
+        Error::from(error).with_context(format!(
+            "cannot read TLS certificates {}",
+            certificate_path.display()
+        ))
+    })?;
+    let key_bytes = std::fs::read(key_path).map_err(|error| {
+        Error::from(error).with_context(format!(
+            "cannot read TLS private key {}",
+            key_path.display()
+        ))
+    })?;
+    let fingerprint = hash_pem_pair(&cert_bytes, &key_bytes);
+    let certs = parse_certificates_bytes(certificate_path, &cert_bytes)?;
+    let not_after_seconds = certs.first().and_then(|leaf| leaf_not_after_seconds(leaf));
+    let key = parse_private_key_bytes(key_path, &key_bytes)?;
     let server = ServerConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()
         .map_err(|error| {
@@ -327,14 +440,46 @@ pub(crate) fn server_config(config: &TlsConfig) -> CliResult<Option<Arc<ServerCo
             )
         })?
         .with_no_client_auth()
-        .with_single_cert(certificates, key)
+        .with_single_cert(certs, key)
         .map_err(|error| {
             Error::new(
                 ErrorCode::ConfigurationError,
                 format!("invalid native TLS certificate or private key: {error}"),
             )
         })?;
-    Ok(Some(Arc::new(server)))
+    Ok(Some(LoadedTlsServer {
+        config: Arc::new(server),
+        not_after_seconds,
+        fingerprint,
+    }))
+}
+
+/**
+ * Compute a deterministic SHA-256 fingerprint of the current on-disk PEM certificate and
+ * private key pair.
+ *
+ * Hashing file contents rather than only filesystem mtimes detects Kubernetes Secret
+ * symlink swaps, atomic renames, and sub-second edits reliably.
+ */
+pub(crate) fn pem_pair_fingerprint(cert_path: &Path, key_path: &Path) -> io::Result<[u8; 32]> {
+    let cert_bytes = std::fs::read(cert_path)?;
+    let key_bytes = std::fs::read(key_path)?;
+    Ok(hash_pem_pair(&cert_bytes, &key_bytes))
+}
+
+fn hash_pem_pair(cert_bytes: &[u8], key_bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update((cert_bytes.len() as u64).to_le_bytes());
+    hasher.update(cert_bytes);
+    hasher.update((key_bytes.len() as u64).to_le_bytes());
+    hasher.update(key_bytes);
+    hasher.finalize().into()
+}
+
+/** Extract the leaf X.509 certificate's `notAfter` Unix timestamp in seconds. */
+fn leaf_not_after_seconds(cert: &CertificateDer<'_>) -> Option<i64> {
+    let (_, parsed) = x509_parser::certificate::X509Certificate::from_der(cert.as_ref()).ok()?;
+    Some(parsed.validity().not_after.timestamp())
 }
 
 /** Connect with public WebPKI roots or an explicitly trusted PEM certificate chain. */
@@ -432,12 +577,33 @@ fn certificates(path: &Path) -> CliResult<Vec<CertificateDer<'static>>> {
     Ok(certificates)
 }
 
-/** Read the sole PKCS#8, PKCS#1, or SEC1 private key in `path`. */
-fn private_key(path: &Path) -> CliResult<PrivateKeyDer<'static>> {
-    let file = std::fs::File::open(path).map_err(|error| {
-        Error::from(error).with_context(format!("cannot read TLS private key {}", path.display()))
-    })?;
-    PrivateKeyDer::from_pem_reader(&mut BufReader::new(file)).map_err(|error| match error {
+/** Parse every PEM certificate from in-memory `bytes`, rejecting an empty chain. */
+fn parse_certificates_bytes(path: &Path, bytes: &[u8]) -> CliResult<Vec<CertificateDer<'static>>> {
+    let certificates = CertificateDer::pem_reader_iter(&mut Cursor::new(bytes))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| match error {
+            pem::Error::Io(io_error) => Error::from(io_error)
+                .with_context(format!("cannot parse TLS certificates {}", path.display())),
+            other => Error::new(
+                ErrorCode::ConfigurationError,
+                format!("cannot parse TLS certificates {}: {other}", path.display()),
+            ),
+        })?;
+    if certificates.is_empty() {
+        return Err(Error::new(
+            ErrorCode::ConfigurationError,
+            format!(
+                "TLS certificate file {} contains no certificates",
+                path.display()
+            ),
+        ));
+    }
+    Ok(certificates)
+}
+
+/** Parse the sole PKCS#8, PKCS#1, or SEC1 private key from in-memory `bytes`. */
+fn parse_private_key_bytes(path: &Path, bytes: &[u8]) -> CliResult<PrivateKeyDer<'static>> {
+    PrivateKeyDer::from_pem_reader(&mut Cursor::new(bytes)).map_err(|error| match error {
         pem::Error::NoItemsFound => Error::new(
             ErrorCode::ConfigurationError,
             format!(
@@ -452,4 +618,90 @@ fn private_key(path: &Path) -> CliResult<PrivateKeyDer<'static>> {
             format!("cannot parse TLS private key {}: {other}", path.display()),
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn generate_pem_pair(cn: &str) -> (String, String) {
+        let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, cn);
+        let key_pair = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key_pair).unwrap();
+        (cert.pem(), key_pair.serialize_pem())
+    }
+
+    #[test]
+    fn live_tls_config_loads_expiry_fingerprint_and_swaps_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+        let (cert1, key1) = generate_pem_pair("v1");
+        fs::write(&cert_path, &cert1).unwrap();
+        fs::write(&key_path, &key1).unwrap();
+
+        let cfg = TlsConfig {
+            enabled: true,
+            certificate: Some(cert_path.clone()),
+            private_key: Some(key_path.clone()),
+            reload_interval_sec: 0,
+        };
+        let loaded1 = load_server_config(&cfg).unwrap().unwrap();
+        assert!(loaded1.not_after_seconds.is_some());
+        assert_eq!(
+            pem_pair_fingerprint(&cert_path, &key_path).unwrap(),
+            loaded1.fingerprint
+        );
+
+        let live = LiveTlsConfig::new(Some(loaded1.clone()));
+        assert!(live.is_enabled());
+        assert_eq!(live.fingerprint(), Some(loaded1.fingerprint));
+        assert_eq!(live.not_after_seconds(), loaded1.not_after_seconds);
+
+        // Rotate to a new keypair and swap atomically.
+        let (cert2, key2) = generate_pem_pair("v2");
+        fs::write(&cert_path, &cert2).unwrap();
+        fs::write(&key_path, &key2).unwrap();
+        let loaded2 = load_server_config(&cfg).unwrap().unwrap();
+        assert_ne!(loaded1.fingerprint, loaded2.fingerprint);
+
+        live.swap(loaded2.clone());
+        assert_eq!(live.fingerprint(), Some(loaded2.fingerprint));
+        assert_eq!(live.not_after_seconds(), loaded2.not_after_seconds);
+    }
+
+    #[test]
+    fn load_server_config_rejects_mismatched_certificate_and_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+        let (cert1, _key1) = generate_pem_pair("a");
+        let (_cert2, key2) = generate_pem_pair("b");
+        fs::write(&cert_path, &cert1).unwrap();
+        fs::write(&key_path, &key2).unwrap();
+
+        let cfg = TlsConfig {
+            enabled: true,
+            certificate: Some(cert_path),
+            private_key: Some(key_path),
+            reload_interval_sec: 0,
+        };
+        let err = load_server_config(&cfg).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::ConfigurationError);
+    }
+
+    #[test]
+    fn tls_client_cache_clear_evicts_cached_configs() {
+        let cache = TlsClientCache::default();
+        let first = cache.get_or_build(None).unwrap();
+        let second = cache.get_or_build(None).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        cache.clear();
+        let third = cache.get_or_build(None).unwrap();
+        assert!(!Arc::ptr_eq(&first, &third));
+    }
 }

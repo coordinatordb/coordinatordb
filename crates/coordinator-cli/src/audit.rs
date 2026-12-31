@@ -6,13 +6,23 @@ use crate::log::{Destination, QueryId, resolve_path, write_json_str};
 use coordinator::ErrorCode;
 use std::fmt::Write as _;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /** Log source name used when reporting audit file I/O or rotation errors to stderr. */
 const AUDIT_SOURCE: &str = "AuditLog";
 
-static AUDIT: OnceLock<Option<AuditWriter>> = OnceLock::new();
+/** Lock-free fast-path indicator so disabled audit logging incurs zero lock overhead. */
+static AUDIT_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/** Live rotating audit writer swapped atomically by [`init`] and [`apply`]. */
+static AUDIT: RwLock<Option<Arc<AuditWriter>>> = RwLock::new(None);
+
+/** Staged, validated security audit destination ready for atomic activation via [`apply`]. */
+pub(crate) struct StagedAudit {
+    writer: Option<Arc<AuditWriter>>,
+}
 
 /**
  * Rotating JSON Lines writer backing `<security><audit_log>`.
@@ -85,14 +95,58 @@ impl AuditWriter {
         let line = format_authentication_record(interface, user, peer, success, error);
         self.write_line(&line);
     }
+
+    /** Format and append one configuration or TLS reload audit record. */
+    fn write_reload(
+        &self,
+        trigger: &str,
+        target: &str,
+        success: bool,
+        error: Option<ErrorCode>,
+        restart_required: &[&str],
+    ) {
+        let line = format_reload_record(trigger, target, success, error, restart_required);
+        self.write_line(&line);
+    }
 }
 
 /**
- * Open the configured rotating security audit destination.
+ * Validate and open the configured rotating security audit destination into a
+ * [`StagedAudit`] without changing the currently active audit writer.
  *
- * Nothing is opened when `config.audit_log` is `None`. Only the first call takes
- * effect; the server calls this once at startup after validating that `<audit_log>`
- * does not collide with `<logger><log>` or `<logger><errorlog>`.
+ * # Errors
+ *
+ * * `CONFIGURATION_ERROR` when the configured path does not name a file.
+ * * `IO_ERROR` when the audit directory or file cannot be prepared.
+ */
+pub(crate) fn prepare(config: &SecurityConfig) -> CliResult<StagedAudit> {
+    let writer = match config.audit_log.as_deref() {
+        Some(path) => Some(Arc::new(AuditWriter::open(
+            path,
+            config.audit_log_size,
+            config.audit_log_count,
+        )?)),
+        None => None,
+    };
+    Ok(StagedAudit { writer })
+}
+
+/** Atomically install a previously staged [`StagedAudit`] writer. */
+pub(crate) fn apply(staged: StagedAudit) {
+    let enabled = staged.writer.is_some();
+    *AUDIT.write().unwrap_or_else(PoisonError::into_inner) = staged.writer;
+    AUDIT_ENABLED.store(enabled, Ordering::Release);
+}
+
+fn current_writer() -> Option<Arc<AuditWriter>> {
+    if !AUDIT_ENABLED.load(Ordering::Acquire) {
+        return None;
+    }
+    AUDIT.read().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/**
+ * Open and immediately activate the configured rotating security audit destination.
  *
  * # Errors
  *
@@ -100,15 +154,8 @@ impl AuditWriter {
  * * `IO_ERROR` when the audit directory or file cannot be prepared.
  */
 pub(crate) fn init(config: &SecurityConfig) -> CliResult<()> {
-    let audit = match config.audit_log.as_deref() {
-        Some(path) => Some(AuditWriter::open(
-            path,
-            config.audit_log_size,
-            config.audit_log_count,
-        )?),
-        None => None,
-    };
-    let _ = AUDIT.set(audit);
+    let staged = prepare(config)?;
+    apply(staged);
     Ok(())
 }
 
@@ -124,7 +171,7 @@ pub(crate) fn query(
     error: Option<ErrorCode>,
     elapsed: Duration,
 ) {
-    let Some(Some(audit)) = AUDIT.get() else {
+    let Some(audit) = current_writer() else {
         return;
     };
     audit.write_query(
@@ -140,10 +187,24 @@ pub(crate) fn authentication(
     success: bool,
     error: Option<ErrorCode>,
 ) {
-    let Some(Some(audit)) = AUDIT.get() else {
+    let Some(audit) = current_writer() else {
         return;
     };
     audit.write_authentication(interface, user, peer, success, error);
+}
+
+/** Record a configuration or TLS hot-reload attempt in the structured audit log. */
+pub(crate) fn reload(
+    trigger: &str,
+    target: &str,
+    success: bool,
+    error: Option<ErrorCode>,
+    restart_required: &[&str],
+) {
+    let Some(audit) = current_writer() else {
+        return;
+    };
+    audit.write_reload(trigger, target, success, error, restart_required);
 }
 
 /** Format one completed-query audit event as a single newline-terminated JSON object. */
@@ -215,6 +276,46 @@ fn format_authentication_record(
     if let Some(error) = error {
         line.push_str(",\"error_code\":");
         write_json_str(&mut line, error.name());
+    }
+    line.push_str("}\n");
+    line
+}
+
+/** Format one configuration or TLS reload audit event as a single newline-terminated JSON object. */
+fn format_reload_record(
+    trigger: &str,
+    target: &str,
+    success: bool,
+    error: Option<ErrorCode>,
+    restart_required: &[&str],
+) -> String {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut line = String::with_capacity(224);
+    // Writing to a `String` cannot fail.
+    let _ = write!(
+        line,
+        "{{\"timestamp_ns\":{timestamp},\"event\":\"reload\",\"trigger\":"
+    );
+    write_json_str(&mut line, trigger);
+    line.push_str(",\"target\":");
+    write_json_str(&mut line, target);
+    let _ = write!(line, ",\"success\":{success}");
+    if let Some(error) = error {
+        line.push_str(",\"error_code\":");
+        write_json_str(&mut line, error.name());
+    }
+    if !restart_required.is_empty() {
+        line.push_str(",\"restart_required\":[");
+        for (idx, field) in restart_required.iter().enumerate() {
+            if idx > 0 {
+                line.push(',');
+            }
+            write_json_str(&mut line, field);
+        }
+        line.push(']');
     }
     line.push_str("}\n");
     line
@@ -335,5 +436,35 @@ mod tests {
         assert_eq!(current[0]["user"], "fresh");
         assert_eq!(archived[0]["user"], "existing");
         assert!(!archive_path(&path, 2).exists());
+    }
+
+    #[test]
+    fn reload_audit_record_emits_valid_json_with_restart_required_and_errors() {
+        let ok_line = format_reload_record("sighup", "config", true, None, &["native.port"]);
+        let ok_json: serde_json::Value = serde_json::from_str(&ok_line).unwrap();
+        assert_eq!(ok_json["event"], "reload");
+        assert_eq!(ok_json["trigger"], "sighup");
+        assert_eq!(ok_json["target"], "config");
+        assert_eq!(ok_json["success"], true);
+        assert!(ok_json.get("error_code").is_none());
+        assert_eq!(
+            ok_json["restart_required"],
+            serde_json::json!(["native.port"])
+        );
+
+        let err_line = format_reload_record(
+            "sql",
+            "tls",
+            false,
+            Some(ErrorCode::ConfigurationError),
+            &[],
+        );
+        let err_json: serde_json::Value = serde_json::from_str(&err_line).unwrap();
+        assert_eq!(err_json["event"], "reload");
+        assert_eq!(err_json["trigger"], "sql");
+        assert_eq!(err_json["target"], "tls");
+        assert_eq!(err_json["success"], false);
+        assert_eq!(err_json["error_code"], "CONFIGURATION_ERROR");
+        assert!(err_json.get("restart_required").is_none());
     }
 }

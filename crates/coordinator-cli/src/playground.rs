@@ -13,8 +13,8 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
@@ -316,8 +316,8 @@ pub(crate) struct PlaygroundManager {
     root: PathBuf,
     files_root: PathBuf,
     access: Arc<coordinator::AccessStore>,
-    tls_ca: Option<PathBuf>,
-    max_file_size: u64,
+    tls_ca: RwLock<Option<PathBuf>>,
+    max_file_size: AtomicU64,
     sessions: Mutex<HashMap<String, Arc<ConsoleSession>>>,
     uploads: Mutex<HashMap<String, PendingImport>>,
     reaper: Mutex<Option<coordinator::ScheduledHandle>>,
@@ -341,8 +341,8 @@ impl PlaygroundManager {
             root,
             files_root,
             access,
-            tls_ca,
-            max_file_size,
+            tls_ca: RwLock::new(tls_ca),
+            max_file_size: AtomicU64::new(max_file_size),
             sessions: Mutex::new(HashMap::new()),
             uploads: Mutex::new(HashMap::new()),
             reaper: Mutex::new(None),
@@ -396,13 +396,18 @@ impl PlaygroundManager {
         }
         let username = credentials.username.clone();
         let ask_password = !self.access.is_anonymous_mode();
+        let tls_ca = self
+            .tls_ca
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let session = ConsoleSession::start(
             &self.executable,
             self.native,
             &self.root,
             credentials,
             ask_password,
-            self.tls_ca.as_deref(),
+            tls_ca.as_deref(),
         )?;
         let id = format!("{:032x}", QueryId::random().bits());
         let token = session.token.clone();
@@ -425,6 +430,16 @@ impl PlaygroundManager {
     /** Whether `user` is still allowed to hold a live Playground session under current RBAC state. */
     fn user_still_active(&self, user: &str) -> bool {
         self.access.is_anonymous_mode() || self.access.check_account_active(user).is_ok()
+    }
+
+    /** Update the trusted CA path used by newly spawned Playground console processes. */
+    pub(crate) fn update_tls_ca(&self, tls_ca: Option<PathBuf>) {
+        *self.tls_ca.write().unwrap_or_else(PoisonError::into_inner) = tls_ca;
+    }
+
+    /** Update the maximum Playground file upload size in bytes for subsequent uploads. */
+    pub(crate) fn update_max_file_size(&self, max_file_size: u64) {
+        self.max_file_size.store(max_file_size, Ordering::Release);
     }
 
     /** Reissue a tab cookie after reload only to the authenticated session owner. */
@@ -495,7 +510,7 @@ impl PlaygroundManager {
             temporary: root.join(format!(".upload-{id}")),
             id,
             user: user.to_owned(),
-            max_file_size: self.max_file_size,
+            max_file_size: self.max_file_size.load(Ordering::Acquire),
         })
     }
 

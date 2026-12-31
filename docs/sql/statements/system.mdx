@@ -1,6 +1,6 @@
 ---
 title: "SYSTEM Statements"
-description: "Pause or resume merges, flush logs, control materialized view refreshes, manage replicas, and update cluster topology."
+description: "Pause or resume merges, flush logs, reload config and TLS certificates, control materialized view refreshes, manage replicas, and update cluster topology."
 language: en
 navigation:
   label: "SYSTEM"
@@ -70,6 +70,18 @@ SYSTEM FAILOVER SHARD '<shard_id>' [TO '<replica_id>'];
 -- Hand Raft metastore leadership to another voting node
 SYSTEM STEP DOWN METASTORE;
 ```
+
+## Zero-Downtime Configuration and TLS Reload
+
+```sql
+-- Validate and hot-reload reloadable config.xml settings, rotating logs, audit log, and TLS certificates
+SYSTEM RELOAD CONFIG;
+
+-- Validate and hot-reload the native TLS certificate chain and private key without restarting
+SYSTEM RELOAD TLS;
+```
+
+Both commands require global `SYSTEM` (or `ADMIN`) privilege, run locally on the connected node, and validate every file before swapping live state. If validation fails (for example, malformed XML or a mismatched certificate and private key), the statement returns a typed error and leaves the running server unchanged. See [Configuration Overview](../../operations/configuration/overview.mdx#zero-downtime-reload).
 
 ## Object Storage Cache and Metadata Sync
 

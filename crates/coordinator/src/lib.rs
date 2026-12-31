@@ -58,7 +58,7 @@ pub use coordinator_engine::{
     ProcessMetrics, ProfileSettingEntry, ProfileSettingValue, QUERY_DURATION_BUCKETS_SEC,
     QUERY_LOG_TABLE, QUERY_SETTINGS, QueryCancellation, QueryCountKey, QueryHistogramSnapshot,
     QueryId, QueryLogConfig, QueryMetricsSnapshot, QueryStream, QuotaInterval, QuotaIntervalMode,
-    QuotaKeyType, QuotaLimits, QuotaRecord, RESERVED_NODE_USER, ReplicationAdmin,
+    QuotaKeyType, QuotaLimits, QuotaRecord, RESERVED_NODE_USER, ReloadAdmin, ReplicationAdmin,
     ReplicationBootstrapMode, ReplicationSource, RestoreConflictMode, RestorePhase,
     RestoreSettings, RestoreStatement, RowLocator, RowPolicyCommand, RowPolicyKey, RowPolicyMode,
     RowPolicyRecord, RunningQueriesSnapshot, ScheduledHandle, SearchScatterBranchInput,

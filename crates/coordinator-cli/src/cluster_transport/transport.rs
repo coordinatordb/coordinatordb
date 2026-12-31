@@ -46,6 +46,11 @@ impl NativeNodeTransport {
         }
     }
 
+    /** Flush cached client TLS configs so new inter-node handshakes reload rotated CA bundles. */
+    pub(crate) fn clear_tls_cache(&self) {
+        self.tls_cache.clear();
+    }
+
     fn pool(&self, node_id: &str) -> Arc<NodePool> {
         if let Some(pool) = self
             .pools

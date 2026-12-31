@@ -1311,9 +1311,23 @@ impl<'a> Parser<'a> {
                 action: SystemAction::StepDownMetastore,
                 table: None,
             });
+        } else if self.at_ident_eq("reload") {
+            self.bump();
+            let reload_action = if self.at_ident_eq("config") {
+                SystemAction::ReloadConfig
+            } else if self.at_ident_eq("tls") {
+                SystemAction::ReloadTls
+            } else {
+                return self.error("expected CONFIG or TLS after RELOAD");
+            };
+            self.bump();
+            return Ok(Statement::System {
+                action: reload_action,
+                table: None,
+            });
         } else {
             return self.error(
-                "expected STOP, START, FLUSH, SYNC, DROP, PAUSE, RESUME, PROMOTE, ADD, REMOVE, FAILOVER, or STEP after SYSTEM",
+                "expected STOP, START, FLUSH, SYNC, DROP, PAUSE, RESUME, PROMOTE, ADD, REMOVE, FAILOVER, STEP, or RELOAD after SYSTEM",
             );
         };
         self.bump();

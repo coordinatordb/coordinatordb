@@ -54,7 +54,7 @@ sha2 = { workspace = true, features = ["asm"] }
 [dev-dependencies]
 arrow = { workspace = true }
 rustls = { workspace = true, default-features = true }
-rcgen = "0.14"
+rcgen = { workspace = true }
 flate2 = { workspace = true }
 zstd = { workspace = true }
 
