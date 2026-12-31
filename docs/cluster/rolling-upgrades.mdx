@@ -1,0 +1,141 @@
+---
+title: "Zero-Downtime Rolling Upgrades"
+description: "How to upgrade a multi-node CoordinatorDB cluster one server at a time without downtime, safely roll back before finalization, and verify readiness and compatibility."
+language: en
+navigation:
+  label: "Rolling Upgrades"
+---
+
+# Zero-Downtime Rolling Upgrades
+
+CoordinatorDB supports upgrading a sharded, replicated cluster **one node at a time** while queries, inserts, replication, and Raft consensus stay online.
+
+Every release supports an adjacent compatibility window (`N` and `N-1`) across:
+
+- **Native wire protocol negotiation (`v23`–`v24`)**: clients and cluster peers negotiate the highest mutually supported protocol version and capability bitmask in `REQUEST_HELLO`. Newer peers talking to an older `v23` (`0.1.49`) server automatically fall back to `v23` on the initial handshake.
+- **Raft cluster compatibility gate (`cluster_version`)**: upgraded nodes keep running at the cluster's active `cluster_version` until every node is upgraded and you run `SYSTEM UPGRADE CLUSTER FINALIZE`. Before finalization, any upgraded node can be rolled back to the previous binary safely.
+- **Proactive leadership handover and drain**: on `SYSTEM DRAIN`, `coordinatordb drain`, or `SIGTERM`, a node flips `/readyz` to `503` and sets `is_draining = 1` in `REQUEST_NODE_STATUS`, proactively hands over shard primary ownership and Raft leadership to healthy peers, and waits for in-flight work before exiting.
+- **Mixed-version distributed DAG protection**: while live cluster nodes report different versions, complex multi-stage DAG queries automatically fall back to Level-2 streaming so planner differences never fail user queries mid-upgrade.
+
+## Configuration
+
+Tune graceful handover and drain timing in `config.xml`:
+
+```xml
+<coordinator>
+  <limits>
+    <!-- Wait for load balancers and in-flight queries after /readyz turns 503 -->
+    <shutdown_drain_ms>5000</shutdown_drain_ms>
+    <!-- Budget for proactive shard primary switchover and Raft leader transfer -->
+    <shutdown_handover_timeout_ms>5000</shutdown_handover_timeout_ms>
+  </limits>
+
+  <cluster>
+    <consensus>
+      <!-- Keep false (default) for a safe manual rollback window; set true to finalize automatically -->
+      <auto_finalize_upgrade>false</auto_finalize_upgrade>
+    </consensus>
+  </cluster>
+</coordinator>
+```
+
+Both `<shutdown_drain_ms>` and `<shutdown_handover_timeout_ms>` can be updated without restarting via `SYSTEM RELOAD CONFIG` or `coordinatordb reload`.
+
+## Step-by-Step Rolling Upgrade Procedure
+
+### 1. Check cluster health before starting
+
+Verify that every shard is healthy, replication lag is low, and the Raft quorum has a leader:
+
+```sql
+SELECT node_id, shard_id, role, is_alive, is_draining,
+       server_version, protocol_version, min_cluster_version, max_cluster_version
+FROM system.nodes
+ORDER BY shard_id, node_id;
+
+SELECT node_id, role, leader_id, quorum_healthy,
+       cluster_version, upgrade_state, target_cluster_version, mixed_versions
+FROM system.metastore;
+```
+
+### 2. Upgrade nodes one by one (replicas first, then primaries and Raft leader)
+
+On each node:
+
+1. Drain the node so load balancers stop routing traffic and leadership transfers cleanly:
+   ```bash
+   coordinatordb drain --config /etc/coordinatordb/config.xml
+   # or via SQL: SYSTEM DRAIN;
+   ```
+   Wait until `coordinatordb ping --ready --config /etc/coordinatordb/config.xml` exits non-zero (`503 Not ready: draining`) and traffic has shifted off the node.
+2. Stop the old binary, replace it with the new `coordinatordb` binary, and start it again:
+   ```bash
+   coordinatordb stop --config /etc/coordinatordb/config.xml
+   # replace /usr/local/bin/coordinatordb
+   coordinatordb start --config /etc/coordinatordb/config.xml
+   ```
+3. Wait until the upgraded node passes readiness (`coordinatordb ping --ready`) and catches up in `system.nodes` and `system.metastore` before moving to the next node.
+
+While nodes are on mixed versions:
+
+- `system.metastore` reports `upgrade_state = 'upgrading'` and `mixed_versions = 1`.
+- Prometheus exposes `coordinatordb_cluster_mixed_versions = 1` and `coordinatordb_cluster_dag_mixed_version_fallbacks_total`.
+
+### 3. Verify and finalize the cluster version
+
+After every node is running the new binary and your workload looks healthy, finalize the upgrade:
+
+```sql
+SYSTEM UPGRADE CLUSTER FINALIZE;
+```
+
+You can also pass an explicit target version:
+
+```sql
+SYSTEM UPGRADE CLUSTER FINALIZE TO '0.50';
+```
+
+If any registered node has not yet upgraded, CoordinatorDB refuses finalization with `ErrorCode::ClusterUpgradeBlocked` (`5016`) and lists the lagging node IDs. Once finalized, `system.metastore` reports `upgrade_state = 'stable'` and `cluster_version = '0.50'`.
+
+## Rolling Back Before Finalization
+
+If you discover an issue before running `SYSTEM UPGRADE CLUSTER FINALIZE`:
+
+1. Drain and stop the upgraded node (`coordinatordb drain`, then `coordinatordb stop`).
+2. Restore the previous `coordinatordb` binary and start it again.
+3. Because `cluster_version` has not advanced yet, the Raft log and on-disk formats remain readable by the previous binary.
+
+## Kubernetes `StatefulSet` Integration
+
+Configure `PodDisruptionBudget`, `readinessProbe`, and a `preStop` hook so Kubernetes drains each pod before sending `SIGTERM`:
+
+```yaml
+spec:
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    spec:
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: coordinatordb
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 24702
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: 24702
+            periodSeconds: 10
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /usr/local/bin/coordinatordb
+                  - drain
+                  - --config
+                  - /etc/coordinatordb/config.xml
+```
+
+Pair this with a `PodDisruptionBudget` (`minAvailable: 2` for a 3-node quorum) so Kubernetes never evicts two voting members simultaneously.

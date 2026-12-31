@@ -125,6 +125,26 @@ const COLUMNS: &[SystemColumn] = &[
         "UInt64",
         "Latest metastore DDL catalog version applied on this node.",
     ),
+    SystemColumn::new(
+        "protocol_version",
+        "UInt32",
+        "Highest native wire protocol version advertised by this node.",
+    ),
+    SystemColumn::new(
+        "min_cluster_version",
+        "String",
+        "Oldest cluster compatibility version supported by this node's binary.",
+    ),
+    SystemColumn::new(
+        "max_cluster_version",
+        "String",
+        "Newest cluster compatibility version supported by this node's binary.",
+    ),
+    SystemColumn::new(
+        "is_draining",
+        "UInt8",
+        "1 when this node is draining for graceful shutdown or rolling upgrade, 0 otherwise.",
+    ),
 ];
 
 /** `system.nodes`. */
@@ -191,7 +211,11 @@ impl SystemTable for Nodes {
             .put(|| uint(node.lag_ms))
             .put(|| string(&node.replication_state))
             .put(|| string(&node.metastore_role))
-            .put(|| uint(node.catalog_version));
+            .put(|| uint(node.catalog_version))
+            .put(|| uint(u64::from(node.protocol_version)))
+            .put(|| string(&node.min_cluster_version))
+            .put(|| string(&node.max_cluster_version))
+            .put(|| flag(node.is_draining));
         out.push(row.finish());
         Ok(())
     }

@@ -45,6 +45,7 @@ fn collect_eligible(topology: &Topology) -> (Vec<EligibleShard>, usize) {
     let local_h = topology.local_health();
     if local_h.alive
         && !local_h.readonly
+        && !local_h.draining
         && local_h.used_percent() < snap.self_config.max_disk_usage_percent
     {
         eligible.push(EligibleShard {
@@ -57,7 +58,11 @@ fn collect_eligible(topology: &Topology) -> (Vec<EligibleShard>, usize) {
     }
     if let Some(primary) = &snap.local_shard_primary {
         let h = primary.health();
-        if h.alive && !h.readonly && h.used_percent() < primary.endpoint.max_disk_usage_percent {
+        if h.alive
+            && !h.readonly
+            && !h.draining
+            && h.used_percent() < primary.endpoint.max_disk_usage_percent
+        {
             eligible.push(EligibleShard {
                 is_local: false,
                 slot_id: primary.slot_id,
@@ -71,6 +76,7 @@ fn collect_eligible(topology: &Topology) -> (Vec<EligibleShard>, usize) {
         let h = shard.primary.health();
         if h.alive
             && !h.readonly
+            && !h.draining
             && h.used_percent() < shard.primary.endpoint.max_disk_usage_percent
         {
             eligible.push(EligibleShard {

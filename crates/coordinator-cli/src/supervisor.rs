@@ -96,6 +96,10 @@ static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 #[cfg(unix)]
 static RELOAD_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+/** Set by the async-signal-safe `SIGUSR1` handler when `coordinatordb drain` or `kill -USR1` signals us. */
+#[cfg(unix)]
+static DRAIN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
 /** Explicit top-level phase of the supervisor state machine. */
 #[cfg(unix)]
 enum SupervisorPhase {
@@ -502,6 +506,7 @@ fn run_loop(
             } => {
                 let child_pid = child.id();
                 RELOAD_REQUESTED.store(false, Ordering::SeqCst);
+                DRAIN_REQUESTED.store(false, Ordering::SeqCst);
                 let loss = monitor_running_child(
                     launch,
                     &mut child,
@@ -682,6 +687,7 @@ fn spawn_managed_serve(launch: &SupervisorLaunch) -> CliResult<(Child, std::fs::
             let _ = libc::signal(libc::SIGTERM, libc::SIG_DFL);
             let _ = libc::signal(libc::SIGINT, libc::SIG_DFL);
             let _ = libc::signal(libc::SIGHUP, libc::SIG_DFL);
+            let _ = libc::signal(libc::SIGUSR1, libc::SIG_DFL);
             let _ = libc::signal(libc::SIGPIPE, libc::SIG_DFL);
             if libc::fcntl(write_fd, libc::F_SETFD, 0) == -1 {
                 return Err(io::Error::last_os_error());
@@ -790,7 +796,10 @@ fn monitor_running_child(
             return ChildLoss::StopRequested;
         }
         if RELOAD_REQUESTED.swap(false, Ordering::SeqCst) {
-            forward_reload_signal(launch, child);
+            forward_signal(launch, child, libc::SIGHUP, "reload", "SIGHUP");
+        }
+        if DRAIN_REQUESTED.swap(false, Ordering::SeqCst) {
+            forward_signal(launch, child, libc::SIGUSR1, "drain", "SIGUSR1");
         }
         if let Ok(Some(exit)) = child.try_wait() {
             return ChildLoss::Exited(format!("exited unexpectedly ({})", describe_exit(exit)));
@@ -853,27 +862,33 @@ fn monitor_running_child(
     }
 }
 
-/** Forward `SIGHUP` to the running `serve` child process for zero-downtime hot reload. */
+/** Forward `sig` (`SIGHUP` or `SIGUSR1`) to the running `serve` child process without restarting it. */
 #[cfg(unix)]
-fn forward_reload_signal(launch: &SupervisorLaunch, child: &Child) {
+fn forward_signal(
+    launch: &SupervisorLaunch,
+    child: &Child,
+    sig: libc::c_int,
+    action: &str,
+    signal_name: &str,
+) {
     let pid = child.id();
     if let Ok(raw_pid) = libc::pid_t::try_from(pid)
         && raw_pid > 1
     {
         // SAFETY: `raw_pid` is our direct child process.
-        let rc = unsafe { libc::kill(raw_pid, libc::SIGHUP) };
+        let rc = unsafe { libc::kill(raw_pid, sig) };
         if rc == 0 {
             log_supervisor(
                 launch,
                 LogLevel::Information,
-                &format!("Forwarded reload signal (SIGHUP) to CoordinatorDB (pid {pid})."),
+                &format!("Forwarded {action} signal ({signal_name}) to CoordinatorDB (pid {pid})."),
             );
         } else {
             let err = io::Error::last_os_error();
             log_supervisor(
                 launch,
                 LogLevel::Warning,
-                &format!("Failed to forward SIGHUP to CoordinatorDB (pid {pid}): {err}"),
+                &format!("Failed to forward {signal_name} to CoordinatorDB (pid {pid}): {err}"),
             );
         }
     }
@@ -1046,14 +1061,20 @@ extern "C" fn handle_reload_signal(_sig: libc::c_int) {
     RELOAD_REQUESTED.store(true, Ordering::SeqCst);
 }
 
+#[cfg(unix)]
+extern "C" fn handle_drain_signal(_sig: libc::c_int) {
+    DRAIN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
 /**
- * Install async-signal-safe `SIGTERM`/`SIGINT`/`SIGHUP` handlers (without `SA_RESTART` so
+ * Install async-signal-safe `SIGTERM`/`SIGINT`/`SIGHUP`/`SIGUSR1` handlers (without `SA_RESTART` so
  * `libc::poll` wakes immediately on signal delivery) and ignore `SIGPIPE`.
  */
 #[cfg(unix)]
 fn install_signal_handlers() -> CliResult<()> {
     STOP_REQUESTED.store(false, Ordering::SeqCst);
     RELOAD_REQUESTED.store(false, Ordering::SeqCst);
+    DRAIN_REQUESTED.store(false, Ordering::SeqCst);
     // SAFETY: `sigaction` registers async-signal-safe handlers performing only atomic
     // stores, and `SIG_IGN` prevents broken-pipe termination on child crashes.
     unsafe {
@@ -1076,6 +1097,14 @@ fn install_signal_handlers() -> CliResult<()> {
         if libc::sigaction(libc::SIGHUP, &reload_action, std::ptr::null_mut()) == -1 {
             return Err(Error::from(io::Error::last_os_error())
                 .with_context("cannot install SIGHUP handler for supervisor"));
+        }
+        let mut drain_action: libc::sigaction = std::mem::zeroed();
+        drain_action.sa_sigaction = handle_drain_signal as *const () as libc::sighandler_t;
+        libc::sigemptyset(&mut drain_action.sa_mask);
+        drain_action.sa_flags = 0;
+        if libc::sigaction(libc::SIGUSR1, &drain_action, std::ptr::null_mut()) == -1 {
+            return Err(Error::from(io::Error::last_os_error())
+                .with_context("cannot install SIGUSR1 handler for supervisor"));
         }
         let _ = libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }

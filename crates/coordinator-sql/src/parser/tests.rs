@@ -4883,3 +4883,66 @@ fn final_table_modifier_parses_and_round_trips() {
         assert_eq!(err.error_code(), ErrorCode::SyntaxError, "{bad}: {err}");
     }
 }
+
+#[test]
+fn system_rolling_upgrade_and_drain_parse_and_round_trip() {
+    use crate::{Layout, format_statement};
+
+    assert_eq!(
+        one("SYSTEM UPGRADE CLUSTER FINALIZE"),
+        Statement::System {
+            action: SystemAction::UpgradeClusterFinalize { target: None },
+            table: None,
+        }
+    );
+    assert_eq!(
+        one("SYSTEM UPGRADE CLUSTER FINALIZE TO '0.50'"),
+        Statement::System {
+            action: SystemAction::UpgradeClusterFinalize {
+                target: Some("0.50".to_string()),
+            },
+            table: None,
+        }
+    );
+    assert_eq!(
+        one("SYSTEM DRAIN"),
+        Statement::System {
+            action: SystemAction::Drain,
+            table: None,
+        }
+    );
+
+    for (input, expected) in [
+        (
+            "system upgrade cluster finalize",
+            "SYSTEM UPGRADE CLUSTER FINALIZE",
+        ),
+        (
+            "system upgrade cluster finalize to '0.50'",
+            "SYSTEM UPGRADE CLUSTER FINALIZE TO '0.50'",
+        ),
+        ("system drain", "SYSTEM DRAIN"),
+    ] {
+        let stmt = one(input);
+        let formatted = format_statement(&stmt, Layout::OneLine).unwrap();
+        assert_eq!(formatted, expected, "{input}");
+        assert_eq!(one(&formatted), stmt, "{input}");
+    }
+
+    for bad in [
+        "SYSTEM UPGRADE",
+        "SYSTEM UPGRADE CLUSTER",
+        "SYSTEM UPGRADE CLUSTER FINALIZE TO",
+        "SYSTEM UPGRADE CLUSTER FINALIZE TO 50",
+        "SYSTEM DRAIN NOW",
+    ] {
+        let err = parse_one(bad).unwrap_err();
+        assert!(
+            matches!(
+                err.error_code(),
+                ErrorCode::SyntaxError | ErrorCode::IncompleteInput
+            ),
+            "{bad}: {err}"
+        );
+    }
+}

@@ -76,15 +76,19 @@ impl NodeCoordinator {
                     {
                         hook(info.epoch);
                     }
-                    member.mark_alive_with_replication(
+                    member.mark_alive_with_status(
                         info.free_bytes,
                         info.total_bytes,
                         info.readonly,
+                        info.draining,
                         info.server_version,
                         info.epoch,
                         info.applied_lsn,
                         info.lag_ms,
                         info.replication_state,
+                        info.protocol_version,
+                        info.min_cluster_version,
+                        info.max_cluster_version,
                     );
                 }
                 Err(err) => {
@@ -173,14 +177,21 @@ impl NodeCoordinator {
         let mut workers = Vec::with_capacity(snap.remote_shards.len());
         for shard in &snap.remote_shards {
             let mut chosen: Option<Arc<RemoteMember>> = None;
-            if !self.should_skip_known_offline(&shard.primary) {
+            let primary_draining = shard.primary.health().draining;
+            if !self.should_skip_known_offline(&shard.primary) && !primary_draining {
                 chosen = Some(Arc::clone(&shard.primary));
             } else {
                 for rep in &shard.replicas {
-                    if replica_fresh(rep) && !self.should_skip_known_offline(rep) {
+                    if replica_fresh(rep)
+                        && !rep.health().draining
+                        && !self.should_skip_known_offline(rep)
+                    {
                         chosen = Some(Arc::clone(rep));
                         break;
                     }
+                }
+                if chosen.is_none() && !self.should_skip_known_offline(&shard.primary) {
+                    chosen = Some(Arc::clone(&shard.primary));
                 }
             }
             match chosen {
@@ -234,15 +245,24 @@ pub(crate) fn ordered_shard_candidates<'a>(
     let mut candidates: Vec<&Arc<RemoteMember>> = Vec::with_capacity(1 + shard.replicas.len());
     match config.replication.read_preference {
         ReadPreference::PrimaryFirst => {
+            // Deprioritize draining members so read traffic avoids nodes undergoing rolling restarts,
+            // while keeping them as last-resort fallback if every member of the shard is draining.
+            candidates.sort_by_key(|m| m.health().draining);
             candidates.push(&shard.primary);
             for rep in &shard.replicas {
                 if replica_fresh(rep) {
+                    // Deprioritize draining members so read traffic avoids nodes undergoing rolling restarts,
+                    // while keeping them as last-resort fallback if every member of the shard is draining.
+                    candidates.sort_by_key(|m| m.health().draining);
                     candidates.push(rep);
                 }
             }
             if config.replication.allow_stale_fallback {
                 for rep in &shard.replicas {
                     if !candidates.iter().any(|c| Arc::ptr_eq(c, rep)) {
+                        // Deprioritize draining members so read traffic avoids nodes undergoing rolling restarts,
+                        // while keeping them as last-resort fallback if every member of the shard is draining.
+                        candidates.sort_by_key(|m| m.health().draining);
                         candidates.push(rep);
                     }
                 }
@@ -251,13 +271,22 @@ pub(crate) fn ordered_shard_candidates<'a>(
         ReadPreference::PreferReplica => {
             for rep in &shard.replicas {
                 if replica_fresh(rep) {
+                    // Deprioritize draining members so read traffic avoids nodes undergoing rolling restarts,
+                    // while keeping them as last-resort fallback if every member of the shard is draining.
+                    candidates.sort_by_key(|m| m.health().draining);
                     candidates.push(rep);
                 }
             }
+            // Deprioritize draining members so read traffic avoids nodes undergoing rolling restarts,
+            // while keeping them as last-resort fallback if every member of the shard is draining.
+            candidates.sort_by_key(|m| m.health().draining);
             candidates.push(&shard.primary);
             if config.replication.allow_stale_fallback {
                 for rep in &shard.replicas {
                     if !candidates.iter().any(|c| Arc::ptr_eq(c, rep)) {
+                        // Deprioritize draining members so read traffic avoids nodes undergoing rolling restarts,
+                        // while keeping them as last-resort fallback if every member of the shard is draining.
+                        candidates.sort_by_key(|m| m.health().draining);
                         candidates.push(rep);
                     }
                 }
@@ -273,17 +302,26 @@ pub(crate) fn ordered_shard_candidates<'a>(
             }
             let start = read_rr.fetch_add(1, Ordering::Relaxed) % pool.len();
             for offset in 0..pool.len() {
+                // Deprioritize draining members so read traffic avoids nodes undergoing rolling restarts,
+                // while keeping them as last-resort fallback if every member of the shard is draining.
+                candidates.sort_by_key(|m| m.health().draining);
                 candidates.push(pool[(start + offset) % pool.len()]);
             }
             if config.replication.allow_stale_fallback {
                 for rep in &shard.replicas {
                     if !candidates.iter().any(|c| Arc::ptr_eq(c, rep)) {
+                        // Deprioritize draining members so read traffic avoids nodes undergoing rolling restarts,
+                        // while keeping them as last-resort fallback if every member of the shard is draining.
+                        candidates.sort_by_key(|m| m.health().draining);
                         candidates.push(rep);
                     }
                 }
             }
         }
     }
+    // Deprioritize draining members so read traffic avoids nodes undergoing rolling restarts,
+    // while keeping them as last-resort fallback if every member of the shard is draining.
+    candidates.sort_by_key(|m| m.health().draining);
     candidates
 }
 
@@ -339,6 +377,10 @@ impl NodeSource for NodeCoordinator {
             replication_state: local_h.replication_state,
             metastore_role: local_meta_role,
             catalog_version: local_catalog_ver,
+            protocol_version: local_h.protocol_version,
+            min_cluster_version: local_h.min_cluster_version,
+            max_cluster_version: local_h.max_cluster_version,
+            is_draining: local_h.draining,
         });
 
         for member in &snap.all_remote_members {
@@ -370,6 +412,10 @@ impl NodeSource for NodeCoordinator {
                 replication_state: h.replication_state,
                 metastore_role: m_role,
                 catalog_version: m_cat_ver,
+                protocol_version: h.protocol_version,
+                min_cluster_version: h.min_cluster_version,
+                max_cluster_version: h.max_cluster_version,
+                is_draining: h.draining,
             });
         }
         rows

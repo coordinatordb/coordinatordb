@@ -17,7 +17,7 @@ use crate::transport::{
     DistributedTxDecisionKind, LocalDiskProbe, NodeTransport, RemoteInsertStream,
 };
 use coordinator_types::{Error, ErrorCode, QueryResult};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -152,6 +152,7 @@ pub struct NodeCoordinator {
     epoch_fence_hook: RwLock<Option<EpochFenceHook>>,
     metastore: RwLock<Option<Arc<dyn MetastoreBridge>>>,
     pub(crate) read_rr: Arc<AtomicUsize>,
+    dag_mixed_version_fallbacks: AtomicU64,
     stop: Arc<(Mutex<bool>, Condvar)>,
     poller: Mutex<Option<JoinHandle<()>>>,
 }
@@ -186,6 +187,7 @@ impl NodeCoordinator {
             epoch_fence_hook: RwLock::new(None),
             metastore: RwLock::new(None),
             read_rr: Arc::new(AtomicUsize::new(0)),
+            dag_mixed_version_fallbacks: AtomicU64::new(0),
             stop,
             poller: Mutex::new(None),
         });
@@ -256,6 +258,40 @@ impl NodeCoordinator {
             .epoch_fence_hook
             .write()
             .unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    /** Mark the local node as draining so placement skips it and `system.nodes` reflects it. */
+    pub fn set_local_draining(&self, draining: bool) {
+        self.topology.set_local_draining(draining);
+    }
+
+    /** Record the local node's native protocol and cluster-compatibility version range. */
+    pub fn set_local_version_info(
+        &self,
+        protocol_version: u32,
+        min_cluster_version: String,
+        max_cluster_version: String,
+    ) {
+        self.topology.set_local_version_info(
+            protocol_version,
+            min_cluster_version,
+            max_cluster_version,
+        );
+    }
+
+    /** Whether live probed cluster members currently report mixed binary or cluster versions. */
+    pub fn has_mixed_versions(&self) -> bool {
+        self.topology.has_mixed_versions()
+    }
+
+    /** Total count of multi-stage DAG queries routed to Level-2 fallback due to mixed versions. */
+    pub fn dag_mixed_version_fallbacks(&self) -> u64 {
+        self.dag_mixed_version_fallbacks.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_dag_mixed_version_fallback(&self) {
+        self.dag_mixed_version_fallbacks
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /** Attach or detach the embedded Raft [`MetastoreBridge`] for linearizable DDL and live topology. */

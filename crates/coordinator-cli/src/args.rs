@@ -15,6 +15,7 @@ pub const HELP: &str = "Usage:
                        [--no-watchdog | --watchdog-interval SECONDS --watchdog-failures COUNT]
   coordinatordb stop [--path PATH] [--config PATH] [--timeout SECONDS] [--force]
   coordinatordb reload [--path PATH] [--config PATH]
+  coordinatordb drain [--path PATH] [--config PATH]
   coordinatordb status [--path PATH] [--config PATH]
   coordinatordb ping [--live | --ready] [--url URL | --addr HOST:PORT [--tcp] | [-h HOST] [-p PORT] [--tcp] | --config PATH [--tcp]] [--timeout SECONDS]
   coordinatordb backup [--path PATH] [--config PATH] --to DIRECTORY
@@ -245,6 +246,10 @@ pub enum Command {
         db: Option<PathBuf>,
         config: Option<PathBuf>,
     },
+    Drain {
+        db: Option<PathBuf>,
+        config: Option<PathBuf>,
+    },
     Ping {
         target: PingTarget,
         timeout_secs: u64,
@@ -300,6 +305,7 @@ enum Mode {
     Start,
     Stop,
     Reload,
+    Drain,
     Status,
     Ping,
     Backup,
@@ -331,6 +337,7 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
         Some("start") => Mode::Start,
         Some("stop") => Mode::Stop,
         Some("reload") => Mode::Reload,
+        Some("drain") => Mode::Drain,
         Some("status") => Mode::Status,
         Some("ping") => Mode::Ping,
         Some("backup") => Mode::Backup,
@@ -541,6 +548,7 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
                         | Mode::Start
                         | Mode::Stop
                         | Mode::Reload
+                        | Mode::Drain
                         | Mode::Status
                         | Mode::Ping
                         | Mode::Backup
@@ -767,6 +775,7 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
             force,
         },
         Mode::Reload => Command::Reload { db, config },
+        Mode::Drain => Command::Drain { db, config },
         Mode::Status => Command::Status { db, config },
         Mode::Ping => {
             if ping_live && ping_ready {
@@ -1874,5 +1883,51 @@ mod tests {
             } if db == std::path::Path::new("/var/lib/cdb")
                 && cfg == std::path::Path::new("/etc/cdb.xml")
         ));
+    }
+
+    #[test]
+    fn parses_drain_command_options() {
+        let bare = parse_args(["drain"].into_iter().map(OsString::from)).unwrap();
+        assert!(matches!(
+            bare,
+            Command::Drain {
+                db: None,
+                config: None,
+            }
+        ));
+
+        let full = parse_args(
+            [
+                "drain",
+                "--path",
+                "/var/lib/cdb",
+                "--config",
+                "/etc/cdb.xml",
+            ]
+            .into_iter()
+            .map(OsString::from),
+        )
+        .unwrap();
+        assert!(matches!(
+            full,
+            Command::Drain {
+                db: Some(ref db),
+                config: Some(ref cfg),
+            } if db == std::path::Path::new("/var/lib/cdb")
+                && cfg == std::path::Path::new("/etc/cdb.xml")
+        ));
+
+        for invalid in [
+            &["drain", "-p", "24700"][..],
+            &["drain", "--force"][..],
+            &["drain", "extra"][..],
+        ] {
+            let error = parse_args(invalid.iter().copied().map(OsString::from)).unwrap_err();
+            assert_eq!(
+                error.error.error_code(),
+                ErrorCode::ConfigurationError,
+                "{invalid:?}"
+            );
+        }
     }
 }

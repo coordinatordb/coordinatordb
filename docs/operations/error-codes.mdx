@@ -172,6 +172,7 @@ Query live error counts since server start with `SELECT * FROM system.errors;` (
 | `2002` | `CANNOT_DECOMPRESS` | Compressed block or external compressed stream is corrupt, truncated, or uses an unknown codec. |
 | `2003` | `TOO_MANY_UNEXPECTED_DATA_PARTS` | Corrupt parts on startup exceeded `max_broken_parts` or `max_broken_parts_bytes`. |
 | `2004` | `BACKUP_CORRUPTED` | Backup manifest has an unsupported format or version, malformed JSON, a missing referenced file, or a size/CRC32C checksum mismatch. |
+| `2005` | `INCOMPATIBLE_FORMAT_VERSION` | A persistent container or table metadata file was written by an incompatible newer or retired CoordinatorDB format version. |
 
 ## I/O Errors (`3000`–`3999`)
 
@@ -211,6 +212,8 @@ Query live error counts since server start with `SELECT * FROM system.errors;` (
 | `5012` | `DISTRIBUTED_TX_OUTCOME_UNKNOWN` | Phase-2 2PC commit decision could not be confirmed due to metastore quorum loss or timeout. |
 | `5013` | `ACCOUNT_DISABLED` | User account is disabled (`DISABLE`) or expired (`VALID UNTIL`). |
 | `5014` | `SEARCH_SNAPSHOT_EXPIRED` | Server-side pinned search snapshot lease expired or was evicted before Phase-2 locator fetch. |
+| `5015` | `INCOMPATIBLE_PROTOCOL_VERSION` | Native client or cluster peer advertised a wire protocol version outside the server's supported compatibility range. |
+| `5016` | `CLUSTER_UPGRADE_BLOCKED` | Cluster upgrade finalization or a version-gated operation cannot proceed until all cluster nodes run a compatible version. |
 
 ## Resource Limit Errors (`6000`–`6999`)
 

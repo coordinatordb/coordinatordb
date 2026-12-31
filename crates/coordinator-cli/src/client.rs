@@ -46,11 +46,12 @@ use crate::help::man::{self, Style};
 use crate::history::{self, HistoryTransport, ServerHistory};
 use crate::input::{self, InputBuffer};
 use crate::protocol::{
-    ClientMetadata, PROTOCOL_VERSION, STATUS_ERROR, STATUS_OK, decode_completion, decode_error,
-    decode_hello, decode_history, decode_result, message_size, read_frame, read_frame_with_limit,
-    write_completion_request_with_limit, write_hello_with_metadata,
-    write_history_append_with_limit, write_history_load_with_limit, write_import_with_limit,
-    write_insert_data, write_insert_end, write_insert_with_limit, write_query_settings_with_limit,
+    ClientMetadata, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, STATUS_ERROR, STATUS_OK,
+    decode_completion, decode_error, decode_hello, decode_history, decode_result, message_size,
+    read_frame, read_frame_with_limit, write_completion_request_with_limit,
+    write_hello_v23_with_flags, write_hello_with_metadata, write_history_append_with_limit,
+    write_history_load_with_limit, write_import_with_limit, write_insert_data, write_insert_end,
+    write_insert_with_limit, write_query_settings_with_limit,
 };
 use crate::render::{Format, render, render_seekable, render_with_terminal};
 use crate::script::{ErrorPolicy, execute_script};
@@ -1321,59 +1322,101 @@ fn connect(
 ) -> CliResult<Option<(crate::tls::ClientStream, ServerInfo)>> {
     let prompted = ask_password.then(prompt_password).transpose()?;
     let password = prompted.as_deref().unwrap_or_else(|| connection.password());
-    let addr = &connection.address;
-    let cannot_connect =
-        |error: io::Error| Error::from(error).with_context(format!("cannot connect to {addr}"));
-    let stream = TcpStream::connect(addr).map_err(cannot_connect)?;
-    stream.set_nodelay(true).map_err(cannot_connect)?;
-    let mut stream = crate::tls::connect(stream, connection)?;
     let client_name = if std::env::var_os("COORDINATORDB_PLAYGROUND").is_some() {
         "CoordinatorDB Playground"
     } else {
         "CoordinatorDB client"
     };
-    write_hello_with_metadata(
-        &mut stream,
-        client_name,
-        VERSION,
-        &connection.user,
-        password,
-        &connection.database,
-        ClientMetadata {
-            os_user: &crate::system::os_user(),
-            client_hostname: &crate::system::hostname(),
-            client_agent: &crate::system::client_agent(),
-            client_revision: u64::from(PROTOCOL_VERSION),
-        },
-    )
-    .map_err(closed)?;
-    let response = read_frame(&mut stream)
-        .map_err(closed)?
-        .ok_or_else(server_closed)?;
-    match response.split_first() {
-        Some((&STATUS_OK, body)) => {
-            let hello = decode_hello(body).ok_or_else(invalid_response)?;
-            if hello.protocol != PROTOCOL_VERSION {
-                let message = format!(
-                    "the server speaks protocol version {}, this client speaks {PROTOCOL_VERSION}",
-                    hello.protocol
-                );
-                return Err(Error::new(ErrorCode::ProtocolError, message));
-            }
-            let server = ServerInfo {
-                version: hello.version.to_owned(),
-                database: hello.database.to_owned(),
-                max_message_size: hello.max_message_size as usize,
-            };
-            Ok(Some((stream, server)))
+    let os_user = crate::system::os_user();
+    let hostname = crate::system::hostname();
+    let agent = crate::system::client_agent();
+    let open_and_hello = |use_legacy_v23: bool| -> CliResult<
+        Result<(crate::tls::ClientStream, ServerInfo), (u16, String)>,
+    > {
+        let addr = &connection.address;
+        let cannot_connect =
+            |error: io::Error| Error::from(error).with_context(format!("cannot connect to {addr}"));
+        let stream = TcpStream::connect(addr).map_err(cannot_connect)?;
+        stream.set_nodelay(true).map_err(cannot_connect)?;
+        let mut stream = crate::tls::connect(stream, connection)?;
+        let meta = ClientMetadata {
+            os_user: &os_user,
+            client_hostname: &hostname,
+            client_agent: &agent,
+            client_revision: u64::from(if use_legacy_v23 { 23 } else { PROTOCOL_VERSION }),
+        };
+        if use_legacy_v23 {
+            write_hello_v23_with_flags(
+                &mut stream,
+                0,
+                client_name,
+                VERSION,
+                &connection.user,
+                password,
+                &connection.database,
+                meta,
+            )
+            .map_err(closed)?;
+        } else {
+            write_hello_with_metadata(
+                &mut stream,
+                client_name,
+                VERSION,
+                &connection.user,
+                password,
+                &connection.database,
+                meta,
+            )
+            .map_err(closed)?;
         }
-        Some((&STATUS_ERROR, body)) => {
+        let response = read_frame(&mut stream)
+            .map_err(closed)?
+            .ok_or_else(server_closed)?;
+        match response.split_first() {
+            Some((&STATUS_OK, body)) => {
+                let hello = decode_hello(body).ok_or_else(invalid_response)?;
+                if !(MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&hello.protocol) {
+                    let message = format!(
+                        "the server speaks protocol version {}, this client supports {MIN_PROTOCOL_VERSION}..={PROTOCOL_VERSION}",
+                        hello.protocol
+                    );
+                    return Err(Error::new(ErrorCode::IncompatibleProtocolVersion, message));
+                }
+                let server = ServerInfo {
+                    version: hello.version.to_owned(),
+                    database: hello.database.to_owned(),
+                    max_message_size: hello.max_message_size as usize,
+                };
+                Ok(Ok((stream, server)))
+            }
+            Some((&STATUS_ERROR, body)) => {
+                let (code, text) = decode_error(body).ok_or_else(invalid_response)?;
+                Ok(Err((code, text.to_owned())))
+            }
+            _ => Err(invalid_response()),
+        }
+    };
+
+    match open_and_hello(false)? {
+        Ok(connected) => Ok(Some(connected)),
+        Err((code, _))
+            if ErrorCode::from_number(code) == Some(ErrorCode::ProtocolError)
+                && MIN_PROTOCOL_VERSION < PROTOCOL_VERSION =>
+        {
+            // One-step transparent downgrade for legacy v23 (`0.1.49`) servers.
+            match open_and_hello(true)? {
+                Ok(connected) => Ok(Some(connected)),
+                Err((_, text)) => {
+                    eprintln!("{}", OneLine(&text));
+                    Ok(None)
+                }
+            }
+        }
+        Err((_, text)) => {
             // The server's own line, with its code: wrapping it would hide the code.
-            let (_, text) = decode_error(body).ok_or_else(invalid_response)?;
-            eprintln!("{}", OneLine(text));
+            eprintln!("{}", OneLine(&text));
             Ok(None)
         }
-        _ => Err(invalid_response()),
     }
 }
 

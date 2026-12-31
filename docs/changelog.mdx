@@ -19,17 +19,26 @@ Release history for CoordinatorDB. See [Installation](./get-started/installation
   ### Added
 
   - ci: add `.github/workflows/nightly-hardening.yml` for nightly Miri and AddressSanitizer checks
+  - cli: add `coordinatordb drain` subcommand (`SIGUSR1`) to drain readiness probes and proactively hand over Raft and shard leadership ([docs](./clients/cli/arguments.mdx))
   - cli: add `coordinatordb ping --live` and `coordinatordb ping --ready` health probe modes ([docs](./clients/cli/arguments.mdx))
   - cli: add `coordinatordb reload` subcommand to trigger configuration reloads on a running server ([docs](./clients/cli/arguments.mdx))
+  - cluster: add Raft-backed cluster compatibility version gating (`ClusterUpgradeState`, `<consensus><auto_finalize_upgrade>`) for zero-downtime rolling upgrades ([docs](./cluster/rolling-upgrades.mdx))
+  - cluster: route `INSERT` and `SELECT` traffic around draining nodes and fall back multi-stage DAG queries to Level-2 streaming during mixed-version rolling upgrades ([docs](./cluster/rolling-upgrades.mdx))
+  - docs: add zero-downtime rolling upgrades guide ([docs](./cluster/rolling-upgrades.mdx))
   - http: add unauthenticated `/livez` and `/readyz` endpoints with `Starting -> Ready -> Draining` lifecycle tracking ([docs](./server/http-api.mdx))
   - logging: add JSON Lines output (`<logger><format>`) and independent `stderr` log level (`<logger><console_level>`) ([docs](./operations/logging.mdx))
+  - metrics: add `coordinatordb_cluster_version_info`, `coordinatordb_cluster_mixed_versions`, `coordinatordb_cluster_dag_mixed_version_fallbacks_total`, and `coordinatordb_shutdown_handover_total` Prometheus metrics ([docs](./operations/metrics.mdx))
   - metrics: add `coordinatordb_query_worker_panics_total` counter for recovered SQL worker panics ([docs](./operations/metrics.mdx))
   - metrics: add `coordinatordb_server_ready` gauge for server readiness state ([docs](./operations/metrics.mdx))
   - metrics: add Prometheus reload counters and native TLS certificate expiration gauges ([docs](./operations/metrics.mdx))
-  - server: add `<limits><shutdown_drain_ms>` graceful shutdown drain window and early recovery probe listener ([docs](./operations/configuration/overview.mdx))
+  - protocol: bump native wire protocol to v24 with `v23..=v24` range negotiation, capability bitmasks, automatic client downgrade to v23 servers, and draining node status flags ([docs](./server/protocol.mdx))
+  - server: add `<limits><shutdown_drain_ms>` graceful shutdown drain window, `<limits><shutdown_handover_timeout_ms>` proactive leadership handover, and early recovery probe listener ([docs](./operations/configuration/overview.mdx))
   - server: add automatic PEM watcher (`<native><tls><reload_interval_sec>`) for native TLS certificate rotation ([docs](./operations/security/overview.mdx))
   - server: add zero-downtime configuration hot reload via `SIGHUP` with transactional rollback and `logrotate` support ([docs](./operations/configuration/overview.mdx#zero-downtime-reload))
   - sql: add `SYSTEM RELOAD CONFIG` and `SYSTEM RELOAD TLS` statements ([docs](./sql/statements/system.mdx))
+  - sql: add `SYSTEM UPGRADE CLUSTER FINALIZE` and `SYSTEM DRAIN` statements ([docs](./sql/statements/system.mdx))
+  - storage: report `INCOMPATIBLE_FORMAT_VERSION` (`2005`) via centralized format version windows when opening containers or parts from incompatible versions ([docs](./operations/error-codes.mdx))
+  - system: expose `protocol_version`, `min_cluster_version`, `max_cluster_version`, and `is_draining` in `system.nodes` and `cluster_version`, `upgrade_state`, `target_cluster_version`, and `mixed_versions` in `system.metastore` ([docs](./cluster/rolling-upgrades.mdx))
 
   ### Changed
 

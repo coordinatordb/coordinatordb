@@ -6,7 +6,9 @@
  * `Healthy -> Suspected -> ElectingNewPrimary -> Promoted | DegradedNoReplica`.
  */
 
-use crate::types::{FailoverReason, MetastoreState, NodeHeartbeat, ShardFailoverState};
+use crate::types::{
+    FailoverReason, MetastoreState, NodeHeartbeat, NodeVersionInfo, ShardFailoverState,
+};
 use std::collections::BTreeMap;
 
 /** Recorded heartbeat snapshot for one cluster member. */
@@ -272,8 +274,8 @@ impl ShardFailoverController {
     }
 
     /**
-     * Select the best alive, unfenced replica for `shard_id` by highest `(epoch, applied_lsn)`
-     * with deterministic tie-breaking on lowest `node_id`.
+     * Select the best alive, unfenced, non-draining replica for `shard_id` by highest
+     * `(epoch, applied_lsn)` with deterministic tie-breaking on lowest `node_id`.
      */
     pub fn select_best_replica(
         &self,
@@ -287,7 +289,7 @@ impl ShardFailoverController {
             let Some(live) = shard_nodes.get(replica_id) else {
                 continue;
             };
-            if live.heartbeat.is_fenced {
+            if live.heartbeat.is_fenced || live.heartbeat.is_draining {
                 continue;
             }
             if now_ms.saturating_sub(live.last_seen_ms) >= self.failover_timeout_ms {
@@ -310,6 +312,45 @@ impl ShardFailoverController {
         }
         best.map(|(id, _, _)| id.to_owned())
     }
+
+    /** Return whether `node_id` recently reported `is_draining == true` on any shard. */
+    pub fn is_node_draining(&self, node_id: &str, now_ms: u64) -> bool {
+        self.liveness.values().any(|shard_map| {
+            shard_map.get(node_id).is_some_and(|live| {
+                live.heartbeat.is_draining
+                    && now_ms.saturating_sub(live.last_seen_ms) < self.failover_timeout_ms
+            })
+        })
+    }
+
+    /**
+     * Collect the latest live [`NodeVersionInfo`] advertised by each node that reported
+     * v24+ version metadata (`protocol_version > 0` or non-empty `binary_version`).
+     */
+    pub fn observed_node_versions(&self, now_ms: u64) -> BTreeMap<String, NodeVersionInfo> {
+        let mut out = BTreeMap::new();
+        for shard_map in self.liveness.values() {
+            for (node_id, live) in shard_map {
+                if now_ms.saturating_sub(live.last_seen_ms) >= self.failover_timeout_ms {
+                    continue;
+                }
+                if live.heartbeat.protocol_version == 0 && live.heartbeat.binary_version.is_empty()
+                {
+                    continue;
+                }
+                out.insert(
+                    node_id.clone(),
+                    NodeVersionInfo {
+                        binary_version: live.heartbeat.binary_version.clone(),
+                        min_cluster_version: live.heartbeat.min_cluster_version,
+                        max_cluster_version: live.heartbeat.max_cluster_version,
+                        protocol_version: live.heartbeat.protocol_version,
+                    },
+                );
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -329,6 +370,11 @@ mod tests {
             free_bytes: 1_000,
             total_bytes: 2_000,
             applied_catalog_version: 1,
+            binary_version: String::new(),
+            min_cluster_version: coordinator_types::ClusterVersion::V0_49,
+            max_cluster_version: coordinator_types::ClusterVersion::V0_49,
+            protocol_version: 23,
+            is_draining: false,
         }
     }
 

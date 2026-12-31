@@ -38,14 +38,18 @@ SYSTEM FAILOVER SHARD 'shard-1' TO 'shard-1-rep-1';
 
 -- Transfer Raft leadership to another voter (for example before maintenance)
 SYSTEM STEP DOWN METASTORE;
+
+-- Finalize a rolling upgrade once all nodes run the new release
+SYSTEM UPGRADE CLUSTER FINALIZE;
 ```
 
-Inspect Raft leader, term, quorum health, and catalog version via `system.metastore`:
+Inspect Raft leader, term, quorum health, catalog version, and cluster upgrade state via `system.metastore`:
 
 ```sql
 SELECT node_id, role, leader_id, current_term,
        applied_catalog_version, committed_catalog_version,
-       topology_version, voters_count, learners_count, quorum_healthy
+       topology_version, voters_count, learners_count, quorum_healthy,
+       cluster_version, upgrade_state, target_cluster_version, mixed_versions
 FROM system.metastore;
 ```
 
@@ -60,6 +64,7 @@ FROM system.metastore;
     <failover_timeout_ms>5000</failover_timeout_ms>
     <max_voters>5</max_voters>
     <auto_failover>true</auto_failover>
+    <auto_finalize_upgrade>false</auto_finalize_upgrade>
     <snapshot_threshold_logs>1000</snapshot_threshold_logs>
     <rpc_timeout_ms>5000</rpc_timeout_ms>
   </consensus>
@@ -74,6 +79,7 @@ FROM system.metastore;
 | `<failover_timeout_ms>` | `5000` | `>= 500` | Duration (ms) a primary must remain unreachable before automatic failover triggers. |
 | `<max_voters>` | `5` | `>= 1` | Maximum voting Raft members (extra nodes join as non-voting learners). |
 | `<auto_failover>` | `true` | `true` / `false` | Automatically promote the best eligible replica when a shard primary times out. |
+| `<auto_finalize_upgrade>` | `false` | `true` / `false` | Automatically finalize `cluster_version` once every cluster node advertises the new binary version (`false` preserves a manual rollback window until `SYSTEM UPGRADE CLUSTER FINALIZE`). |
 | `<snapshot_threshold_logs>` | `1000` | `>= 10` | Committed Raft log entries before taking a compressed snapshot. |
 | `<rpc_timeout_ms>` | `5000` | `>= 100` | Timeout (ms) for inter-node Raft RPCs. |
 
@@ -86,5 +92,6 @@ FROM system.metastore;
 | `NO_METASTORE_QUORUM` | `5009` | Fewer than half of voting nodes are online; cluster mutations cannot commit. |
 | `NOT_METASTORE_LEADER` | `5010` | Write could not reach or commit on the current Raft leader. |
 | `SHARD_FAILOVER_IN_PROGRESS` | `5011` | Shard is already failing over or has no eligible replica. |
+| `CLUSTER_UPGRADE_BLOCKED` | `5016` | `SYSTEM UPGRADE CLUSTER FINALIZE` was rejected because one or more registered nodes have not yet upgraded. |
 
 See [Error Codes Reference](../operations/error-codes.mdx) for the complete registry.

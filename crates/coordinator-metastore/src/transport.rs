@@ -49,6 +49,18 @@ pub trait MetastoreRpcTransport: Send + Sync + 'static {
         request: MetastoreRpcRequest,
         timeout: Duration,
     ) -> RpcFuture<'a>;
+
+    /**
+     * Return whether every known remote peer in `peer_addresses` has negotiated
+     * [`WireCapabilities::CLUSTER_VERSION_GATE`], making it safe to replicate
+     * `UpdateNodeVersion` / `FinalizeClusterUpgrade` Raft entries without breaking
+     * legacy v23 (`0.1.49`) followers.
+     *
+     * In-memory test transports default to `true`.
+     */
+    fn peers_support_version_gate(&self, _peer_addresses: &[String]) -> bool {
+        true
+    }
 }
 
 /** OpenRaft network factory wrapping a shared [`MetastoreRpcTransport`]. */

@@ -1,6 +1,6 @@
 ---
 title: "Native Wire Protocol"
-description: "How CoordinatorDB's binary TCP/TLS protocol (v23) frames messages, authenticates clients, streams results, forwards execution identity across shards, and returns error codes."
+description: "How CoordinatorDB's binary TCP/TLS protocol (v23–v24) negotiates versions and capabilities, frames messages, authenticates clients, streams results, forwards execution identity across shards, and returns error codes."
 language: en
 navigation:
   label: "Wire Protocol"
@@ -8,7 +8,7 @@ navigation:
 
 # Native Wire Protocol
 
-`coordinatordb client` and cluster peers connect to `coordinatordb serve` over a binary TCP protocol (`PROTOCOL_VERSION = 23`, default port `24700`). When `<native><tls><enabled>true</enabled></tls></native>` is enabled, the TLS handshake completes before any protocol frames are exchanged.
+`coordinatordb client` and cluster peers connect to `coordinatordb serve` over a binary TCP protocol (`MIN_PROTOCOL_VERSION = 23`, `PROTOCOL_VERSION = 24`, default port `24700`). When `<native><tls><enabled>true</enabled></tls></native>` is enabled, the TLS handshake completes before any protocol frames are exchanged.
 
 ## Message Framing
 
@@ -25,11 +25,15 @@ Each message consists of a **4-byte big-endian length** followed by the payload 
 
 ## Handshake (`REQUEST_HELLO`)
 
-1. The client sends `REQUEST_HELLO` (`kind = 2`) with `PROTOCOL_VERSION` (`23`), a flags byte, client metadata (`client_version`, `client_name`, `os_user`, `client_hostname`, `client_agent`, `client_revision`), credentials (username/password, or internal `__node__` secret for cluster peers), and the target database name:
+1. The client sends `REQUEST_HELLO` (`kind = 2`) with its highest protocol version (`PROTOCOL_VERSION = 24`), a flags byte, client metadata (`client_version`, `client_name`, `os_user`, `client_hostname`, `client_agent`, `client_revision`), credentials (username/password, or internal `__node__` secret for cluster peers), and the target database name:
    - `0x01` (`HELLO_FLAG_LOCAL_ONLY`): inter-shard query (prevents routing loops).
    - `0x02` (`HELLO_FLAG_REPLICATION`): shard replication stream.
    - `0x04` (`HELLO_FLAG_METASTORE`): Raft metastore RPC (handled on the async I/O runtime without blocking SQL workers).
-2. The server authenticates the session and replies with `STATUS_OK` (`0`) plus handshake info (including `max_message_size`), or `STATUS_ERROR` (`1`).
+   - `0x08` (`HELLO_FLAG_CAPABILITIES`): v24+ payload carrying length-prefixed `database`, `min_protocol` (`u32`), a 64-bit capability bitmask (`WireCapabilities`), and an extensible TLV trailer.
+2. The server computes the highest overlapping version in `[client_min..=client_max] ∩ [23..=24]` and intersects capability bits:
+   - If the ranges overlap, the server authenticates the session and replies with `STATUS_OK` (`0`), the negotiated protocol version, `max_message_size`, `server_version`, `database`, and (for v24+) the negotiated capabilities and active `cluster_version`.
+   - Legacy v23 (`0.1.49`) clients receive an exact v23 reply; v24 clients connecting to an older v23 server automatically retry once using the v23 layout so rolling upgrades work without downtime.
+   - If the ranges do not overlap, the server returns `STATUS_ERROR` (`1`) with `ErrorCode::IncompatibleProtocolVersion` (`5015`).
 
 ## Request Types
 

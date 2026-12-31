@@ -12,18 +12,20 @@
 
 use crate::VERSION;
 use crate::cluster_transport::NODE_AUTH_USER;
+use crate::health::{HandoverOutcome, ServerHealth};
 use crate::log::Logger;
 use crate::protocol::{
-    ClientMetadata, HELLO_FLAG_LOCAL_ONLY, HELLO_FLAG_METASTORE, MAX_FRAME, PROTOCOL_VERSION,
-    REQUEST_RAFT_APPEND, REQUEST_RAFT_CLIENT_WRITE, REQUEST_RAFT_HEARTBEAT, REQUEST_RAFT_PRE_VOTE,
-    REQUEST_RAFT_SNAPSHOT, REQUEST_RAFT_TRANSFER_LEADER, REQUEST_RAFT_VOTE, STATUS_ERROR,
-    STATUS_OK, decode_error, decode_hello, read_frame_with_limit_async,
-    write_frame_with_limit_async, write_hello_with_flags,
+    ClientMetadata, HELLO_FLAG_LOCAL_ONLY, HELLO_FLAG_METASTORE, MAX_FRAME, MIN_PROTOCOL_VERSION,
+    PROTOCOL_VERSION, REQUEST_RAFT_APPEND, REQUEST_RAFT_CLIENT_WRITE, REQUEST_RAFT_HEARTBEAT,
+    REQUEST_RAFT_PRE_VOTE, REQUEST_RAFT_SNAPSHOT, REQUEST_RAFT_TRANSFER_LEADER, REQUEST_RAFT_VOTE,
+    STATUS_ERROR, STATUS_OK, decode_error, decode_hello, read_frame_with_limit_async,
+    write_frame_with_limit_async, write_hello_v23_with_flags, write_hello_with_flags,
 };
 use crate::replication::ReplicationService;
 use crate::tls::{AsyncClientStream, TlsClientCache, connect_address_async};
 use coordinator::{
-    Error, ErrorCode, MetastoreAdmin, MetastoreSource, ServerContext, SystemMetastore,
+    ClusterVersion, Error, ErrorCode, MetastoreAdmin, MetastoreSource, ServerContext,
+    SystemMetastore, WireCapabilities,
 };
 use coordinator_cluster::{
     ClusterConfig, MetastoreBridge, NodeAuth, NodeCoordinator, NodeEndpoint, NodeRoleKind, NodeTls,
@@ -69,6 +71,7 @@ pub(crate) fn metastore_config_from_cluster(cfg: &ClusterConfig) -> MetastoreCon
         auto_failover: cfg.consensus.auto_failover,
         snapshot_threshold_logs: cfg.consensus.snapshot_threshold_logs,
         rpc_timeout_ms: cfg.consensus.rpc_timeout_ms,
+        auto_finalize_upgrade: cfg.consensus.auto_finalize_upgrade,
     }
 }
 
@@ -226,6 +229,8 @@ pub(crate) struct NativeMetastoreTransport {
     default_auth: NodeAuth,
     default_tls: NodeTls,
     peer_creds: RwLock<HashMap<String, PeerCredentials>>,
+    /** Negotiated wire capability masks keyed by remote peer address (`host:port`). */
+    peer_capabilities: RwLock<HashMap<String, WireCapabilities>>,
     tls_cache: Arc<TlsClientCache>,
     pool: tokio::sync::Mutex<HashMap<String, Vec<PooledMetaConn>>>,
 }
@@ -269,6 +274,7 @@ impl NativeMetastoreTransport {
             default_auth,
             default_tls: NodeTls::default(),
             peer_creds: RwLock::new(peer_creds),
+            peer_capabilities: RwLock::new(HashMap::new()),
             tls_cache: Arc::new(TlsClientCache::default()),
             pool: tokio::sync::Mutex::new(HashMap::new()),
         }
@@ -337,6 +343,32 @@ impl NativeMetastoreTransport {
         node: &MetaNode,
         deadline: tokio::time::Instant,
     ) -> Result<PooledMetaConn, Error> {
+        let (auth, tls) = self.resolve_creds(&node.node_id);
+        match self
+            .open_connection_with_version(node, &auth, &tls, deadline, false)
+            .await
+        {
+            Ok(conn) => Ok(conn),
+            Err(err)
+                if err.error_code() == ErrorCode::ProtocolError
+                    && MIN_PROTOCOL_VERSION < PROTOCOL_VERSION =>
+            {
+                // Transparent 1-step downgrade for legacy v23 (`0.1.49`) metastore peers.
+                self.open_connection_with_version(node, &auth, &tls, deadline, true)
+                    .await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn open_connection_with_version(
+        &self,
+        node: &MetaNode,
+        auth: &NodeAuth,
+        tls: &NodeTls,
+        deadline: tokio::time::Instant,
+        use_legacy_v23: bool,
+    ) -> Result<PooledMetaConn, Error> {
         let remaining = |phase: &str| -> Result<Duration, Error> {
             let now = tokio::time::Instant::now();
             if now >= deadline {
@@ -348,7 +380,6 @@ impl NativeMetastoreTransport {
             Ok(deadline.saturating_duration_since(now))
         };
 
-        let (auth, tls) = self.resolve_creds(&node.node_id);
         let tcp = tokio::time::timeout(remaining("connect")?, TcpStream::connect(&node.address))
             .await
             .map_err(|_| {
@@ -385,7 +416,7 @@ impl NativeMetastoreTransport {
             )
         })??;
 
-        let (user, password) = match &auth {
+        let (user, password) = match auth {
             NodeAuth::Anonymous => ("default", ""),
             NodeAuth::Secret(s) => (NODE_AUTH_USER, s.as_str()),
             NodeAuth::UserPassword { user, password } => {
@@ -396,20 +427,33 @@ impl NativeMetastoreTransport {
             os_user: "",
             client_hostname: "",
             client_agent: "coordinator-metastore",
-            client_revision: 0,
+            client_revision: u64::from(if use_legacy_v23 { 23 } else { PROTOCOL_VERSION }),
         };
         let mut hello_buf = Vec::new();
-        write_hello_with_flags(
-            &mut hello_buf,
-            HELLO_FLAG_LOCAL_ONLY | HELLO_FLAG_METASTORE,
-            "coordinator-metastore",
-            VERSION,
-            user,
-            password,
-            "default",
-            meta,
-        )
-        .map_err(Error::from)?;
+        let write_res = if use_legacy_v23 {
+            write_hello_v23_with_flags(
+                &mut hello_buf,
+                HELLO_FLAG_LOCAL_ONLY | HELLO_FLAG_METASTORE,
+                "coordinator-metastore",
+                VERSION,
+                user,
+                password,
+                "default",
+                meta,
+            )
+        } else {
+            write_hello_with_flags(
+                &mut hello_buf,
+                HELLO_FLAG_LOCAL_ONLY | HELLO_FLAG_METASTORE,
+                "coordinator-metastore",
+                VERSION,
+                user,
+                password,
+                "default",
+                meta,
+            )
+        };
+        write_res.map_err(Error::from)?;
 
         tokio::time::timeout(remaining("HELLO write")?, async {
             stream.write_all(&hello_buf).await?;
@@ -447,15 +491,19 @@ impl NativeMetastoreTransport {
         }
         let hello = decode_hello(body)
             .ok_or_else(|| Error::new(ErrorCode::ProtocolError, "malformed server HELLO reply"))?;
-        if hello.protocol != PROTOCOL_VERSION {
+        if !(MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&hello.protocol) {
             return Err(Error::new(
-                ErrorCode::ProtocolError,
+                ErrorCode::IncompatibleProtocolVersion,
                 format!(
-                    "metastore peer '{}' speaks protocol v{}, expected v{PROTOCOL_VERSION}",
+                    "metastore peer '{}' speaks protocol v{}, supported v{MIN_PROTOCOL_VERSION}..=v{PROTOCOL_VERSION}",
                     node.node_id, hello.protocol
                 ),
             ));
         }
+        self.peer_capabilities
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(node.address.clone(), hello.capabilities);
         let advertised = usize::try_from(hello.max_message_size).unwrap_or(MAX_PEER_FRAME_CAP);
         let max_message_size = if advertised == 0 {
             MAX_FRAME
@@ -614,6 +662,17 @@ impl MetastoreRpcTransport for NativeMetastoreTransport {
                     Err(first_err)
                 }
             }
+        })
+    }
+
+    fn peers_support_version_gate(&self, peer_addresses: &[String]) -> bool {
+        let caps = self
+            .peer_capabilities
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        peer_addresses.iter().all(|addr| {
+            caps.get(addr)
+                .is_some_and(|c| c.contains(WireCapabilities::CLUSTER_VERSION_GATE))
         })
     }
 }
@@ -1591,6 +1650,7 @@ pub(crate) struct MetastoreHost {
     cluster_config: ClusterConfig,
     runtime_handle: Handle,
     context: Arc<ServerContext>,
+    health: Arc<ServerHealth>,
     coordinator: Option<std::sync::Weak<NodeCoordinator>>,
     replication: Option<Arc<ReplicationService>>,
     shutdown: Arc<AtomicBool>,
@@ -1618,6 +1678,7 @@ impl MetastoreHost {
         self_tls_enabled: bool,
         cluster_config: &ClusterConfig,
         context: Arc<ServerContext>,
+        health: Arc<ServerHealth>,
         coordinator: Option<Arc<NodeCoordinator>>,
         replication: Option<Arc<ReplicationService>>,
     ) -> Result<Arc<Self>, Error> {
@@ -1648,6 +1709,7 @@ impl MetastoreHost {
             cluster_config: cluster_config.clone(),
             runtime_handle: runtime_handle.clone(),
             context: Arc::clone(&context),
+            health,
             coordinator: coordinator.as_ref().map(Arc::downgrade),
             replication,
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -2044,9 +2106,140 @@ impl MetastoreHost {
                 free_bytes,
                 total_bytes,
                 applied_catalog_version: self.applier.applied_version(),
+                binary_version: VERSION.to_owned(),
+                min_cluster_version: ClusterVersion::BINARY_MIN_CLUSTER_VERSION,
+                max_cluster_version: ClusterVersion::BINARY_MAX_CLUSTER_VERSION,
+                protocol_version: PROTOCOL_VERSION,
+                is_draining: self.health.is_draining(),
             };
             let _ = self.service.send_heartbeat(hb).await;
         }
+    }
+
+    /** Current authoritative active cluster compatibility version from Raft state. */
+    pub(crate) fn active_cluster_version(&self) -> ClusterVersion {
+        self.service.active_cluster_version()
+    }
+
+    /** Live cluster compatibility version and upgrade state snapshot for Prometheus `/metrics`. */
+    pub(crate) fn upgrade_metrics_snapshot(&self) -> (String, String, &'static str, bool) {
+        let m = self.service.metrics_snapshot();
+        (
+            m.cluster_version.to_string(),
+            m.upgrade_state
+                .target_version()
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            m.upgrade_state.as_str(),
+            m.mixed_versions,
+        )
+    }
+
+    /**
+     * Proactively transfer local shard primary ownership (when replicas exist) and Raft
+     * leadership (when this node is leader) within `timeout` prior to shutting down.
+     *
+     * Best-effort: logs and records Prometheus handover metrics without failing shutdown.
+     */
+    pub(crate) async fn graceful_handover_async(&self, timeout: Duration) {
+        if timeout.is_zero() || self.shutdown.load(Ordering::Acquire) {
+            self.health
+                .handover_metrics()
+                .record_shard(HandoverOutcome::Skipped);
+            self.health
+                .handover_metrics()
+                .record_raft(HandoverOutcome::Skipped);
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        let self_id = self.service.node_id().to_owned();
+        let state = self.service.state();
+
+        // 1. Hand over local shard primary role to a healthy caught-up replica first,
+        //    so writes switch smoothly without waiting for `failover_timeout_ms`.
+        let local_primary_shard = state
+            .shards
+            .values()
+            .find(|s| s.primary_node_id == self_id && !s.replica_node_ids.is_empty())
+            .map(|s| s.shard_id.clone());
+        if let Some(shard_id) = local_primary_shard {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let budget = rem.min(Duration::from_secs(2));
+            match tokio::time::timeout(
+                budget,
+                self.service
+                    .graceful_switchover_shard(shard_id.clone(), None),
+            )
+            .await
+            {
+                Ok(Ok(new_epoch)) => {
+                    META_LOG.information(format_args!(
+                        "Proactively handed over primary ownership of shard '{shard_id}' (epoch={new_epoch}) during graceful drain."
+                    ));
+                    self.health
+                        .handover_metrics()
+                        .record_shard(HandoverOutcome::Ok);
+                }
+                Ok(Err(err)) => {
+                    META_LOG.warning(format_args!(
+                        "Graceful shard primary handover for '{shard_id}' did not complete: {err}"
+                    ));
+                    self.health
+                        .handover_metrics()
+                        .record_shard(HandoverOutcome::Failed);
+                }
+                Err(_) => {
+                    META_LOG.warning(format_args!(
+                        "Graceful shard primary handover for '{shard_id}' timed out."
+                    ));
+                    self.health
+                        .handover_metrics()
+                        .record_shard(HandoverOutcome::Failed);
+                }
+            }
+        } else {
+            self.health
+                .handover_metrics()
+                .record_shard(HandoverOutcome::Skipped);
+        }
+
+        // 2. Transfer Raft metastore leadership to another non-draining voter.
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            self.health
+                .handover_metrics()
+                .record_raft(HandoverOutcome::Skipped);
+            return;
+        }
+        match self.service.graceful_step_down(rem).await {
+            Ok(true) => {
+                META_LOG.information(format_args!(
+                    "Proactively transferred Raft metastore leadership away from '{self_id}' during graceful drain."
+                ));
+                self.health
+                    .handover_metrics()
+                    .record_raft(HandoverOutcome::Ok);
+            }
+            Ok(false) => {
+                self.health
+                    .handover_metrics()
+                    .record_raft(HandoverOutcome::Skipped);
+            }
+            Err(err) => {
+                META_LOG.warning(format_args!(
+                    "Graceful Raft leadership step-down failed: {err}"
+                ));
+                self.health
+                    .handover_metrics()
+                    .record_raft(HandoverOutcome::Failed);
+            }
+        }
+    }
+
+    /** Blocking entry point for [`Self::graceful_handover_async`] (used by `SYSTEM DRAIN`). */
+    pub(crate) fn graceful_handover_blocking(&self, timeout: Duration) {
+        self.runtime_handle
+            .block_on(self.graceful_handover_async(timeout));
     }
     /**
      * Synchronize the local shared [`coordinator::AccessStore`] with the latest committed
@@ -2388,6 +2581,14 @@ impl MetastoreSource for MetastoreHost {
             voters_count: m.voters_count,
             learners_count: m.learners_count,
             quorum_healthy: m.quorum_healthy,
+            cluster_version: m.cluster_version.to_string(),
+            upgrade_state: m.upgrade_state.as_str().to_owned(),
+            target_cluster_version: m
+                .upgrade_state
+                .target_version()
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            mixed_versions: m.mixed_versions,
         }]
     }
 }
@@ -2470,6 +2671,14 @@ impl MetastoreAdmin for MetastoreHost {
 
     fn step_down_metastore(&self) -> Result<(), Error> {
         self.runtime_handle.block_on(self.service.step_down())
+    }
+
+    fn finalize_cluster_upgrade(
+        &self,
+        target: Option<ClusterVersion>,
+    ) -> Result<ClusterVersion, Error> {
+        self.runtime_handle
+            .block_on(self.service.finalize_cluster_upgrade(target))
     }
 }
 

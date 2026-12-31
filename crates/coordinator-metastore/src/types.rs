@@ -8,7 +8,7 @@
 
 use coordinator_catalog::access::{AccessMutation, SqlAccessState};
 use coordinator_replication::NodeRoleKind;
-use coordinator_types::ErrorCode;
+use coordinator_types::{ClusterVersion, ErrorCode};
 use openraft::raft::{
     AppendEntriesRequest, StreamAppendResult, TransferLeaderRequest, TransferLeaderResponse,
     VoteRequest, VoteResponse,
@@ -274,6 +274,99 @@ impl DdlLogEntry {
     }
 }
 
+/** Custom serde adapter for [`ClusterVersion`] so `coordinator-types` stays serde-free. */
+mod serde_cluster_version {
+    use coordinator_types::ClusterVersion;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(version: &ClusterVersion, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&version.to_string())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<ClusterVersion, D::Error> {
+        let s = String::deserialize(d)?;
+        ClusterVersion::parse_str(&s).map_err(|err| serde::de::Error::custom(err.message()))
+    }
+}
+
+/** Explicit cluster-wide rolling-upgrade state machine persisted in [`MetastoreState`]. */
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClusterUpgradeState {
+    /** All nodes operate at `active`; no unfinalized upgrade is pending. */
+    Stable {
+        #[serde(with = "serde_cluster_version")]
+        active: ClusterVersion,
+    },
+    /**
+     * One or more nodes advertise a newer compatibility version `target`, while the
+     * authoritative cluster version stays at `active` (preserving rollback safety)
+     * until `SYSTEM UPGRADE CLUSTER FINALIZE` commits.
+     */
+    Upgrading {
+        #[serde(with = "serde_cluster_version")]
+        active: ClusterVersion,
+        #[serde(with = "serde_cluster_version")]
+        target: ClusterVersion,
+    },
+}
+
+impl Default for ClusterUpgradeState {
+    fn default() -> Self {
+        Self::Stable {
+            active: ClusterVersion::default(),
+        }
+    }
+}
+
+impl ClusterUpgradeState {
+    /** Machine-readable state name for `system.metastore` and Prometheus labels. */
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Stable { .. } => "stable",
+            Self::Upgrading { .. } => "upgrading",
+        }
+    }
+
+    /** Currently active authoritative cluster version. */
+    pub const fn active_version(&self) -> ClusterVersion {
+        match self {
+            Self::Stable { active } | Self::Upgrading { active, .. } => *active,
+        }
+    }
+
+    /** Target cluster version while upgrading, or `None` when stable. */
+    pub const fn target_version(&self) -> Option<ClusterVersion> {
+        match self {
+            Self::Stable { .. } => None,
+            Self::Upgrading { target, .. } => Some(*target),
+        }
+    }
+}
+
+/** Compatibility version capability advertised by one cluster member. */
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeVersionInfo {
+    #[serde(default)]
+    pub binary_version: String,
+    #[serde(default, with = "serde_cluster_version")]
+    pub min_cluster_version: ClusterVersion,
+    #[serde(default, with = "serde_cluster_version")]
+    pub max_cluster_version: ClusterVersion,
+    #[serde(default)]
+    pub protocol_version: u32,
+}
+
+impl Default for NodeVersionInfo {
+    fn default() -> Self {
+        Self {
+            binary_version: String::new(),
+            min_cluster_version: ClusterVersion::V0_49,
+            max_cluster_version: ClusterVersion::V0_49,
+            protocol_version: 23,
+        }
+    }
+}
+
 /** Why a shard primary promotion was proposed to the Raft metastore. */
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FailoverReason {
@@ -281,6 +374,8 @@ pub enum FailoverReason {
     AutomaticTimeout,
     /** Planned operator switchover via `SYSTEM FAILOVER SHARD`. */
     ManualSwitchover,
+    /** Proactive switchover triggered by a shard primary draining for rolling restart. */
+    GracefulDrainSwitchover,
 }
 
 /** Authoritative 2PC decision persisted in the Raft metastore for a distributed transaction. */
@@ -371,6 +466,19 @@ pub enum MetaCommand {
         #[serde(default)]
         now_ms: i64,
     },
+    /** Record a node's advertised binary and cluster-compatibility version range in Raft. */
+    UpdateNodeVersion {
+        node_id: String,
+        version: NodeVersionInfo,
+    },
+    /**
+     * Atomically advance the authoritative `cluster_version` to `target` once every
+     * registered cluster member advertises `max_cluster_version >= target`.
+     */
+    FinalizeClusterUpgrade {
+        #[serde(with = "serde_cluster_version")]
+        target: ClusterVersion,
+    },
     /** Idempotent wrapper carrying a client-generated `request_id` so retries cannot double-apply. */
     Deduplicated {
         request_id: u128,
@@ -434,6 +542,19 @@ impl fmt::Display for MetaCommand {
             }
             Self::ApplyAccessChange { mutation, .. } => {
                 write!(f, "ApplyAccessChange({})", mutation.summary())
+            }
+            Self::UpdateNodeVersion { node_id, version } => {
+                write!(
+                    f,
+                    "UpdateNodeVersion(node={node_id}, bin={}, range={}..={}, proto={})",
+                    version.binary_version,
+                    version.min_cluster_version,
+                    version.max_cluster_version,
+                    version.protocol_version
+                )
+            }
+            Self::FinalizeClusterUpgrade { target } => {
+                write!(f, "FinalizeClusterUpgrade(target={target})")
             }
             Self::Deduplicated {
                 request_id,
@@ -584,6 +705,15 @@ pub struct MetastoreState {
     /** Authoritative cluster-wide SQL RBAC state replicated via Raft and LZ4 snapshots. */
     #[serde(default)]
     pub access_state: SqlAccessState,
+    /** Authoritative active cluster compatibility version governing gated features. */
+    #[serde(default, with = "serde_cluster_version")]
+    pub cluster_version: ClusterVersion,
+    /** Explicit rolling-upgrade lifecycle state (`Stable` or `Upgrading`). */
+    #[serde(default)]
+    pub upgrade_state: ClusterUpgradeState,
+    /** Per-node advertised binary and compatibility version metadata keyed by `node_id`. */
+    #[serde(default)]
+    pub node_versions: BTreeMap<String, NodeVersionInfo>,
 }
 
 impl MetastoreState {
@@ -593,6 +723,49 @@ impl MetastoreState {
     pub const MAX_DEDUP_REQUESTS: usize = 2_048;
     /** Maximum number of unsettled/recent 2PC decision records retained in metastore state. */
     pub const MAX_DTX_DECISIONS: usize = 16_384;
+
+    /** Return whether registered cluster members currently report more than one binary/max version. */
+    pub fn has_mixed_versions(&self) -> bool {
+        if self.nodes.len() <= 1 || self.node_versions.is_empty() {
+            return false;
+        }
+        let mut first: Option<(ClusterVersion, &str)> = None;
+        for node_id in self.nodes.keys() {
+            let Some(info) = self.node_versions.get(node_id) else {
+                // At least one node has not reported v0.50+ version info yet while another has.
+                return true;
+            };
+            match first {
+                None => first = Some((info.max_cluster_version, info.binary_version.as_str())),
+                Some((max_cv, bin)) => {
+                    if info.max_cluster_version != max_cv
+                        || (!bin.is_empty()
+                            && !info.binary_version.is_empty()
+                            && info.binary_version.as_str() != bin)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /** Highest `ClusterVersion` supported by every registered node in `self.nodes`, if all reported. */
+    pub fn min_supported_max_cluster_version(&self) -> Option<ClusterVersion> {
+        if self.nodes.is_empty() {
+            return Some(self.cluster_version);
+        }
+        let mut lowest: Option<ClusterVersion> = None;
+        for node_id in self.nodes.keys() {
+            let info = self.node_versions.get(node_id)?;
+            lowest = Some(match lowest {
+                None => info.max_cluster_version,
+                Some(prev) => prev.min(info.max_cluster_version),
+            });
+        }
+        lowest
+    }
 
     /** Lookup a node record by its numeric Raft ID. */
     pub fn find_node_by_raft_id(&self, raft_id: RaftNodeId) -> Option<&MetaNodeRecord> {
@@ -635,6 +808,14 @@ pub struct MetastoreConfig {
     pub snapshot_threshold_logs: u64,
     /** Timeout in milliseconds for forwarded metastore writes and leader waits. */
     pub rpc_timeout_ms: u64,
+    /**
+     * When `true`, the Raft leader automatically commits `FinalizeClusterUpgrade` once
+     * every registered cluster member runs a binary supporting the newer cluster version.
+     * Defaults to `false` to preserve a manual rollback window until the operator runs
+     * `SYSTEM UPGRADE CLUSTER FINALIZE`.
+     */
+    #[serde(default)]
+    pub auto_finalize_upgrade: bool,
 }
 
 impl Default for MetastoreConfig {
@@ -648,6 +829,7 @@ impl Default for MetastoreConfig {
             auto_failover: true,
             snapshot_threshold_logs: 1_000,
             rpc_timeout_ms: 5_000,
+            auto_finalize_upgrade: false,
         }
     }
 }
@@ -665,6 +847,21 @@ pub struct NodeHeartbeat {
     pub free_bytes: u64,
     pub total_bytes: u64,
     pub applied_catalog_version: u64,
+    /** CoordinatorDB release string advertised by this node (empty for legacy v23 heartbeats). */
+    #[serde(default)]
+    pub binary_version: String,
+    /** Oldest cluster compatibility version supported by this node's binary. */
+    #[serde(default, with = "serde_cluster_version")]
+    pub min_cluster_version: ClusterVersion,
+    /** Newest cluster compatibility version supported by this node's binary. */
+    #[serde(default, with = "serde_cluster_version")]
+    pub max_cluster_version: ClusterVersion,
+    /** Highest native wire protocol version spoken by this node. */
+    #[serde(default)]
+    pub protocol_version: u32,
+    /** Whether this node is currently draining for graceful shutdown or rolling restart. */
+    #[serde(default)]
+    pub is_draining: bool,
 }
 
 openraft::declare_raft_types!(
@@ -757,4 +954,10 @@ pub struct MetastoreMetricsSnapshot {
     pub quorum_healthy: bool,
     pub voter_ids: BTreeSet<RaftNodeId>,
     pub learner_ids: BTreeSet<RaftNodeId>,
+    /** Authoritative active cluster compatibility version. */
+    pub cluster_version: ClusterVersion,
+    /** Explicit cluster rolling-upgrade state (`stable` or `upgrading`). */
+    pub upgrade_state: ClusterUpgradeState,
+    /** Whether cluster nodes currently run mixed binary/compatibility versions. */
+    pub mixed_versions: bool,
 }

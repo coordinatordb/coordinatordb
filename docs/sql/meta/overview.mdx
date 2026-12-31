@@ -113,8 +113,8 @@ LIMIT 4;
 | `system.client_history` | Persistent interactive CLI command history (writable `ColumnStore` table). |
 | `system.query_log` | Persistent completed-query telemetry (`status`, duration, errors, I/O counters, peak memory/threads, `used_tables`, `query_settings`) stored as a `ColumnStore` table with `TTL`. |
 | `system.errors` | Error counters and last messages since server start (`system_events_show_zero_values = 1` includes zeros). |
-| `system.nodes` | Cluster nodes, shards, replicas, disk usage, epoch, metastore role, catalog version, and health. |
-| `system.metastore` | Embedded Raft metastore state: node/leader IDs, role, term, log/commit indexes, catalog/topology versions, and `quorum_healthy`. |
+| `system.nodes` | Cluster nodes, shards, replicas, disk usage, epoch, metastore role, catalog version, protocol/cluster version range, draining state, and health. |
+| `system.metastore` | Embedded Raft metastore state: node/leader IDs, role, term, log/commit indexes, catalog/topology versions, `quorum_healthy`, and rolling-upgrade state (`cluster_version`, `upgrade_state`, `target_cluster_version`, `mixed_versions`). |
 | `system.replication_status` | Primary-to-replica replication streams, epoch/LSN progress, lag, and errors. |
 
 ### Access Control (SQL RBAC)

@@ -154,6 +154,11 @@ pub struct LimitsConfig {
     pub max_group_by_memory: u64,
     /** Optional graceful shutdown drain delay in milliseconds after marking `/readyz` draining (0 disables). */
     pub shutdown_drain_ms: u64,
+    /**
+     * Maximum milliseconds spent proactively transferring Raft leadership and shard
+     * primary ownership during graceful shutdown or `SYSTEM DRAIN` (`0` disables handover).
+     */
+    pub shutdown_handover_timeout_ms: u64,
 }
 
 impl Default for LimitsConfig {
@@ -169,6 +174,7 @@ impl Default for LimitsConfig {
             max_sort_memory: engine.max_sort_memory,
             max_group_by_memory: engine.max_group_by_memory,
             shutdown_drain_ms: 0,
+            shutdown_handover_timeout_ms: 5_000,
         }
     }
 }
@@ -597,6 +603,19 @@ impl<'a, 'input> File<'a, 'input> {
                                 option,
                                 format_args!(
                                     "<shutdown_drain_ms> must be an integer between 0 and 3600000, not \"{value}\""
+                                ),
+                            )
+                        })?;
+                }
+                "shutdown_handover_timeout_ms" => {
+                    config.shutdown_handover_timeout_ms = parse_count(value)
+                        .and_then(|ms| u64::try_from(ms).ok())
+                        .filter(|&ms| ms <= 3_600_000)
+                        .ok_or_else(|| {
+                            self.invalid(
+                                option,
+                                format_args!(
+                                    "<shutdown_handover_timeout_ms> must be an integer between 0 and 3600000, not \"{value}\""
                                 ),
                             )
                         })?;
@@ -1297,6 +1316,7 @@ pub(super) mod tests {
                     io_threads: 0,
                     query_workers: 0,
                     shutdown_drain_ms: 0,
+                    shutdown_handover_timeout_ms: 5_000,
                 },
                 cache: CacheConfig {
                     part_cache_size: 64 << 20,
@@ -1357,7 +1377,13 @@ pub(super) mod tests {
                  <max_sort_memory>5</max_sort_memory>\
                  <max_group_by_memory>6</max_group_by_memory>\
                  <shutdown_drain_ms>2500</shutdown_drain_ms>\
+                 <shutdown_handover_timeout_ms>7500</shutdown_handover_timeout_ms>\
                </limits>\
+               <cluster>\
+                 <consensus>\
+                   <auto_finalize_upgrade>true</auto_finalize_upgrade>\
+                 </consensus>\
+               </cluster>\
                <metrics><collect_connections>false</collect_connections></metrics>\
                <security>\
                  <audit_log>logs/audit.jsonl</audit_log>\
@@ -1381,6 +1407,8 @@ pub(super) mod tests {
         assert_eq!(config.limits.max_sort_memory, 5);
         assert_eq!(config.limits.max_group_by_memory, 6);
         assert_eq!(config.limits.shutdown_drain_ms, 2500);
+        assert_eq!(config.limits.shutdown_handover_timeout_ms, 7500);
+        assert!(config.cluster.consensus.auto_finalize_upgrade);
         assert!(!config.metrics.collect_connections);
         assert_eq!(
             config.security,

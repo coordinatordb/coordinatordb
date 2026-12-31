@@ -761,6 +761,14 @@ impl NodeCoordinator {
         if should_force_coordinator_level2(eff) || !self.transport().supports_shuffle() {
             return self.run_explain_analyze_coordinator(local, current_db, stmt_sql, settings);
         }
+        if eff.execution_mode != DistributedExecutionMode::Dag && self.has_mixed_versions() {
+            self.record_dag_mixed_version_fallback();
+            self.log_cluster(
+                ClusterLogLevel::Warning,
+                "Multi-stage DAG EXPLAIN ANALYZE fell back to Level-2 streaming because cluster nodes are running mixed versions during rolling upgrade",
+            );
+            return self.run_explain_analyze_coordinator(local, current_db, stmt_sql, settings);
+        }
 
         match self.run_explain_analyze_dag_once(local, current_db, stmt_sql, settings, eff) {
             Ok(profile) => Ok(profile),
@@ -1352,6 +1360,14 @@ impl NodeCoordinator {
         if should_force_coordinator_level2(eff) || !self.transport().supports_shuffle() {
             return self.run_level2_stream(local, current_db, stmt_sql, settings);
         }
+        if eff.execution_mode != DistributedExecutionMode::Dag && self.has_mixed_versions() {
+            self.record_dag_mixed_version_fallback();
+            self.log_cluster(
+                ClusterLogLevel::Warning,
+                "Multi-stage DAG fell back to Level-2 streaming because cluster nodes are running mixed versions during rolling upgrade",
+            );
+            return self.run_level2_stream(local, current_db, stmt_sql, settings);
+        }
 
         let prepared =
             match self.prepare_distributed_dag(local, current_db, stmt_sql, settings, eff) {
@@ -1896,11 +1912,14 @@ fn trim_leading_columns(block: &Block, emit_columns: Option<usize>) -> Result<Bl
     block.project(Arc::new(BlockSchema::new(types)), cols)
 }
 
-/** Whether a DAG error indicates asymmetric topology / unsupported transport safe to fall back to Level 2. */
+/** Whether a DAG error indicates asymmetric topology / unsupported transport / mixed-version mismatch safe to fall back to Level 2. */
 fn is_dag_fallback_error(err: &Error) -> bool {
     matches!(
         err.error_code(),
-        ErrorCode::ConfigurationError | ErrorCode::UnsupportedFeature
+        ErrorCode::ConfigurationError
+            | ErrorCode::UnsupportedFeature
+            | ErrorCode::IncompatibleProtocolVersion
+            | ErrorCode::ClusterUpgradeBlocked
     )
 }
 

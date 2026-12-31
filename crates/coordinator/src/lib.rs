@@ -77,8 +77,9 @@ pub use coordinator_fileformat::options::{
     ArrowCompression, FormatOptions, MessagePackUuidFormat, ParquetCompression, RegexpValueFormat,
 };
 pub use coordinator_types::{
-    BitmapValue, DataType, Error, ErrorCategory, ErrorCode, ErrorQueryContext, ParamValue,
-    QueryParams, QueryResult, Result, Row, Value,
+    BitmapValue, CONTAINER_FORMAT_WINDOW, ClusterVersion, DataType, Error, ErrorCategory,
+    ErrorCode, ErrorQueryContext, FormatVersionWindow, PART_META_FORMAT_WINDOW, ParamValue,
+    QueryParams, QueryResult, Result, Row, Value, WireCapabilities,
 };
 
 use coordinator_engine::Engine;
