@@ -1463,17 +1463,58 @@ fn extract_error_query_hint(
     }
 }
 
-/** Format SQL logging metadata shared by stateless and stateful HTTP workers. */
-fn worker_log_fields(work: &RequestWork) -> (String, &'static str) {
-    let logged = match work {
-        RequestWork::Query { sql, .. } | RequestWork::Transaction { sql } => {
-            coordinator_sql::redact_sql_secrets(sql.trim_end()).into_owned()
+/** Zero-copy handle to the raw SQL text of a [`RequestWork`], only formatted on errors. */
+enum LoggedWorkSql {
+    Sql(String),
+    Insert { prefix: String, format: String },
+}
+
+impl LoggedWorkSql {
+    fn from_ref(work: &RequestWork) -> Self {
+        match work {
+            RequestWork::Query { sql, .. } | RequestWork::Transaction { sql } => {
+                Self::Sql(sql.clone())
+            }
+            RequestWork::Insert { prefix, format } => Self::Insert {
+                prefix: prefix.clone(),
+                format: format.clone(),
+            },
         }
-        RequestWork::Insert { prefix, format } => {
-            coordinator_sql::redact_sql_secrets(&format!("{prefix} FORMAT {format}")).into_owned()
+    }
+
+    fn write_on_error(&self, id: QueryId, peer: &SocketAddr, error: &Error, elapsed: Duration) {
+        if !EXECUTE_QUERY.is_enabled(Level::Error) {
+            return;
         }
-    };
-    let statement = match work {
+        match self {
+            Self::Sql(sql) => EXECUTE_QUERY.write(
+                Level::Error,
+                Some(&id),
+                format_args!(
+                    "{} (from {peer}) (in query: {}) (elapsed: {:.3} sec)",
+                    OneLine(error),
+                    OneLine(sql.trim_end()),
+                    elapsed.as_secs_f64()
+                ),
+            ),
+            Self::Insert { prefix, format } => EXECUTE_QUERY.write(
+                Level::Error,
+                Some(&id),
+                format_args!(
+                    "{} (from {peer}) (in query: {} FORMAT {}) (elapsed: {:.3} sec)",
+                    OneLine(error),
+                    OneLine(prefix),
+                    OneLine(format),
+                    elapsed.as_secs_f64()
+                ),
+            ),
+        }
+    }
+}
+
+/** Return the statement kind label for audit and query telemetry without allocating. */
+fn worker_statement_kind(work: &RequestWork) -> &'static str {
+    match work {
         RequestWork::Query {
             prefix: Some(coordinator_sql::StatementPrefix::Statement { statement, .. }),
             ..
@@ -1484,8 +1525,43 @@ fn worker_log_fields(work: &RequestWork) -> (String, &'static str) {
             .unwrap_or("Unknown"),
         RequestWork::Transaction { .. } => "Begin",
         RequestWork::Insert { .. } => "Insert",
-    };
-    (logged, statement)
+    }
+}
+
+/** Redacted SQL string for error-only `system.query_log` recording. */
+fn worker_redacted_sql(work: &RequestWork) -> String {
+    match work {
+        RequestWork::Query { sql, .. } | RequestWork::Transaction { sql } => {
+            coordinator_sql::redact_sql_secrets(sql.trim_end()).into_owned()
+        }
+        RequestWork::Insert { prefix, format } => {
+            coordinator_sql::redact_sql_secrets(&format!("{prefix} FORMAT {format}")).into_owned()
+        }
+    }
+}
+
+/** Log the incoming HTTP SQL statement at `Debug` without allocating when `Debug` is disabled. */
+fn log_worker_debug_start(work: &RequestWork, id: QueryId, peer: &SocketAddr) {
+    if !EXECUTE_QUERY.is_enabled(Level::Debug) {
+        return;
+    }
+    match work {
+        RequestWork::Query { sql, .. } | RequestWork::Transaction { sql } => EXECUTE_QUERY.write(
+            Level::Debug,
+            Some(&id),
+            format_args!("(from {peer})\n{}", KeepLines(sql.trim_end())),
+        ),
+        RequestWork::Insert { prefix, format } => EXECUTE_QUERY.write(
+            Level::Debug,
+            Some(&id),
+            format_args!("(from {peer})\n{} FORMAT {format}", KeepLines(prefix)),
+        ),
+    }
+}
+
+/** Format SQL logging metadata for error-only rejection paths outside workers. */
+fn worker_log_fields(work: &RequestWork) -> (String, &'static str) {
+    (worker_redacted_sql(work), worker_statement_kind(work))
 }
 
 /** Execute and log one stateless request, resetting the worker's reusable session first. */
@@ -1511,15 +1587,12 @@ fn run_stateless_worker(job: WorkerJob, db: &mut Connection) {
     let finished = finished.expect("worker completion is installed");
     let user = client.user.clone();
     let _query_context = ErrorQueryContext::enter(id.to_string());
-    let (logged, statement) = worker_log_fields(&work);
-    EXECUTE_QUERY.write(
-        Level::Debug,
-        Some(&id),
-        format_args!("(from {peer})\n{}", KeepLines(&logged)),
-    );
+    let statement = worker_statement_kind(&work);
+    log_worker_debug_start(&work, id, &peer);
     let started = Instant::now();
     let access: Arc<dyn coordinator::SelectAccess> = state.access.clone();
     if let Err(error) = db.reset_for_request(database.as_deref(), access) {
+        let logged = worker_redacted_sql(&work);
         state.context.record_query_log_error(
             id,
             &client,
@@ -1536,7 +1609,7 @@ fn run_stateless_worker(job: WorkerJob, db: &mut Connection) {
             &peer,
             &user,
             statement,
-            &logged,
+            &LoggedWorkSql::from_ref(&work),
             started,
             Err(error),
             None,
@@ -1545,33 +1618,41 @@ fn run_stateless_worker(job: WorkerJob, db: &mut Connection) {
     }
     db.begin_query(id, client, cancellation.clone());
     let nodes = state.nodes.as_deref();
-    let outcome = match work {
+    let (outcome, logged_sql) = match work {
         RequestWork::Query {
-            sql: _,
+            sql,
             prefix,
             read_only,
-        } => execute_query(
-            db,
-            nodes,
-            prefix,
-            &settings,
-            &query_params,
-            read_only,
-            false,
-            &output,
+        } => (
+            execute_query(
+                db,
+                nodes,
+                prefix,
+                &settings,
+                &query_params,
+                read_only,
+                false,
+                &output,
+            ),
+            LoggedWorkSql::Sql(sql),
         ),
         RequestWork::Transaction { sql } => {
-            execute_transaction(db, nodes, &sql, &settings, &query_params, false, &output)
+            let outcome =
+                execute_transaction(db, nodes, &sql, &settings, &query_params, false, &output);
+            (outcome, LoggedWorkSql::Sql(sql))
         }
-        RequestWork::Insert { prefix, format } => execute_insert(
-            db,
-            nodes,
-            &prefix,
-            &format,
-            &settings,
-            input.expect("formatted INSERT has an input channel"),
-            &cancellation,
-        ),
+        RequestWork::Insert { prefix, format } => {
+            let outcome = execute_insert(
+                db,
+                nodes,
+                &prefix,
+                &format,
+                &settings,
+                input.expect("formatted INSERT has an input channel"),
+                &cancellation,
+            );
+            (outcome, LoggedWorkSql::Insert { prefix, format })
+        }
     };
     let outcome = match outcome {
         Err(error) if cancellation.is_cancelled() && error.error_code() == ErrorCode::IoError => {
@@ -1587,7 +1668,15 @@ fn run_stateless_worker(job: WorkerJob, db: &mut Connection) {
     drop(_permit);
     drop(finished);
     send_outcome(
-        &output, id, &peer, &user, statement, &logged, started, outcome, None,
+        &output,
+        id,
+        &peer,
+        &user,
+        statement,
+        &logged_sql,
+        started,
+        outcome,
+        None,
     );
 }
 
@@ -1614,12 +1703,8 @@ fn run_stateful_worker(job: WorkerJob, reservation: SessionReservation) {
     let finished = finished.expect("worker completion is installed");
     let user = client.user.clone();
     let _query_context = ErrorQueryContext::enter(id.to_string());
-    let (logged, statement) = worker_log_fields(&work);
-    EXECUTE_QUERY.write(
-        Level::Debug,
-        Some(&id),
-        format_args!("(from {peer})\n{}", KeepLines(&logged)),
-    );
+    let statement = worker_statement_kind(&work);
+    log_worker_debug_start(&work, id, &peer);
     let started = Instant::now();
     let access: Arc<dyn coordinator::SelectAccess> = state.access.clone();
     let mut session = match state
@@ -1628,6 +1713,7 @@ fn run_stateful_worker(job: WorkerJob, reservation: SessionReservation) {
     {
         Ok(session) => session,
         Err(error) => {
+            let logged = worker_redacted_sql(&work);
             state.context.record_query_log_error(
                 id,
                 &client,
@@ -1645,7 +1731,7 @@ fn run_stateful_worker(job: WorkerJob, reservation: SessionReservation) {
                 &peer,
                 &user,
                 statement,
-                &logged,
+                &LoggedWorkSql::from_ref(&work),
                 started,
                 Err(error),
                 None,
@@ -1655,39 +1741,48 @@ fn run_stateful_worker(job: WorkerJob, reservation: SessionReservation) {
     };
     session.begin_query(id, client, cancellation.clone());
     let nodes = state.nodes.as_deref();
-    let outcome = match work {
+    let (outcome, logged_sql) = match work {
         RequestWork::Query {
-            sql: _,
+            sql,
             prefix,
             read_only,
-        } => execute_query(
-            &mut session,
-            nodes,
-            prefix,
-            &settings,
-            &query_params,
-            read_only,
-            true,
-            &output,
+        } => (
+            execute_query(
+                &mut session,
+                nodes,
+                prefix,
+                &settings,
+                &query_params,
+                read_only,
+                true,
+                &output,
+            ),
+            LoggedWorkSql::Sql(sql),
         ),
-        RequestWork::Transaction { sql } => execute_transaction(
-            &mut session,
-            nodes,
-            &sql,
-            &settings,
-            &query_params,
-            true,
-            &output,
-        ),
-        RequestWork::Insert { prefix, format } => execute_insert(
-            &mut session,
-            nodes,
-            &prefix,
-            &format,
-            &settings,
-            input.expect("formatted INSERT has an input channel"),
-            &cancellation,
-        ),
+        RequestWork::Transaction { sql } => {
+            let outcome = execute_transaction(
+                &mut session,
+                nodes,
+                &sql,
+                &settings,
+                &query_params,
+                true,
+                &output,
+            );
+            (outcome, LoggedWorkSql::Sql(sql))
+        }
+        RequestWork::Insert { prefix, format } => {
+            let outcome = execute_insert(
+                &mut session,
+                nodes,
+                &prefix,
+                &format,
+                &settings,
+                input.expect("formatted INSERT has an input channel"),
+                &cancellation,
+            );
+            (outcome, LoggedWorkSql::Insert { prefix, format })
+        }
     };
     let outcome = match outcome {
         Err(error) if cancellation.is_cancelled() && error.error_code() == ErrorCode::IoError => {
@@ -1709,7 +1804,7 @@ fn run_stateful_worker(job: WorkerJob, reservation: SessionReservation) {
         &peer,
         &user,
         statement,
-        &logged,
+        &logged_sql,
         started,
         outcome,
         Some(in_transaction),
@@ -2421,7 +2516,7 @@ fn send_outcome(
     peer: &SocketAddr,
     user: &str,
     statement: &str,
-    logged: &str,
+    logged: &LoggedWorkSql,
     started: Instant,
     outcome: coordinator::Result<WorkerSuccess>,
     in_transaction: Option<bool>,
@@ -2443,14 +2538,16 @@ fn send_outcome(
     );
     match outcome {
         Ok(success) => {
-            EXECUTE_QUERY.write(
-                Level::Debug,
-                Some(&id),
-                format_args!(
-                    "Query finished: {} (from {peer})",
-                    summary(success.rows, elapsed)
-                ),
-            );
+            if EXECUTE_QUERY.is_enabled(Level::Debug) {
+                EXECUTE_QUERY.write(
+                    Level::Debug,
+                    Some(&id),
+                    format_args!(
+                        "Query finished: {} (from {peer})",
+                        summary(success.rows, elapsed)
+                    ),
+                );
+            }
             let _ = output.blocking_send(OutputEvent::Finished {
                 content_type: success.content_type,
                 tail: success.tail,
@@ -2458,16 +2555,7 @@ fn send_outcome(
             });
         }
         Err(error) => {
-            EXECUTE_QUERY.write(
-                Level::Error,
-                Some(&id),
-                format_args!(
-                    "{} (from {peer}) (in query: {}) (elapsed: {:.3} sec)",
-                    OneLine(&error),
-                    OneLine(logged),
-                    elapsed.as_secs_f64()
-                ),
-            );
+            logged.write_on_error(id, peer, &error, elapsed);
             let _ = output.blocking_send(OutputEvent::Failed {
                 error,
                 in_transaction,

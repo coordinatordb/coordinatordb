@@ -257,18 +257,30 @@
   </cluster>
   -->
 
-  <!-- File logging and rotation. Relative paths start in this file's directory. -->
+  <!-- Server logging (stderr and rotating files). Relative paths start in this file's directory. -->
   <logger>
-      <!-- Possible levels and the events written to the files:
-          none: no file events.
+      <!-- Minimum severity written to log files and, unless <console_level> overrides it,
+          to stderr:
+          none: disable file and stderr logging.
           fatal: Fatal only.
           error: Error and Fatal.
           warning: Warning, Error, and Fatal.
           information: Information, Warning, Error, and Fatal.
           debug: Debug, Information, Warning, Error, and Fatal (default).
-          Omitting level uses debug.
-          Console messages and the structured query journal are independent. -->
+          Omitting level uses debug. -->
       <level>debug</level>
+
+      <!-- Optional override for stderr only (same values as <level>).
+          When omitted, stderr inherits <level>. For example, keep debug in files
+          while limiting stderr to warnings, or set none to silence stderr:
+      <console_level>information</console_level>
+      -->
+
+      <!-- Record encoding for both stderr and log files:
+          text: human-readable lines with local timestamps (default).
+          json: one compact JSON object per line with UTC RFC 3339 and nanosecond timestamps
+                (recommended for Docker, Kubernetes, Loki, ELK, and Datadog). -->
+      <format>text</format>
 
       <!-- General diagnostic destination. Parent directories are created as needed.
           Must differ from errorlog and its numbered archives. -->

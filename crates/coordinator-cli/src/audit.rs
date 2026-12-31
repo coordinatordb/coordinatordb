@@ -2,7 +2,7 @@
 
 use crate::CliResult;
 use crate::config::SecurityConfig;
-use crate::log::{Destination, QueryId, resolve_path};
+use crate::log::{Destination, QueryId, resolve_path, write_json_str};
 use coordinator::ErrorCode;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -168,13 +168,13 @@ fn format_query_record(
         line,
         "{{\"timestamp_ns\":{timestamp},\"query_id\":\"{id}\",\"interface\":"
     );
-    quoted(&mut line, interface);
+    write_json_str(&mut line, interface);
     line.push_str(",\"user\":");
-    quoted(&mut line, user);
+    write_json_str(&mut line, user);
     line.push_str(",\"peer\":");
-    quoted(&mut line, peer);
+    write_json_str(&mut line, peer);
     line.push_str(",\"statement\":");
-    quoted(&mut line, statement);
+    write_json_str(&mut line, statement);
     let _ = write!(
         line,
         ",\"success\":{success},\"elapsed_ms\":{:.3}",
@@ -182,7 +182,7 @@ fn format_query_record(
     );
     if let Some(error) = error {
         line.push_str(",\"error_code\":");
-        quoted(&mut line, error.name());
+        write_json_str(&mut line, error.name());
     }
     line.push_str("}\n");
     line
@@ -206,38 +206,18 @@ fn format_authentication_record(
         line,
         "{{\"timestamp_ns\":{timestamp},\"event\":\"authentication\",\"interface\":"
     );
-    quoted(&mut line, interface);
+    write_json_str(&mut line, interface);
     line.push_str(",\"user\":");
-    quoted(&mut line, user);
+    write_json_str(&mut line, user);
     line.push_str(",\"peer\":");
-    quoted(&mut line, peer);
+    write_json_str(&mut line, peer);
     let _ = write!(line, ",\"success\":{success}");
     if let Some(error) = error {
         line.push_str(",\"error_code\":");
-        quoted(&mut line, error.name());
+        write_json_str(&mut line, error.name());
     }
     line.push_str("}\n");
     line
-}
-
-/** Append one JSON string, escaping every control character and preserving UTF-8. */
-fn quoted(out: &mut String, value: &str) {
-    out.push('"');
-    for character in value.chars() {
-        match character {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            character if character <= '\u{1f}' => {
-                // Writing to a `String` cannot fail.
-                let _ = write!(out, "\\u{:04x}", character as u32);
-            }
-            character => out.push(character),
-        }
-    }
-    out.push('"');
 }
 
 #[cfg(test)]

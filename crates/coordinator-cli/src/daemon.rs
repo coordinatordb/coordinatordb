@@ -518,13 +518,13 @@ impl ResolvedTarget {
     }
 
     /**
-     * Fallback stderr log path for background launches when file logging is enabled
-     * (`<logger><level>` is not `none`) and `<logger><log>` is omitted.
+     * Fallback stderr log path for background launches when console logging is
+     * enabled and `<logger><log>` is omitted.
      */
     pub(crate) fn fallback_log_file(&self) -> Option<PathBuf> {
         let defaults = Config::default();
         let logger = self.config.as_ref().map_or(&defaults.logger, |c| &c.logger);
-        if logger.level.is_some() && logger.log.is_none() {
+        if logger.effective_console_level().is_some() && logger.log.is_none() {
             Some(self.data_dir.join(DEFAULT_LOG_FILE))
         } else {
             None
@@ -535,10 +535,10 @@ impl ResolvedTarget {
     pub(crate) fn effective_log_file(&self) -> Option<PathBuf> {
         let defaults = Config::default();
         let logger = self.config.as_ref().map_or(&defaults.logger, |c| &c.logger);
-        if logger.level.is_none() {
-            None
-        } else {
+        if logger.level.is_some() {
             logger.log.clone().or_else(|| self.fallback_log_file())
+        } else {
+            self.fallback_log_file()
         }
     }
 }

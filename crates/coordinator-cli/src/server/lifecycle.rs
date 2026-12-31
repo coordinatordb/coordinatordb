@@ -187,9 +187,7 @@ pub fn serve(
         let defaults = config::Config::default();
         let values = target.config.as_ref().unwrap_or(&defaults);
         validate_log_paths(&values.logger, &values.security)?;
-        if let Some(config) = &target.config {
-            log::init(&config.logger)?;
-        }
+        log::init(&values.logger)?;
         crate::audit::init(&values.security)?;
         Ok(target)
     })();
