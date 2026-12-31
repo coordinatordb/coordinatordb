@@ -97,6 +97,7 @@ mod console;
 mod daemon;
 mod dtx_participant;
 mod error_line;
+mod health;
 mod help;
 mod history;
 mod http;

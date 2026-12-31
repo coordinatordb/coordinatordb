@@ -15,7 +15,7 @@ pub const HELP: &str = "Usage:
                        [--no-watchdog | --watchdog-interval SECONDS --watchdog-failures COUNT]
   coordinatordb stop [--path PATH] [--config PATH] [--timeout SECONDS] [--force]
   coordinatordb status [--path PATH] [--config PATH]
-  coordinatordb ping [--url URL | --addr HOST:PORT [--tcp] | [-h HOST] [-p PORT] [--tcp] | --config PATH [--tcp]] [--timeout SECONDS]
+  coordinatordb ping [--live | --ready] [--url URL | --addr HOST:PORT [--tcp] | [-h HOST] [-p PORT] [--tcp] | --config PATH [--tcp]] [--timeout SECONDS]
   coordinatordb backup [--path PATH] [--config PATH] --to DIRECTORY
                         [--remote-prefix PREFIX] [--remote-connection NAME]
                         [--base-backup DIRECTORY]
@@ -33,6 +33,8 @@ Options:
   --addr HOST:PORT            Native listen address for serve/start (port 0 picks a free port),
                               or target HOST:PORT for ping (port 1..=65535)
   --url URL                   Plain http:// URL for ping (default http://127.0.0.1:24702/ping)
+  --live                      Probe HTTP liveness endpoint (/livez) in ping
+  --ready                     Probe HTTP readiness endpoint (/readyz) in ping
   --path PATH                 Target directory for init, or database directory for server/backup/restore commands
   --force                     Overwrite existing files in init, or send SIGKILL in stop (immediately, or after --timeout)
   --timeout SECONDS           Readiness timeout for start (default 60), graceful shutdown wait for stop (default 30),
@@ -96,6 +98,29 @@ pub struct ConsoleOptions {
     pub settings: Vec<coordinator_sql::Setting>,
 }
 
+/** HTTP health endpoint selected by `coordinatordb ping`. */
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PingProbe {
+    /** Legacy health endpoint (`/ping`). */
+    #[default]
+    Ping,
+    /** Liveness endpoint (`/livez`). */
+    Live,
+    /** Readiness endpoint (`/readyz`). */
+    Ready,
+}
+
+impl PingProbe {
+    /** HTTP request path associated with this probe mode. */
+    pub const fn path(self) -> &'static str {
+        match self {
+            Self::Ping => "/ping",
+            Self::Live => "/livez",
+            Self::Ready => "/readyz",
+        }
+    }
+}
+
 /** Target endpoint resolved by `coordinatordb ping`. */
 #[derive(Debug, PartialEq, Eq)]
 pub enum PingTarget {
@@ -104,7 +129,11 @@ pub enum PingTarget {
     /** Raw TCP `host:port` endpoint probed with a TCP connect handshake. */
     TcpAddr(String),
     /** Server XML configuration whose HTTP or native TCP endpoint is auto-detected. */
-    Config { path: PathBuf, force_tcp: bool },
+    Config {
+        path: PathBuf,
+        force_tcp: bool,
+        probe: PingProbe,
+    },
 }
 
 /**
@@ -311,6 +340,8 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
     let mut port = None;
     let mut ping_url = None;
     let mut ping_tcp = false;
+    let mut ping_live = false;
+    let mut ping_ready = false;
     let mut db = None;
     let mut force = false;
     let mut timeout = None;
@@ -410,6 +441,8 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
             }
             Some("--tcp") if is_client_mode => {}
             Some("--tcp") if mode == Mode::Ping => ping_tcp = true,
+            Some("--live") if mode == Mode::Ping => ping_live = true,
+            Some("--ready") if mode == Mode::Ping => ping_ready = true,
             Some("--ask-password") if is_client_mode => ask_password = true,
             Some("--path") if !is_client_mode && mode != Mode::Ping => {
                 db = Some(PathBuf::from(
@@ -727,6 +760,28 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
         },
         Mode::Status => Command::Status { db, config },
         Mode::Ping => {
+            if ping_live && ping_ready {
+                return Err(usage("--live cannot be combined with --ready", false));
+            }
+            let probe = if ping_live {
+                PingProbe::Live
+            } else if ping_ready {
+                PingProbe::Ready
+            } else {
+                PingProbe::Ping
+            };
+            if probe != PingProbe::Ping && ping_tcp {
+                return Err(usage(
+                    "--live and --ready cannot be combined with --tcp",
+                    false,
+                ));
+            }
+            if probe != PingProbe::Ping && ping_url.is_some() {
+                return Err(usage(
+                    "--live and --ready cannot be combined with --url",
+                    false,
+                ));
+            }
             if ping_url.is_some()
                 && (addr.is_some()
                     || host.is_some()
@@ -751,18 +806,20 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
                     false,
                 ));
             }
+            let probe_path = probe.path();
             let target = if let Some(url) = ping_url {
                 PingTarget::HttpUrl(url)
             } else if let Some(path) = config {
                 PingTarget::Config {
                     path,
                     force_tcp: ping_tcp,
+                    probe,
                 }
             } else if let Some(host_port) = addr {
                 if ping_tcp {
                     PingTarget::TcpAddr(host_port)
                 } else {
-                    let constructed = format!("http://{host_port}/ping");
+                    let constructed = format!("http://{host_port}{probe_path}");
                     let validated =
                         validate_ping_url(&constructed).map_err(|error| UsageError {
                             error,
@@ -781,7 +838,7 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
                         host.as_deref().unwrap_or(DEFAULT_HOST),
                         port.unwrap_or(DEFAULT_HTTP_PORT),
                     );
-                    let constructed = format!("http://{host_port}/ping");
+                    let constructed = format!("http://{host_port}{probe_path}");
                     let validated =
                         validate_ping_url(&constructed).map_err(|error| UsageError {
                             error,
@@ -792,7 +849,9 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
             } else if ping_tcp {
                 PingTarget::TcpAddr(format!("{DEFAULT_HOST}:{DEFAULT_PORT}"))
             } else {
-                PingTarget::HttpUrl(format!("http://{DEFAULT_HOST}:{DEFAULT_HTTP_PORT}/ping"))
+                PingTarget::HttpUrl(format!(
+                    "http://{DEFAULT_HOST}:{DEFAULT_HTTP_PORT}{probe_path}"
+                ))
             };
             Command::Ping {
                 target,
@@ -1477,12 +1536,73 @@ mod tests {
                 target: PingTarget::Config {
                     ref path,
                     force_tcp: true,
+                    probe: PingProbe::Ping,
+                },
+                timeout_secs: 5,
+            } if path == Path::new("/etc/coordinatordb/config.xml")
+        ));
+
+        let cmd = parse_args(["ping", "--live"].into_iter().map(OsString::from)).unwrap();
+        assert!(matches!(
+            cmd,
+            Command::Ping {
+                target: PingTarget::HttpUrl(ref url),
+                timeout_secs: 5,
+            } if url == "http://127.0.0.1:24702/livez"
+        ));
+
+        let cmd = parse_args(
+            [
+                "ping",
+                "--ready",
+                "-h",
+                "::1",
+                "-p",
+                "25002",
+                "--timeout",
+                "3",
+            ]
+            .into_iter()
+            .map(OsString::from),
+        )
+        .unwrap();
+        assert!(matches!(
+            cmd,
+            Command::Ping {
+                target: PingTarget::HttpUrl(ref url),
+                timeout_secs: 3,
+            } if url == "http://[::1]:25002/readyz"
+        ));
+
+        let cmd = parse_args(
+            [
+                "ping",
+                "--ready",
+                "--config",
+                "/etc/coordinatordb/config.xml",
+            ]
+            .into_iter()
+            .map(OsString::from),
+        )
+        .unwrap();
+        assert!(matches!(
+            cmd,
+            Command::Ping {
+                target: PingTarget::Config {
+                    ref path,
+                    force_tcp: false,
+                    probe: PingProbe::Ready,
                 },
                 timeout_secs: 5,
             } if path == Path::new("/etc/coordinatordb/config.xml")
         ));
 
         for invalid in [
+            &["ping", "--live", "--ready"][..],
+            &["ping", "--live", "--tcp"][..],
+            &["ping", "--ready", "--tcp"][..],
+            &["ping", "--live", "--url", "http://127.0.0.1:24702/livez"][..],
+            &["ping", "--ready", "--url", "http://127.0.0.1:24702/readyz"][..],
             &["ping", "--url", "https://127.0.0.1:24702/ping"][..],
             &["ping", "--url", "http://user:pw@127.0.0.1:24702/ping"][..],
             &["ping", "--url", "http://127.0.0.1:24702/ping#frag"][..],

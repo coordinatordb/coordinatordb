@@ -79,7 +79,7 @@ VOLUME ["/var/lib/coordinatordb"]
 EXPOSE 24700
 
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
-    CMD ["/usr/local/bin/coordinatordb", "ping", "--config", "/etc/coordinatordb/config.xml", "--timeout", "3"]
+    CMD ["/usr/local/bin/coordinatordb", "ping", "--ready", "--config", "/etc/coordinatordb/config.xml", "--timeout", "3"]
 
 ENTRYPOINT ["/usr/local/bin/coordinatordb"]
 CMD ["serve", "--config", "/etc/coordinatordb/config.xml"]

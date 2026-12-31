@@ -1088,3 +1088,102 @@ fn http_session_close_expiry_ownership_and_state_persistence() {
         "0\n"
     );
 }
+
+#[test]
+fn http_health_probes_report_livez_and_readyz_and_support_head() {
+    let server = Server::new();
+    for path in ["/livez", "/readyz", "/ping"] {
+        let get = http(&server.http_address, "GET", path, None);
+        assert_eq!(get.status, 200, "GET {path}");
+        assert_eq!(get.text(), "Ok.\n", "GET {path}");
+        assert_eq!(
+            get.headers.get("cache-control").map(String::as_str),
+            Some("no-store"),
+            "GET {path}"
+        );
+        assert!(
+            !get.headers.contains_key("access-control-allow-origin"),
+            "GET {path}"
+        );
+
+        let head = http(&server.http_address, "HEAD", path, None);
+        assert_eq!(head.status, 200, "HEAD {path}");
+        assert!(head.body.is_empty(), "HEAD {path}");
+        assert_eq!(
+            head.headers.get("cache-control").map(String::as_str),
+            Some("no-store"),
+            "HEAD {path}"
+        );
+    }
+
+    let live_out = run(
+        BINARY.as_ref(),
+        &["ping", "--live", "--addr", &server.http_address],
+        "",
+    );
+    assert!(live_out.status.success(), "{live_out:?}");
+    assert_eq!(String::from_utf8_lossy(&live_out.stdout), "Ok.\n");
+
+    let ready_out = run(
+        BINARY.as_ref(),
+        &["ping", "--ready", "--addr", &server.http_address],
+        "",
+    );
+    assert!(ready_out.status.success(), "{ready_out:?}");
+    assert_eq!(String::from_utf8_lossy(&ready_out.stdout), "Ok.\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn http_readiness_fails_closed_during_shutdown_drain_while_liveness_stays_ok() {
+    let mut server = Server::with_config(
+        "<coordinator>\
+           <http><port>0</port></http>\
+           <limits><shutdown_drain_ms>2500</shutdown_drain_ms></limits>\
+         </coordinator>",
+    );
+    assert_eq!(
+        http(&server.http_address, "GET", "/livez", None).status,
+        200
+    );
+    assert_eq!(
+        http(&server.http_address, "GET", "/readyz", None).status,
+        200
+    );
+
+    let pid = server.child.as_ref().expect("running server child").id();
+    // SAFETY: `pid` is the live child process spawned by `Server::with_config`.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(rc, 0, "SIGTERM delivery failed");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_draining = false;
+    while Instant::now() < deadline {
+        let ready = http(&server.http_address, "GET", "/readyz", None);
+        if ready.status == 503 {
+            assert_eq!(ready.text(), "Not ready: draining\n");
+            let ping = http(&server.http_address, "GET", "/ping", None);
+            assert_eq!(ping.status, 503);
+            assert_eq!(ping.text(), "Not ready: draining\n");
+            let live = http(&server.http_address, "GET", "/livez", None);
+            assert_eq!(live.status, 200);
+            assert_eq!(live.text(), "Ok.\n");
+            saw_draining = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        saw_draining,
+        "expected /readyz to report 503 draining while /livez stayed 200"
+    );
+
+    let status = server
+        .child
+        .as_mut()
+        .expect("server child")
+        .wait()
+        .expect("wait for draining server exit");
+    assert!(status.success(), "server exited abnormally: {status:?}");
+    server.child = None;
+}

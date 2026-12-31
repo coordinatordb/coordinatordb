@@ -30,7 +30,7 @@ services:
       # Optional: mount a custom configuration file:
       # - ./config.xml:/etc/coordinatordb/config.xml:ro
     healthcheck:
-      test: ["CMD", "/usr/local/bin/coordinatordb", "ping", "--config", "/etc/coordinatordb/config.xml", "--timeout", "3"]
+      test: ["CMD", "/usr/local/bin/coordinatordb", "ping", "--ready", "--config", "/etc/coordinatordb/config.xml", "--timeout", "3"]
       interval: 15s
       timeout: 3s
       retries: 3

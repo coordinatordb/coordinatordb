@@ -128,6 +128,7 @@ All exported metrics use the `coordinatordb_` prefix.
 | `coordinatordb_build_info` | Gauge | `version`, `os`, `arch` | Build and platform metadata (constant value `1`). |
 | `coordinatordb_start_time_seconds` | Gauge | — | Unix timestamp (seconds) when the server process started. |
 | `coordinatordb_uptime_seconds` | Gauge | — | Elapsed seconds since server startup. |
+| `coordinatordb_server_ready` | Gauge | — | Whether the server currently passes readiness checks (`1`) or is starting, draining, or degraded (`0`). |
 
 ### 2. OS Process Resources
 

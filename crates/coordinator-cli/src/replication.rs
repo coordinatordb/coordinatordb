@@ -500,6 +500,37 @@ impl ReplicationService {
         }
     }
 
+    /** Lightweight in-memory local replication state for `/readyz` probes. */
+    pub(crate) fn readiness_state(&self) -> ReplicationState {
+        let role = *self.role.read().unwrap_or_else(PoisonError::into_inner);
+        match role {
+            NodeRoleKind::Primary => {
+                if let Some(log) = self
+                    .primary_log
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
+                {
+                    if log.is_fenced() {
+                        ReplicationState::Fenced
+                    } else if self.paused.load(Ordering::Acquire) {
+                        ReplicationState::Paused
+                    } else {
+                        ReplicationState::Primary
+                    }
+                } else {
+                    ReplicationState::Standalone
+                }
+            }
+            NodeRoleKind::Replica => {
+                self.receiver_metrics
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .state
+            }
+        }
+    }
+
     /** Current local metrics `(readonly, epoch, applied_lsn, lag_ms, state)` for `REQUEST_NODE_STATUS`. */
     pub(crate) fn local_status_metrics(&self) -> (bool, u64, u64, u64, String) {
         let role = *self.role.read().unwrap_or_else(PoisonError::into_inner);

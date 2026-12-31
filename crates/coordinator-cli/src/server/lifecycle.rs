@@ -11,6 +11,7 @@ use crate::cluster_transport::{
 use crate::connections::{Connections, unix_seconds};
 use crate::dtx_participant::{ParticipantTxHub, reconcile_in_doubt_on_startup};
 use crate::error_line::OneLine;
+use crate::health::ServerHealth;
 use crate::http::HttpServer;
 use crate::init::CONFIG_FILE;
 use crate::metastore::MetastoreHost;
@@ -18,7 +19,7 @@ use crate::playground::PlaygroundManager;
 use crate::prometheus::{PrometheusServer, PrometheusState};
 use crate::protocol::binary_size;
 use crate::replication::ReplicationService;
-use crate::runtime::ServerRuntime;
+use crate::runtime::{IoRuntime, ServerRuntime};
 use crate::{CliResult, PRODUCT, VERSION, bootstrap, config, log, system};
 use coordinator::{
     Connection, DistributedTransactionSource, EngineConfig, Error, ErrorCode, NodeSource,
@@ -244,6 +245,7 @@ pub fn serve(
         &values.cluster,
         values.limits.io_threads,
         values.limits.query_workers,
+        values.limits.shutdown_drain_ms,
         target.config_path.as_deref(),
         &mut ready,
     ) {
@@ -390,6 +392,7 @@ fn listen(
     nodes_config: &ClusterConfig,
     configured_io_threads: usize,
     configured_query_workers: usize,
+    shutdown_drain_ms: u64,
     config_path: Option<&Path>,
     ready: &mut Option<crate::daemon::ReadyNotifier>,
 ) -> CliResult<()> {
@@ -444,6 +447,17 @@ fn listen(
         .transpose()?;
     let prometheus_listener = bind_prometheus(prometheus, http_address, native_address)?;
     let prometheus_address = prometheus_listener.as_ref().map(|(_, bound)| *bound);
+    let health = Arc::new(ServerHealth::new());
+    let io_runtime = IoRuntime::start(configured_io_threads)?;
+    let mut http_server = match http_listener {
+        Some(listener) => Some(HttpServer::start_listening(
+            &io_runtime.handle(),
+            listener,
+            Arc::clone(&health),
+            http.playground.enabled,
+        )?),
+        None => None,
+    };
     let auth_counters = Arc::new(ServerAuthCounters::default());
     let admin_bootstrap = bootstrap::AdminBootstrap::from_env()?;
     let cannot_open =
@@ -508,7 +522,7 @@ fn listen(
     if let Some(summary) = format_storage_disks(&engine.storage) {
         APPLICATION.information(format_args!("{summary}"));
     }
-    let runtime = ServerRuntime::start(&context, configured_io_threads, configured_query_workers)?;
+    let runtime = ServerRuntime::from_io(io_runtime, &context, configured_query_workers)?;
     APPLICATION.information(format_args!(
         "Async I/O runtime ready: {} I/O thread(s), {} SQL worker thread(s).",
         runtime.io_threads(),
@@ -646,10 +660,9 @@ fn listen(
         native_tls.as_ref().and_then(|_| tls.certificate.clone()),
         http.playground.max_upload_size,
     )?;
-    let _http_server = match http_listener {
-        Some(listener) => Some(HttpServer::start(
+    if let Some(server) = http_server.as_mut() {
+        server.activate(
             &runtime.handle(),
-            listener,
             Arc::clone(&context),
             Arc::clone(&access),
             metastore.clone(),
@@ -659,11 +672,9 @@ fn listen(
             runtime.workers(),
             nodes.clone(),
             Arc::clone(&playground),
-            http.playground.enabled,
             http.sessions.clone(),
-        )?),
-        None => None,
-    };
+        );
+    }
     let _prometheus_server = match prometheus_listener {
         Some((prom_listener, _)) => Some(PrometheusServer::start(
             &runtime.handle(),
@@ -671,12 +682,13 @@ fn listen(
             Arc::new(PrometheusState {
                 context: Arc::clone(&context),
                 access: Arc::clone(&access),
+                health: Arc::clone(&health),
                 metastore: metastore.clone(),
                 connections: Arc::clone(&connections),
                 admission: admission.clone(),
                 auth_counters: Arc::clone(&auth_counters),
                 workers: runtime.workers(),
-                http_sessions: _http_server.as_ref().map(HttpServer::sessions),
+                http_sessions: http_server.as_ref().and_then(HttpServer::sessions),
                 path: prometheus.path.clone(),
                 require_auth: prometheus.require_auth,
                 include_tables: prometheus.include_tables,
@@ -751,6 +763,7 @@ fn listen(
             ));
         }
     }
+    health.mark_ready(metastore.clone(), replication.clone());
     APPLICATION.information(format_args!("Ready for connections."));
     let mut heartbeat = ready
         .take()
@@ -759,6 +772,7 @@ fn listen(
     let workers = runtime.workers();
     let dtx_hub_shutdown = Arc::clone(&dtx_hub);
     let mut metastore_shutdown = metastore.clone();
+    let health_for_loop = Arc::clone(&health);
     runtime.block_on(async move {
         let shutdown = shutdown_signal();
         tokio::pin!(shutdown);
@@ -772,6 +786,7 @@ fn listen(
         loop {
             let (stream, peer_address) = tokio::select! {
                 signal = &mut shutdown => {
+                    health_for_loop.begin_draining();
                     APPLICATION.information(format_args!(
                         "Received {signal}; shutting down."
                     ));
@@ -853,12 +868,29 @@ fn listen(
                 TCP_SERVER.information(format_args!("(from {peer}) Client disconnected."));
             });
         }
+        // Stop accepting new native TCP connections while `/readyz` reports `503 draining`.
+        drop(async_listener);
+        if shutdown_drain_ms > 0 {
+            APPLICATION.information(format_args!(
+                "Draining readiness probes for {shutdown_drain_ms} ms before closing listeners."
+            ));
+            let drain = tokio::time::sleep(std::time::Duration::from_millis(shutdown_drain_ms));
+            let second_signal = shutdown_signal();
+            tokio::select! {
+                _ = drain => {}
+                signal = second_signal => {
+                    APPLICATION.information(format_args!(
+                        "Received second {signal}; ending drain wait early."
+                    ));
+                }
+            }
+        }
     });
 
     // Explicit shutdown order: stop HTTP, Prometheus, and async I/O/query workers first, drain any
     // pending async insert buckets while the engine is still open, then flush WALs and
     // release `system-head.cdb` via `_owner`, and unlink/unlock `coordinatordb.pid` last.
-    drop(_http_server);
+    drop(http_server);
     drop(_prometheus_server);
     dtx_hub_shutdown.set_metastore(None);
     if let Some(host) = metastore_shutdown.take() {

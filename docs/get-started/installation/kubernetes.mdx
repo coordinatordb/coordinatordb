@@ -69,6 +69,23 @@ kubectl exec -n coordinatordb coordinatordb-0 -c coordinatordb -- \
   coordinatordb --query "SELECT shard_id, node_id, address, role, is_alive, metastore_role FROM system.nodes ORDER BY node_id"
 ```
 
+## Liveness and Readiness Probes
+
+Because the HTTP interface binds to loopback (`127.0.0.1:24702`) inside the distroless container, use `coordinatordb ping --live` and `coordinatordb ping --ready` for Kubernetes probes (and configure `<limits><shutdown_drain_ms>` so pods fail readiness before closing connections during rolling updates):
+
+```yaml
+livenessProbe:
+  exec:
+    command: ["/usr/local/bin/coordinatordb", "ping", "--live", "--config", "/etc/coordinatordb/config.xml", "--timeout", "3"]
+  periodSeconds: 10
+readinessProbe:
+  exec:
+    command: ["/usr/local/bin/coordinatordb", "ping", "--ready", "--config", "/etc/coordinatordb/config.xml", "--timeout", "3"]
+  periodSeconds: 5
+```
+
+`/livez` returns `200 OK` while recovering or draining, whereas `/readyz` returns `503 Service Unavailable` until storage recovery finishes and Raft quorum / replication checks are healthy.
+
 ## Upgrade and Uninstall
 
 ```bash
