@@ -16,8 +16,8 @@ coordinator-fileformat = { path = "../coordinator-fileformat" }
 coordinator-columns = { path = "../coordinator-columns" }
 coordinator-arrow = { path = "../coordinator-arrow" }
 unicode-width = { version = "0.2.2", default-features = false }
-tempfile = "=3.27.0"
-itoa = "1"
+tempfile = { workspace = true }
+itoa = { workspace = true }
 ryu = "1"
 # Pure-Rust Excel XLSX output writer.
 rust_xlsxwriter = { version = "0.102", default-features = false }

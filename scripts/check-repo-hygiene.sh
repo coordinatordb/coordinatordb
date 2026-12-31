@@ -8,10 +8,12 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 python3 - "$repo_root" <<'PY'
 from __future__ import annotations
 
+import collections
 import pathlib
 import re
 import subprocess
 import sys
+import tomllib
 
 root = pathlib.Path(sys.argv[1])
 errors: list[str] = []
@@ -212,7 +214,50 @@ for rel in doc_files:
             if not resolved.exists():
                 fail(f"{rel}:{lineno}: broken relative link {href!r}")
 
-# 5. Ensure no local logs, database files, OS junk, or secret files are tracked in Git
+# 5. Enforce centralized [workspace.dependencies] for shared external crates
+root_manifest = tomllib.loads(read_text("Cargo.toml"))
+workspace_deps = root_manifest.get("workspace", {}).get("dependencies", {})
+member_manifests = sorted(list((root / "crates").glob("*/Cargo.toml")) + [root / "benchmarks/Cargo.toml"])
+external_uses: dict[str, list[tuple[str, bool]]] = collections.defaultdict(list)
+used_workspace_deps: set[str] = set()
+
+
+def collect_dep_table(rel_manifest: str, table: dict[str, object]) -> None:
+    for dep_name, spec in table.items():
+        if isinstance(spec, dict) and "path" in spec:
+            continue
+        is_ws = isinstance(spec, dict) and spec.get("workspace") is True
+        external_uses[dep_name].append((rel_manifest, is_ws))
+        if is_ws:
+            used_workspace_deps.add(dep_name)
+
+
+for manifest_path in member_manifests:
+    if not manifest_path.is_file():
+        continue
+    rel_manifest = str(manifest_path.relative_to(root))
+    data = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+    for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+        collect_dep_table(rel_manifest, data.get(section, {}))
+    for target_cfg in data.get("target", {}).values():
+        if isinstance(target_cfg, dict):
+            for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                collect_dep_table(rel_manifest, target_cfg.get(section, {}))
+
+for dep_name, uses in sorted(external_uses.items()):
+    distinct_manifests = {rel for rel, _ in uses}
+    non_ws = sorted({rel for rel, is_ws in uses if not is_ws})
+    if len(distinct_manifests) >= 2 and non_ws:
+        fail(
+            f"shared external dependency {dep_name!r} is used in {len(distinct_manifests)} "
+            f"manifests without workspace = true (move to [workspace.dependencies] in Cargo.toml): "
+            f"{', '.join(non_ws)}"
+        )
+
+for dep_name in sorted(set(workspace_deps) - used_workspace_deps):
+    fail(f"Cargo.toml: unused [workspace.dependencies] entry {dep_name!r}")
+
+# 6. Ensure no local logs, database files, OS junk, or secret files are tracked in Git
 forbidden_tracked_re = re.compile(
     r"(?:^|/)(?:\.DS_Store|\.env(?:\.[^/]+)?|.*\.log(?:\.\d+)?|.*\.cdb|.*\.swp|.*\.pem|.*\.key)$"
 )
@@ -235,6 +280,6 @@ if errors:
 print(
     f"Repository hygiene check passed "
     f"({len(workspace_crates)} crates documented & owned, {len(seen_patterns)} CODEOWNERS rules, "
-    f"{len(doc_files)} docs link-checked)."
+    f"{len(workspace_deps)} shared workspace deps, {len(doc_files)} docs link-checked)."
 )
 PY
