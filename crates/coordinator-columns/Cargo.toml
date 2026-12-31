@@ -11,14 +11,14 @@ publish.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
-bytemuck = "1.25"
+bytemuck = { workspace = true }
 coordinator-blocks = { path = "../coordinator-blocks" }
 coordinator-types = { path = "../coordinator-types" }
 # The one-value codec (`RowBinary`), whose concatenation is the `Native`
 # column of every scalar type, and the `VarUInt` codec.
 coordinator-fileformat = { path = "../coordinator-fileformat" }
 coordinator-memory = { path = "../coordinator-memory" }
-siphasher = "1"
+siphasher = { workspace = true, default-features = true }
 
 [lints]
 workspace = true
