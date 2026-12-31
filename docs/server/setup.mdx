@@ -61,7 +61,7 @@ Daemon behavior:
 - **Auto-recovery watchdog**: the supervisor monitors `serve` over a non-blocking internal heartbeat pipe (no sockets; independent of HTTP, TLS, RBAC, or SQL worker load). Crashed `serve` processes restart with capped exponential backoff (`1s`–`30s`). If `serve` misses `--watchdog-failures` consecutive `--watchdog-interval` intervals (default `3` × `5s` = `15s`), the supervisor sends `SIGTERM`, escalates to `SIGKILL` after `3s`, and spawns a new `serve`. Pass `--no-watchdog` to run detached `serve` without supervision.
 - **OS-locked PID files**: the supervisor holds an exclusive OS lock on `<data_dir>/coordinatordb.supervisor.pid` across restarts, and `serve` holds an exclusive lock on `<data_dir>/coordinatordb.pid`. The kernel releases locks on crash or reboot, preventing stale PID signaling.
 - **Logs**: writes to `<logger><log>` if configured; otherwise writes stderr and supervisor events to `<data_dir>/coordinator-server.log` (unless `<logger><level>` is `none`).
-- **Reboot persistence**: `start` does not auto-start after a host reboot. Use [`systemd`](#health-check-and-systemd) or Docker for reboot persistence.
+- **Reboot persistence**: `start` does not auto-start after a host reboot. Use [`systemd`](#health-checks-livez-readyz-ping-and-systemd) or Docker for reboot persistence.
 
 ## Production `config.xml` Example
 
