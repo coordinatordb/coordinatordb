@@ -15,8 +15,10 @@ use crate::http::authenticate_user_live;
 use crate::http_session::HttpSessionStore;
 use crate::log::Logger;
 use crate::metastore::MetastoreHost;
+use crate::reload::ReloadMetrics;
 use crate::runtime::QueryWorkerPool;
 use crate::server::{Admission, ServerAuthCounters};
+use crate::tls::LiveTlsConfig;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
@@ -28,6 +30,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 /** Prometheus Text Exposition Format 0.0.4 `Content-Type` header value. */
@@ -48,7 +51,35 @@ const DURATION_BUCKET_LABELS: [&str; 14] = [
     "60",
 ];
 
-/** Immutable shared handles read on each Prometheus `/metrics` scrape. */
+/** Hot-reloadable Prometheus exporter feature flags. */
+pub(crate) struct PrometheusLiveFlags {
+    require_auth: AtomicBool,
+    include_tables: AtomicBool,
+}
+
+impl PrometheusLiveFlags {
+    pub(crate) fn new(require_auth: bool, include_tables: bool) -> Self {
+        Self {
+            require_auth: AtomicBool::new(require_auth),
+            include_tables: AtomicBool::new(include_tables),
+        }
+    }
+
+    pub(crate) fn require_auth(&self) -> bool {
+        self.require_auth.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn include_tables(&self) -> bool {
+        self.include_tables.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn update(&self, require_auth: bool, include_tables: bool) {
+        self.require_auth.store(require_auth, Ordering::Release);
+        self.include_tables.store(include_tables, Ordering::Release);
+    }
+}
+
+/** Shared handles read on each Prometheus `/metrics` scrape. */
 pub(crate) struct PrometheusState {
     pub(crate) context: Arc<ServerContext>,
     pub(crate) access: Arc<AccessStore>,
@@ -59,9 +90,10 @@ pub(crate) struct PrometheusState {
     pub(crate) auth_counters: Arc<ServerAuthCounters>,
     pub(crate) workers: Arc<QueryWorkerPool>,
     pub(crate) http_sessions: Option<Arc<HttpSessionStore>>,
+    pub(crate) reload_metrics: Arc<ReloadMetrics>,
+    pub(crate) live_tls: Arc<LiveTlsConfig>,
     pub(crate) path: String,
-    pub(crate) require_auth: bool,
-    pub(crate) include_tables: bool,
+    pub(crate) flags: Arc<PrometheusLiveFlags>,
     pub(crate) start_time_seconds: f64,
 }
 
@@ -255,7 +287,7 @@ async fn handle_request(
             return response;
         }
     };
-    if state.require_auth
+    if state.flags.require_auth()
         && let Some(rejection) = authorize_scrape(state, request.headers(), peer).await
     {
         return rejection;
@@ -635,6 +667,65 @@ pub(crate) fn render_metrics(state: &PrometheusState) -> String {
         "coordinatordb_server_ready",
         u64::from(state.health.readiness().ready),
     );
+
+    let reloads = state.reload_metrics.snapshot();
+    enc.begin_family(
+        "coordinatordb_config_reloads_total",
+        MetricType::Counter,
+        "Total configuration and TLS hot-reload attempts grouped by target and outcome.",
+    );
+    enc.sample_u64_labeled(
+        "coordinatordb_config_reloads_total",
+        &[("target", "config"), ("result", "success")],
+        reloads.config_success,
+    );
+    enc.sample_u64_labeled(
+        "coordinatordb_config_reloads_total",
+        &[("target", "config"), ("result", "error")],
+        reloads.config_error,
+    );
+    enc.sample_u64_labeled(
+        "coordinatordb_config_reloads_total",
+        &[("target", "tls"), ("result", "success")],
+        reloads.tls_success,
+    );
+    enc.sample_u64_labeled(
+        "coordinatordb_config_reloads_total",
+        &[("target", "tls"), ("result", "error")],
+        reloads.tls_error,
+    );
+
+    enc.begin_family(
+        "coordinatordb_config_last_reload_success",
+        MetricType::Gauge,
+        "Whether the most recent configuration or TLS reload succeeded (1) or failed (0).",
+    );
+    enc.sample_u64(
+        "coordinatordb_config_last_reload_success",
+        u64::from(reloads.last_reload_success),
+    );
+
+    enc.begin_family(
+        "coordinatordb_config_last_reload_timestamp_seconds",
+        MetricType::Gauge,
+        "Unix timestamp in seconds of the most recent successful configuration or TLS reload (0 if never reloaded).",
+    );
+    enc.sample_u64(
+        "coordinatordb_config_last_reload_timestamp_seconds",
+        reloads.last_reload_timestamp_seconds,
+    );
+
+    if let Some(not_after) = state.live_tls.not_after_seconds() {
+        enc.begin_family(
+            "coordinatordb_tls_certificate_not_after_timestamp_seconds",
+            MetricType::Gauge,
+            "Unix timestamp in seconds when the active native TLS leaf certificate expires.",
+        );
+        enc.sample_f64(
+            "coordinatordb_tls_certificate_not_after_timestamp_seconds",
+            not_after as f64,
+        );
+    }
 
     // 2. Process OS resources.
     let proc_metrics = coordinator::process_metrics();
@@ -1246,7 +1337,8 @@ pub(crate) fn render_metrics(state: &PrometheusState) -> String {
     }
 
     // 7. Storage summary, disks & optional per-table metrics.
-    let storage = match state.context.storage_metrics(state.include_tables) {
+    let include_tables = state.flags.include_tables();
+    let storage = match state.context.storage_metrics(include_tables) {
         Ok(snapshot) => Some(snapshot),
         Err(error) => {
             PROMETHEUS_SERVER.warning(format_args!(
@@ -1381,7 +1473,7 @@ pub(crate) fn render_metrics(state: &PrometheusState) -> String {
         }
     }
 
-    if state.include_tables
+    if include_tables
         && let Some(storage) = &storage
         && !storage.per_table.is_empty()
     {
@@ -2082,9 +2174,10 @@ mod tests {
             auth_counters: Arc::new(ServerAuthCounters::default()),
             workers,
             http_sessions: None,
+            reload_metrics: Arc::new(ReloadMetrics::new()),
+            live_tls: Arc::new(LiveTlsConfig::new(None)),
             path: "/metrics".to_owned(),
-            require_auth: false,
-            include_tables: false,
+            flags: Arc::new(PrometheusLiveFlags::new(false, false)),
             start_time_seconds: 1_700_000_000.0,
         };
         let rendered = render_metrics(&state);
@@ -2128,6 +2221,10 @@ mod tests {
         assert_eq!(seen_help, seen_type);
         assert!(seen_type.contains("coordinatordb_build_info"));
         assert!(seen_type.contains("coordinatordb_server_ready"));
+        assert!(seen_type.contains("coordinatordb_config_reloads_total"));
+        assert!(seen_type.contains("coordinatordb_config_last_reload_success"));
+        assert!(seen_type.contains("coordinatordb_config_last_reload_timestamp_seconds"));
+        assert!(!seen_type.contains("coordinatordb_tls_certificate_not_after_timestamp_seconds"));
         assert!(seen_type.contains("coordinatordb_memory_tracked_bytes"));
         assert!(seen_type.contains("coordinatordb_query_errors_total"));
         assert!(seen_type.contains("coordinatordb_query_worker_panics_total"));

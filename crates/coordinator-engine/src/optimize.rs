@@ -235,6 +235,32 @@ impl SqlEngine {
                 self.session.files().sync_remote_metadata(disk.as_deref())?;
                 return Ok(());
             }
+            SystemAction::ReloadConfig => {
+                return self
+                    .reload_admin
+                    .as_ref()
+                    .and_then(|a| a.upgrade())
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::UnsupportedFeature,
+                            "SYSTEM RELOAD CONFIG is supported only on a running CoordinatorDB server",
+                        )
+                    })?
+                    .reload_config();
+            }
+            SystemAction::ReloadTls => {
+                return self
+                    .reload_admin
+                    .as_ref()
+                    .and_then(|a| a.upgrade())
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::UnsupportedFeature,
+                            "SYSTEM RELOAD TLS is supported only on a running CoordinatorDB server",
+                        )
+                    })?
+                    .reload_tls();
+            }
             SystemAction::FlushAsyncInsertQueue => {
                 if let Some(table) = table {
                     let db = self.alter_target_db(table)?;
@@ -321,7 +347,9 @@ impl SqlEngine {
             | SystemAction::FailoverShard { .. }
             | SystemAction::StepDownMetastore
             | SystemAction::DropFilesystemCache { .. }
-            | SystemAction::SyncStorageMetadata { .. } => unreachable!("handled above"),
+            | SystemAction::SyncStorageMetadata { .. }
+            | SystemAction::ReloadConfig
+            | SystemAction::ReloadTls => unreachable!("handled above"),
         }
 
         Ok(())

@@ -310,6 +310,11 @@ impl NativeMetastoreTransport {
         }
     }
 
+    /** Flush cached client TLS configs so rotated CA bundles are picked up on new dials. */
+    fn clear_tls_cache(&self) {
+        self.tls_cache.clear();
+    }
+
     async fn checkout_or_connect(
         &self,
         node: &MetaNode,
@@ -1825,6 +1830,11 @@ impl MetastoreHost {
                 break;
             }
         }
+    }
+
+    /** Flush cached inter-node TLS client configs so rotated CA certificates take effect. */
+    pub(crate) fn clear_tls_cache(&self) {
+        self.transport.clear_tls_cache();
     }
 
     /**

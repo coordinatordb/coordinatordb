@@ -69,7 +69,7 @@ pub(crate) use admission::Counter;
 pub(crate) use admission::{Admission, Permit, ServerAuthCounters};
 pub(crate) use insert::{InsertDecoder, append_insert_rows, flush_insert_rows};
 pub use lifecycle::serve;
-pub(crate) use lifecycle::{default_config, default_database};
+pub(crate) use lifecycle::{default_config, default_database, validate_log_paths};
 
 use crate::error_line::OneLine;
 use crate::log::Logger;

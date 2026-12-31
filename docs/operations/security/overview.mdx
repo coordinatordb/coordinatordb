@@ -118,6 +118,8 @@ Add `<tls>` under `<native>` in `config.xml`:
       <enabled>true</enabled>
       <certificate>certs/server-cert.pem</certificate>
       <private_key>certs/server-key.pem</private_key>
+      <!-- Optional: poll PEM files every N seconds for automatic zero-downtime rotation (0 disables) -->
+      <reload_interval_sec>60</reload_interval_sec>
     </tls>
   </native>
 </coordinator>
@@ -128,6 +130,14 @@ Connect from the CLI with `tls=true` (and optional `tls_ca=` for private CAs):
 ```bash
 coordinatordb client 'coordinatordb://alice@db.example.com:24700/default?tls=true' --ask-password
 ```
+
+#### Zero-Downtime TLS Certificate Rotation
+
+Once native TLS is enabled, you can rotate `<certificate>` and `<private_key>` in place (or update their paths in `config.xml`) without restarting the server or dropping existing client connections:
+
+- **Automatic polling (`<reload_interval_sec>`)**: Set `<reload_interval_sec>60</reload_interval_sec>` (for example, in Kubernetes with `cert-manager` or Vault Agent). CoordinatorDB hashes the on-disk PEM contents (so symlink swaps and atomic renames are always detected), validates that the certificate chain and private key match, and swaps the live TLS configuration atomically. If a file is observed mid-update, validation fails safely, the previous certificate stays active, and the watcher retries automatically.
+- **On-demand reload**: Run `SYSTEM RELOAD TLS;`, `SYSTEM RELOAD CONFIG;`, `coordinatordb reload`, or send `SIGHUP`. Reloads also update Playground's trusted CA path and flush cached outgoing cluster TLS client configs so rotated CA bundles take effect on new inter-node handshakes.
+- **Expiry monitoring**: When the [Prometheus exporter](../metrics.mdx) is enabled, CoordinatorDB exports `coordinatordb_tls_certificate_not_after_timestamp_seconds` and `coordinatordb_config_last_reload_success` so you can alert before certificates expire or if a rotation fails.
 
 ### Cluster Node Authentication and Per-Node TLS
 

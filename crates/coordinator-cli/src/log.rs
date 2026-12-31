@@ -45,7 +45,7 @@ use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::SystemTime;
 
 /**
@@ -247,15 +247,16 @@ impl Logger {
         if !is_enabled(level) {
             return;
         }
-        let (format, write_console, files) = match RUNTIME.get() {
-            Some(runtime) => (
-                runtime.format,
-                runtime.accepts_console(level),
-                runtime.files_for(level),
+        let runtime = current_runtime();
+        let (format, write_console, has_files) = match runtime.as_ref() {
+            Some(rt) => (
+                rt.format,
+                rt.accepts_console(level),
+                rt.files_for(level).is_some(),
             ),
-            None => (LogFormat::Text, true, None),
+            None => (LogFormat::Text, true, false),
         };
-        if !write_console && files.is_none() {
+        if !write_console && !has_files {
             return;
         }
         let now = SystemTime::now();
@@ -277,7 +278,7 @@ impl Logger {
                 redacted.as_ref(),
             );
             let bytes = buffers.line.as_bytes();
-            if let Some(files) = files {
+            if let Some(files) = runtime.as_ref().and_then(|rt| rt.files_for(level)) {
                 files.write(level, bytes);
             }
             if write_console {
@@ -485,10 +486,24 @@ fn format_json_record(
     out.push_str("}\n");
 }
 
-/** Active logging configuration set once by [`init`]; until then text records go to `stderr` at `Debug`. */
-static RUNTIME: OnceLock<LogRuntime> = OnceLock::new();
+/** Active logging configuration swapped atomically by [`init`] and [`apply`]. */
+static RUNTIME: RwLock<Option<Arc<LogRuntime>>> = RwLock::new(None);
 
-/** Immutable logging dispatch state initialized once at server startup. */
+/** Clone a reference to the active [`LogRuntime`], if initialized. */
+fn current_runtime() -> Option<Arc<LogRuntime>> {
+    RUNTIME
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+/** Staged, fully validated logging runtime ready to be swapped in atomically by [`apply`]. */
+pub(crate) struct StagedLogRuntime {
+    runtime: Arc<LogRuntime>,
+    max_rank: u8,
+}
+
+/** Immutable logging dispatch state installed by [`init`] or hot-reloaded by [`apply`]. */
 struct LogRuntime {
     /** Encoding for both `stderr` and log files. */
     format: LogFormat,
@@ -570,7 +585,21 @@ impl Files {
  * // respects <level>, <console_level>, and <format> across stderr and files
  * ```
  */
-pub fn init(config: &LoggerConfig) -> CliResult<()> {
+/**
+ * Validate `config` and open any configured rotating log files into a [`StagedLogRuntime`]
+ * without modifying the currently active global logger.
+ *
+ * Call [`apply`] once every other staged reload artifact has succeeded so failed reloads
+ * leave the live logger completely untouched. Reopening the same path works cleanly with
+ * external `logrotate` workflows.
+ *
+ * # Errors
+ *
+ * * `CONFIGURATION_ERROR` when `<log>` and `<errorlog>` collide or overlap archives.
+ * * `IO_ERROR` when parent directories cannot be created, archives cannot be pruned, or
+ *   a log file cannot be opened.
+ */
+pub(crate) fn prepare(config: &LoggerConfig) -> CliResult<StagedLogRuntime> {
     let files = if let Some(level) = config.level {
         let log = config.log.as_deref().map(resolve).transpose()?;
         let errorlog = config.errorlog.as_deref().map(resolve).transpose()?;
@@ -592,14 +621,28 @@ pub fn init(config: &LoggerConfig) -> CliResult<()> {
     let console_level = config.effective_console_level();
     let max_rank =
         Level::option_rank(console_level).max(files.as_ref().map_or(0, |f| f.level.rank()));
-    let runtime = LogRuntime {
-        format: config.format,
-        console_level,
-        files,
-    };
-    if RUNTIME.set(runtime).is_ok() {
-        MAX_ENABLED_RANK.store(max_rank, Ordering::Release);
-    }
+    Ok(StagedLogRuntime {
+        runtime: Arc::new(LogRuntime {
+            format: config.format,
+            console_level,
+            files,
+        }),
+        max_rank,
+    })
+}
+
+/**
+ * Atomically activate a previously staged [`StagedLogRuntime`] and update the lock-free
+ * [`MAX_ENABLED_RANK`] fast-path threshold.
+ */
+pub(crate) fn apply(staged: StagedLogRuntime) {
+    *RUNTIME.write().unwrap_or_else(PoisonError::into_inner) = Some(staged.runtime);
+    MAX_ENABLED_RANK.store(staged.max_rank, Ordering::Release);
+}
+
+pub fn init(config: &LoggerConfig) -> CliResult<()> {
+    let staged = prepare(config)?;
+    apply(staged);
     Ok(())
 }
 
@@ -876,7 +919,7 @@ impl Destination {
         if std::mem::replace(&mut self.failing, true) {
             return;
         }
-        let format = RUNTIME.get().map_or(LogFormat::Text, |r| r.format);
+        let format = current_runtime().map_or(LogFormat::Text, |r| r.format);
         let error = Error::new(
             ErrorCode::IoError,
             format!("{what} {} {}: {error}", self.kind, self.path.display()),
@@ -1395,7 +1438,65 @@ mod tests {
             error.message().contains(" must be different files"),
             "{error}"
         );
-        assert!(RUNTIME.get().is_none());
+        assert!(
+            RUNTIME
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none()
+        );
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn prepare_stages_reopened_files_and_format_without_mutating_global_runtime() {
+        let directory = temp_directory();
+        let log_path = at(&directory, "reopen.log");
+        let cfg1 = LoggerConfig {
+            level: Some(Level::Information),
+            console_level: Some(Some(Level::Warning)),
+            format: LogFormat::Text,
+            log: Some(log_path.clone()),
+            errorlog: None,
+            size: 1024,
+            count: 2,
+        };
+        let staged1 = prepare(&cfg1).unwrap();
+        assert_eq!(staged1.runtime.format, LogFormat::Text);
+        assert_eq!(staged1.runtime.console_level, Some(Level::Warning));
+        assert_eq!(staged1.max_rank, Level::Information.rank());
+        staged1
+            .runtime
+            .files
+            .as_ref()
+            .unwrap()
+            .write(Level::Information, b"before-rotate\n");
+
+        // Simulate external logrotate moving the active file out of the way.
+        let rotated = at(&directory, "reopen.log.moved");
+        fs::rename(&log_path, &rotated).unwrap();
+
+        let cfg2 = LoggerConfig {
+            level: Some(Level::Debug),
+            console_level: Some(Some(Level::Error)),
+            format: LogFormat::Json,
+            log: Some(log_path.clone()),
+            errorlog: None,
+            size: 2048,
+            count: 3,
+        };
+        let staged2 = prepare(&cfg2).unwrap();
+        assert_eq!(staged2.runtime.format, LogFormat::Json);
+        assert_eq!(staged2.runtime.console_level, Some(Level::Error));
+        assert_eq!(staged2.max_rank, Level::Debug.rank());
+        staged2
+            .runtime
+            .files
+            .as_ref()
+            .unwrap()
+            .write(Level::Information, b"after-rotate\n");
+
+        assert_eq!(read(&rotated).unwrap(), "before-rotate\n");
+        assert_eq!(read(&log_path).unwrap(), "after-rotate\n");
         fs::remove_dir_all(&directory).unwrap();
     }
 }

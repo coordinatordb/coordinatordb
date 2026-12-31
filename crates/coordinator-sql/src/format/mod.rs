@@ -144,6 +144,18 @@ pub fn format_statement(stmt: &Statement, layout: Layout) -> Option<String> {
                 w.qualified(table.schema.as_deref(), &table.name);
             }
         }
+        Statement::System {
+            action: crate::ast_stmt::SystemAction::ReloadConfig,
+            ..
+        } => {
+            w.push("SYSTEM RELOAD CONFIG");
+        }
+        Statement::System {
+            action: crate::ast_stmt::SystemAction::ReloadTls,
+            ..
+        } => {
+            w.push("SYSTEM RELOAD TLS");
+        }
         Statement::Explain { options, statement } => {
             let formatted = format_statement(statement, layout)?;
             w.explain_prefix(options);

@@ -73,6 +73,35 @@ pub trait MetastoreAdmin: Send + Sync {
     fn step_down_metastore(&self) -> Result<()>;
 }
 
+/** Server-owned live configuration and TLS reload hooks invoked by `SYSTEM RELOAD` statements. */
+pub trait ReloadAdmin: Send + Sync {
+    /** Validate and apply hot-reloadable configuration and TLS changes (`SYSTEM RELOAD CONFIG`). */
+    fn reload_config(&self) -> Result<()>;
+
+    /** Validate and hot-reload native TLS certificates and private key (`SYSTEM RELOAD TLS`). */
+    fn reload_tls(&self) -> Result<()>;
+}
+
+/** Shared late-bound holder for [`ReloadAdmin`] controls. */
+#[derive(Default)]
+pub(crate) struct SharedReloadAdmin {
+    inner: RwLock<Option<Weak<dyn ReloadAdmin>>>,
+}
+
+impl SharedReloadAdmin {
+    fn set(&self, admin: Option<Weak<dyn ReloadAdmin>>) {
+        *self.inner.write().unwrap_or_else(PoisonError::into_inner) = admin;
+    }
+
+    pub(crate) fn upgrade(&self) -> Option<Arc<dyn ReloadAdmin>> {
+        self.inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(Weak::upgrade)
+    }
+}
+
 /** One user table exported in a consistent Online Snapshot Bootstrap manifest. */
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootstrapTableInfo {
@@ -257,13 +286,14 @@ pub(crate) struct Shared {
     pub(crate) planner: QueryPlanner,
     pub(crate) files: Arc<dyn FileStore>,
     pub(crate) spill_root: Option<PathBuf>,
-    pub(crate) settings: QuerySettings,
+    pub(crate) settings: Arc<RwLock<QuerySettings>>,
     pub(crate) connections: Option<Arc<dyn ConnectionSource>>,
     pub(crate) nodes: Arc<SharedNodeSource>,
     pub(crate) replication: Arc<SharedReplicationSource>,
     pub(crate) replication_admin: Arc<SharedReplicationAdmin>,
     pub(crate) metastore: Arc<SharedMetastoreSource>,
     pub(crate) metastore_admin: Arc<SharedMetastoreAdmin>,
+    pub(crate) reload_admin: Arc<SharedReloadAdmin>,
     pub(crate) distributed_transactions: Arc<SharedDistributedTransactionSource>,
     pub(crate) async_inserts: Option<Arc<AsyncInsertService>>,
     pub(crate) system_logs: Option<Arc<SystemLogService>>,
@@ -300,7 +330,7 @@ impl ServerContext {
                 planner: engine.planner.clone(),
                 files: Arc::clone(engine.session.shared_files()),
                 spill_root: engine.rt.temporary_root(),
-                settings: engine.rt.query_settings().clone(),
+                settings: Arc::new(RwLock::new(engine.current_request_defaults())),
                 connections: engine.rt.connection_source_shared(),
                 nodes: Arc::new(SharedNodeSource::default()),
                 replication: Arc::new(SharedReplicationSource::default()),
@@ -310,6 +340,7 @@ impl ServerContext {
                     .unwrap_or_else(|| Arc::new(SharedReplicationAdmin::default())),
                 metastore: Arc::new(SharedMetastoreSource::default()),
                 metastore_admin: Arc::new(SharedMetastoreAdmin::default()),
+                reload_admin: Arc::new(SharedReloadAdmin::default()),
                 distributed_transactions: Arc::new(SharedDistributedTransactionSource::default()),
                 async_inserts: engine
                     .async_inserts
@@ -739,6 +770,55 @@ impl ServerContext {
     /** Clone the active [`MetastoreAdmin`] controller, if registered. */
     pub fn metastore_admin(&self) -> Option<Arc<dyn MetastoreAdmin>> {
         self.shared.metastore_admin.upgrade()
+    }
+
+    /** Register (or clear) the server's [`ReloadAdmin`] controller. */
+    pub fn set_reload_admin(&self, admin: Option<Weak<dyn ReloadAdmin>>) {
+        self.shared.reload_admin.set(admin);
+    }
+
+    /** Clone the active [`ReloadAdmin`] controller, if registered. */
+    pub fn reload_admin(&self) -> Option<Arc<dyn ReloadAdmin>> {
+        self.shared.reload_admin.upgrade()
+    }
+
+    /**
+     * Dynamically update the process-wide server tracked-memory budget (`0` = unlimited).
+     *
+     * Existing reservations remain valid; subsequent memory reservations immediately enforce
+     * the updated limit.
+     */
+    pub fn update_max_server_memory(&self, limit: u64) {
+        crate::memory::update_limit(limit);
+    }
+
+    /**
+     * Dynamically update the server-wide default per-statement execution limits inherited by
+     * new sessions and non-overridden statements (`0` = unlimited/disabled).
+     */
+    pub fn update_query_defaults(
+        &self,
+        max_query_time: u64,
+        max_sort_memory: u64,
+        max_group_by_memory: u64,
+    ) {
+        let mut guard = self
+            .shared
+            .settings
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.max_query_time = max_query_time;
+        guard.max_sort_memory = max_sort_memory;
+        guard.max_group_by_memory = max_group_by_memory;
+    }
+
+    /** Snapshot the current live server-wide default [`QuerySettings`]. */
+    pub fn query_defaults_snapshot(&self) -> QuerySettings {
+        self.shared
+            .settings
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /** Whether this server currently rejects user writes (read-only replica or fenced primary). */
