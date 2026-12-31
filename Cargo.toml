@@ -16,10 +16,10 @@ publish = false
 lto = "thin"
 
 [workspace.dependencies]
-arrow = { version = "=60.2.0", default-features = false, features = ["ipc", "ipc_compression"] }
+arrow = { version = "=60.3.0", default-features = false, features = ["ipc", "ipc_compression"] }
 base64 = { version = "0.22.1", default-features = false }
 bytemuck = "1.25"
-bytes = "=1.12.1"
+bytes = "=1.12.2"
 crc32c = { version = "0.6.8", default-features = false }
 flate2 = "1"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
@@ -30,7 +30,7 @@ libc = { version = "0.2.191", default-features = false }
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 memchr = "2"
 object_store = { version = "0.14", default-features = false }
-parquet = { version = "=60.2.0", default-features = false, features = ["arrow", "flate2-rust_backend", "zstd"] }
+parquet = { version = "=60.3.0", default-features = false, features = ["arrow", "flate2-rust_backend", "zstd"] }
 rcgen = "0.14"
 roaring = "0.11.5"
 rustls = { version = "0.23.46", default-features = false }
@@ -43,7 +43,7 @@ tantivy = "=0.27.0"
 tar = { version = "0.4", default-features = false }
 tempfile = "=3.27.0"
 tokio = "1.48.0"
-ureq = { version = "=3.5.1", default-features = false }
+ureq = { version = "=3.6.1", default-features = false }
 url = "2.5.9"
 usearch = { version = "=2.26.6", default-features = false, features = ["numkong"] }
 zip = { version = "9", default-features = false, features = ["deflate", "zstd"] }
