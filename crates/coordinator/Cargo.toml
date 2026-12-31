@@ -50,22 +50,22 @@ coordinator-catalog = { path = "../coordinator-catalog" }
 coordinator-storage = { path = "../coordinator-storage" }
 coordinator-files = { path = "../coordinator-files" }
 coordinator-object-store = { path = "../coordinator-object-store" }
-object_store = { version = "0.14", default-features = false }
+object_store = { workspace = true }
 coordinator-snapshot = { path = "../coordinator-snapshot" }
 coordinator-blocks = { path = "../coordinator-blocks" }
 coordinator-columns = { path = "../coordinator-columns" }
 coordinator-arrow = { path = "../coordinator-arrow" }
 coordinator-output = { path = "../coordinator-output" }
-roaring = "0.11.5"
-serde_json = "1"
+roaring = { workspace = true }
+serde_json = { workspace = true }
 # Crash tests reseal damaged payloads to distinguish decompression from checksum failures.
-crc32c = "0.6.8"
-flate2 = "1"
-zstd = "0.13"
-sha2 = "0.10.9"
-zip = { version = "9", default-features = false, features = ["deflate", "zstd"] }
-tar = { version = "0.4", default-features = false }
-sevenz-rust2 = { version = "0.27", default-features = false, features = ["compress", "bzip2", "deflate"] }
+crc32c = { workspace = true, default-features = true }
+flate2 = { workspace = true }
+zstd = { workspace = true }
+sha2 = { workspace = true, default-features = true }
+zip = { workspace = true }
+tar = { workspace = true }
+sevenz-rust2 = { workspace = true, features = ["compress"] }
 
 [lints]
 workspace = true
