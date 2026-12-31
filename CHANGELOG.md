@@ -1,33 +1,14 @@
 # Changelog
 
-## [0.1.48] - 2026-12-31
+## [0.1.49] - 2026-12-31
 
 ### Added
 
 - ci: add `.github/workflows/nightly-hardening.yml` running nightly Miri and AddressSanitizer checks across core low-level crates
 - metrics: add `coordinatordb_query_worker_panics_total` Prometheus counter tracking recovered panics in `main` and `internal` SQL worker lanes
-- security: add automatic size-based rotation for `<security><audit_log>` with startup path-clash checks against `<logger><log>` and `<logger><errorlog>`:
-  - `<audit_log_size>` (default `100M`)
-  - `<audit_log_count>` (default `10`, `0` truncates in place)
 
 ### Changed
 
-- architecture: split oversized Rust modules (5,000+ lines) into cohesive domain submodules with no behavior changes:
-  - `crates/coordinator-catalog/src/atomic.rs` into `src/atomic/`
-  - `crates/coordinator-cli/src/cluster_transport.rs` into `src/cluster_transport/`
-  - `crates/coordinator-cli/src/protocol.rs` into `src/protocol/`
-  - `crates/coordinator-cli/src/server.rs` into `src/server/`
-  - `crates/coordinator-cli/tests/cli.rs` into `tests/cli/`
-  - `crates/coordinator-cluster/src/coordinator.rs` into `src/coordinator/`
-  - `crates/coordinator-expr/src/block_eval.rs` into `src/block_eval/`
-  - `crates/coordinator-functions/src/documentation.rs` into `src/documentation/`
-  - `crates/coordinator-functions/src/names.rs` into `src/names/`
-  - `crates/coordinator-output/src/chart/svg.rs` into `src/chart/svg/`
-  - `crates/coordinator-plan/src/compile/from.rs` into `src/compile/from/`
-  - `crates/coordinator-plan/src/distributed.rs` into `src/distributed/`
-  - `crates/coordinator-storage-columnstore/src/scan.rs` into `src/scan/`
-  - `crates/coordinator-storage-vectorstore/src/payload_index.rs` into `src/payload_index/`
-- build: centralize 31 shared external dependencies under `[workspace.dependencies]` in `Cargo.toml` and enforce workspace inheritance in `scripts/check-repo-hygiene.sh`
 - reliability: enforce `#![cfg_attr(not(test), deny(clippy::unwrap_used))]` across all 30 workspace crates (verified by `scripts/check-repo-hygiene.sh`), enable workspace-wide `clippy::undocumented_unsafe_blocks = "warn"` with `// SAFETY:` documentation on all `unsafe` blocks, and replace production `.unwrap()`, `.unwrap_err()`, and lock/writer `.expect()` calls with typed errors or panic-free handling:
   - `coordinator`
   - `coordinator-arrow`
@@ -59,11 +40,38 @@
   - `coordinator-storage-vectorstore`
   - `coordinator-system`
   - `coordinator-types`
-- repo: add `/crates/coordinator-cli/src/protocol/` ownership rule to `.github/CODEOWNERS`
 
 ### Fixed
 
 - server: log caught `QueryWorkerPool` panic payloads to the server error log instead of silently discarding them
+
+## [0.1.48] - 2026-12-31
+
+### Added
+
+- security: add automatic size-based rotation for `<security><audit_log>` with startup path-clash checks against `<logger><log>` and `<logger><errorlog>`:
+  - `<audit_log_size>` (default `100M`)
+  - `<audit_log_count>` (default `10`, `0` truncates in place)
+
+### Changed
+
+- architecture: split oversized Rust modules (5,000+ lines) into cohesive domain submodules with no behavior changes:
+  - `crates/coordinator-catalog/src/atomic.rs` into `src/atomic/`
+  - `crates/coordinator-cli/src/cluster_transport.rs` into `src/cluster_transport/`
+  - `crates/coordinator-cli/src/protocol.rs` into `src/protocol/`
+  - `crates/coordinator-cli/src/server.rs` into `src/server/`
+  - `crates/coordinator-cli/tests/cli.rs` into `tests/cli/`
+  - `crates/coordinator-cluster/src/coordinator.rs` into `src/coordinator/`
+  - `crates/coordinator-expr/src/block_eval.rs` into `src/block_eval/`
+  - `crates/coordinator-functions/src/documentation.rs` into `src/documentation/`
+  - `crates/coordinator-functions/src/names.rs` into `src/names/`
+  - `crates/coordinator-output/src/chart/svg.rs` into `src/chart/svg/`
+  - `crates/coordinator-plan/src/compile/from.rs` into `src/compile/from/`
+  - `crates/coordinator-plan/src/distributed.rs` into `src/distributed/`
+  - `crates/coordinator-storage-columnstore/src/scan.rs` into `src/scan/`
+  - `crates/coordinator-storage-vectorstore/src/payload_index.rs` into `src/payload_index/`
+- build: centralize 31 shared external dependencies under `[workspace.dependencies]` in `Cargo.toml` and enforce workspace inheritance in `scripts/check-repo-hygiene.sh`
+- repo: add `/crates/coordinator-cli/src/protocol/` ownership rule to `.github/CODEOWNERS`
 
 ## [0.1.47] - 2026-12-31
 
