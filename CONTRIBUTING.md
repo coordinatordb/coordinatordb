@@ -49,7 +49,7 @@ make check-versions
 make check-hygiene
 ```
 
-Workspace-wide Rust and Clippy lints are configured under `[workspace.lints]` in the root `Cargo.toml` and inherited by every crate. Editor formatting defaults live in `.editorconfig`. Pull requests and pushes to `main` automatically run pinned toolchain/image version verification, repository hygiene and `CODEOWNERS` checks, formatting, Clippy, Linux x86_64 and ARM64 workspace tests, `cargo-deny`, Playground `npm audit` and asset freshness checks, and Docker image build verification via `.github/workflows/ci.yml`.
+Workspace-wide Rust and Clippy lints are configured under `[workspace.lints]` in the root `Cargo.toml` and inherited by every crate. Editor formatting defaults live in `.editorconfig`. Pull requests and pushes to `main` automatically run pinned toolchain/image version verification, repository hygiene and `CODEOWNERS` checks, formatting, Clippy, Linux x86_64 and ARM64 workspace tests, `cargo-deny`, Playground `npm audit` and asset freshness checks, and Docker image build and Trivy vulnerability checks via `.github/workflows/ci.yml`.
 
 To install the repository pre-commit hooks:
 
