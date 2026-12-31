@@ -5,6 +5,7 @@
 ### Added
 
 - ci: add `scripts/check-repo-hygiene.sh` to enforce `CODEOWNERS` and workspace documentation checks
+- ci: scan the CI Docker image for `CRITICAL` and `HIGH` vulnerabilities with Trivy
 - docker: embed BuildKit SLSA provenance and per-architecture SBOMs in multi-arch images
 - docker: sign published container image digests with Sigstore Cosign and push GHCR provenance and SBOM attestations
 - release: publish GitHub Artifact Attestations for release archive SLSA provenance and SBOMs
@@ -17,6 +18,7 @@
 - docs: document all 30 workspace crates in `CONTRIBUTING.md`
 - docs: document `cmake` and `pkg-config` build prerequisites in developer setup guides
 - docs: fix documentation links in `README.md` and GitHub issue templates
+- release: scan both `linux/amd64` and `linux/arm64` Docker images with Trivy before pushing to container registries
 
 ## [0.1.46] - 2026-12-31
 
