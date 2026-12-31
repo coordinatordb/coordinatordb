@@ -15,7 +15,13 @@ navigation:
 
 Release history for CoordinatorDB. See [Installation](./get-started/installation.mdx) to download or update `coordinatordb`.
 
-<Update label="December 31, 2026" description="v0.1.48" tags={["Operations"]}>
+<Update label="December 31, 2026" description="v0.1.48" tags={["Security", "Operations"]}>
+  ### Added
+
+  - security: add automatic size-based rotation for `<security><audit_log>` with startup path-clash checks against `<logger><log>` and `<logger><errorlog>` ([docs](./operations/logging.mdx#security-audit-log)):
+    - `<audit_log_size>` (default `100M`)
+    - `<audit_log_count>` (default `10`, `0` truncates in place)
+
   ### Changed
 
   - architecture: split oversized Rust modules (5,000+ lines) into cohesive domain submodules with no behavior changes:
