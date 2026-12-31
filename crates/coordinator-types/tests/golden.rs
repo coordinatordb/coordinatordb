@@ -31,8 +31,11 @@
 #[path = "../../coordinator-functions/tests/golden/reference_names.rs"]
 mod reference_names;
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Once;
+
+use coordinator_types::time::{CivilDate, TimeZone, split_seconds};
 
 use coordinator_types::{
     ArgType, ArithSource, ArithmeticOp, CastMode, Caster, Collation, CompareSource, ComparisonOp,
@@ -852,6 +855,37 @@ fn conversion_divergence(
     None
 }
 
+/**
+ * Golden `conversions.tsv` was recorded in 2026; string-to-DateTime casts whose input
+ * omits the year (such as `'1'` or `'10:20:30'`) default to the current wall-clock year
+ * in the target timezone, so replace the recorded `2026-01-01 ` prefix with the current
+ * year in `to`'s timezone.
+ */
+fn adjust_current_year_fixture<'a>(text: &str, to: &DataType, want: &'a str) -> Cow<'a, str> {
+    let Some(rest) = want.strip_prefix("2026-01-01 ") else {
+        return Cow::Borrowed(want);
+    };
+    if text.contains("2026") {
+        return Cow::Borrowed(want);
+    }
+    let tz = match to.base() {
+        DataType::DateTime(timezone) | DataType::DateTime64(_, timezone) => {
+            TimeZone::or_session(timezone.as_ref())
+        }
+        _ => return Cow::Borrowed(want),
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let local = now + i64::from(tz.offset_at(now));
+    let year = CivilDate::from_days(split_seconds(local).0).year;
+    if year == 2026 {
+        Cow::Borrowed(want)
+    } else {
+        Cow::Owned(format!("{year:04}-01-01 {rest}"))
+    }
+}
+
 #[test]
 fn conversions_match_reference() {
     use_fixture_zones();
@@ -873,7 +907,7 @@ fn conversions_match_reference() {
                 continue;
             }
             total += 1;
-            let want = &fields[3 + i];
+            let want = adjust_current_year_fixture(text, &to, &fields[3 + i]);
             let origin = if i >= 2 && rejects_or_null_target(&to) {
                 Origin::OrNullTarget
             } else {
@@ -890,7 +924,7 @@ fn conversions_match_reference() {
                 origin,
                 &format!("conversions.tsv:{line}"),
                 &case,
-                want,
+                &want,
                 got,
             );
         }
