@@ -37,10 +37,10 @@ fn pick_free_port() -> u16 {
     use std::collections::HashSet;
     use std::sync::atomic::AtomicU16;
     use std::sync::{Mutex, OnceLock};
-    // Allocate from a non-ephemeral range so concurrent test clients' OS-assigned outbound ports
-    // (macOS 49152..65535) cannot momentarily steal a port before the child server binds it.
-    const RANGE_START: u16 = 22_000;
-    const RANGE_LEN: u16 = 24_000;
+    // Allocate strictly below both Linux (32768..60999) and macOS (49152..65535) ephemeral ranges
+    // so concurrent test clients or port-0 listeners cannot steal a port before the server binds it.
+    const RANGE_START: u16 = 20_000;
+    const RANGE_LEN: u16 = 12_000;
     static NEXT: OnceLock<AtomicU16> = OnceLock::new();
     static USED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
     let next = NEXT.get_or_init(|| {
