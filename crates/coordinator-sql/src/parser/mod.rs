@@ -1325,9 +1325,34 @@ impl<'a> Parser<'a> {
                 action: reload_action,
                 table: None,
             });
+        } else if self.at_ident_eq("upgrade") {
+            self.bump();
+            if !self.at_ident_eq("cluster") {
+                return self.error("expected CLUSTER after UPGRADE");
+            }
+            self.bump();
+            if !self.at_ident_eq("finalize") {
+                return self.error("expected FINALIZE after UPGRADE CLUSTER");
+            }
+            self.bump();
+            let target = if self.eat_kw(Keyword::To) {
+                Some(self.expect_str_lit()?)
+            } else {
+                None
+            };
+            return Ok(Statement::System {
+                action: SystemAction::UpgradeClusterFinalize { target },
+                table: None,
+            });
+        } else if self.at_ident_eq("drain") {
+            self.bump();
+            return Ok(Statement::System {
+                action: SystemAction::Drain,
+                table: None,
+            });
         } else {
             return self.error(
-                "expected STOP, START, FLUSH, SYNC, DROP, PAUSE, RESUME, PROMOTE, ADD, REMOVE, FAILOVER, STEP, or RELOAD after SYSTEM",
+                "expected STOP, START, FLUSH, SYNC, DROP, PAUSE, RESUME, PROMOTE, ADD, REMOVE, FAILOVER, STEP, RELOAD, UPGRADE, or DRAIN after SYSTEM",
             );
         };
         self.bump();

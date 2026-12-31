@@ -76,6 +76,26 @@ const COLUMNS: &[SystemColumn] = &[
         "UInt8",
         "1 when the metastore has an active leader and healthy consensus state, 0 otherwise.",
     ),
+    SystemColumn::new(
+        "cluster_version",
+        "String",
+        "Authoritative active cluster compatibility version governing rolling-upgrade feature gates.",
+    ),
+    SystemColumn::new(
+        "upgrade_state",
+        "LowCardinality(String)",
+        "Cluster rolling-upgrade lifecycle state: stable or upgrading.",
+    ),
+    SystemColumn::new(
+        "target_cluster_version",
+        "String",
+        "Target cluster compatibility version while upgrading, or empty when stable.",
+    ),
+    SystemColumn::new(
+        "mixed_versions",
+        "UInt8",
+        "1 when cluster members currently report more than one binary or compatibility version, 0 otherwise.",
+    ),
 ];
 
 /** `system.metastore`. */
@@ -133,7 +153,11 @@ impl SystemTable for Metastore {
             .put(|| uint(row_data.topology_version))
             .put(|| uint(row_data.voters_count))
             .put(|| uint(row_data.learners_count))
-            .put(|| flag(row_data.quorum_healthy));
+            .put(|| flag(row_data.quorum_healthy))
+            .put(|| string(&row_data.cluster_version))
+            .put(|| string(&row_data.upgrade_state))
+            .put(|| string(&row_data.target_cluster_version))
+            .put(|| flag(row_data.mixed_versions));
         out.push(row.finish());
         Ok(())
     }

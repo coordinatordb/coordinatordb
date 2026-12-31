@@ -69,7 +69,15 @@ SYSTEM FAILOVER SHARD '<shard_id>' [TO '<replica_id>'];
 
 -- Hand Raft metastore leadership to another voting node
 SYSTEM STEP DOWN METASTORE;
+
+-- Finalize a rolling upgrade once every cluster node runs the target version
+SYSTEM UPGRADE CLUSTER FINALIZE [TO '<major>.<minor>'];
+
+-- Mark this node draining (/readyz -> 503) and proactively hand over Raft and shard leadership
+SYSTEM DRAIN;
 ```
+
+See [Zero-Downtime Rolling Upgrades](../../cluster/rolling-upgrades.mdx).
 
 ## Zero-Downtime Configuration and TLS Reload
 

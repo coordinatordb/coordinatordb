@@ -8,19 +8,20 @@ use super::refuse;
 use crate::cluster_transport::verify_node_secret;
 use crate::connections::{ConnectionGuard, Connections, client_info};
 use crate::dtx_participant::ParticipantTxHub;
+use crate::health::ServerHealth;
 use crate::log::QueryId;
 use crate::metastore::MetastoreHost;
 use crate::playground::PlaygroundManager;
 use crate::protocol::{
     ClientMetadata, HELLO_FLAG_LOCAL_ONLY, HELLO_FLAG_METASTORE, HELLO_FLAG_REPLICATION,
-    PROTOCOL_VERSION, Request, decode_request, hello_response, read_frame_with_limit_async,
-    write_frame_with_limit_async,
+    MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, Request, decode_request, hello_response_negotiated,
+    negotiate_protocol, read_frame_with_limit_async, write_frame_with_limit_async,
 };
 use crate::replication::{ReplicationService, ReplicationSessionState};
 use crate::runtime::QueryWorkerPool;
 use crate::tls::AsyncServerStream;
 use crate::{CliResult, VERSION};
-use coordinator::{ClientInfo, Connection, Error, ErrorCode, ServerContext};
+use coordinator::{ClientInfo, Connection, Error, ErrorCode, ServerContext, WireCapabilities};
 use coordinator_cluster::NodeCoordinator;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -99,6 +100,7 @@ pub(super) async fn run_native_connection(
     dtx_hub: Arc<ParticipantTxHub>,
     replication: Option<Arc<ReplicationService>>,
     metastore: Option<Arc<MetastoreHost>>,
+    health: Arc<ServerHealth>,
     self_node_id: Arc<str>,
     self_secret_hash: Option<[u8; 32]>,
     max_message_size: usize,
@@ -178,6 +180,7 @@ pub(super) async fn run_native_connection(
                     Arc::clone(&dtx_hub),
                     replication.clone(),
                     metastore.clone(),
+                    Arc::clone(&health),
                     Arc::clone(&self_node_id),
                     self_secret_hash,
                     max_message_size,
@@ -326,8 +329,13 @@ pub(super) struct ClientSession {
     pub(super) dtx_hub: Arc<ParticipantTxHub>,
     pub(super) replication: Option<Arc<ReplicationService>>,
     pub(super) metastore: Option<Arc<MetastoreHost>>,
+    pub(super) health: Arc<ServerHealth>,
     pub(super) access: Arc<coordinator::AccessStore>,
     pub(super) self_node_id: Arc<str>,
+    #[allow(dead_code)]
+    pub(super) negotiated_protocol: u32,
+    #[allow(dead_code)]
+    pub(super) negotiated_capabilities: WireCapabilities,
     pub(super) local_only: bool,
     pub(super) authenticated_as_node: bool,
     pub(super) is_replication: bool,
@@ -555,6 +563,7 @@ async fn greet_async(
     dtx_hub: Arc<ParticipantTxHub>,
     replication: Option<Arc<ReplicationService>>,
     metastore: Option<Arc<MetastoreHost>>,
+    health: Arc<ServerHealth>,
     self_node_id: Arc<str>,
     self_secret_hash: Option<[u8; 32]>,
     max_message_size: usize,
@@ -588,7 +597,9 @@ async fn greet_async(
     };
     let refusal = match decode_request(&request) {
         Ok(Request::Hello {
-            protocol: PROTOCOL_VERSION,
+            protocol,
+            min_protocol,
+            capabilities,
             flags,
             client_version,
             client_name,
@@ -599,155 +610,115 @@ async fn greet_async(
             user,
             password,
             database: current,
-        }) => {
-            let local_only = (flags & HELLO_FLAG_LOCAL_ONLY) != 0;
-            let is_replication = (flags & HELLO_FLAG_REPLICATION) != 0;
-            let is_metastore = (flags & HELLO_FLAG_METASTORE) != 0;
-            let (authentication, authenticated_as_node) = if (local_only
-                || is_replication
-                || is_metastore)
-                && let Some(expected_hash) = self_secret_hash
-            {
-                let result = if verify_node_secret(&expected_hash, password) {
-                    Ok(())
+        }) => match negotiate_protocol(
+            min_protocol,
+            protocol,
+            MIN_PROTOCOL_VERSION,
+            PROTOCOL_VERSION,
+        ) {
+            None => Error::new(
+                ErrorCode::IncompatibleProtocolVersion,
+                format!(
+                    "unsupported protocol version {protocol} (client min {min_protocol}; server supports {MIN_PROTOCOL_VERSION}..={PROTOCOL_VERSION})"
+                ),
+            ),
+            Some(negotiated_protocol) => {
+                let negotiated_capabilities = if negotiated_protocol >= 24 {
+                    capabilities.intersect(WireCapabilities::CURRENT)
                 } else {
-                    auth_counters.record_node_failure();
-                    Err(Error::new(ErrorCode::AccessDenied, "Invalid node secret"))
+                    WireCapabilities::default_for_protocol(negotiated_protocol)
                 };
-                crate::audit::authentication(
-                    "node",
-                    user,
-                    peer,
-                    result.is_ok(),
-                    result.as_ref().err().map(Error::error_code),
-                );
-                (result, true)
-            } else {
-                let access_for_auth = Arc::clone(&access);
-                let user_owned = user.to_owned();
-                let pass_owned = password.to_owned();
-                let mut result = tokio::task::spawn_blocking(move || {
-                    access_for_auth.authenticate(&user_owned, &pass_owned)
-                })
-                .await
-                .unwrap_or_else(|_| Err(Error::internal("authentication task failed")));
-                if let Err(ref err) = result
-                    && matches!(
-                        err.error_code(),
-                        ErrorCode::AuthenticationFailed | ErrorCode::AccountDisabled
-                    )
-                    && let Some(ref host) = metastore
-                {
-                    let host_clone = Arc::clone(host);
-                    let access_retry = Arc::clone(&access);
-                    let user_retry = user.to_owned();
-                    let pass_retry = password.to_owned();
-                    result = tokio::task::spawn_blocking(move || {
-                        let _ = host_clone.sync_access_now();
-                        access_retry.authenticate(&user_retry, &pass_retry)
-                    })
-                    .await
-                    .unwrap_or_else(|_| Err(Error::internal("authentication retry task failed")));
-                }
-                if result.is_err() {
-                    auth_counters.record_native_failure();
-                }
-                crate::audit::authentication(
-                    "native",
-                    user,
-                    peer,
-                    result.is_ok(),
-                    result.as_ref().err().map(Error::error_code),
-                );
-                (result, false)
-            };
-            match authentication {
-                Err(error) => error,
-                Ok(()) => {
-                    if (local_only || is_metastore || is_replication)
-                        && !authenticated_as_node
-                        && !access.is_anonymous_mode()
-                        && !access.is_admin(user)
+                let active_cluster_version =
+                    metastore.as_ref().map(|host| host.active_cluster_version());
+                let local_only = (flags & HELLO_FLAG_LOCAL_ONLY) != 0;
+                let is_replication = (flags & HELLO_FLAG_REPLICATION) != 0;
+                let is_metastore = (flags & HELLO_FLAG_METASTORE) != 0;
+                let (authentication, authenticated_as_node) =
+                    if (local_only || is_replication || is_metastore)
+                        && let Some(expected_hash) = self_secret_hash
                     {
-                        auth_counters.record_native_failure();
-                        Error::new(
-                            ErrorCode::AccessDenied,
-                            "Inter-node session requires node secret or admin privilege",
-                        )
-                    } else if is_metastore {
-                        if let Some(host) = metastore {
-                            match tokio::time::timeout(
-                                HELLO_TIMEOUT,
-                                write_frame_with_limit_async(
-                                    stream,
-                                    &hello_response(VERSION, "default", max_message_size as u32),
-                                    max_message_size,
-                                ),
-                            )
-                            .await
-                            {
-                                Ok(res) => res?,
-                                Err(_) => {
-                                    return Err(Error::new(
-                                        ErrorCode::TimeoutExceeded,
-                                        "metastore HELLO reply write timed out",
-                                    ));
-                                }
-                            }
-                            return Ok(Some(GreetOutcome::Metastore(host)));
-                        }
-                        Error::new(
-                            ErrorCode::UnsupportedFeature,
-                            "embedded Raft metastore is not enabled on this server",
-                        )
-                    } else if !has_connection_permit && !authenticated_as_node {
-                        connection_counter.record_rejection();
-                        Error::new(
-                            ErrorCode::TooManyConnections,
-                            format!(
-                                "Too many simultaneous connections. Maximum: {}",
-                                connection_counter.limit()
-                            ),
-                        )
-                    } else {
-                        let current = if current.is_empty() {
-                            "default".to_owned()
+                        let result = if verify_node_secret(&expected_hash, password) {
+                            Ok(())
                         } else {
-                            current.to_owned()
+                            auth_counters.record_node_failure();
+                            Err(Error::new(ErrorCode::AccessDenied, "Invalid node secret"))
                         };
-                        let open_ctx = Arc::clone(&context);
-                        let open_access = Arc::clone(&access);
-                        let open_db_path = Arc::clone(&database);
-                        let current_for_open = current.clone();
-                        let auth_user = user.to_owned();
-                        let opened =
-                            tokio::task::spawn_blocking(move || -> Result<Connection, Error> {
-                                let mut db =
-                                    Connection::open_with_context(&open_ctx).map_err(|error| {
-                                        error.with_context(format!(
-                                            "cannot open {}",
-                                            open_db_path.display()
-                                        ))
-                                    })?;
-                                let policy: Arc<dyn coordinator::SelectAccess> =
-                                    if authenticated_as_node {
-                                        Arc::new(NodeAllowAllAccess)
-                                    } else {
-                                        open_access
-                                    };
-                                db.reset_for_request(Some(&current_for_open), policy)?;
-                                db.set_user(&auth_user);
-                                Ok(db)
+                        crate::audit::authentication(
+                            "node",
+                            user,
+                            peer,
+                            result.is_ok(),
+                            result.as_ref().err().map(Error::error_code),
+                        );
+                        (result, true)
+                    } else {
+                        let access_for_auth = Arc::clone(&access);
+                        let user_owned = user.to_owned();
+                        let pass_owned = password.to_owned();
+                        let mut result = tokio::task::spawn_blocking(move || {
+                            access_for_auth.authenticate(&user_owned, &pass_owned)
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err(Error::internal("authentication task failed")));
+                        if let Err(ref err) = result
+                            && matches!(
+                                err.error_code(),
+                                ErrorCode::AuthenticationFailed | ErrorCode::AccountDisabled
+                            )
+                            && let Some(ref host) = metastore
+                        {
+                            let host_clone = Arc::clone(host);
+                            let access_retry = Arc::clone(&access);
+                            let user_retry = user.to_owned();
+                            let pass_retry = password.to_owned();
+                            result = tokio::task::spawn_blocking(move || {
+                                let _ = host_clone.sync_access_now();
+                                access_retry.authenticate(&user_retry, &pass_retry)
                             })
                             .await
-                            .unwrap_or_else(|_| Err(Error::internal("session open task failed")));
-                        match opened {
-                            Ok(db) => {
+                            .unwrap_or_else(|_| {
+                                Err(Error::internal("authentication retry task failed"))
+                            });
+                        }
+                        if result.is_err() {
+                            auth_counters.record_native_failure();
+                        }
+                        crate::audit::authentication(
+                            "native",
+                            user,
+                            peer,
+                            result.is_ok(),
+                            result.as_ref().err().map(Error::error_code),
+                        );
+                        (result, false)
+                    };
+                match authentication {
+                    Err(error) => error,
+                    Ok(()) => {
+                        if (local_only || is_metastore || is_replication)
+                            && !authenticated_as_node
+                            && !access.is_anonymous_mode()
+                            && !access.is_admin(user)
+                        {
+                            auth_counters.record_native_failure();
+                            Error::new(
+                                ErrorCode::AccessDenied,
+                                "Inter-node session requires node secret or admin privilege",
+                            )
+                        } else if is_metastore {
+                            if let Some(host) = metastore {
                                 match tokio::time::timeout(
                                     HELLO_TIMEOUT,
                                     write_frame_with_limit_async(
                                         stream,
-                                        &hello_response(VERSION, &current, max_message_size as u32),
+                                        &hello_response_negotiated(
+                                            negotiated_protocol,
+                                            negotiated_capabilities,
+                                            active_cluster_version,
+                                            VERSION,
+                                            "default",
+                                            max_message_size as u32,
+                                        ),
                                         max_message_size,
                                     ),
                                 )
@@ -757,76 +728,150 @@ async fn greet_async(
                                     Err(_) => {
                                         return Err(Error::new(
                                             ErrorCode::TimeoutExceeded,
-                                            "HELLO reply write timed out",
+                                            "metastore HELLO reply write timed out",
                                         ));
                                     }
                                 }
-                                let connection =
-                                    addresses.and_then(|(peer_address, local_address)| {
-                                        connections.register(
-                                            peer_address,
-                                            local_address,
-                                            client_name,
-                                            client_version,
-                                            user,
-                                            connected_time,
-                                        )
-                                    });
-                                let mut process_client = addresses
-                                    .map(|(peer_address, local_address)| {
-                                        client_info(
-                                            peer_address,
-                                            local_address,
-                                            client_name,
-                                            client_version,
-                                            user,
-                                            ClientMetadata {
-                                                os_user,
-                                                client_hostname,
-                                                client_agent,
-                                                client_revision,
-                                            },
-                                        )
-                                    })
-                                    .unwrap_or_default();
-                                process_client.connection_id =
-                                    Some(connection.as_ref().map_or_else(
-                                        || QueryId::random().bits(),
-                                        ConnectionGuard::id,
-                                    ));
-                                process_client.is_internal = local_only || is_replication;
-                                return Ok(Some(GreetOutcome::Sql(Box::new(ClientSession {
-                                    db,
-                                    context,
-                                    nodes,
-                                    dtx_hub,
-                                    replication,
-                                    metastore,
-                                    access,
-                                    self_node_id,
-                                    local_only: local_only || is_replication,
-                                    authenticated_as_node,
-                                    is_replication,
-                                    repl_session: ReplicationSessionState::default(),
-                                    connection,
-                                    process_client,
-                                    user: user.to_owned(),
-                                    playground,
-                                    wrote_history: false,
-                                }))));
+                                return Ok(Some(GreetOutcome::Metastore(host)));
                             }
-                            Err(error) => error,
+                            Error::new(
+                                ErrorCode::UnsupportedFeature,
+                                "embedded Raft metastore is not enabled on this server",
+                            )
+                        } else if !has_connection_permit && !authenticated_as_node {
+                            connection_counter.record_rejection();
+                            Error::new(
+                                ErrorCode::TooManyConnections,
+                                format!(
+                                    "Too many simultaneous connections. Maximum: {}",
+                                    connection_counter.limit()
+                                ),
+                            )
+                        } else {
+                            let current = if current.is_empty() {
+                                "default".to_owned()
+                            } else {
+                                current.to_owned()
+                            };
+                            let open_ctx = Arc::clone(&context);
+                            let open_access = Arc::clone(&access);
+                            let open_db_path = Arc::clone(&database);
+                            let current_for_open = current.clone();
+                            let auth_user = user.to_owned();
+                            let opened = tokio::task::spawn_blocking(
+                                move || -> Result<Connection, Error> {
+                                    let mut db = Connection::open_with_context(&open_ctx).map_err(
+                                        |error| {
+                                            error.with_context(format!(
+                                                "cannot open {}",
+                                                open_db_path.display()
+                                            ))
+                                        },
+                                    )?;
+                                    let policy: Arc<dyn coordinator::SelectAccess> =
+                                        if authenticated_as_node {
+                                            Arc::new(NodeAllowAllAccess)
+                                        } else {
+                                            open_access
+                                        };
+                                    db.reset_for_request(Some(&current_for_open), policy)?;
+                                    db.set_user(&auth_user);
+                                    Ok(db)
+                                },
+                            )
+                            .await
+                            .unwrap_or_else(|_| Err(Error::internal("session open task failed")));
+                            match opened {
+                                Ok(db) => {
+                                    match tokio::time::timeout(
+                                        HELLO_TIMEOUT,
+                                        write_frame_with_limit_async(
+                                            stream,
+                                            &hello_response_negotiated(
+                                                negotiated_protocol,
+                                                negotiated_capabilities,
+                                                active_cluster_version,
+                                                VERSION,
+                                                &current,
+                                                max_message_size as u32,
+                                            ),
+                                            max_message_size,
+                                        ),
+                                    )
+                                    .await
+                                    {
+                                        Ok(res) => res?,
+                                        Err(_) => {
+                                            return Err(Error::new(
+                                                ErrorCode::TimeoutExceeded,
+                                                "HELLO reply write timed out",
+                                            ));
+                                        }
+                                    }
+                                    let connection =
+                                        addresses.and_then(|(peer_address, local_address)| {
+                                            connections.register(
+                                                peer_address,
+                                                local_address,
+                                                client_name,
+                                                client_version,
+                                                user,
+                                                connected_time,
+                                            )
+                                        });
+                                    let mut process_client = addresses
+                                        .map(|(peer_address, local_address)| {
+                                            client_info(
+                                                peer_address,
+                                                local_address,
+                                                client_name,
+                                                client_version,
+                                                user,
+                                                ClientMetadata {
+                                                    os_user,
+                                                    client_hostname,
+                                                    client_agent,
+                                                    client_revision,
+                                                },
+                                            )
+                                        })
+                                        .unwrap_or_default();
+                                    process_client.connection_id =
+                                        Some(connection.as_ref().map_or_else(
+                                            || QueryId::random().bits(),
+                                            ConnectionGuard::id,
+                                        ));
+                                    process_client.is_internal = local_only || is_replication;
+                                    return Ok(Some(GreetOutcome::Sql(Box::new(ClientSession {
+                                        db,
+                                        context,
+                                        nodes,
+                                        dtx_hub,
+                                        replication,
+                                        metastore,
+                                        health,
+                                        access,
+                                        self_node_id,
+                                        negotiated_protocol,
+                                        negotiated_capabilities,
+                                        local_only: local_only || is_replication,
+                                        authenticated_as_node,
+                                        is_replication,
+                                        repl_session: ReplicationSessionState::default(),
+                                        connection,
+                                        process_client,
+                                        user: user.to_owned(),
+                                        playground,
+                                        wrote_history: false,
+                                    }))));
+                                }
+                                Err(error) => error,
+                            }
                         }
                     }
                 }
             }
-        }
-        Ok(Request::Hello { protocol, .. }) => Error::new(
-            ErrorCode::ProtocolError,
-            format!(
-                "unsupported protocol version {protocol} (the server speaks {PROTOCOL_VERSION})"
-            ),
-        ),
+        },
         Ok(_) => Error::new(ErrorCode::ProtocolError, "expected a hello request"),
         Err(error) => error,
     };

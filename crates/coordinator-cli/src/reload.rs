@@ -26,6 +26,7 @@ use crate::cluster_transport::NativeNodeTransport;
 use crate::config::{self, Config, TlsConfig};
 use crate::connections::Connections;
 use crate::error_line::OneLine;
+use crate::health::{DrainSubPhase, ServerHealth};
 use crate::http_session::HttpSessionStore;
 use crate::log::{self, Logger};
 use crate::metastore::MetastoreHost;
@@ -34,6 +35,7 @@ use crate::prometheus::PrometheusLiveFlags;
 use crate::server::{Admission, validate_log_paths};
 use crate::tls::{LiveTlsConfig, LoadedTlsServer, load_server_config, pem_pair_fingerprint};
 use coordinator::{Error, ErrorCode, ReloadAdmin, ServerContext};
+use coordinator_cluster::NodeCoordinator;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -197,8 +199,11 @@ pub(crate) struct ReloadTargets {
     pub(crate) prometheus_flags: Option<Arc<PrometheusLiveFlags>>,
     pub(crate) max_message_size: Arc<AtomicUsize>,
     pub(crate) shutdown_drain_ms: Arc<AtomicU64>,
+    pub(crate) shutdown_handover_timeout_ms: Arc<AtomicU64>,
     pub(crate) tls_reload_interval_sec: Arc<AtomicU64>,
     pub(crate) tls_watcher_notify: Arc<Notify>,
+    pub(crate) health: Arc<ServerHealth>,
+    pub(crate) nodes: Option<Arc<NodeCoordinator>>,
     pub(crate) node_transport: Option<Arc<NativeNodeTransport>>,
     pub(crate) metastore: Option<Arc<MetastoreHost>>,
     /**
@@ -402,6 +407,9 @@ impl ReloadController {
             .shutdown_drain_ms
             .store(next.limits.shutdown_drain_ms, Ordering::Release);
         self.targets
+            .shutdown_handover_timeout_ms
+            .store(next.limits.shutdown_handover_timeout_ms, Ordering::Release);
+        self.targets
             .playground
             .update_max_file_size(next.http.playground.max_upload_size);
         if let Some(sessions) = &self.targets.http_sessions {
@@ -427,6 +435,8 @@ impl ReloadController {
         guard.active_config.limits.max_sort_memory = next.limits.max_sort_memory;
         guard.active_config.limits.max_group_by_memory = next.limits.max_group_by_memory;
         guard.active_config.limits.shutdown_drain_ms = next.limits.shutdown_drain_ms;
+        guard.active_config.limits.shutdown_handover_timeout_ms =
+            next.limits.shutdown_handover_timeout_ms;
         guard.active_config.native.max_message_size = next.native.max_message_size;
         if startup_tls_enabled && next.native.tls.enabled {
             guard.active_config.native.tls = next.native.tls;
@@ -624,6 +634,34 @@ impl ReloadController {
             metastore.clear_tls_cache();
         }
     }
+
+    /**
+     * Mark this node draining (`/readyz` -> `503`, `REQUEST_NODE_STATUS` draining flag)
+     * and proactively transfer Raft leadership and shard primary ownership so operators
+     * and Kubernetes `preStop` hooks can restart the server with zero dropped queries.
+     */
+    pub(crate) fn drain_node(&self) {
+        self.targets.health.begin_draining();
+        self.targets
+            .health
+            .set_drain_sub_phase(DrainSubPhase::HandingOverLeadership);
+        if let Some(nodes) = &self.targets.nodes {
+            nodes.set_local_draining(true);
+        }
+        let timeout_ms = self
+            .targets
+            .shutdown_handover_timeout_ms
+            .load(Ordering::Acquire);
+        if let Some(metastore) = &self.targets.metastore {
+            metastore.graceful_handover_blocking(Duration::from_millis(timeout_ms));
+        }
+        self.targets
+            .health
+            .set_drain_sub_phase(DrainSubPhase::WaitingInFlightQueries);
+        RELOAD_LOG.information(format_args!(
+            "Node entered draining mode (handover_timeout_ms={timeout_ms})."
+        ));
+    }
 }
 
 impl ReloadAdmin for ReloadController {
@@ -633,6 +671,11 @@ impl ReloadAdmin for ReloadController {
 
     fn reload_tls(&self) -> coordinator::Result<()> {
         self.reload_tls(ReloadTrigger::Sql).map(|_| ())
+    }
+
+    fn drain_node(&self) -> coordinator::Result<()> {
+        ReloadController::drain_node(self);
+        Ok(())
     }
 }
 
@@ -811,6 +854,9 @@ pub(crate) fn diff_reloadable(
     if active.limits.shutdown_drain_ms != next.limits.shutdown_drain_ms {
         out.push("limits.shutdown_drain_ms");
     }
+    if active.limits.shutdown_handover_timeout_ms != next.limits.shutdown_handover_timeout_ms {
+        out.push("limits.shutdown_handover_timeout_ms");
+    }
     if active.http.playground.max_upload_size != next.http.playground.max_upload_size {
         out.push("http.playground.max_upload_size");
     }
@@ -893,9 +939,13 @@ mod tests {
             startup_config.native.max_message_size as usize,
         ));
         let drain_ms = Arc::new(AtomicU64::new(startup_config.limits.shutdown_drain_ms));
+        let handover_ms = Arc::new(AtomicU64::new(
+            startup_config.limits.shutdown_handover_timeout_ms,
+        ));
         let tls_interval = Arc::new(AtomicU64::new(
             startup_config.native.tls.reload_interval_sec,
         ));
+        let health = Arc::new(ServerHealth::new());
         let metrics = Arc::new(ReloadMetrics::new());
         let ctrl = ReloadController::new(
             startup_config,
@@ -910,8 +960,11 @@ mod tests {
                 prometheus_flags: Some(prom_flags),
                 max_message_size: Arc::clone(&max_msg),
                 shutdown_drain_ms: Arc::clone(&drain_ms),
+                shutdown_handover_timeout_ms: handover_ms,
                 tls_reload_interval_sec: Arc::clone(&tls_interval),
                 tls_watcher_notify: Arc::new(Notify::new()),
+                health,
+                nodes: None,
                 node_transport: None,
                 metastore: None,
                 apply_process_loggers: false,

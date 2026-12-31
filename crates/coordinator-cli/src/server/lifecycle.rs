@@ -11,13 +11,13 @@ use crate::cluster_transport::{
 use crate::connections::{Connections, unix_seconds};
 use crate::dtx_participant::{ParticipantTxHub, reconcile_in_doubt_on_startup};
 use crate::error_line::OneLine;
-use crate::health::ServerHealth;
+use crate::health::{DrainSubPhase, ServerHealth};
 use crate::http::HttpServer;
 use crate::init::CONFIG_FILE;
 use crate::metastore::MetastoreHost;
 use crate::playground::PlaygroundManager;
 use crate::prometheus::{PrometheusLiveFlags, PrometheusServer, PrometheusState};
-use crate::protocol::binary_size;
+use crate::protocol::{PROTOCOL_VERSION, binary_size};
 use crate::reload::{
     ReloadController, ReloadMetrics, ReloadTargets, ReloadTrigger, run_tls_watcher,
 };
@@ -250,6 +250,7 @@ pub fn serve(
         values.limits.io_threads,
         values.limits.query_workers,
         values.limits.shutdown_drain_ms,
+        values.limits.shutdown_handover_timeout_ms,
         values.clone(),
         target.config_path.as_deref(),
         &mut ready,
@@ -398,6 +399,7 @@ fn listen(
     configured_io_threads: usize,
     configured_query_workers: usize,
     shutdown_drain_ms: u64,
+    shutdown_handover_timeout_ms: u64,
     startup_config: config::Config,
     config_path: Option<&Path>,
     ready: &mut Option<crate::daemon::ReadyNotifier>,
@@ -446,6 +448,7 @@ fn listen(
     let live_tls = Arc::new(LiveTlsConfig::new(loaded_tls));
     let max_message_size = Arc::new(AtomicUsize::new(max_message_size));
     let shutdown_drain_ms = Arc::new(AtomicU64::new(shutdown_drain_ms));
+    let shutdown_handover_timeout_ms = Arc::new(AtomicU64::new(shutdown_handover_timeout_ms));
     let tls_reload_interval_sec = Arc::new(AtomicU64::new(tls.reload_interval_sec));
     let tls_watcher_notify = Arc::new(tokio::sync::Notify::new());
     let reload_metrics = Arc::new(ReloadMetrics::new());
@@ -585,6 +588,11 @@ fn listen(
             Arc::new(ServerDiskProbe::new(Arc::clone(&context))),
             cluster_log_hook(),
         );
+        coordinator.set_local_version_info(
+            PROTOCOL_VERSION,
+            coordinator::ClusterVersion::BINARY_MIN_CLUSTER_VERSION.to_string(),
+            coordinator::ClusterVersion::BINARY_MAX_CLUSTER_VERSION.to_string(),
+        );
         if let Some(repl) = &replication {
             let r_probe = Arc::clone(repl);
             coordinator.set_local_replication_probe(Some(Arc::new(move || {
@@ -615,6 +623,7 @@ fn listen(
             live_tls.is_enabled(),
             nodes_config,
             Arc::clone(&context),
+            Arc::clone(&health),
             nodes.clone(),
             replication.clone(),
         )
@@ -706,6 +715,7 @@ fn listen(
                 access: Arc::clone(&access),
                 health: Arc::clone(&health),
                 metastore: metastore.clone(),
+                nodes: nodes.clone(),
                 connections: Arc::clone(&connections),
                 admission: admission.clone(),
                 auth_counters: Arc::clone(&auth_counters),
@@ -733,8 +743,11 @@ fn listen(
             prometheus_flags,
             max_message_size: Arc::clone(&max_message_size),
             shutdown_drain_ms: Arc::clone(&shutdown_drain_ms),
+            shutdown_handover_timeout_ms: Arc::clone(&shutdown_handover_timeout_ms),
             tls_reload_interval_sec: Arc::clone(&tls_reload_interval_sec),
             tls_watcher_notify: Arc::clone(&tls_watcher_notify),
+            health: Arc::clone(&health),
+            nodes: nodes.clone(),
             node_transport,
             metastore: metastore.clone(),
             apply_process_loggers: true,
@@ -833,6 +846,11 @@ fn listen(
     let live_tls_for_loop = Arc::clone(&live_tls);
     let max_message_size_for_loop = Arc::clone(&max_message_size);
     let shutdown_drain_for_loop = Arc::clone(&shutdown_drain_ms);
+    let shutdown_handover_for_loop = Arc::clone(&shutdown_handover_timeout_ms);
+    let metastore_for_loop = metastore.clone();
+    let nodes_for_loop = nodes.clone();
+    let admission_for_loop = admission.clone();
+    let dtx_hub_for_loop = Arc::clone(&dtx_hub);
     let context_for_shutdown = Arc::clone(&context);
     runtime.block_on(async move {
         let shutdown = shutdown_signal();
@@ -840,6 +858,9 @@ fn listen(
         #[cfg(unix)]
         let mut sighup =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+        #[cfg(unix)]
+        let mut sigusr1 =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1()).ok();
         let mut heartbeat_interval = heartbeat.as_ref().map(|writer| {
             let period = writer.period();
             let mut interval =
@@ -851,6 +872,10 @@ fn listen(
             let (stream, peer_address) = tokio::select! {
                 signal = &mut shutdown => {
                     health_for_loop.begin_draining();
+                    health_for_loop.set_drain_sub_phase(DrainSubPhase::HandingOverLeadership);
+                    if let Some(coord) = &nodes_for_loop {
+                        coord.set_local_draining(true);
+                    }
                     APPLICATION.information(format_args!(
                         "Received {signal}; shutting down."
                     ));
@@ -873,6 +898,26 @@ fn listen(
                     let ctrl = Arc::clone(&reload_for_loop);
                     tokio::task::spawn_blocking(move || {
                         let _ = ctrl.reload_config(ReloadTrigger::Sighup);
+                    });
+                    continue;
+                }
+                _ = async {
+                    #[cfg(unix)]
+                    {
+                        if let Some(stream) = sigusr1.as_mut() {
+                            stream.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    let ctrl = Arc::clone(&reload_for_loop);
+                    tokio::task::spawn_blocking(move || {
+                        ctrl.drain_node();
                     });
                     continue;
                 }
@@ -920,6 +965,7 @@ fn listen(
             let dtx_hub = Arc::clone(&dtx_hub);
             let replication = replication.clone();
             let metastore = metastore.clone();
+            let conn_health = Arc::clone(&health_for_loop);
             let self_node_id = Arc::clone(&self_node_id);
             tokio::spawn(async move {
                 TCP_SERVER.information(format_args!("(from {peer}) Client connected."));
@@ -933,6 +979,7 @@ fn listen(
                     dtx_hub,
                     replication,
                     metastore,
+                    conn_health,
                     self_node_id,
                     self_secret_hash,
                     conn_max_message_size,
@@ -953,12 +1000,32 @@ fn listen(
                 TCP_SERVER.information(format_args!("(from {peer}) Client disconnected."));
             });
         }
+        // Phase 2: Proactively hand over shard primary and Raft metastore leadership BEFORE
+        // closing the native listener so peers can still establish Raft/replication sessions.
+        let handover_ms = shutdown_handover_for_loop.load(Ordering::Acquire);
+        if handover_ms > 0
+            && let Some(host) = metastore_for_loop.as_ref()
+        {
+            let handover = host.graceful_handover_async(std::time::Duration::from_millis(handover_ms));
+            let second_signal = shutdown_signal();
+            tokio::select! {
+                _ = handover => {}
+                signal = second_signal => {
+                    APPLICATION.information(format_args!(
+                        "Received second {signal}; ending leadership handover early."
+                    ));
+                }
+            }
+        }
         // Stop accepting new native TCP connections while `/readyz` reports `503 draining`.
         drop(async_listener);
+        health_for_loop.set_drain_sub_phase(DrainSubPhase::WaitingInFlightQueries);
         let drain_ms = shutdown_drain_for_loop.load(Ordering::Acquire);
         if drain_ms > 0 {
+            let active_queries = admission_for_loop.queries.active();
+            let active_dtx = dtx_hub_for_loop.active_tx_count();
             APPLICATION.information(format_args!(
-                "Draining readiness probes for {drain_ms} ms before closing listeners."
+                "Draining readiness probes for {drain_ms} ms before closing listeners (active_queries={active_queries}, active_dtx={active_dtx})."
             ));
             let drain = tokio::time::sleep(std::time::Duration::from_millis(drain_ms));
             let second_signal = shutdown_signal();
@@ -971,6 +1038,7 @@ fn listen(
                 }
             }
         }
+        health_for_loop.set_drain_sub_phase(DrainSubPhase::ClosingSubsystems);
     });
 
     // Explicit shutdown order: stop background TLS watcher, HTTP, Prometheus, and async

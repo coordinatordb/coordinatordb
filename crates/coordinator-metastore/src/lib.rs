@@ -23,10 +23,10 @@ pub use state_machine::MetastoreStateMachine;
 pub use storage::FileLogStore;
 pub use transport::{MetastoreRpcTransport, RpcFuture};
 pub use types::{
-    CanonicalObjectEntry, CatalogApplierState, CatalogObjectKey, DdlLogEntry, DdlObjectKind, DdlOp,
-    DistributedTxDecision, DistributedTxDecisionRecord, FailoverReason, FullSnapshotRpc,
-    MetaCommand, MetaNode, MetaNodeRecord, MetaResponse, MetaShard, MetaTypeConfig,
-    MetastoreConfig, MetastoreLifecycle, MetastoreMetricsSnapshot, MetastoreRpcRequest,
-    MetastoreRpcResponse, MetastoreState, NodeHeartbeat, RaftNodeId, ShardFailoverState,
-    StoredSnapshot, derive_raft_node_id,
+    CanonicalObjectEntry, CatalogApplierState, CatalogObjectKey, ClusterUpgradeState, DdlLogEntry,
+    DdlObjectKind, DdlOp, DistributedTxDecision, DistributedTxDecisionRecord, FailoverReason,
+    FullSnapshotRpc, MetaCommand, MetaNode, MetaNodeRecord, MetaResponse, MetaShard,
+    MetaTypeConfig, MetastoreConfig, MetastoreLifecycle, MetastoreMetricsSnapshot,
+    MetastoreRpcRequest, MetastoreRpcResponse, MetastoreState, NodeHeartbeat, NodeVersionInfo,
+    RaftNodeId, ShardFailoverState, StoredSnapshot, derive_raft_node_id,
 };

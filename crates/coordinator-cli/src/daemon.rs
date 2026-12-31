@@ -1445,73 +1445,117 @@ pub(crate) fn reload(database: Option<PathBuf>, config: Option<PathBuf>) -> CliR
 
     #[cfg(unix)]
     {
-        let target = ResolvedTarget::resolve(database, config)?;
-        match inspect_daemon(&target.data_dir)? {
-            DaemonState::NotRunning | DaemonState::Stale { .. } => Err(Error::new(
-                ErrorCode::IoError,
-                format!(
-                    "CoordinatorDB is not running ({})",
-                    target.data_dir.display()
-                ),
-            )),
-            DaemonState::Supervised(sup) => match (sup.state, sup.server_pid) {
-                (SupervisorState::Running, Some(server_pid)) => {
-                    let sup_pid = validate_signal_pid(sup.supervisor_pid)?;
-                    if !send_signal_or_already_exited(sup_pid, libc::SIGHUP)? {
-                        return Err(Error::new(
-                            ErrorCode::IoError,
-                            format!(
-                                "CoordinatorDB supervisor (pid {}) exited before reload signal could be delivered",
-                                sup.supervisor_pid
-                            ),
-                        ));
-                    }
-                    println!(
-                        "Sent reload signal (SIGHUP) to CoordinatorDB (pid {server_pid}, supervisor pid {}).",
-                        sup.supervisor_pid
-                    );
-                    Ok(true)
-                }
-                (SupervisorState::Starting | SupervisorState::Restarting, _) => Err(Error::new(
-                    ErrorCode::IoError,
-                    format!(
-                        "CoordinatorDB (supervisor pid {}) is currently {}; retry reload once it is running",
-                        sup.supervisor_pid,
-                        sup.state.as_str()
-                    ),
-                )),
-                (SupervisorState::Stopping, _) => Err(Error::new(
-                    ErrorCode::IoError,
-                    format!(
-                        "CoordinatorDB (supervisor pid {}) is stopping and cannot reload",
-                        sup.supervisor_pid
-                    ),
-                )),
-                (SupervisorState::Running, None) => Err(Error::new(
-                    ErrorCode::IoError,
-                    format!(
-                        "CoordinatorDB supervisor (pid {}) has no active server PID yet; retry shortly",
-                        sup.supervisor_pid
-                    ),
-                )),
-            },
-            DaemonState::Running(meta) => {
-                let raw_pid = validate_signal_pid(meta.pid)?;
-                if !send_signal_or_already_exited(raw_pid, libc::SIGHUP)? {
+        signal_running_server(database, config, libc::SIGHUP, "reload", "SIGHUP")
+    }
+}
+
+/**
+ * Mark a running CoordinatorDB server as draining (`/readyz` -> `503`) and trigger
+ * proactive Raft/shard leadership handover by sending `SIGUSR1` (directly to `serve`
+ * or via its watchdog supervisor).
+ *
+ * Intended for Kubernetes `preStop` hooks and rolling-upgrade automation prior to
+ * `coordinatordb stop` or `SIGTERM`.
+ *
+ * # Returns
+ *
+ * `Ok(true)` (exit code `0`) when `SIGUSR1` was delivered to a live server or supervisor.
+ *
+ * # Errors
+ *
+ * * `IO_ERROR` if the server is not running or `SIGUSR1` cannot be delivered.
+ * * `UNSUPPORTED_FEATURE` on non-Unix platforms where `SIGUSR1` is unavailable.
+ */
+pub(crate) fn drain(database: Option<PathBuf>, config: Option<PathBuf>) -> CliResult<bool> {
+    #[cfg(not(unix))]
+    {
+        let _ = (database, config);
+        return Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            "signal-based server drain is supported on Unix systems only; use SQL SYSTEM DRAIN",
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        signal_running_server(database, config, libc::SIGUSR1, "drain", "SIGUSR1")
+    }
+}
+
+#[cfg(unix)]
+fn signal_running_server(
+    database: Option<PathBuf>,
+    config: Option<PathBuf>,
+    sig: libc::c_int,
+    action: &str,
+    signal_name: &str,
+) -> CliResult<bool> {
+    let target = ResolvedTarget::resolve(database, config)?;
+    match inspect_daemon(&target.data_dir)? {
+        DaemonState::NotRunning | DaemonState::Stale { .. } => Err(Error::new(
+            ErrorCode::IoError,
+            format!(
+                "CoordinatorDB is not running ({})",
+                target.data_dir.display()
+            ),
+        )),
+        DaemonState::Supervised(sup) => match (sup.state, sup.server_pid) {
+            (SupervisorState::Running, Some(server_pid)) => {
+                let sup_pid = validate_signal_pid(sup.supervisor_pid)?;
+                if !send_signal_or_already_exited(sup_pid, sig)? {
                     return Err(Error::new(
                         ErrorCode::IoError,
                         format!(
-                            "CoordinatorDB (pid {}) exited before reload signal could be delivered",
-                            meta.pid
+                            "CoordinatorDB supervisor (pid {}) exited before {action} signal could be delivered",
+                            sup.supervisor_pid
                         ),
                     ));
                 }
                 println!(
-                    "Sent reload signal (SIGHUP) to CoordinatorDB (pid {}).",
-                    meta.pid
+                    "Sent {action} signal ({signal_name}) to CoordinatorDB (pid {server_pid}, supervisor pid {}).",
+                    sup.supervisor_pid
                 );
                 Ok(true)
             }
+            (SupervisorState::Starting | SupervisorState::Restarting, _) => Err(Error::new(
+                ErrorCode::IoError,
+                format!(
+                    "CoordinatorDB (supervisor pid {}) is currently {}; retry {action} once it is running",
+                    sup.supervisor_pid,
+                    sup.state.as_str()
+                ),
+            )),
+            (SupervisorState::Stopping, _) => Err(Error::new(
+                ErrorCode::IoError,
+                format!(
+                    "CoordinatorDB (supervisor pid {}) is stopping and cannot {action}",
+                    sup.supervisor_pid
+                ),
+            )),
+            (SupervisorState::Running, None) => Err(Error::new(
+                ErrorCode::IoError,
+                format!(
+                    "CoordinatorDB supervisor (pid {}) has no active server PID yet; retry shortly",
+                    sup.supervisor_pid
+                ),
+            )),
+        },
+        DaemonState::Running(meta) => {
+            let raw_pid = validate_signal_pid(meta.pid)?;
+            if !send_signal_or_already_exited(raw_pid, sig)? {
+                return Err(Error::new(
+                    ErrorCode::IoError,
+                    format!(
+                        "CoordinatorDB (pid {}) exited before {action} signal could be delivered",
+                        meta.pid
+                    ),
+                ));
+            }
+            println!(
+                "Sent {action} signal ({signal_name}) to CoordinatorDB (pid {}).",
+                meta.pid
+            );
+            Ok(true)
         }
     }
 }

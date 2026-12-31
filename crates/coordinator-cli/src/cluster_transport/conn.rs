@@ -6,16 +6,18 @@
 use super::NODE_AUTH_USER;
 use crate::VERSION;
 use crate::protocol::{
-    ClientMetadata, HELLO_FLAG_LOCAL_ONLY, PROTOCOL_VERSION, STATUS_ERROR, STATUS_OK,
-    STATUS_STREAM_BLOCK, STATUS_STREAM_END, STATUS_STREAM_HEADER, decode_backup_shard_response,
-    decode_error, decode_hello, decode_kill_backup_response, decode_node_status,
-    decode_restore_shard_response, decode_result, decode_search_scatter_branch_header,
-    decode_search_scatter_open, decode_search_term_stats_response, decode_stream_block,
-    decode_stream_header, decode_table_stats, decode_tx_prepare_response,
-    read_frame_with_limit_async, write_backup_shard_with_limit, write_dag_stage_scatter_with_limit,
-    write_dag_stage_stream_with_limit, write_fetch_by_locator_with_limit, write_hello_with_flags,
-    write_insert_data, write_insert_end, write_insert_with_limit, write_kill_backup_with_limit,
-    write_node_status, write_query_settings_with_limit, write_query_stream_settings_with_limit,
+    ClientMetadata, HELLO_FLAG_LOCAL_ONLY, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, STATUS_ERROR,
+    STATUS_OK, STATUS_STREAM_BLOCK, STATUS_STREAM_END, STATUS_STREAM_HEADER,
+    decode_backup_shard_response, decode_error, decode_hello, decode_kill_backup_response,
+    decode_node_status, decode_restore_shard_response, decode_result,
+    decode_search_scatter_branch_header, decode_search_scatter_open,
+    decode_search_term_stats_response, decode_stream_block, decode_stream_header,
+    decode_table_stats, decode_tx_prepare_response, read_frame_with_limit_async,
+    write_backup_shard_with_limit, write_dag_stage_scatter_with_limit,
+    write_dag_stage_stream_with_limit, write_fetch_by_locator_with_limit,
+    write_hello_v23_with_flags, write_hello_with_flags, write_insert_data, write_insert_end,
+    write_insert_with_limit, write_kill_backup_with_limit, write_node_status,
+    write_query_settings_with_limit, write_query_stream_settings_with_limit,
     write_query_stream_with_limit, write_query_with_limit, write_restore_shard_with_limit,
     write_search_release_snapshot_with_limit, write_search_scatter_with_limit,
     write_search_term_stats_with_limit, write_shard_insert_with_limit,
@@ -78,6 +80,24 @@ impl NativeNodeConn {
         endpoint: &NodeEndpoint,
         tls_cache: &TlsClientCache,
     ) -> Result<Self, Error> {
+        match Self::connect_async_with_version(endpoint, tls_cache, false).await {
+            Ok(conn) => Ok(conn),
+            Err(err)
+                if err.error_code() == ErrorCode::ProtocolError
+                    && MIN_PROTOCOL_VERSION < PROTOCOL_VERSION =>
+            {
+                // Transparent 1-step downgrade for legacy v23 (`0.1.49`) peers during rolling upgrades.
+                Self::connect_async_with_version(endpoint, tls_cache, true).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn connect_async_with_version(
+        endpoint: &NodeEndpoint,
+        tls_cache: &TlsClientCache,
+        use_legacy_v23: bool,
+    ) -> Result<Self, Error> {
         let timeout = endpoint_timeout(endpoint);
         let label = format!("{} ({})", endpoint.id, endpoint.address);
         let socket = connect_tcp_async(&endpoint.address, timeout, &label).await?;
@@ -115,20 +135,33 @@ impl NativeNodeConn {
             os_user: "",
             client_hostname: "",
             client_agent: "coordinator-node",
-            client_revision: 0,
+            client_revision: u64::from(if use_legacy_v23 { 23 } else { PROTOCOL_VERSION }),
         };
         let mut buf = Vec::with_capacity(128);
-        write_hello_with_flags(
-            &mut buf,
-            HELLO_FLAG_LOCAL_ONLY,
-            "coordinator-node",
-            VERSION,
-            user,
-            password,
-            "default",
-            metadata,
-        )
-        .map_err(|e| map_io_error(e, &label, "encode HELLO"))?;
+        let write_res = if use_legacy_v23 {
+            write_hello_v23_with_flags(
+                &mut buf,
+                HELLO_FLAG_LOCAL_ONLY,
+                "coordinator-node",
+                VERSION,
+                user,
+                password,
+                "default",
+                metadata,
+            )
+        } else {
+            write_hello_with_flags(
+                &mut buf,
+                HELLO_FLAG_LOCAL_ONLY,
+                "coordinator-node",
+                VERSION,
+                user,
+                password,
+                "default",
+                metadata,
+            )
+        };
+        write_res.map_err(|e| map_io_error(e, &label, "encode HELLO"))?;
         conn.write_all_timed(&buf, timeout, &label, "send HELLO")
             .await?;
 
@@ -148,11 +181,11 @@ impl NativeNodeConn {
                 format!("node {label} sent an invalid HELLO response"),
             )
         })?;
-        if hello.protocol != PROTOCOL_VERSION {
+        if !(MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&hello.protocol) {
             return Err(Error::new(
-                ErrorCode::ProtocolError,
+                ErrorCode::IncompatibleProtocolVersion,
                 format!(
-                    "node {label} speaks protocol version {} (expected {PROTOCOL_VERSION})",
+                    "node {label} speaks protocol version {} (supported {MIN_PROTOCOL_VERSION}..={PROTOCOL_VERSION})",
                     hello.protocol
                 ),
             ));
@@ -313,6 +346,9 @@ impl NativeNodeConn {
         let mut applied_lsn = 0u64;
         let mut lag_ms = 0u64;
         let mut replication_state = String::new();
+        let mut protocol_version = 0u32;
+        let mut min_cluster_version = String::new();
+        let mut max_cluster_version = String::new();
         for (k, v) in &payload.extra {
             match k.as_str() {
                 "shard_epoch" => {
@@ -331,6 +367,13 @@ impl NativeNodeConn {
                     }
                 }
                 "replication_state" => replication_state = v.clone(),
+                "protocol_version" => {
+                    if let Ok(parsed) = v.parse::<u32>() {
+                        protocol_version = parsed;
+                    }
+                }
+                "min_cluster_version" => min_cluster_version = v.clone(),
+                "max_cluster_version" => max_cluster_version = v.clone(),
                 _ => {}
             }
         }
@@ -338,12 +381,16 @@ impl NativeNodeConn {
             free_bytes: payload.free_bytes,
             total_bytes: payload.total_bytes,
             readonly: payload.readonly,
+            draining: payload.draining,
             node_id: payload.node_id,
             server_version: payload.server_version,
             epoch,
             applied_lsn,
             lag_ms,
             replication_state,
+            protocol_version,
+            min_cluster_version,
+            max_cluster_version,
         })
     }
 

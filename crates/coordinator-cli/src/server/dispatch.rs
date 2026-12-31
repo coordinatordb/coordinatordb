@@ -102,7 +102,7 @@ pub(super) async fn dispatch_native_request(
                 Ok(space) => {
                     let (free_bytes, total_bytes) =
                         space.map_or((0, 0), |space| (space.free, space.total));
-                    let (readonly, extra) = if let Some(repl) = &client.replication {
+                    let (readonly, mut extra) = if let Some(repl) = &client.replication {
                         let (ro, epoch, applied_lsn, lag_ms, state) = repl.local_status_metrics();
                         (
                             ro,
@@ -116,10 +116,27 @@ pub(super) async fn dispatch_native_request(
                     } else {
                         (client.context.is_readonly(), Vec::new())
                     };
+                    extra.push((
+                        "protocol_version".to_owned(),
+                        crate::protocol::PROTOCOL_VERSION.to_string(),
+                    ));
+                    extra.push((
+                        "min_protocol_version".to_owned(),
+                        crate::protocol::MIN_PROTOCOL_VERSION.to_string(),
+                    ));
+                    extra.push((
+                        "min_cluster_version".to_owned(),
+                        coordinator::ClusterVersion::BINARY_MIN_CLUSTER_VERSION.to_string(),
+                    ));
+                    extra.push((
+                        "max_cluster_version".to_owned(),
+                        coordinator::ClusterVersion::BINARY_MAX_CLUSTER_VERSION.to_string(),
+                    ));
                     node_status_response(&NodeStatusPayload {
                         free_bytes,
                         total_bytes,
                         readonly,
+                        draining: client.health.is_draining(),
                         node_id: client.self_node_id.to_string(),
                         server_version: VERSION.to_owned(),
                         extra,

@@ -131,6 +131,18 @@ impl ParticipantTxHub {
             .unwrap_or_else(PoisonError::into_inner) = metastore;
     }
 
+    /** Number of active or prepared participant distributed transactions currently in flight. */
+    pub(crate) fn active_tx_count(&self) -> usize {
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        entries
+            .values()
+            .filter(|st| {
+                let g = st.lock().unwrap_or_else(PoisonError::into_inner);
+                !matches!(*g, ParticipantTxState::Finalized { .. })
+            })
+            .count()
+    }
+
     /** Queue pre-boot on-disk in-doubt transactions whose reconciliation awaited Raft quorum. */
     pub(crate) fn add_deferred_startup_in_doubt(&self, items: Vec<(u128, u64)>) {
         if items.is_empty() {

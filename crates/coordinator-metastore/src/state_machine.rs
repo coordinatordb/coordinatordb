@@ -128,6 +128,11 @@ impl StateMachineInner {
                 }
                 self.state.initialized = true;
                 self.state.topology_version = self.state.topology_version.saturating_add(1);
+                self.state.cluster_version =
+                    coordinator_types::ClusterVersion::BINARY_MAX_CLUSTER_VERSION;
+                self.state.upgrade_state = crate::types::ClusterUpgradeState::Stable {
+                    active: self.state.cluster_version,
+                };
                 MetaResponse::ok(self.state.catalog_version, self.state.topology_version, 1)
             }
 
@@ -384,6 +389,7 @@ impl StateMachineInner {
                     }
                 }
                 self.state.nodes.remove(&node_id);
+                self.state.node_versions.remove(&node_id);
                 self.state.topology_version = self.state.topology_version.saturating_add(1);
                 MetaResponse::ok(self.state.catalog_version, self.state.topology_version, 0)
             }
@@ -565,6 +571,91 @@ impl StateMachineInner {
                     }
                     Err(err) => MetaResponse::err(err.error_code(), err.message().to_owned()),
                 }
+            }
+
+            MetaCommand::UpdateNodeVersion { node_id, version } => {
+                if !self.state.nodes.contains_key(&node_id) {
+                    return MetaResponse::err(
+                        ErrorCode::UnknownNode,
+                        format!("unknown cluster node '{node_id}'"),
+                    );
+                }
+                self.state.node_versions.insert(node_id, version);
+                // Track an explicit `Upgrading` state whenever any registered member advertises
+                // a newer `max_cluster_version` than the currently active `cluster_version`, or
+                // return to `Stable` if all upgraded nodes were rolled back before finalization.
+                let active = self.state.cluster_version;
+                let max_advertised = self
+                    .state
+                    .node_versions
+                    .values()
+                    .map(|v| v.max_cluster_version)
+                    .max()
+                    .unwrap_or(active);
+                if max_advertised > active {
+                    self.state.upgrade_state = crate::types::ClusterUpgradeState::Upgrading {
+                        active,
+                        target: max_advertised,
+                    };
+                } else {
+                    self.state.upgrade_state = crate::types::ClusterUpgradeState::Stable { active };
+                }
+                MetaResponse::ok(self.state.catalog_version, self.state.topology_version, 0)
+            }
+
+            MetaCommand::FinalizeClusterUpgrade { target } => {
+                let active = self.state.cluster_version;
+                if target < active {
+                    return MetaResponse::err(
+                        ErrorCode::ClusterUpgradeBlocked,
+                        format!(
+                            "cannot downgrade finalized cluster version from {active} to {target}"
+                        ),
+                    );
+                }
+                if !target.is_supported_by_binary() {
+                    return MetaResponse::err(
+                        ErrorCode::ClusterUpgradeBlocked,
+                        format!(
+                            "target cluster version {target} is outside this binary's supported range {}..={}",
+                            coordinator_types::ClusterVersion::BINARY_MIN_CLUSTER_VERSION,
+                            coordinator_types::ClusterVersion::BINARY_MAX_CLUSTER_VERSION
+                        ),
+                    );
+                }
+                if target == active {
+                    self.state.upgrade_state = crate::types::ClusterUpgradeState::Stable { active };
+                    return MetaResponse::ok(
+                        self.state.catalog_version,
+                        self.state.topology_version,
+                        0,
+                    );
+                }
+                let mut lagging: Vec<String> = Vec::new();
+                for node_id in self.state.nodes.keys() {
+                    match self.state.node_versions.get(node_id) {
+                        Some(info) if info.max_cluster_version >= target => {}
+                        Some(info) => lagging.push(format!(
+                            "{node_id} (max_cluster_version={})",
+                            info.max_cluster_version
+                        )),
+                        None => lagging.push(format!("{node_id} (version not yet reported)")),
+                    }
+                }
+                if !lagging.is_empty() {
+                    return MetaResponse::err(
+                        ErrorCode::ClusterUpgradeBlocked,
+                        format!(
+                            "cannot finalize cluster upgrade to {target}: lagging node(s): {}",
+                            lagging.join(", ")
+                        ),
+                    );
+                }
+                self.state.cluster_version = target;
+                self.state.upgrade_state =
+                    crate::types::ClusterUpgradeState::Stable { active: target };
+                self.state.topology_version = self.state.topology_version.saturating_add(1);
+                MetaResponse::ok(self.state.catalog_version, self.state.topology_version, 0)
             }
         }
     }

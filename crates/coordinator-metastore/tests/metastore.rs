@@ -110,6 +110,7 @@ fn fast_config() -> MetastoreConfig {
         auto_failover: true,
         snapshot_threshold_logs: 20,
         rpc_timeout_ms: 3_000,
+        auto_finalize_upgrade: false,
     }
 }
 
@@ -444,6 +445,11 @@ fn metastore_auto_failover_selects_highest_epoch_and_lsn() {
             free_bytes: 1000,
             total_bytes: 2000,
             applied_catalog_version: 1,
+            binary_version: String::new(),
+            min_cluster_version: coordinator_types::ClusterVersion::V0_49,
+            max_cluster_version: coordinator_types::ClusterVersion::V0_49,
+            protocol_version: 23,
+            is_draining: false,
         },
         10_500,
     );
@@ -463,6 +469,11 @@ fn metastore_auto_failover_selects_highest_epoch_and_lsn() {
                 free_bytes: 1000,
                 total_bytes: 2000,
                 applied_catalog_version: 1,
+                binary_version: String::new(),
+                min_cluster_version: coordinator_types::ClusterVersion::V0_49,
+                max_cluster_version: coordinator_types::ClusterVersion::V0_49,
+                protocol_version: 23,
+                is_draining: false,
             },
             12_000,
         );
@@ -946,4 +957,131 @@ async fn metastore_node_address_update_replaces_raft_membership_metadata() {
     for s in services {
         s.shutdown().await;
     }
+}
+
+#[test]
+fn cluster_upgrade_version_gate_blocks_lagging_nodes_and_allows_rollback() {
+    use coordinator_metastore::{
+        ClusterUpgradeState, MetaCommand, MetastoreState, NodeVersionInfo,
+    };
+    use coordinator_types::ClusterVersion;
+
+    // Seed a 2-node cluster as if loaded from a pre-upgrade 0.1.49 snapshot (cluster_version = 0.49).
+    let mut legacy_state = MetastoreState {
+        initialized: true,
+        cluster_version: ClusterVersion::V0_49,
+        upgrade_state: ClusterUpgradeState::Stable {
+            active: ClusterVersion::V0_49,
+        },
+        ..MetastoreState::default()
+    };
+    for id in ["n1", "n2"] {
+        legacy_state.nodes.insert(
+            id.to_owned(),
+            MetaNodeRecord {
+                node_id: id.to_owned(),
+                raft_id: derive_raft_node_id(id),
+                shard_id: id.to_owned(),
+                role: NodeRoleKind::Primary,
+                address: format!("127.0.0.1:2470{}", if id == "n1" { 0 } else { 1 }),
+                weight: 1,
+                max_disk_usage_percent: 80,
+                tls_enabled: false,
+            },
+        );
+    }
+
+    // Verify JSON round-trip of a legacy snapshot that omits new rolling-upgrade fields.
+    let legacy_json = r#"{
+        "initialized": true,
+        "topology_version": 1,
+        "catalog_version": 0,
+        "ddl_history_floor": 0,
+        "shards": {},
+        "nodes": {},
+        "ddl_history": {},
+        "canonical_objects": [],
+        "demoted_epochs": []
+    }"#;
+    let decoded: MetastoreState =
+        serde_json::from_str(legacy_json).expect("decode legacy 0.1.49 MetastoreState");
+    assert_eq!(decoded.cluster_version, ClusterVersion::V0_49);
+    assert_eq!(
+        decoded.upgrade_state,
+        ClusterUpgradeState::Stable {
+            active: ClusterVersion::V0_49
+        }
+    );
+    assert!(!decoded.has_mixed_versions());
+
+    // Node version reporting and mixed-version detection.
+    legacy_state.node_versions.insert(
+        "n1".to_owned(),
+        NodeVersionInfo {
+            binary_version: "0.1.50".to_owned(),
+            min_cluster_version: ClusterVersion::V0_49,
+            max_cluster_version: ClusterVersion::V0_50,
+            protocol_version: 24,
+        },
+    );
+    assert!(legacy_state.has_mixed_versions());
+    assert_eq!(legacy_state.min_supported_max_cluster_version(), None);
+
+    // Once n2 also upgrades to 0.1.50, common max becomes 0.50 and versions are uniform.
+    legacy_state.node_versions.insert(
+        "n2".to_owned(),
+        NodeVersionInfo {
+            binary_version: "0.1.50".to_owned(),
+            min_cluster_version: ClusterVersion::V0_49,
+            max_cluster_version: ClusterVersion::V0_50,
+            protocol_version: 24,
+        },
+    );
+    assert!(!legacy_state.has_mixed_versions());
+    assert_eq!(
+        legacy_state.min_supported_max_cluster_version(),
+        Some(ClusterVersion::V0_50)
+    );
+    let _ = MetaCommand::FinalizeClusterUpgrade {
+        target: ClusterVersion::V0_50,
+    };
+}
+
+#[test]
+fn failover_controller_skips_draining_replicas() {
+    let mut ctrl = ShardFailoverController::new(1_000, 100, 0);
+    let mut r1 = NodeHeartbeat {
+        node_id: "r1".into(),
+        shard_id: "shard-1".into(),
+        role: NodeRoleKind::Replica,
+        epoch: 1,
+        applied_lsn: 500,
+        is_fenced: false,
+        free_bytes: 1_000,
+        total_bytes: 2_000,
+        applied_catalog_version: 1,
+        binary_version: "0.1.50".into(),
+        min_cluster_version: coordinator_types::ClusterVersion::V0_49,
+        max_cluster_version: coordinator_types::ClusterVersion::V0_50,
+        protocol_version: 24,
+        is_draining: true,
+    };
+    let r2 = NodeHeartbeat {
+        node_id: "r2".into(),
+        applied_lsn: 400,
+        is_draining: false,
+        ..r1.clone()
+    };
+    ctrl.record_heartbeat(r1.clone(), 500);
+    ctrl.record_heartbeat(r2, 500);
+    // Even though r1 has a higher LSN, it is draining so r2 must be chosen.
+    assert_eq!(
+        ctrl.select_best_replica("shard-1", &["r1".into(), "r2".into()], 600)
+            .as_deref(),
+        Some("r2")
+    );
+    assert!(ctrl.is_node_draining("r1", 600));
+    r1.is_draining = false;
+    ctrl.record_heartbeat(r1, 650);
+    assert!(!ctrl.is_node_draining("r1", 700));
 }

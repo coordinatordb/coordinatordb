@@ -1161,6 +1161,18 @@ const NOT_REACHABLE_FROM_SQL: &[(ErrorCode, &str)] = &[
         ErrorCode::TooManyConcurrentQueries,
         "`rbac_wave2_error_codes` below: requires two concurrent non-admin sessions exceeding max_concurrent_queries",
     ),
+    (
+        ErrorCode::IncompatibleFormatVersion,
+        "`rolling_upgrade_error_codes` below and `upgrade_compat`: on-disk container/part format version outside supported compatibility window",
+    ),
+    (
+        ErrorCode::IncompatibleProtocolVersion,
+        "`rolling_upgrade_error_codes` below and `coordinator-cli::protocol::tests`: native TCP client/server HELLO protocol version ranges do not overlap",
+    ),
+    (
+        ErrorCode::ClusterUpgradeBlocked,
+        "`rolling_upgrade_error_codes` below and `coordinator-metastore::tests`: SYSTEM UPGRADE CLUSTER FINALIZE blocked while nodes lag target version",
+    ),
 ];
 
 fn snapshot(db: &mut Connection) -> Vec<String> {
@@ -1705,4 +1717,27 @@ fn rbac_wave2_error_codes() {
     assert!(s2.query("SELECT 1").is_ok());
     let err = s2.query("SELECT 1").unwrap_err();
     assert_eq!(err.error_code(), ErrorCode::QuotaExceeded, "{err}");
+}
+
+#[test]
+fn rolling_upgrade_error_codes() {
+    // 2005 INCOMPATIBLE_FORMAT_VERSION: container format newer than binary's supported window.
+    let err = coordinator::CONTAINER_FORMAT_WINDOW
+        .check_read(99, "system-head.cdb")
+        .unwrap_err();
+    assert_eq!(
+        err.error_code(),
+        ErrorCode::IncompatibleFormatVersion,
+        "{err}"
+    );
+
+    // 5015 INCOMPATIBLE_PROTOCOL_VERSION & 5016 CLUSTER_UPGRADE_BLOCKED: permanent registry check.
+    assert_eq!(
+        ErrorCode::from_number(5015),
+        Some(ErrorCode::IncompatibleProtocolVersion)
+    );
+    assert_eq!(
+        ErrorCode::from_number(5016),
+        Some(ErrorCode::ClusterUpgradeBlocked)
+    );
 }

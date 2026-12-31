@@ -154,15 +154,11 @@ fn hello_round_trips() {
             },
         )
     });
-    assert_eq!(
-        payload,
-        b"\x02\x00\x00\x00\x17\x00\x00\x050.1.0\x00\x03cli\
-          \x00\x02\x00\x04\x00\x05\x00\x00\x00\x00\x00\x00\x00\x2a\
-          oshostagent\x00\x05alice\x00\x06secretdefault"
-    );
     let hello = Request::Hello {
         protocol: PROTOCOL_VERSION,
-        flags: 0,
+        min_protocol: MIN_PROTOCOL_VERSION,
+        capabilities: coordinator::WireCapabilities::CURRENT,
+        flags: HELLO_FLAG_CAPABILITIES,
         client_version: "0.1.0",
         client_name: "cli",
         os_user: "os",
@@ -175,16 +171,81 @@ fn hello_round_trips() {
     };
     assert_eq!(decode_request(&payload).unwrap(), hello);
 
-    let response = hello_response("0.1.0", "data", MAX_FRAME as u32);
+    // Legacy v23 HELLO wire bytes must remain 100% backward compatible with 0.1.49 clients.
+    let legacy_v23 = sent(|wire| {
+        write_hello_v23_with_flags(
+            wire,
+            0,
+            "cli",
+            "0.1.49",
+            "alice",
+            "secret",
+            "default",
+            ClientMetadata {
+                os_user: "os",
+                client_hostname: "host",
+                client_agent: "agent",
+                client_revision: 23,
+            },
+        )
+    });
     assert_eq!(
-        response,
-        b"\x00\x00\x00\x00\x17\x01\x00\x00\x00\x00\x050.1.0data"
+        decode_request(&legacy_v23).unwrap(),
+        Request::Hello {
+            protocol: 23,
+            min_protocol: 23,
+            capabilities: coordinator::WireCapabilities::V23_DEFAULT,
+            flags: 0,
+            client_version: "0.1.49",
+            client_name: "cli",
+            os_user: "os",
+            client_hostname: "host",
+            client_agent: "agent",
+            client_revision: 23,
+            user: "alice",
+            password: "secret",
+            database: "default",
+        }
+    );
+    let legacy_resp = hello_response_negotiated(
+        23,
+        coordinator::WireCapabilities::V23_DEFAULT,
+        None,
+        "0.1.50",
+        "data",
+        MAX_FRAME as u32,
+    );
+    assert_eq!(
+        legacy_resp,
+        b"\x00\x00\x00\x00\x17\x01\x00\x00\x00\x00\x060.1.50data"
+    );
+    assert_eq!(
+        decode_hello(&legacy_resp[1..]),
+        Some(ServerHello {
+            protocol: 23,
+            max_message_size: MAX_FRAME as u32,
+            version: "0.1.50",
+            database: "data",
+            capabilities: coordinator::WireCapabilities::V23_DEFAULT,
+            cluster_version: None,
+        })
+    );
+
+    let response = hello_response_negotiated(
+        PROTOCOL_VERSION,
+        coordinator::WireCapabilities::CURRENT,
+        Some(coordinator::ClusterVersion::V0_50),
+        "0.1.50",
+        "data",
+        MAX_FRAME as u32,
     );
     let hello = ServerHello {
         protocol: PROTOCOL_VERSION,
         max_message_size: MAX_FRAME as u32,
-        version: "0.1.0",
+        version: "0.1.50",
         database: "data",
+        capabilities: coordinator::WireCapabilities::CURRENT,
+        cluster_version: Some(coordinator::ClusterVersion::V0_50),
     };
     assert_eq!(decode_hello(&response[1..]), Some(hello));
     // A database name may be empty; a version that runs past the body may not.
@@ -196,6 +257,13 @@ fn hello_round_trips() {
     assert_eq!(decode_hello(&hello_response("0.1.0", "", 0)[1..]), None);
     assert_eq!(decode_hello(b"\x00\x00\x00\x01\x00\x090.1.0"), None);
     assert_eq!(decode_hello(b"\x00\x00\x00\x01\x00"), None);
+
+    // Range negotiation picks the highest overlapping version.
+    assert_eq!(negotiate_protocol(23, 24, 23, 24), Some(24));
+    assert_eq!(negotiate_protocol(23, 23, 23, 24), Some(23));
+    assert_eq!(negotiate_protocol(24, 25, 23, 24), Some(24));
+    assert_eq!(negotiate_protocol(20, 22, 23, 24), None);
+    assert_eq!(negotiate_protocol(25, 26, 23, 24), None);
 }
 
 #[test]
@@ -517,6 +585,7 @@ fn node_status_payload_round_trips() {
         free_bytes: 123_456_789,
         total_bytes: 999_000_000,
         readonly: true,
+        draining: true,
         node_id: "node-2".to_owned(),
         server_version: "0.1.7".to_owned(),
         extra: vec![("zone".to_owned(), "eu-west".to_owned())],

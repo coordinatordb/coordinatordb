@@ -27,6 +27,9 @@ Each shard consists of one writable primary node and optional read-only replicas
   <Card title="Multi-Shard Transactions" icon="lock" href="../sql/statements/transactions.mdx">
     Run atomic two-phase commit transactions across multiple shards.
   </Card>
+  <Card title="Rolling Upgrades" icon="refresh-cw" href="./rolling-upgrades.mdx">
+    Upgrade cluster nodes one at a time with protocol negotiation, graceful drain, leadership handover, and a rollback-safe version gate.
+  </Card>
 </Columns>
 
 ## Example `config.xml`
