@@ -41,7 +41,7 @@ tempfile = { workspace = true }
 # interactive client. Of the default features only `with-file-history` is on, and it
 # adds no crate (it uses only rustyline's own dependencies: memchr, and nix on
 # Unix): no custom key bindings, no regex-based helpers, no derive macros.
-rustyline = { version = "18.0.1", default-features = false, features = ["with-file-history"] }
+rustyline = { version = "19.0.0", default-features = false, features = ["with-file-history"] }
 # The XML parser of the server configuration (see `config`): a read-only tree that
 # borrows the text, rejects DTDs (so no entity expansion), and reports line and
 # column. Its only dependency, memchr, is already in the build. `positions` keeps
