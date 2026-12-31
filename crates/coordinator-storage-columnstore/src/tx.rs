@@ -1061,10 +1061,20 @@ impl ColumnStoreTxState {
                             }
                         }
                         for (partition, (names, meta)) in per_part {
-                            let min_b = names.iter().map(|p| p.min_block).min().unwrap();
-                            let max_b = names.iter().map(|p| p.max_block).max().unwrap();
-                            let max_l = names.iter().map(|p| p.level).max().unwrap();
-                            let max_m = names.iter().map(|p| p.mutation).max().unwrap();
+                            let Some(first) = names.first() else {
+                                continue;
+                            };
+                            let (min_b, max_b, max_l, max_m) = names.iter().fold(
+                                (first.min_block, first.max_block, first.level, first.mutation),
+                                |(min_b, max_b, max_l, max_m), p| {
+                                    (
+                                        min_b.min(p.min_block),
+                                        max_b.max(p.max_block),
+                                        max_l.max(p.level),
+                                        max_m.max(p.mutation),
+                                    )
+                                },
+                            );
                             truncate_cover_names.push((
                                 PartName {
                                     partition,

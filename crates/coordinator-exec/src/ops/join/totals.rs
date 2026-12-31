@@ -249,7 +249,10 @@ fn probe_totals_block(
             if text_nullable && text.is_null(row) {
                 continue;
             }
-            let Some(bytes) = read_text.as_ref().unwrap()(row) else {
+            let Some(read) = read_text.as_ref() else {
+                continue;
+            };
+            let Some(bytes) = read(row) else {
                 continue;
             };
             table.lookup_label(bytes)

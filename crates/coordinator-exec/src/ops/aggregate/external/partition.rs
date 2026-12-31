@@ -167,7 +167,9 @@ impl Bin {
         if self.file.is_none() {
             self.file = Some(manager.writer("group-partition")?);
         }
-        Ok(self.file.as_mut().unwrap())
+        self.file
+            .as_mut()
+            .ok_or_else(|| coordinator_types::Error::internal("spill partition writer missing"))
     }
 }
 

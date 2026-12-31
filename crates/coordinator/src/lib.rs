@@ -25,6 +25,8 @@
  * ```
  */
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub use coordinator_engine::{
     AccessMutation, AccessStore, AccountStatus, ActiveRoleSet, AsyncInsertConfig,
     AsyncInsertFlushStats, AsyncInsertMetricsSnapshot, AuthMode, BACKUP_MANIFEST_FILE,

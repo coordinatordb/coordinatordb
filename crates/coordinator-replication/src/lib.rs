@@ -9,6 +9,8 @@
  * - [`ReplicationHookSlot`]: storage/engine hook installed in `FileStore::caches()`.
  */
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod ack;
 pub mod config;
 pub mod cursor;

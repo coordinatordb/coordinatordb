@@ -277,8 +277,9 @@ pub(super) fn eval_geo_radius_compare(
         return Ok(None);
     };
 
-    let min_doc = candidates.min().unwrap();
-    let max_doc = candidates.max().unwrap();
+    let (Some(min_doc), Some(max_doc)) = (candidates.min(), candidates.max()) else {
+        return Ok(Some(RoaringBitmap::new()));
+    };
     let span_rows = (max_doc - min_doc + 1) as usize;
     let lon_span = span_rows.saturating_mul(lon_w);
     let lat_span = span_rows.saturating_mul(lat_w);
@@ -496,8 +497,9 @@ pub(super) fn eval_point_in_polygon(
         return Ok(None);
     };
 
-    let min_doc = candidates.min().unwrap();
-    let max_doc = candidates.max().unwrap();
+    let (Some(min_doc), Some(max_doc)) = (candidates.min(), candidates.max()) else {
+        return Ok(Some(RoaringBitmap::new()));
+    };
     let span_rows = (max_doc - min_doc + 1) as usize;
     let lon_span = span_rows.saturating_mul(lon_w);
     let lat_span = span_rows.saturating_mul(lat_w);

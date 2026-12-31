@@ -206,7 +206,8 @@ fn os_resident_memory_bytes() -> Option<u64> {
     let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
     let resident_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
     // SAFETY: `sysconf(_SC_PAGESIZE)` takes a constant key and touches no caller memory.
-    let page_size = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+    let raw_page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let page_size = u64::try_from(raw_page_size).ok()?;
     resident_pages.checked_mul(page_size)
 }
 

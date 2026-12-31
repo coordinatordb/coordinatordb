@@ -1479,7 +1479,7 @@ impl<'e> ParallelKeyLagFilterAggCursor<'e> {
                 coordinator_functions::TableFunctionContext::check_deadline(ctx)?;
                 let total_len: usize = chunks.iter().map(Vec::len).sum();
                 let mut k0s = if chunks.len() == 1 {
-                    chunks.into_iter().next().unwrap()
+                    chunks.into_iter().next().unwrap_or_default()
                 } else {
                     let mut merged = Vec::with_capacity(total_len);
                     for c in chunks {
@@ -1647,7 +1647,9 @@ impl BlockCursor for ParallelKeyLagFilterAggCursor<'_> {
         if self.output.is_none() {
             self.output = Some(self.execute(rt)?);
         }
-        let schema = self.schema().unwrap();
+        let schema = self
+            .schema()
+            .ok_or_else(|| Error::internal("key-lag filter aggregate schema missing"))?;
         let block = self
             .output
             .as_mut()

@@ -290,7 +290,9 @@ fn unquote(text: &str, start: usize, quote: u8) -> Result<(String, usize)> {
                 b'x' if s.get(i).is_some_and(u8::is_ascii_hexdigit)
                     && s.get(i + 1).is_some_and(u8::is_ascii_hexdigit) =>
                 {
-                    out.push(u8::from_str_radix(&text[i..i + 2], 16).unwrap());
+                    if let Ok(byte) = u8::from_str_radix(&text[i..i + 2], 16) {
+                        out.push(byte);
+                    }
                     i += 2;
                 }
                 b'\\' | b'\'' | b'"' | b'`' | b'/' | b'=' => out.push(e),
@@ -461,8 +463,10 @@ impl Parser<'_> {
         let mut name = self.identifier()?;
         while self.at(&Tok::Dot) && matches!(self.peek_at(1), Tok::Word(_) | Tok::Quoted(_)) {
             self.pos += 1;
-            name.push('.');
-            name.push_str(&self.identifier().unwrap());
+            if let Some(part) = self.identifier() {
+                name.push('.');
+                name.push_str(&part);
+            }
         }
         Some(name)
     }
@@ -1322,9 +1326,10 @@ fn build(ast: &TypeAst, depth: usize) -> Result<DataType> {
             exactly_types(args, 1, name, depth)?.remove(0),
         )),
         Family::Map => {
-            let mut kv = exactly_types(args, 2, name, depth)?;
-            let value = kv.pop().unwrap();
-            DataType::map(kv.pop().unwrap(), value)
+            let [key, value]: [DataType; 2] = exactly_types(args, 2, name, depth)?
+                .try_into()
+                .map_err(|_| invalid("Map requires exactly 2 type arguments"))?;
+            DataType::map(key, value)
         }
         Family::Tuple => {
             let mut elements = Vec::with_capacity(args.len());

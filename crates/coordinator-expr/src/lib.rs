@@ -29,6 +29,8 @@
  * See [`eval()`] for an evaluation example.
  */
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 mod block_eval;
 mod context;
 mod datetime;

@@ -391,7 +391,7 @@ pub(super) fn resolve_lateral_table_function<'a>(
                             data_type: bound.ty,
                         });
                     }
-                    Err(_) => {
+                    Err(err) => {
                         if let Expr::Column {
                             schema,
                             table,
@@ -411,7 +411,7 @@ pub(super) fn resolve_lateral_table_function<'a>(
                             probe_args.push(static_arg.clone());
                             lateral_args.push(LateralTableArg::Static(static_arg));
                         } else {
-                            return Err(bound_res.unwrap_err());
+                            return Err(err);
                         }
                     }
                 }

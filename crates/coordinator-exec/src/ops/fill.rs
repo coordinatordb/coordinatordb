@@ -856,32 +856,28 @@ impl<'e> FillMachine<'e> {
                 }
 
                 // Check if a deeper nested `WITH FILL` key has both `FROM` and `TO` to expand.
-                if let Some(inner_idx) = ((key_idx + 1)..self.keys.len()).find(|&i| {
-                    self.keys[i]
-                        .fill
-                        .as_ref()
-                        .is_some_and(|s| s.from.is_some() && s.to.is_some())
-                }) {
-                    let inner_spec = self.keys[inner_idx].fill.as_ref().unwrap();
-                    let from_val = inner_spec.from.clone().unwrap();
-                    let to_val = inner_spec.to.clone().unwrap();
-                    if self.keys[inner_idx].before(&from_val, &to_val) {
-                        let mut inner_prefix = job.prefix.clone();
-                        inner_prefix.push(val);
-                        for gap_i in (key_idx + 1)..inner_idx {
-                            let col = self.keys[gap_i].column;
-                            inner_prefix.push(self.default_row[col].clone());
-                        }
-                        self.nested_stack.push(GapJob {
-                            key_idx: inner_idx,
-                            prefix: inner_prefix,
-                            current: from_val,
-                            stop_before: Some(to_val),
-                            staleness_cutoff: None,
-                            inherit_partition_interp: true,
-                        });
-                        continue;
+                if let Some((inner_idx, from_val, to_val)) = ((key_idx + 1)..self.keys.len())
+                    .find_map(|i| {
+                        let spec = self.keys[i].fill.as_ref()?;
+                        Some((i, spec.from.clone()?, spec.to.clone()?))
+                    })
+                    && self.keys[inner_idx].before(&from_val, &to_val)
+                {
+                    let mut inner_prefix = job.prefix.clone();
+                    inner_prefix.push(val);
+                    for gap_i in (key_idx + 1)..inner_idx {
+                        let col = self.keys[gap_i].column;
+                        inner_prefix.push(self.default_row[col].clone());
                     }
+                    self.nested_stack.push(GapJob {
+                        key_idx: inner_idx,
+                        prefix: inner_prefix,
+                        current: from_val,
+                        stop_before: Some(to_val),
+                        staleness_cutoff: None,
+                        inherit_partition_interp: true,
+                    });
+                    continue;
                 }
 
                 // Materialize the synthetic row at `(job.prefix ++ [val])`.

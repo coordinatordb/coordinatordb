@@ -267,9 +267,11 @@ impl FileStore for DiskFiles {
                 ),
             )
         })?;
-        // The C structure has only integer fields, so an all-zero bit pattern is valid.
+        // SAFETY: The C `statvfs` structure contains only POD fields, so zeroing is valid.
         let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
-        if unsafe { libc::statvfs(path.as_ptr(), &mut stats) } != 0 {
+        // SAFETY: `path` is NUL-terminated and `stats` is a valid writable `libc::statvfs`.
+        let rc = unsafe { libc::statvfs(path.as_ptr(), &mut stats) };
+        if rc != 0 {
             return Err(io_error(
                 "inspect disk space",
                 &self.root.display().to_string(),

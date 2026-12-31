@@ -512,7 +512,9 @@ impl<'a> GatherStream<'a> {
                 let next_row = slot.row + 1;
                 let block_rows = slot.block.rows();
                 if next_row < block_rows {
-                    slots[min_src].as_mut().unwrap().row = next_row;
+                    if let Some(active) = slots[min_src].as_mut() {
+                        active.row = next_row;
+                    }
                     heap_sift_down(heap, 0, slots, &self.spec.sort_keys, &self.full_types)?;
                 } else if let Some(next_block) =
                     Self::pull_non_empty(&mut sources[min_src], &self.full_types)?

@@ -1364,7 +1364,11 @@ impl BlockCursor for DirectJoinAggregate<'_> {
             self.held.take();
         }
         let schema = self.output_schema();
-        let next = self.output.as_mut().unwrap().next_block(rt, schema)?;
+        let next = self
+            .output
+            .as_mut()
+            .ok_or_else(|| coordinator_types::Error::internal("direct aggregate output missing"))?
+            .next_block(rt, schema)?;
         self.done = next.is_none();
         Ok(next)
     }

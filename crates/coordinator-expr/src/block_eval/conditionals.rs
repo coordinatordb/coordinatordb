@@ -246,12 +246,16 @@ fn coalesce_f64_guard_chain(items: &[EvalExpr], block: &Block) -> Result<Option<
         }
         F64Fallback::Literal(_) => None,
     };
-    let all_contig = arm_slices
+    let contig_arms: Option<Vec<(&[f64], &[f64])>> = arm_slices
         .iter()
-        .all(|((c, cs), (v, vs))| cs.contiguous(c).is_some() && vs.contiguous(v).is_some())
-        && fb_slice.is_none_or(|(f, fs)| fs.contiguous(f).is_some());
+        .map(|((c, cs), (v, vs))| Some((cs.contiguous(c)?, vs.contiguous(v)?)))
+        .collect();
+    let fb_contig: Option<Option<&[f64]>> = match fb_slice {
+        Some((f, fs)) => fs.contiguous(f).map(Some),
+        None => Some(None),
+    };
     let mut out = Vec::with_capacity(rows);
-    if all_contig {
+    if let (Some(contig_arms), Some(fb_contig)) = (contig_arms, fb_contig) {
         macro_rules! run_two_arm_same_op {
             ($c0:expr, $v0:expr, $t0:expr, $n0:expr, $c1:expr, $v1:expr, $t1:expr, $n1:expr, $fb:expr, $op:tt) => {{
                 let c0 = $c0;
@@ -278,13 +282,15 @@ fn coalesce_f64_guard_chain(items: &[EvalExpr], block: &Block) -> Result<Option<
                 }
             }};
         }
-        match (parsed.as_slice(), fallback) {
-            ([a0, a1], F64Fallback::Column(_)) if a0.op == a1.op => {
-                let c0 = arm_slices[0].0.1.contiguous(arm_slices[0].0.0).unwrap();
-                let v0 = arm_slices[0].1.1.contiguous(arm_slices[0].1.0).unwrap();
-                let c1 = arm_slices[1].0.1.contiguous(arm_slices[1].0.0).unwrap();
-                let v1 = arm_slices[1].1.1.contiguous(arm_slices[1].1.0).unwrap();
-                let fb = fb_slice.unwrap().1.contiguous(fb_slice.unwrap().0).unwrap();
+        match (
+            parsed.as_slice(),
+            contig_arms.as_slice(),
+            fb_contig,
+            fallback,
+        ) {
+            ([a0, a1], &[(c0, v0), (c1, v1)], Some(fb), F64Fallback::Column(_))
+                if a0.op == a1.op =>
+            {
                 match a0.op {
                     ComparisonOp::Less => {
                         run_two_arm_same_op!(c0, v0, a0.threshold, a0.null_when_true, c1, v1, a1.threshold, a1.null_when_true, |i| fb[i], <)
@@ -306,11 +312,9 @@ fn coalesce_f64_guard_chain(items: &[EvalExpr], block: &Block) -> Result<Option<
                     }
                 }
             }
-            ([a0, a1], F64Fallback::Literal(fb_val)) if a0.op == a1.op => {
-                let c0 = arm_slices[0].0.1.contiguous(arm_slices[0].0.0).unwrap();
-                let v0 = arm_slices[0].1.1.contiguous(arm_slices[0].1.0).unwrap();
-                let c1 = arm_slices[1].0.1.contiguous(arm_slices[1].0.0).unwrap();
-                let v1 = arm_slices[1].1.1.contiguous(arm_slices[1].1.0).unwrap();
+            ([a0, a1], &[(c0, v0), (c1, v1)], _, F64Fallback::Literal(fb_val))
+                if a0.op == a1.op =>
+            {
                 match a0.op {
                     ComparisonOp::Less => {
                         run_two_arm_same_op!(c0, v0, a0.threshold, a0.null_when_true, c1, v1, a1.threshold, a1.null_when_true, |_| fb_val, <)
@@ -332,63 +336,47 @@ fn coalesce_f64_guard_chain(items: &[EvalExpr], block: &Block) -> Result<Option<
                     }
                 }
             }
-            ([a0], F64Fallback::Column(_)) => {
-                let c0 = arm_slices[0].0.1.contiguous(arm_slices[0].0.0).unwrap();
-                let v0 = arm_slices[0].1.1.contiguous(arm_slices[0].1.0).unwrap();
-                let fb = fb_slice.unwrap().1.contiguous(fb_slice.unwrap().0).unwrap();
-                match a0.op {
-                    ComparisonOp::Less => {
-                        run_one_arm_op!(c0, v0, a0.threshold, a0.null_when_true, |i| fb[i], <)
-                    }
-                    ComparisonOp::LessOrEquals => {
-                        run_one_arm_op!(c0, v0, a0.threshold, a0.null_when_true, |i| fb[i], <=)
-                    }
-                    ComparisonOp::Greater => {
-                        run_one_arm_op!(c0, v0, a0.threshold, a0.null_when_true, |i| fb[i], >)
-                    }
-                    ComparisonOp::GreaterOrEquals => {
-                        run_one_arm_op!(c0, v0, a0.threshold, a0.null_when_true, |i| fb[i], >=)
-                    }
-                    ComparisonOp::Equals => {
-                        run_one_arm_op!(c0, v0, a0.threshold, a0.null_when_true, |i| fb[i], ==)
-                    }
-                    ComparisonOp::NotEquals => {
-                        run_one_arm_op!(c0, v0, a0.threshold, a0.null_when_true, |i| fb[i], !=)
-                    }
+            ([a0], &[(c0, v0)], Some(fb), F64Fallback::Column(_)) => match a0.op {
+                ComparisonOp::Less => {
+                    run_one_arm_op!(c0, v0, a0.threshold, a0.null_when_true, |i| fb[i], <)
                 }
-            }
-            ([a0], F64Fallback::Literal(fb_val)) => {
-                let c0 = arm_slices[0].0.1.contiguous(arm_slices[0].0.0).unwrap();
-                let v0 = arm_slices[0].1.1.contiguous(arm_slices[0].1.0).unwrap();
-                match a0.op {
-                    ComparisonOp::Less => {
-                        run_one_arm_op!(c0, v0, a0.threshold, a0.null_when_true, |_| fb_val, <)
-                    }
-                    ComparisonOp::LessOrEquals => {
-                        run_one_arm_op!(c0, v0, a0.threshold, a0.null_when_true, |_| fb_val, <=)
-                    }
-                    ComparisonOp::Greater => {
-                        run_one_arm_op!(c0, v0, a0.threshold, a0.null_when_true, |_| fb_val, >)
-                    }
-                    ComparisonOp::GreaterOrEquals => {
-                        run_one_arm_op!(c0, v0, a0.threshold, a0.null_when_true, |_| fb_val, >=)
-                    }
-                    ComparisonOp::Equals => {
-                        run_one_arm_op!(c0, v0, a0.threshold, a0.null_when_true, |_| fb_val, ==)
-                    }
-                    ComparisonOp::NotEquals => {
-                        run_one_arm_op!(c0, v0, a0.threshold, a0.null_when_true, |_| fb_val, !=)
-                    }
+                ComparisonOp::LessOrEquals => {
+                    run_one_arm_op!(c0, v0, a0.threshold, a0.null_when_true, |i| fb[i], <=)
                 }
-            }
+                ComparisonOp::Greater => {
+                    run_one_arm_op!(c0, v0, a0.threshold, a0.null_when_true, |i| fb[i], >)
+                }
+                ComparisonOp::GreaterOrEquals => {
+                    run_one_arm_op!(c0, v0, a0.threshold, a0.null_when_true, |i| fb[i], >=)
+                }
+                ComparisonOp::Equals => {
+                    run_one_arm_op!(c0, v0, a0.threshold, a0.null_when_true, |i| fb[i], ==)
+                }
+                ComparisonOp::NotEquals => {
+                    run_one_arm_op!(c0, v0, a0.threshold, a0.null_when_true, |i| fb[i], !=)
+                }
+            },
+            ([a0], &[(c0, v0)], _, F64Fallback::Literal(fb_val)) => match a0.op {
+                ComparisonOp::Less => {
+                    run_one_arm_op!(c0, v0, a0.threshold, a0.null_when_true, |_| fb_val, <)
+                }
+                ComparisonOp::LessOrEquals => {
+                    run_one_arm_op!(c0, v0, a0.threshold, a0.null_when_true, |_| fb_val, <=)
+                }
+                ComparisonOp::Greater => {
+                    run_one_arm_op!(c0, v0, a0.threshold, a0.null_when_true, |_| fb_val, >)
+                }
+                ComparisonOp::GreaterOrEquals => {
+                    run_one_arm_op!(c0, v0, a0.threshold, a0.null_when_true, |_| fb_val, >=)
+                }
+                ComparisonOp::Equals => {
+                    run_one_arm_op!(c0, v0, a0.threshold, a0.null_when_true, |_| fb_val, ==)
+                }
+                ComparisonOp::NotEquals => {
+                    run_one_arm_op!(c0, v0, a0.threshold, a0.null_when_true, |_| fb_val, !=)
+                }
+            },
             _ => {
-                let contig_arms: Vec<(&[f64], &[f64])> = arm_slices
-                    .iter()
-                    .map(|((c, cs), (v, vs))| {
-                        (cs.contiguous(c).unwrap(), vs.contiguous(v).unwrap())
-                    })
-                    .collect();
-                let fb_contig = fb_slice.map(|(f, fs)| fs.contiguous(f).unwrap());
                 for i in 0..rows {
                     let mut picked = None;
                     for (arm, &(cs, vs)) in parsed.iter().zip(&contig_arms) {

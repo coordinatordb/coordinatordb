@@ -9,20 +9,57 @@
  */
 
 use crate::CliResult;
+use crate::log::Logger;
 use coordinator::{Connection, Error, ErrorCode, ServerContext};
+use std::any::Any;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use tokio::runtime::{Builder, Handle, Runtime};
 
-/** Point-in-time thread, busy-worker, and queue-depth snapshot for one SQL worker lane. */
+/** Source logger for SQL worker pool panic recovery diagnostics. */
+const WORKER_POOL: Logger = Logger::new("QueryWorkerPool");
+
+/** Point-in-time thread, busy-worker, queue-depth, and recovered-panic snapshot for one SQL worker lane. */
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct WorkerLaneSnapshot {
     pub threads: usize,
     pub active: usize,
     pub queued: usize,
+    pub panics: u64,
+}
+
+/**
+ * Extract a printable summary from a caught thread panic payload.
+ *
+ * # Returns
+ *
+ * The panic message for `&str` and `String` payloads, or a static placeholder otherwise.
+ */
+fn panic_payload_message(payload: &(dyn Any + Send)) -> &str {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        msg
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.as_str()
+    } else {
+        "non-string panic payload"
+    }
+}
+
+/** Record a caught worker panic in both lock-free metrics and the server error log. */
+fn record_worker_panic(
+    panics: &AtomicU64,
+    lane: &'static str,
+    worker_id: usize,
+    payload: Box<dyn Any + Send>,
+) {
+    panics.fetch_add(1, Ordering::Relaxed);
+    let detail = panic_payload_message(payload.as_ref());
+    WORKER_POOL.error(format_args!(
+        "Recovered panic in {lane} query worker #{worker_id}: {detail}"
+    ));
 }
 
 /** Point-in-time snapshot of both main and internal SQL execution worker lanes. */
@@ -72,6 +109,7 @@ struct PoolJobs {
     ready: Vec<Condvar>,
     active: AtomicUsize,
     queued: AtomicUsize,
+    panics: AtomicU64,
 }
 
 impl PoolJobs {
@@ -86,6 +124,7 @@ impl PoolJobs {
             ready: (0..count).map(|_| Condvar::new()).collect(),
             active: AtomicUsize::new(0),
             queued: AtomicUsize::new(0),
+            panics: AtomicU64::new(0),
         }
     }
 
@@ -193,22 +232,34 @@ impl QueryWorkerPool {
                         let _active = ActiveWorkerGuard::enter(&work.active);
                         match job {
                             PoolJob::Stateful(task) => {
-                                let _ = catch_unwind(AssertUnwindSafe(task));
+                                if let Err(payload) = catch_unwind(AssertUnwindSafe(task)) {
+                                    record_worker_panic(&work.panics, "main", id, payload);
+                                }
                             }
                             PoolJob::Stateless(task) => {
                                 if stateless_conn.is_none() {
                                     match Connection::open_with_context(&context) {
                                         Ok(conn) => stateless_conn = Some(conn),
                                         Err(error) => {
-                                            let _ =
-                                                catch_unwind(AssertUnwindSafe(|| task(Err(error))));
+                                            if let Err(payload) =
+                                                catch_unwind(AssertUnwindSafe(|| task(Err(error))))
+                                            {
+                                                record_worker_panic(
+                                                    &work.panics,
+                                                    "main",
+                                                    id,
+                                                    payload,
+                                                );
+                                            }
                                             continue;
                                         }
                                     }
                                 }
                                 if let Some(conn) = stateless_conn.as_mut()
-                                    && catch_unwind(AssertUnwindSafe(|| task(Ok(conn)))).is_err()
+                                    && let Err(payload) =
+                                        catch_unwind(AssertUnwindSafe(|| task(Ok(conn))))
                                 {
+                                    record_worker_panic(&work.panics, "main", id, payload);
                                     // Drop potentially inconsistent connection state after panic.
                                     stateless_conn = None;
                                 }
@@ -245,8 +296,10 @@ impl QueryWorkerPool {
                 .spawn(move || {
                     while let Some(job) = work.take(id) {
                         let _active = ActiveWorkerGuard::enter(&work.active);
-                        if let PoolJob::Stateful(task) = job {
-                            let _ = catch_unwind(AssertUnwindSafe(task));
+                        if let PoolJob::Stateful(task) = job
+                            && let Err(payload) = catch_unwind(AssertUnwindSafe(task))
+                        {
+                            record_worker_panic(&work.panics, "internal", id, payload);
                         }
                     }
                 });
@@ -288,11 +341,13 @@ impl QueryWorkerPool {
                 threads: self.worker_count,
                 active: self.jobs.active.load(Ordering::Relaxed),
                 queued: self.jobs.queued.load(Ordering::Relaxed),
+                panics: self.jobs.panics.load(Ordering::Relaxed),
             },
             internal: WorkerLaneSnapshot {
                 threads: self.internal_worker_count,
                 active: self.internal_jobs.active.load(Ordering::Relaxed),
                 queued: self.internal_jobs.queued.load(Ordering::Relaxed),
+                panics: self.internal_jobs.panics.load(Ordering::Relaxed),
             },
         }
     }
@@ -439,4 +494,66 @@ pub(crate) fn resolve_query_workers(configured: usize) -> usize {
     }
     let cpus = thread::available_parallelism().map_or(4, usize::from);
     cpus.saturating_mul(2).clamp(8, 128)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn worker_pool_recovers_from_panics_and_counts_them() {
+        let conn = Connection::open_in_memory().unwrap();
+        let context = Arc::new(conn.server_context().unwrap());
+        let pool = QueryWorkerPool::start(&context, 1).unwrap();
+
+        pool.spawn_stateful(|| panic!("simulated main stateful panic"))
+            .unwrap();
+        pool.spawn_stateless(|_db| panic!("simulated main stateless panic"))
+            .unwrap();
+        pool.spawn_internal_stateful(|| panic!("simulated internal panic"))
+            .unwrap();
+
+        // Subsequent tasks on both lanes must still execute after the panics.
+        let (main_tx, main_rx) = mpsc::channel();
+        pool.spawn_stateless(move |db| {
+            let ok = db
+                .and_then(|conn| conn.query("SELECT 1"))
+                .map(|res| res.rows.len() == 1)
+                .unwrap_or(false);
+            let _ = main_tx.send(ok);
+        })
+        .unwrap();
+
+        let (internal_tx, internal_rx) = mpsc::channel();
+        pool.spawn_internal_stateful(move || {
+            let _ = internal_tx.send(true);
+        })
+        .unwrap();
+
+        assert!(
+            main_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("main worker recovered")
+        );
+        assert!(
+            internal_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("internal worker recovered")
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = pool.snapshot();
+            if snap.main.panics == 2 && snap.internal.panics == 1 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for panic counters: {snap:?}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
 }

@@ -853,13 +853,16 @@ impl ExternalGroups {
             {
                 *seen = true;
             }
-            if group.is_none() {
-                let mut state = GroupState::new(values, &a.aggregates);
-                state.first = item.seq;
-                held.grow(state.held_bytes(&[]) as u64)?;
-                group = Some(state);
-            }
-            for (i, agg) in group.as_mut().unwrap().aggs.iter_mut().enumerate() {
+            let active_group = match group.as_mut() {
+                Some(existing) => existing,
+                None => {
+                    let mut state = GroupState::new(values, &a.aggregates);
+                    state.first = item.seq;
+                    held.grow(state.held_bytes(&[]) as u64)?;
+                    group.insert(state)
+                }
+            };
+            for (i, agg) in active_group.aggs.iter_mut().enumerate() {
                 if let Some((args, order_keys)) = &raw_call_data {
                     if let Some(values) = &args[i] {
                         if !a.aggregates[i].order_by.is_empty() {

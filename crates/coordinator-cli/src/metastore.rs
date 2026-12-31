@@ -1128,14 +1128,22 @@ fn is_idempotent_ddl_error(err: &Error, op: DdlOp) -> bool {
 fn read_applied_version(path: &Path) -> Result<u64, Error> {
     match fs::read(path) {
         Ok(raw) => {
-            if raw.len() != 16 || raw[0..4] != APPLIED_VER_MAGIC {
+            let raw: [u8; 16] = raw.try_into().map_err(|_| {
+                Error::new(
+                    ErrorCode::FormatError,
+                    format!("corrupt applied catalog version file: {}", path.display()),
+                )
+            })?;
+            if raw[0..4] != APPLIED_VER_MAGIC {
                 return Err(Error::new(
                     ErrorCode::FormatError,
                     format!("corrupt applied catalog version file: {}", path.display()),
                 ));
             }
-            let ver = u64::from_be_bytes(raw[4..12].try_into().unwrap());
-            let expected_crc = u32::from_be_bytes(raw[12..16].try_into().unwrap());
+            let ver = u64::from_be_bytes([
+                raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10], raw[11],
+            ]);
+            let expected_crc = u32::from_be_bytes([raw[12], raw[13], raw[14], raw[15]]);
             if crc32c::crc32c(&raw[0..12]) != expected_crc {
                 return Err(Error::new(
                     ErrorCode::ChecksumDoesntMatch,

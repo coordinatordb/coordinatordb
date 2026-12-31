@@ -40,6 +40,8 @@
  * ```
  */
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 use coordinator_types::{Error, ErrorCode, Result};
 
 mod alp;

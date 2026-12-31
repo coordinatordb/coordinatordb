@@ -1326,7 +1326,7 @@ pub(crate) fn call(
                         coordinator_columns::ColumnView::UInt32(seconds),
                     ) if args.len() == 1 || call.constant(1).is_some() => {
                         let mode = if args.len() > 1 {
-                            (integer(call.constant(1).unwrap()) as u8) % 4
+                            call.constant(1).map_or(0, |c| (integer(c) as u8) % 4)
                         } else {
                             0
                         };
@@ -1349,7 +1349,7 @@ pub(crate) fn call(
                         coordinator_columns::ColumnView::UInt16(days),
                     ) if args.len() == 1 || call.constant(1).is_some() => {
                         let mode = if args.len() > 1 {
-                            (integer(call.constant(1).unwrap()) as u8) % 4
+                            call.constant(1).map_or(0, |c| (integer(c) as u8) % 4)
                         } else {
                             0
                         };

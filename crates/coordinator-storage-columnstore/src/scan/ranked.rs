@@ -473,10 +473,12 @@ impl RankedScan for RankedParts {
                 }
                 held.shrink(head.key_bytes());
                 let part = head.address.part;
-                if head.cursor.is_none() {
-                    head.cursor = Some(Box::new(self.cursor(part, None, *desc, None, None)?));
-                }
-                let cursor = head.cursor.as_mut().unwrap();
+                let cursor = match head.cursor.as_mut() {
+                    Some(cursor) => cursor,
+                    None => head
+                        .cursor
+                        .insert(Box::new(self.cursor(part, None, *desc, None, None)?)),
+                };
                 let ready = if self.filtered && !primary.is_empty() {
                     cursor.reach_filtered_granule(true, None, |scan, granule| {
                         if visitor.threshold().is_none() {
@@ -508,7 +510,9 @@ impl RankedScan for RankedParts {
                 if !ready {
                     continue;
                 }
-                let scan = cursor.current.as_mut().unwrap();
+                let Some(scan) = cursor.current.as_mut() else {
+                    continue;
+                };
                 let block = scan_block(
                     scan,
                     &self.snapshot.schema.shape.def,
@@ -705,7 +709,7 @@ impl RankedScan for RankedParts {
                                 retained.clear();
                                 retained.push(granule);
                                 retained.extend(pending.iter().take(31).copied());
-                                checked_end = retained.last().copied().unwrap() + 1;
+                                checked_end = retained.last().copied().unwrap_or(granule) + 1;
                                 // Equal leading keys can still win on the remaining sort keys.
                                 let predicate = coordinator_storage::SkipPredicate::Compare {
                                     component: None,
@@ -752,7 +756,9 @@ impl RankedScan for RankedParts {
                         break;
                     }
                     visitor.check()?;
-                    let scan = cursor.current.as_mut().unwrap();
+                    let Some(scan) = cursor.current.as_mut() else {
+                        break;
+                    };
                     let block = scan_block(
                         scan,
                         &self.snapshot.schema.shape.def,

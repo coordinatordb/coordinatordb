@@ -1765,13 +1765,12 @@ impl GroupTable {
                     let sample = &input[..64];
                     if sample.windows(2).filter(|pair| pair[0] == pair[1]).count()
                         >= sample.len() / 2
-                    {
-                        let spacing = sample
+                        && let Some(spacing) = sample
                             .iter()
                             .map(|&v| v.abs_diff(first))
                             .filter(|&v| v > 0)
                             .min()
-                            .unwrap();
+                    {
                         let low = *input.iter().min().expect("nonempty timestamp block");
                         let high = *input.iter().max().expect("nonempty timestamp block");
                         let buckets = ((high - low) / spacing) as usize + 1;
@@ -2666,21 +2665,30 @@ impl GroupTable {
                     *pending +=
                         (table.keys.len() * (size_of::<ByteKey>() + size_of::<usize>())) as u64;
                     table.values.reserve(table.keys.len(), |record| {
-                        hash_bytes(unsafe {
+                        // SAFETY: `record` points to a slice allocated in `table.arena`, which
+                        // remains live and immutable for the lifetime of `table`.
+                        let bytes = unsafe {
                             std::slice::from_raw_parts(record.offset as *const u8, record.len)
-                        })
+                        };
+                        hash_bytes(bytes)
                     });
                     for &(saved, record) in table.keys.iter().flatten() {
                         table.values.insert_unique(saved, record, |r| {
-                            hash_bytes(unsafe {
-                                std::slice::from_raw_parts(r.offset as *const u8, r.len)
-                            })
+                            // SAFETY: `r` points to a slice allocated in `table.arena`, which
+                            // remains live and immutable for the lifetime of `table`.
+                            let bytes =
+                                unsafe { std::slice::from_raw_parts(r.offset as *const u8, r.len) };
+                            hash_bytes(bytes)
                         });
                     }
                 }
+                // SAFETY: `StoredGroupKey::Bytes` references bytes owned by the source table's
+                // bump arena, which outlives this merge call.
                 let key = unsafe { std::slice::from_raw_parts(*offset as *const u8, *len) };
                 if let Some(found) = table.values.find(*hash, |candidate| {
-                    (unsafe { table.key_bytes(*candidate) }) == key
+                    // SAFETY: `candidate` was allocated in `table.arena` and remains live.
+                    let bytes = unsafe { table.key_bytes(*candidate) };
+                    bytes == key
                 }) {
                     return Ok((found.group, false));
                 }
@@ -2696,9 +2704,12 @@ impl GroupTable {
                     group,
                 };
                 table.values.insert_unique(*hash, record, |record| {
-                    hash_bytes(unsafe {
+                    // SAFETY: `record` points to a slice allocated in `table.arena`, which remains
+                    // live and immutable for the lifetime of `table`.
+                    let bytes = unsafe {
                         std::slice::from_raw_parts(record.offset as *const u8, record.len)
-                    })
+                    };
+                    hash_bytes(bytes)
                 });
                 table.keys.push(Some((*hash, record)));
                 Ok((group, true))
@@ -2884,14 +2895,17 @@ impl BytesTable {
                 .ok_or_else(|| Error::internal("a string group key has no bytes"))?;
             borrowed
         };
-        if let Some(previous) = self.previous
-            && (unsafe { self.key_bytes(previous) }) == key
-        {
-            return Ok(previous.group);
+        if let Some(previous) = self.previous {
+            // SAFETY: `previous` was allocated in `self.arena` and remains live.
+            if unsafe { self.key_bytes(previous) } == key {
+                return Ok(previous.group);
+            }
         }
         let hash = hash_bytes(key);
         if let Some(found) = self.values.find(hash, |candidate| {
-            (unsafe { self.key_bytes(*candidate) }) == key
+            // SAFETY: `candidate` was allocated in `self.arena` and remains live.
+            let bytes = unsafe { self.key_bytes(*candidate) };
+            bytes == key
         }) {
             self.previous = Some(*found);
             return Ok(found.group);
@@ -2908,9 +2922,11 @@ impl BytesTable {
             group,
         };
         self.values.insert_unique(hash, record, |record| {
-            hash_bytes(unsafe {
-                std::slice::from_raw_parts(record.offset as *const u8, record.len)
-            })
+            // SAFETY: `record` points to a slice allocated in `self.arena`, which remains live and
+            // immutable for the lifetime of `self`.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(record.offset as *const u8, record.len) };
+            hash_bytes(bytes)
         });
         self.keys.push(Some((hash, record)));
         self.previous = Some(record);
@@ -2973,7 +2989,9 @@ impl BytesTable {
                 let hash = hash_bytes(key);
                 let next = next_group + batch.created.len();
                 let group = if let Some(found) = self.values.find(hash, |candidate| {
-                    (unsafe { self.key_bytes(*candidate) }) == key
+                    // SAFETY: `candidate` was allocated in `self.arena` and remains live.
+                    let bytes = unsafe { self.key_bytes(*candidate) };
+                    bytes == key
                 }) {
                     found.group
                 } else {
@@ -2990,9 +3008,12 @@ impl BytesTable {
                         group,
                     };
                     self.values.insert_unique(hash, record, |record| {
-                        hash_bytes(unsafe {
+                        // SAFETY: `record` points to a slice allocated in `self.arena`, which
+                        // remains live and immutable for the lifetime of `self`.
+                        let bytes = unsafe {
                             std::slice::from_raw_parts(record.offset as *const u8, record.len)
-                        })
+                        };
+                        hash_bytes(bytes)
                     });
                     self.keys.push(Some((hash, record)));
                     batch.created.push(row);
@@ -3379,7 +3400,7 @@ impl BytesTable {
             };
             if count > (rows / 16).min(1024)
                 || bytes.len() > 256 * 1024
-                || dictionary.as_ref().unwrap().len() + count > 4096
+                || dictionary.as_ref().is_none_or(|d| d.len() + count > 4096)
             {
                 return Ok(None);
             }
@@ -3394,7 +3415,9 @@ impl BytesTable {
                 maps.push(None);
                 continue;
             };
-            let dictionary = dictionary.as_mut().unwrap();
+            let Some(dictionary) = dictionary.as_mut() else {
+                return Ok(None);
+            };
             let mut ids = Vec::with_capacity(count);
             let mut start = 0;
             for code in 0..count {
@@ -3455,6 +3478,8 @@ impl BytesTable {
 
     /** The bump allocations remain at stable addresses when the table itself moves. */
     unsafe fn key_bytes(&self, key: ByteKey) -> &[u8] {
+        // SAFETY: Caller guarantees `key` was created by `self.arena.alloc_slice_copy`, so the
+        // pointer and length remain valid and immutable for `&self`.
         unsafe { std::slice::from_raw_parts(key.offset as *const u8, key.len) }
     }
 }

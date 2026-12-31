@@ -197,7 +197,10 @@ impl ColumnPayloadIndex {
             return Err(Error::format("invalid VectorStore payload index magic"));
         }
         let payload = &bytes[..bytes.len() - 4];
-        let want_crc = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap());
+        let want_crc_bytes: [u8; 4] = bytes[bytes.len() - 4..]
+            .try_into()
+            .map_err(|_| Error::format("truncated VectorStore payload index trailer"))?;
+        let want_crc = u32::from_le_bytes(want_crc_bytes);
         if crc32c::crc32c(payload) != want_crc {
             return Err(Error::new(
                 ErrorCode::ChecksumDoesntMatch,
@@ -436,21 +439,24 @@ fn read_u8(buf: &[u8], pos: &mut usize) -> Result<u8> {
 }
 
 fn read_u32(buf: &[u8], pos: &mut usize) -> Result<u32> {
-    Ok(u32::from_le_bytes(
-        read_slice(buf, pos, 4)?.try_into().unwrap(),
-    ))
+    let raw: [u8; 4] = read_slice(buf, pos, 4)?
+        .try_into()
+        .map_err(|_| Error::format("unexpected EOF in payload index"))?;
+    Ok(u32::from_le_bytes(raw))
 }
 
 fn read_i128(buf: &[u8], pos: &mut usize) -> Result<i128> {
-    Ok(i128::from_le_bytes(
-        read_slice(buf, pos, 16)?.try_into().unwrap(),
-    ))
+    let raw: [u8; 16] = read_slice(buf, pos, 16)?
+        .try_into()
+        .map_err(|_| Error::format("unexpected EOF in payload index"))?;
+    Ok(i128::from_le_bytes(raw))
 }
 
 fn read_f64(buf: &[u8], pos: &mut usize) -> Result<f64> {
-    Ok(f64::from_le_bytes(
-        read_slice(buf, pos, 8)?.try_into().unwrap(),
-    ))
+    let raw: [u8; 8] = read_slice(buf, pos, 8)?
+        .try_into()
+        .map_err(|_| Error::format("unexpected EOF in payload index"))?;
+    Ok(f64::from_le_bytes(raw))
 }
 
 fn read_u32_vec(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<u32>> {
@@ -461,6 +467,7 @@ fn read_u32_vec(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<u32>> {
     let mut out = vec![0u32; count];
     #[cfg(target_endian = "little")]
     if count > 0 {
+        // SAFETY: `raw` and `out` are non-overlapping, `raw.len() == count * size_of::<T>()`, and primitive integers accept any bit pattern.
         unsafe {
             std::ptr::copy_nonoverlapping(raw.as_ptr(), out.as_mut_ptr().cast::<u8>(), raw.len());
         }
@@ -480,6 +487,7 @@ fn read_i128_vec(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<i128>>
     let mut out = vec![0i128; count];
     #[cfg(target_endian = "little")]
     if count > 0 {
+        // SAFETY: `raw` and `out` are non-overlapping, `raw.len() == count * size_of::<T>()`, and primitive integers accept any bit pattern.
         unsafe {
             std::ptr::copy_nonoverlapping(raw.as_ptr(), out.as_mut_ptr().cast::<u8>(), raw.len());
         }
@@ -499,6 +507,7 @@ fn read_i64_vec(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<i64>> {
     let mut out = vec![0i64; count];
     #[cfg(target_endian = "little")]
     if count > 0 {
+        // SAFETY: `raw` and `out` are non-overlapping, `raw.len() == count * size_of::<T>()`, and primitive integers accept any bit pattern.
         unsafe {
             std::ptr::copy_nonoverlapping(raw.as_ptr(), out.as_mut_ptr().cast::<u8>(), raw.len());
         }
@@ -518,6 +527,7 @@ fn read_u64_vec(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<u64>> {
     let mut out = vec![0u64; count];
     #[cfg(target_endian = "little")]
     if count > 0 {
+        // SAFETY: `raw` and `out` are non-overlapping, `raw.len() == count * size_of::<T>()`, and primitive integers accept any bit pattern.
         unsafe {
             std::ptr::copy_nonoverlapping(raw.as_ptr(), out.as_mut_ptr().cast::<u8>(), raw.len());
         }

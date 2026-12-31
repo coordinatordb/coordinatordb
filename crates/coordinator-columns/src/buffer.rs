@@ -1117,20 +1117,41 @@ impl Data {
             return Err(mismatch(ty, value));
         }
         let bytes = &bytes[..];
+        let err = || mismatch(ty, value);
         match self {
             Data::UInt8(values) => values.push(bytes[0]),
-            Data::UInt16(values) => values.push(u16::from_le_bytes(bytes.try_into().unwrap())),
-            Data::UInt32(values) => values.push(u32::from_le_bytes(bytes.try_into().unwrap())),
-            Data::UInt64(values) => values.push(u64::from_le_bytes(bytes.try_into().unwrap())),
+            Data::UInt16(values) => {
+                values.push(u16::from_le_bytes(bytes.try_into().map_err(|_| err())?))
+            }
+            Data::UInt32(values) => {
+                values.push(u32::from_le_bytes(bytes.try_into().map_err(|_| err())?))
+            }
+            Data::UInt64(values) => {
+                values.push(u64::from_le_bytes(bytes.try_into().map_err(|_| err())?))
+            }
             Data::Int8(values) => values.push(bytes[0] as i8),
-            Data::Int16(values) => values.push(i16::from_le_bytes(bytes.try_into().unwrap())),
-            Data::Int32(values) => values.push(i32::from_le_bytes(bytes.try_into().unwrap())),
-            Data::Int64(values) => values.push(i64::from_le_bytes(bytes.try_into().unwrap())),
-            Data::UInt128(values) => values.push(u128::from_le_bytes(bytes.try_into().unwrap())),
-            Data::Int128(values) => values.push(i128::from_le_bytes(bytes.try_into().unwrap())),
-            Data::Float32(values) => values.push(f32::from_le_bytes(bytes.try_into().unwrap())),
-            Data::Float64(values) => values.push(f64::from_le_bytes(bytes.try_into().unwrap())),
-            _ => return Err(mismatch(ty, value)),
+            Data::Int16(values) => {
+                values.push(i16::from_le_bytes(bytes.try_into().map_err(|_| err())?))
+            }
+            Data::Int32(values) => {
+                values.push(i32::from_le_bytes(bytes.try_into().map_err(|_| err())?))
+            }
+            Data::Int64(values) => {
+                values.push(i64::from_le_bytes(bytes.try_into().map_err(|_| err())?))
+            }
+            Data::UInt128(values) => {
+                values.push(u128::from_le_bytes(bytes.try_into().map_err(|_| err())?))
+            }
+            Data::Int128(values) => {
+                values.push(i128::from_le_bytes(bytes.try_into().map_err(|_| err())?))
+            }
+            Data::Float32(values) => {
+                values.push(f32::from_le_bytes(bytes.try_into().map_err(|_| err())?))
+            }
+            Data::Float64(values) => {
+                values.push(f64::from_le_bytes(bytes.try_into().map_err(|_| err())?))
+            }
+            _ => return Err(err()),
         }
         Ok(())
     }

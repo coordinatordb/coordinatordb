@@ -248,16 +248,23 @@ impl TxCommitLog {
                     ));
                 }
                 let mut pos = MAGIC.len();
-                while pos + RECORD_LEN <= bytes.len() {
-                    let rec = &bytes[pos..pos + RECORD_LEN];
+                while let Some(rec) = bytes
+                    .get(pos..pos + RECORD_LEN)
+                    .and_then(|s| <[u8; RECORD_LEN]>::try_from(s).ok())
+                {
                     let expected_crc = crc32c::crc32c(&rec[..25]);
-                    let stored_crc = u32::from_le_bytes(rec[25..29].try_into().unwrap());
+                    let stored_crc = u32::from_le_bytes([rec[25], rec[26], rec[27], rec[28]]);
                     if expected_crc != stored_crc {
                         break;
                     }
-                    let tx_id = u64::from_le_bytes(rec[..8].try_into().unwrap());
+                    let tx_id = u64::from_le_bytes([
+                        rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], rec[6], rec[7],
+                    ]);
                     let flags = rec[8];
-                    let gtx_id = u128::from_le_bytes(rec[9..25].try_into().unwrap());
+                    let gtx_id = u128::from_le_bytes([
+                        rec[9], rec[10], rec[11], rec[12], rec[13], rec[14], rec[15], rec[16],
+                        rec[17], rec[18], rec[19], rec[20], rec[21], rec[22], rec[23], rec[24],
+                    ]);
                     if tx_id != 0 {
                         max_id = max_id.max(tx_id);
                         match flags {

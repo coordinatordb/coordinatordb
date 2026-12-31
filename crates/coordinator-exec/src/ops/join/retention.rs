@@ -497,15 +497,18 @@ impl WorkerState {
                 masks.copy_within(0..old_len, shift);
                 masks[..shift].fill(0);
                 masks[0] |= bit;
-                self.dense.as_mut().unwrap().0 = id;
+                if let Some((base_slot, _)) = self.dense.as_mut() {
+                    *base_slot = id;
+                }
                 return Ok(());
             }
             // Demote dense table into sparse map when entity IDs exceed the dense span.
-            let (base, old_masks) = self.dense.take().unwrap();
-            for (i, mask) in old_masks.into_iter().enumerate() {
-                if mask != 0 {
-                    self.held.grow(size_of::<(u64, u64)>() as u64)?;
-                    *self.sparse.entry(base + i as u64).or_insert(0) |= mask;
+            if let Some((base, old_masks)) = self.dense.take() {
+                for (i, mask) in old_masks.into_iter().enumerate() {
+                    if mask != 0 {
+                        self.held.grow(size_of::<(u64, u64)>() as u64)?;
+                        *self.sparse.entry(base + i as u64).or_insert(0) |= mask;
+                    }
                 }
             }
         }
@@ -677,8 +680,12 @@ impl BlockCursor for RetentionCursor<'_> {
             .iter()
             .any(|m| matches!(m.metric, RetentionMetric::RetainedPositive));
 
-        let global_min_day = non_empty.iter().map(|w| w.min_day).min().unwrap();
-        let global_max_day = non_empty.iter().map(|w| w.max_day).max().unwrap();
+        let (Some(global_min_day), Some(global_max_day)) = (
+            non_empty.iter().map(|w| w.min_day).min(),
+            non_empty.iter().map(|w| w.max_day).max(),
+        ) else {
+            return Ok(None);
+        };
         let no_overflow = non_empty.iter().all(|w| w.overflow.is_empty());
         let fits_u64_days = no_overflow
             && (global_max_day as u32 - global_min_day as u32) < 64
@@ -707,8 +714,9 @@ impl BlockCursor for RetentionCursor<'_> {
             let mut merged = vec![0u64; span];
             for w in non_empty {
                 rt.check_deadline()?;
-                let w_base_day = w.base_day.unwrap();
-                let (base_id, masks) = w.dense.unwrap();
+                let (Some(w_base_day), Some((base_id, masks))) = (w.base_day, w.dense) else {
+                    continue;
+                };
                 let id_shift = (base_id - min_id) as usize;
                 let dst = &mut merged[id_shift..id_shift + masks.len()];
                 if w_base_day >= global_min_day {
@@ -811,7 +819,9 @@ impl BlockCursor for RetentionCursor<'_> {
             };
             for w in non_empty {
                 rt.check_deadline()?;
-                let base_day = w.base_day.unwrap();
+                let Some(base_day) = w.base_day else {
+                    continue;
+                };
                 if let Some((base_id, masks)) = w.dense {
                     for (i, mask) in masks.into_iter().enumerate() {
                         if mask != 0 {

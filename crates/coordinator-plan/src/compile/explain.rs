@@ -492,7 +492,7 @@ impl Description<'_> {
         }
         let est = crate::cbo::estimate_node_stats(node, self.catalog, self.stats);
         if est.known {
-            writeln!(self.text, "  Estimated rows: {}", est.rows.round() as u64).unwrap();
+            let _ = writeln!(self.text, "  Estimated rows: {}", est.rows.round() as u64);
         }
     }
 
@@ -511,12 +511,11 @@ impl Description<'_> {
                 .and_then(|def| def.columns.get(rf.column))
                 .map(|c| c.name.as_str())
                 .unwrap_or("?");
-            writeln!(
+            let _ = writeln!(
                 self.text,
                 "  RuntimeFilter: apply #{} on col {col_name}",
                 rf.id.0
-            )
-            .unwrap();
+            );
         }
     }
 
@@ -526,9 +525,9 @@ impl Description<'_> {
             PlanNode::TableFunctionScan(_) => self.text.push_str("ReadFromTableFunction\n"),
             PlanNode::SortingKeyScan(scan) => {
                 if scan.final_merge {
-                    writeln!(self.text, "Read from {} (FINAL)", scan.table).unwrap();
+                    let _ = writeln!(self.text, "Read from {} (FINAL)", scan.table);
                 } else {
-                    writeln!(self.text, "Read from {}", scan.table).unwrap();
+                    let _ = writeln!(self.text, "Read from {}", scan.table);
                 }
                 self.write_estimated_rows(node);
                 self.write_scan_runtime_filters(scan.db, &scan.table, &scan.runtime_filters);
@@ -544,15 +543,15 @@ impl Description<'_> {
                 }
             }
             PlanNode::SeqScan(scan) => {
-                writeln!(self.text, "Read from {}", scan.table).unwrap();
+                let _ = writeln!(self.text, "Read from {}", scan.table);
                 self.write_estimated_rows(node);
                 self.write_scan_runtime_filters(scan.db, &scan.table, &scan.runtime_filters);
             }
             PlanNode::SystemTableScan(scan) => {
-                writeln!(self.text, "Read from system.{}", scan.table.table().name()).unwrap()
+                let _ = writeln!(self.text, "Read from system.{}", scan.table.table().name());
             }
             PlanNode::Filter { input, .. } => {
-                writeln!(self.text, "Filter\n  Filter column: {predicate}").unwrap();
+                let _ = writeln!(self.text, "Filter\n  Filter column: {predicate}");
                 self.node(input, predicate);
             }
             PlanNode::Project { input, .. } | PlanNode::Expand { input, .. } => {
@@ -626,19 +625,17 @@ impl Description<'_> {
                 }
                 if !agg.grouping_sets.is_empty() {
                     if agg.totals_set_id.is_some() {
-                        writeln!(
+                        let _ = writeln!(
                             self.text,
                             "Aggregate (grouping sets: {}, with totals)",
                             agg.grouping_sets.len()
-                        )
-                        .unwrap();
+                        );
                     } else {
-                        writeln!(
+                        let _ = writeln!(
                             self.text,
                             "Aggregate (grouping sets: {})",
                             agg.grouping_sets.len()
-                        )
-                        .unwrap();
+                        );
                     }
                     self.node(&agg.input, predicate);
                 } else {
@@ -647,10 +644,10 @@ impl Description<'_> {
             }
             PlanNode::Window(window) => self.unary("Window", &window.input, predicate),
             PlanNode::Join(join) => {
-                writeln!(self.text, "Join").unwrap();
+                let _ = writeln!(self.text, "Join");
                 self.write_estimated_rows(node);
                 for rf in &join.runtime_filters {
-                    writeln!(self.text, "  RuntimeFilter: build #{}", rf.id.0).unwrap();
+                    let _ = writeln!(self.text, "  RuntimeFilter: build #{}", rf.id.0);
                 }
                 self.node(&join.left, predicate);
                 self.node(&join.right, predicate);
@@ -683,7 +680,7 @@ impl Description<'_> {
             PlanNode::Input { .. } => self.text.push_str("Read input\n"),
             PlanNode::InsertedBatch { .. } => self.text.push_str("Read inserted batch\n"),
             PlanNode::ExchangeScan { input_idx, .. } => {
-                writeln!(self.text, "ExchangeScan (inbox #{input_idx})").unwrap();
+                let _ = writeln!(self.text, "ExchangeScan (inbox #{input_idx})");
             }
             PlanNode::Values { .. } => self.text.push_str("Values\n"),
             PlanNode::Explain { .. } => self.text.push_str("Explain\n"),
@@ -697,7 +694,7 @@ impl Description<'_> {
     }
 
     fn unary(&mut self, name: &str, input: &PlanNode, predicate: &str) {
-        writeln!(self.text, "{name}").unwrap();
+        let _ = writeln!(self.text, "{name}");
         self.node(input, predicate);
     }
 }

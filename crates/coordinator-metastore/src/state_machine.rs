@@ -839,7 +839,7 @@ pub(crate) fn decode_snapshot_bytes(raw: &[u8]) -> io::Result<StoredSnapshot> {
             "invalid metastore snapshot magic header",
         ));
     }
-    let expected_crc = u32::from_be_bytes(raw[4..8].try_into().unwrap());
+    let expected_crc = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
     let compressed = &raw[8..];
     if crc32c::crc32c(compressed) != expected_crc {
         return Err(io::Error::new(

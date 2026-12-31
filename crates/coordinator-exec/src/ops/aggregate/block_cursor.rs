@@ -1481,7 +1481,11 @@ impl BlockCursor for BlockAggregateCursor<'_> {
                 )?);
             }
             let schema = self.output_schema();
-            let next = self.output.as_mut().unwrap().next_block(rt, schema)?;
+            let next = self
+                .output
+                .as_mut()
+                .ok_or_else(|| Error::internal("aggregate output missing"))?
+                .next_block(rt, schema)?;
             self.done = next.is_none();
             return Ok(next);
         }
@@ -1530,12 +1534,11 @@ impl BlockCursor for BlockAggregateCursor<'_> {
         }
         let schema = self.output_schema();
         loop {
-            if let Some(block) = self
+            let output = self
                 .output
                 .as_mut()
-                .unwrap()
-                .next_block(rt, Arc::clone(&schema))?
-            {
+                .ok_or_else(|| Error::internal("aggregate output missing"))?;
+            if let Some(block) = output.next_block(rt, Arc::clone(&schema))? {
                 return Ok(Some(block));
             }
             let Some(stream) = self.ordered.as_mut().filter(|s| !s.finished) else {

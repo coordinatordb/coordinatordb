@@ -1014,7 +1014,9 @@ impl<'e> ParallelWholeWindowFilterAggCursor<'e> {
             buf.push(val)?;
             columns.push(Some(Column::new(Arc::new(buf))));
         }
-        let schema = self.schema().unwrap();
+        let schema = self.schema().ok_or_else(|| {
+            coordinator_types::Error::internal("whole-window filter aggregate schema missing")
+        })?;
         Block::new(schema, columns, 1)
     }
 
@@ -1232,7 +1234,9 @@ impl BlockCursor for ParallelWholeWindowFilterAggCursor<'_> {
         if self.output.is_none() {
             self.output = Some(self.execute(rt)?);
         }
-        let schema = self.schema().unwrap();
+        let schema = self.schema().ok_or_else(|| {
+            coordinator_types::Error::internal("whole-window filter aggregate schema missing")
+        })?;
         let block = self
             .output
             .as_mut()

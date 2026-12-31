@@ -1009,10 +1009,8 @@ impl Terminal {
         // starts meanwhile would inherit the terminal and keep it open.
         for fd in [&master, &slave] {
             // SAFETY: `fd` is an open descriptor owned above.
-            assert_ne!(
-                unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) },
-                -1
-            );
+            let rc = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+            assert_ne!(rc, -1);
         }
         let mut command = Command::new(BINARY);
         command
@@ -1024,6 +1022,8 @@ impl Terminal {
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave));
         // A controlling terminal is required by TTY-only APIs such as password input.
+        // SAFETY: The closure only calls async-signal-safe syscalls (`setsid` and `ioctl`) in the
+        // forked child before `exec`.
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() == -1 {

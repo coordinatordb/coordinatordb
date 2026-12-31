@@ -1630,7 +1630,10 @@ fn probe_direct_text_int_block<C: EvalContext>(
             if text_nullable && text_keys.is_null(row) {
                 continue;
             }
-            let Some(slice) = text_read.as_ref().unwrap()(row) else {
+            let Some(read) = text_read.as_ref() else {
+                continue;
+            };
+            let Some(slice) = read(row) else {
                 continue;
             };
             lookup_label(slice)
