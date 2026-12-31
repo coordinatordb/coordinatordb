@@ -44,9 +44,11 @@ server {
 
 ## Verification
 
-Health check without credentials:
+Health and readiness checks without credentials:
 
 ```bash
+curl -s https://db.example.com/livez
+curl -s https://db.example.com/readyz
 curl -s https://db.example.com/ping
 ```
 
@@ -58,7 +60,7 @@ curl -s -u alice:secret 'https://db.example.com/?query=SELECT+1'
 
 ## SQL-Only Mode (Disable Playground)
 
-To expose only `/` and `/ping` without `/play`:
+To expose only `/`, `/livez`, `/readyz`, and `/ping` without `/play`:
 
 ```xml
 <coordinator>

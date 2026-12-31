@@ -10,6 +10,7 @@ use crate::CliResult;
 use crate::VERSION;
 use crate::connections::Connections;
 use crate::error_line::OneLine;
+use crate::health::ServerHealth;
 use crate::http::authenticate_user_live;
 use crate::http_session::HttpSessionStore;
 use crate::log::Logger;
@@ -51,6 +52,7 @@ const DURATION_BUCKET_LABELS: [&str; 14] = [
 pub(crate) struct PrometheusState {
     pub(crate) context: Arc<ServerContext>,
     pub(crate) access: Arc<AccessStore>,
+    pub(crate) health: Arc<ServerHealth>,
     pub(crate) metastore: Option<Arc<MetastoreHost>>,
     pub(crate) connections: Arc<Connections>,
     pub(crate) admission: Admission,
@@ -622,6 +624,16 @@ pub(crate) fn render_metrics(state: &PrometheusState) -> String {
     enc.sample_f64(
         "coordinatordb_uptime_seconds",
         state.context.uptime_seconds(),
+    );
+
+    enc.begin_family(
+        "coordinatordb_server_ready",
+        MetricType::Gauge,
+        "Whether the CoordinatorDB server currently passes readiness checks (1) or not (0).",
+    );
+    enc.sample_u64(
+        "coordinatordb_server_ready",
+        u64::from(state.health.readiness().ready),
     );
 
     // 2. Process OS resources.
@@ -2055,9 +2067,12 @@ mod tests {
         let context = Arc::new(conn.server_context().unwrap());
         context.enable_metrics();
         let workers = QueryWorkerPool::start(&context, 1).unwrap();
+        let health = Arc::new(ServerHealth::new());
+        health.mark_ready(None, None);
         let state = PrometheusState {
             context,
             access: AccessStore::new_in_memory(),
+            health,
             metastore: None,
             connections: Connections::new(true),
             admission: Admission {
@@ -2112,6 +2127,7 @@ mod tests {
         }
         assert_eq!(seen_help, seen_type);
         assert!(seen_type.contains("coordinatordb_build_info"));
+        assert!(seen_type.contains("coordinatordb_server_ready"));
         assert!(seen_type.contains("coordinatordb_memory_tracked_bytes"));
         assert!(seen_type.contains("coordinatordb_query_errors_total"));
         assert!(seen_type.contains("coordinatordb_query_worker_panics_total"));

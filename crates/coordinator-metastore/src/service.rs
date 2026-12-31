@@ -922,6 +922,21 @@ impl MetastoreService {
         }
     }
 
+    /**
+     * Lightweight, allocation-free Raft running and leader-election status for `/readyz`.
+     *
+     * # Returns
+     *
+     * `(running, has_leader)` where `running` is `true` while OpenRaft has not shut down
+     * or entered a fatal error state, and `has_leader` is `true` when this node observes
+     * an active Raft leader.
+     */
+    pub fn readiness_status(&self) -> (bool, bool) {
+        let metrics = self.raft.metrics();
+        let m = metrics.borrow_watched();
+        (m.running_state.is_ok(), m.current_leader.is_some())
+    }
+
     /** Point-in-time snapshot of local Raft metrics for `system.metastore` and `system.nodes`. */
     pub fn metrics_snapshot(&self) -> MetastoreMetricsSnapshot {
         let m = self.raft.metrics().borrow_watched().clone();

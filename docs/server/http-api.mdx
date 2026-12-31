@@ -52,7 +52,9 @@ curl -s -u writer:secret -X POST \
 
 | Request | Auth (SQL RBAC) | Behavior |
 | --- | --- | --- |
-| `GET /ping` | Never | Health check — returns `200 OK` with `Ok.\n`. |
+| `GET` / `HEAD /livez` | Never | Liveness probe — returns `200 OK` with `Ok.\n` as soon as the HTTP listener is alive, including during startup recovery and shutdown drain. |
+| `GET` / `HEAD /readyz` | Never | Readiness probe — returns `200 OK` with `Ok.\n` only when storage is open, the server is not draining, and active Raft metastore quorum / shard replication checks pass; otherwise returns `503 Service Unavailable` with a machine-readable reason (`Not ready: <reason>\n`). |
+| `GET` / `HEAD /ping` | Never | Legacy health check — returns `200 OK` with `Ok.\n` once the server is ready, or `503 Service Unavailable` while starting or draining. |
 | `OPTIONS /` | Never | CORS preflight — returns `204 No Content`. |
 | `GET /` (no `query`) | Yes | Authenticated liveness check — returns `200 OK` with `Ok.\n`. |
 | `GET /?query=...` | Yes | Executes a **read-only** query. Non-empty request bodies return `400` (`INVALID_ARGUMENT`); writes or DDL return `403` (`READ_ONLY`). |
@@ -86,6 +88,7 @@ Unknown or repeated query-string keys return `400 Bad Request`:
   - Idle sessions expire after `session_timeout` seconds and roll back any uncommitted local or distributed transaction.
 - **Streaming**: responses stream in 64 KiB chunks. Headers are sent once the first chunk or clean empty result is ready; mid-stream errors abort the response body.
 - **CORS**: `/` sends `Access-Control-Allow-Origin: *`, `Access-Control-Allow-Methods: GET, POST, OPTIONS`, `Access-Control-Allow-Headers: Authorization, Content-Type`, and `Access-Control-Expose-Headers: X-CoordinatorDB-In-Transaction`.
+- **Health probes**: `/livez`, `/readyz`, and `/ping` set `Cache-Control: no-store`, bypass SQL RBAC authentication, and bypass `max_clients` and the SQL worker pool so orchestrators receive immediate responses even under saturation. `/readyz` checks the explicit server lifecycle (`starting` / `ready` / `draining`), embedded Raft metastore quorum (`metastore_no_quorum` / `metastore_stopped`), and local replication health (`replication_fenced` / `replication_bootstrapping` / `replication_error`).
 - **Authentication**: when [SQL RBAC](../operations/security/overview.mdx) has at least one user, missing or invalid credentials return `401 Unauthorized` with `WWW-Authenticate: Basic realm="CoordinatorDB"`.
 
 ## HTTP Status Codes

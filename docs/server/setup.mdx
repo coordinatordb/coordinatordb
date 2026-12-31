@@ -116,6 +116,7 @@ coordinatordb serve --config /etc/coordinatordb/config.xml
 | `<limits><max_query_time_sec>` | `0` (unlimited) | Default per-query timeout in seconds. |
 | `<limits><io_threads>` | `0` (auto) | Worker threads in the shared async I/O runtime (native TCP/TLS, HTTP, inter-shard RPCs). |
 | `<limits><query_workers>` | `0` (auto) | Bounded SQL execution worker pool shared by native TCP and HTTP. |
+| `<limits><shutdown_drain_ms>` | `0` | Optional drain delay in milliseconds after `SIGTERM`/`SIGINT` switches `/readyz` to `503 Not ready: draining` before closing listeners (`0`–`3600000`). |
 | `<background><threads>` | `16` | Worker threads for background merges, mutations, and TTL cleanup. |
 | `<background><tasks_per_thread>` | `2` | Maximum queued background maintenance tasks per worker thread. |
 | `<async_insert><max_queue_memory>` | `256M` | Hard memory cap for buffered asynchronous inserts (parented under `<max_server_memory>`). |
@@ -129,12 +130,18 @@ coordinatordb serve --config /etc/coordinatordb/config.xml
 
 See [Cluster Overview](../cluster/overview.mdx) for `<cluster>`, [Disks and Storage Policies](../operations/storage/disks-and-policies.mdx) for multi-disk layouts, and [Backup and Restore](../operations/storage/backup-and-restore.mdx) for PITR journals.
 
-## Health Check and `systemd`
+## Health Checks (`/livez`, `/readyz`, `/ping`) and `systemd`
 
-`/ping` requires no authentication and returns HTTP `200 OK` with `Ok.`:
+CoordinatorDB exposes separate unauthenticated liveness and readiness probes on the HTTP listener (`Cache-Control: no-store`, bypassing authentication and SQL worker pools):
+
+- `GET /livez` (`coordinatordb ping --live`): returns `200 OK` (`Ok.`) whenever the process and HTTP listener are alive, including during startup recovery and graceful shutdown drain.
+- `GET /readyz` (`coordinatordb ping --ready`): returns `200 OK` (`Ok.`) only when the server is ready to serve client traffic (storage recovered, not draining, Raft metastore has quorum/leader when enabled, and replication is not `fenced`, `bootstrapping`, or in `error`); otherwise returns `503 Service Unavailable` with `Not ready: <reason>`.
+- `GET /ping` (`coordinatordb ping`): legacy health check returning `200 OK` (`Ok.`) once ready, or `503` while starting or draining.
 
 ```bash
-curl -s http://127.0.0.1:24702/ping
+curl -s http://127.0.0.1:24702/livez
+curl -s http://127.0.0.1:24702/readyz
+coordinatordb ping --ready --config /etc/coordinatordb/config.xml
 ```
 
 Example `/etc/systemd/system/coordinatordb.service`:

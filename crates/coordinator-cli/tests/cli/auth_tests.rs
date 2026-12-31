@@ -115,8 +115,15 @@ fn http_routes_require_basic_credentials_when_users_exist() {
         terminal.expect("7");
         terminal.expect("1 row in set");
     }
-    let response = http(&server.http_address, "GET", "/ping", None);
-    assert_eq!((response.status, response.text()), (200, "Ok.\n"));
+    for path in ["/ping", "/livez", "/readyz"] {
+        let response = http(&server.http_address, "GET", path, None);
+        assert_eq!((response.status, response.text()), (200, "Ok.\n"), "{path}");
+        assert_eq!(
+            response.headers.get("cache-control").map(String::as_str),
+            Some("no-store"),
+            "{path}"
+        );
+    }
 }
 
 #[test]

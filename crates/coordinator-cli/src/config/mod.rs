@@ -152,6 +152,8 @@ pub struct LimitsConfig {
     pub max_sort_memory: u64,
     /** Default GROUP BY spill threshold; 0 disables it. */
     pub max_group_by_memory: u64,
+    /** Optional graceful shutdown drain delay in milliseconds after marking `/readyz` draining (0 disables). */
+    pub shutdown_drain_ms: u64,
 }
 
 impl Default for LimitsConfig {
@@ -166,6 +168,7 @@ impl Default for LimitsConfig {
             max_query_time_sec: engine.max_query_time,
             max_sort_memory: engine.max_sort_memory,
             max_group_by_memory: engine.max_group_by_memory,
+            shutdown_drain_ms: 0,
         }
     }
 }
@@ -581,6 +584,19 @@ impl<'a, 'input> File<'a, 'input> {
                                 option,
                                 format_args!(
                                     "<max_query_time_sec> must be a nonnegative integer, not \"{value}\""
+                                ),
+                            )
+                        })?;
+                }
+                "shutdown_drain_ms" => {
+                    config.shutdown_drain_ms = parse_count(value)
+                        .and_then(|ms| u64::try_from(ms).ok())
+                        .filter(|&ms| ms <= 3_600_000)
+                        .ok_or_else(|| {
+                            self.invalid(
+                                option,
+                                format_args!(
+                                    "<shutdown_drain_ms> must be an integer between 0 and 3600000, not \"{value}\""
                                 ),
                             )
                         })?;
@@ -1280,6 +1296,7 @@ pub(super) mod tests {
                     max_group_by_memory: 0,
                     io_threads: 0,
                     query_workers: 0,
+                    shutdown_drain_ms: 0,
                 },
                 cache: CacheConfig {
                     part_cache_size: 64 << 20,
@@ -1339,6 +1356,7 @@ pub(super) mod tests {
                  <max_query_time_sec>4</max_query_time_sec>\
                  <max_sort_memory>5</max_sort_memory>\
                  <max_group_by_memory>6</max_group_by_memory>\
+                 <shutdown_drain_ms>2500</shutdown_drain_ms>\
                </limits>\
                <metrics><collect_connections>false</collect_connections></metrics>\
                <security>\
@@ -1362,6 +1380,7 @@ pub(super) mod tests {
         assert_eq!(config.limits.max_query_time_sec, 4);
         assert_eq!(config.limits.max_sort_memory, 5);
         assert_eq!(config.limits.max_group_by_memory, 6);
+        assert_eq!(config.limits.shutdown_drain_ms, 2500);
         assert!(!config.metrics.collect_connections);
         assert_eq!(
             config.security,

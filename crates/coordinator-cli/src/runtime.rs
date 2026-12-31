@@ -394,6 +394,58 @@ impl Drop for QueryWorkerPool {
 }
 
 /**
+ * Process-wide Tokio async I/O reactor started early during server bootstrap so health
+ * probes (`/livez`, `/readyz`, `/ping`) can respond while storage recovery runs.
+ */
+pub(crate) struct IoRuntime {
+    io: Option<Runtime>,
+    io_threads: usize,
+}
+
+impl IoRuntime {
+    /**
+     * Build and start the multi-threaded Tokio async I/O runtime without SQL workers.
+     *
+     * # Errors
+     *
+     * Returns `IO_ERROR` if the Tokio runtime threads cannot be created.
+     */
+    pub(crate) fn start(configured_io_threads: usize) -> CliResult<Self> {
+        let io_threads = resolve_io_threads(configured_io_threads);
+        let io = Builder::new_multi_thread()
+            .worker_threads(io_threads)
+            .thread_name("cdb-io")
+            .enable_io()
+            .enable_time()
+            .build()
+            .map_err(|error| {
+                Error::from(error).with_context("cannot create server async I/O runtime")
+            })?;
+        Ok(Self {
+            io: Some(io),
+            io_threads,
+        })
+    }
+
+    /** Cloneable Tokio runtime handle for early listeners and async tasks. */
+    pub(crate) fn handle(&self) -> Handle {
+        self.io
+            .as_ref()
+            .expect("I/O runtime is alive")
+            .handle()
+            .clone()
+    }
+}
+
+impl Drop for IoRuntime {
+    fn drop(&mut self) {
+        if let Some(io) = self.io.take() {
+            io.shutdown_timeout(std::time::Duration::from_secs(2));
+        }
+    }
+}
+
+/**
  * Process-wide async I/O runtime paired with the shared [`QueryWorkerPool`].
  *
  * Dropping [`ServerRuntime`] shuts down the Tokio I/O runtime first (cancelling idle
@@ -407,33 +459,42 @@ pub(crate) struct ServerRuntime {
 
 impl ServerRuntime {
     /**
+     * Attach the shared SQL worker pool to an already-running [`IoRuntime`].
+     *
+     * # Errors
+     *
+     * Returns `IO_ERROR` if OS worker threads cannot be spawned.
+     */
+    pub(crate) fn from_io(
+        mut io_runtime: IoRuntime,
+        context: &Arc<ServerContext>,
+        configured_query_workers: usize,
+    ) -> CliResult<Self> {
+        let workers = QueryWorkerPool::start(context, configured_query_workers)?;
+        let io = io_runtime.io.take();
+        let io_threads = io_runtime.io_threads;
+        Ok(Self {
+            io,
+            io_threads,
+            workers,
+        })
+    }
+
+    /**
      * Initialize the unified multi-threaded Tokio I/O runtime and shared SQL worker pool.
      *
      * # Errors
      *
      * Returns `IO_ERROR` if either the Tokio runtime or worker pool cannot be started.
      */
+    #[allow(dead_code)]
     pub(crate) fn start(
         context: &Arc<ServerContext>,
         configured_io_threads: usize,
         configured_query_workers: usize,
     ) -> CliResult<Self> {
-        let io_threads = resolve_io_threads(configured_io_threads);
-        let io = Builder::new_multi_thread()
-            .worker_threads(io_threads)
-            .thread_name("cdb-io")
-            .enable_io()
-            .enable_time()
-            .build()
-            .map_err(|error| {
-                Error::from(error).with_context("cannot create server async I/O runtime")
-            })?;
-        let workers = QueryWorkerPool::start(context, configured_query_workers)?;
-        Ok(Self {
-            io: Some(io),
-            io_threads,
-            workers,
-        })
+        let io_runtime = IoRuntime::start(configured_io_threads)?;
+        Self::from_io(io_runtime, context, configured_query_workers)
     }
 
     /** Tokio runtime handle shared by Native TCP, HTTP, and [`NativeNodeTransport`](crate::cluster_transport::NativeNodeTransport). */
