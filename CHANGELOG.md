@@ -5,17 +5,26 @@
 ### Added
 
 - ci: add `.github/workflows/nightly-hardening.yml` for nightly Miri and AddressSanitizer checks
+- cli: add `coordinatordb drain` subcommand (`SIGUSR1`) to drain readiness probes and proactively hand over Raft and shard leadership
 - cli: add `coordinatordb ping --live` and `coordinatordb ping --ready` health probe modes
 - cli: add `coordinatordb reload` subcommand to trigger configuration reloads on a running server
+- cluster: add Raft-backed cluster compatibility version gating (`ClusterUpgradeState`, `<consensus><auto_finalize_upgrade>`) for zero-downtime rolling upgrades
+- cluster: route `INSERT` and `SELECT` traffic around draining nodes and fall back multi-stage DAG queries to Level-2 streaming during mixed-version rolling upgrades
+- docs: add zero-downtime rolling upgrades guide (`docs/cluster/rolling-upgrades.mdx`)
 - http: add unauthenticated `/livez` and `/readyz` endpoints with `Starting -> Ready -> Draining` lifecycle tracking
 - logging: add JSON Lines output (`<logger><format>`) and independent `stderr` log level (`<logger><console_level>`)
+- metrics: add `coordinatordb_cluster_version_info`, `coordinatordb_cluster_mixed_versions`, `coordinatordb_cluster_dag_mixed_version_fallbacks_total`, and `coordinatordb_shutdown_handover_total` Prometheus metrics
 - metrics: add `coordinatordb_query_worker_panics_total` counter for recovered SQL worker panics
 - metrics: add `coordinatordb_server_ready` gauge for server readiness state
 - metrics: add Prometheus reload counters and native TLS certificate expiration gauges
-- server: add `<limits><shutdown_drain_ms>` graceful shutdown drain window and early recovery probe listener
+- protocol: bump native wire protocol to v24 with `v23..=v24` range negotiation, capability bitmasks, automatic client downgrade to v23 servers, and draining node status flags
+- server: add `<limits><shutdown_drain_ms>` graceful shutdown drain window, `<limits><shutdown_handover_timeout_ms>` proactive leadership handover, and early recovery probe listener
 - server: add automatic PEM watcher (`<native><tls><reload_interval_sec>`) for native TLS certificate rotation
 - server: add zero-downtime configuration hot reload via `SIGHUP` with transactional rollback and `logrotate` support
 - sql: add `SYSTEM RELOAD CONFIG` and `SYSTEM RELOAD TLS` statements
+- sql: add `SYSTEM UPGRADE CLUSTER FINALIZE` and `SYSTEM DRAIN` statements
+- storage: report `INCOMPATIBLE_FORMAT_VERSION` (`2005`) via centralized format version windows when opening containers or parts from incompatible versions
+- system: expose `protocol_version`, `min_cluster_version`, `max_cluster_version`, and `is_draining` in `system.nodes` and `cluster_version`, `upgrade_state`, `target_cluster_version`, and `mixed_versions` in `system.metastore`
 
 ### Changed
 

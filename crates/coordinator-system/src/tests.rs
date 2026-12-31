@@ -345,6 +345,10 @@ impl<'c> CountingContext<'c> {
                 replication_state: "primary".into(),
                 metastore_role: "leader".into(),
                 catalog_version: 3,
+                protocol_version: 24,
+                min_cluster_version: "0.49".into(),
+                max_cluster_version: "0.50".into(),
+                is_draining: false,
             }],
             processes: vec![crate::SystemProcess {
                 query_id: "query-1".into(),
@@ -602,7 +606,7 @@ fn schemas_parse_and_aliases_resolve() {
     assert_eq!(
         widths,
         [
-            15, 19, 14, 26, 17, 70, 9, 9, 11, 7, 14, 13, 22, 3, 6, 15, 6, 14, 4, 1, 10, 48, 16, 6,
+            15, 19, 14, 26, 17, 70, 9, 9, 11, 7, 14, 17, 26, 3, 6, 15, 6, 14, 4, 1, 10, 48, 16, 6,
             3, 16, 14, 14, 15, 44, 18, 10, 11, 5
         ]
     );
@@ -1235,6 +1239,10 @@ fn nodes_expose_cluster_snapshot_columns() {
             Value::string("primary"),
             Value::string("leader"),
             Value::UInt64(3),
+            Value::UInt64(24),
+            Value::string("0.49"),
+            Value::string("0.50"),
+            Value::UInt64(0),
         ]]
     );
 }

@@ -682,9 +682,8 @@ impl PartMeta {
         let (&version, mut input) = bytes
             .split_first()
             .ok_or_else(|| Error::format("the meta record is empty"))?;
-        if !matches!(version, 5..=META_VERSION) {
-            return Err(Error::format(format!("meta record version {version}")));
-        }
+        coordinator_types::PART_META_FORMAT_WINDOW
+            .check_read(u32::from(version), "part meta record")?;
         let input = &mut input;
         let rows = read_var_uint(input)?;
         let granularity = read_var_uint(input)?;

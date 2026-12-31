@@ -356,6 +356,10 @@ pub struct SystemNode {
     pub replication_state: String,
     pub metastore_role: String,
     pub catalog_version: u64,
+    pub protocol_version: u32,
+    pub min_cluster_version: String,
+    pub max_cluster_version: String,
+    pub is_draining: bool,
 }
 
 /** One live Raft metastore consensus row exposed by `system.metastore`. */
@@ -374,6 +378,10 @@ pub struct SystemMetastore {
     pub voters_count: u64,
     pub learners_count: u64,
     pub quorum_healthy: bool,
+    pub cluster_version: String,
+    pub upgrade_state: String,
+    pub target_cluster_version: String,
+    pub mixed_versions: bool,
 }
 
 /** One live replication stream row exposed by `system.replication_status`. */

@@ -7,13 +7,13 @@ use crate::VERSION;
 use crate::cluster_transport::{NODE_AUTH_USER, connect_endpoint_stream};
 use crate::log::{Level, Logger};
 use crate::protocol::{
-    ClientMetadata, HELLO_FLAG_LOCAL_ONLY, HELLO_FLAG_REPLICATION, MAX_FRAME, PROTOCOL_VERSION,
-    ReplHandshakeReply, Request, STATUS_ERROR, STATUS_OK, decode_error, decode_hello,
-    decode_remote_blob_ref, decode_repl_ack, decode_repl_handshake_response,
+    ClientMetadata, HELLO_FLAG_LOCAL_ONLY, HELLO_FLAG_REPLICATION, MAX_FRAME, MIN_PROTOCOL_VERSION,
+    PROTOCOL_VERSION, ReplHandshakeReply, Request, STATUS_ERROR, STATUS_OK, decode_error,
+    decode_hello, decode_remote_blob_ref, decode_repl_ack, decode_repl_handshake_response,
     encode_remote_blob_ref, read_frame_with_limit, repl_ack_response, repl_handshake_response,
-    write_hello_with_flags, write_repl_blob_ref, write_repl_bootstrap_begin,
-    write_repl_bootstrap_end, write_repl_bootstrap_file, write_repl_chunk, write_repl_commit,
-    write_repl_entry, write_repl_handshake,
+    write_hello_v23_with_flags, write_hello_with_flags, write_repl_blob_ref,
+    write_repl_bootstrap_begin, write_repl_bootstrap_end, write_repl_bootstrap_file,
+    write_repl_chunk, write_repl_commit, write_repl_entry, write_repl_handshake,
 };
 use crate::tls::ClientStream;
 use coordinator::{
@@ -2080,8 +2080,6 @@ struct ReplClientConn {
 impl ReplClientConn {
     fn connect(endpoint: &NodeEndpoint) -> Result<Self, Error> {
         let label = format!("{} ({})", endpoint.id, endpoint.address);
-        let mut stream = connect_endpoint_stream(endpoint)?;
-
         let (user, password): (&str, &str) = match &endpoint.auth {
             NodeAuth::Secret(secret) => (NODE_AUTH_USER, secret.as_str()),
             NodeAuth::UserPassword { user, password } => {
@@ -2089,70 +2087,97 @@ impl ReplClientConn {
             }
             NodeAuth::Anonymous => ("default", ""),
         };
-        let metadata = ClientMetadata {
-            os_user: "",
-            client_hostname: "",
-            client_agent: "coordinator-replication",
-            client_revision: u64::from(PROTOCOL_VERSION),
-        };
-        write_hello_with_flags(
-            &mut stream,
-            HELLO_FLAG_LOCAL_ONLY | HELLO_FLAG_REPLICATION,
-            "coordinator-replication",
-            VERSION,
-            user,
-            password,
-            "default",
-            metadata,
-        )
-        .map_err(|e| {
-            Error::new(
-                ErrorCode::IoError,
-                format!("replica {label} HELLO write: {e}"),
-            )
-        })?;
-
-        let frame = read_frame_with_limit(&mut stream, MAX_FRAME)
-            .map_err(|e| {
-                Error::new(
-                    ErrorCode::IoError,
-                    format!("replica {label} HELLO read: {e}"),
+        let attempt = |use_legacy_v23: bool| -> Result<Self, Error> {
+            let mut stream = connect_endpoint_stream(endpoint)?;
+            let metadata = ClientMetadata {
+                os_user: "",
+                client_hostname: "",
+                client_agent: "coordinator-replication",
+                client_revision: u64::from(if use_legacy_v23 { 23 } else { PROTOCOL_VERSION }),
+            };
+            let write_res = if use_legacy_v23 {
+                write_hello_v23_with_flags(
+                    &mut stream,
+                    HELLO_FLAG_LOCAL_ONLY | HELLO_FLAG_REPLICATION,
+                    "coordinator-replication",
+                    VERSION,
+                    user,
+                    password,
+                    "default",
+                    metadata,
                 )
-            })?
-            .ok_or_else(|| {
+            } else {
+                write_hello_with_flags(
+                    &mut stream,
+                    HELLO_FLAG_LOCAL_ONLY | HELLO_FLAG_REPLICATION,
+                    "coordinator-replication",
+                    VERSION,
+                    user,
+                    password,
+                    "default",
+                    metadata,
+                )
+            };
+            write_res.map_err(|e| {
                 Error::new(
                     ErrorCode::IoError,
-                    format!("replica {label} closed connection during HELLO"),
+                    format!("replica {label} HELLO write: {e}"),
                 )
             })?;
-        let body = unpack_ok(&frame, &label)?;
-        let hello = decode_hello(body).ok_or_else(|| {
-            Error::new(
-                ErrorCode::ProtocolError,
-                format!("replica {label} sent invalid HELLO response"),
-            )
-        })?;
-        if hello.protocol != PROTOCOL_VERSION {
-            return Err(Error::new(
-                ErrorCode::ProtocolError,
-                format!(
-                    "replica {label} speaks protocol {} (expected {PROTOCOL_VERSION})",
-                    hello.protocol
-                ),
-            ));
-        }
 
-        let advertised = usize::try_from(hello.max_message_size).unwrap_or(MAX_PEER_FRAME_CAP);
-        let max_message_size = if advertised == 0 {
-            MAX_FRAME
-        } else {
-            advertised.min(MAX_PEER_FRAME_CAP)
+            let frame = read_frame_with_limit(&mut stream, MAX_FRAME)
+                .map_err(|e| {
+                    Error::new(
+                        ErrorCode::IoError,
+                        format!("replica {label} HELLO read: {e}"),
+                    )
+                })?
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::IoError,
+                        format!("replica {label} closed connection during HELLO"),
+                    )
+                })?;
+            let body = unpack_ok(&frame, &label)?;
+            let hello = decode_hello(body).ok_or_else(|| {
+                Error::new(
+                    ErrorCode::ProtocolError,
+                    format!("replica {label} sent invalid HELLO response"),
+                )
+            })?;
+            if !(MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&hello.protocol) {
+                return Err(Error::new(
+                    ErrorCode::IncompatibleProtocolVersion,
+                    format!(
+                        "replica {label} speaks protocol {} (supported {MIN_PROTOCOL_VERSION}..={PROTOCOL_VERSION})",
+                        hello.protocol
+                    ),
+                ));
+            }
+
+            let advertised = usize::try_from(hello.max_message_size).unwrap_or(MAX_PEER_FRAME_CAP);
+            let max_message_size = if advertised == 0 {
+                MAX_FRAME
+            } else {
+                advertised.min(MAX_PEER_FRAME_CAP)
+            };
+            Ok(Self {
+                stream,
+                max_message_size,
+                label: label.clone(),
+            })
         };
-        Ok(Self {
-            stream,
-            max_message_size,
-            label,
-        })
+
+        match attempt(false) {
+            Ok(conn) => Ok(conn),
+            Err(err)
+                if err.error_code() == ErrorCode::ProtocolError
+                    && MIN_PROTOCOL_VERSION < PROTOCOL_VERSION =>
+            {
+                attempt(true)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn read_ok_body(&mut self, op: &str) -> Result<Vec<u8>, Error> {

@@ -149,6 +149,7 @@ pub struct ConsensusConfig {
     pub auto_failover: bool,
     pub snapshot_threshold_logs: u64,
     pub rpc_timeout_ms: u64,
+    pub auto_finalize_upgrade: bool,
 }
 
 impl Default for ConsensusConfig {
@@ -162,6 +163,7 @@ impl Default for ConsensusConfig {
             auto_failover: true,
             snapshot_threshold_logs: 1_000,
             rpc_timeout_ms: 5_000,
+            auto_finalize_upgrade: false,
         }
     }
 }
@@ -249,6 +251,7 @@ pub struct NodeHealth {
     pub alive: bool,
     pub probed: bool,
     pub readonly: bool,
+    pub draining: bool,
     pub free_bytes: u64,
     pub total_bytes: u64,
     pub server_version: String,
@@ -260,6 +263,9 @@ pub struct NodeHealth {
     pub applied_lsn: u64,
     pub lag_ms: u64,
     pub replication_state: String,
+    pub protocol_version: u32,
+    pub min_cluster_version: String,
+    pub max_cluster_version: String,
 }
 
 impl NodeHealth {
@@ -322,21 +328,26 @@ impl RemoteMember {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn mark_alive_with_replication(
+    pub fn mark_alive_with_status(
         &self,
         free_bytes: u64,
         total_bytes: u64,
         readonly: bool,
+        draining: bool,
         server_version: String,
         epoch: u64,
         applied_lsn: u64,
         lag_ms: u64,
         replication_state: String,
+        protocol_version: u32,
+        min_cluster_version: String,
+        max_cluster_version: String,
     ) {
         let mut h = self.health.write().unwrap_or_else(PoisonError::into_inner);
         h.alive = true;
         h.probed = true;
         h.readonly = readonly;
+        h.draining = draining;
         h.free_bytes = free_bytes;
         h.total_bytes = total_bytes;
         if !server_version.is_empty() {
@@ -350,6 +361,43 @@ impl RemoteMember {
         h.applied_lsn = applied_lsn;
         h.lag_ms = lag_ms;
         h.replication_state = replication_state;
+        if protocol_version > 0 {
+            h.protocol_version = protocol_version;
+        }
+        if !min_cluster_version.is_empty() {
+            h.min_cluster_version = min_cluster_version;
+        }
+        if !max_cluster_version.is_empty() {
+            h.max_cluster_version = max_cluster_version;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mark_alive_with_replication(
+        &self,
+        free_bytes: u64,
+        total_bytes: u64,
+        readonly: bool,
+        server_version: String,
+        epoch: u64,
+        applied_lsn: u64,
+        lag_ms: u64,
+        replication_state: String,
+    ) {
+        self.mark_alive_with_status(
+            free_bytes,
+            total_bytes,
+            readonly,
+            false,
+            server_version,
+            epoch,
+            applied_lsn,
+            lag_ms,
+            replication_state,
+            0,
+            String::new(),
+            String::new(),
+        );
     }
 
     pub fn mark_alive(
@@ -595,6 +643,59 @@ impl Topology {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /** Record local node's draining state for placement, probes, and `system.nodes`. */
+    pub fn set_local_draining(&self, draining: bool) {
+        let mut h = self
+            .local_health
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        h.draining = draining;
+    }
+
+    /** Record local node's protocol and cluster-compatibility version range. */
+    pub fn set_local_version_info(
+        &self,
+        protocol_version: u32,
+        min_cluster_version: String,
+        max_cluster_version: String,
+    ) {
+        let mut h = self
+            .local_health
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        h.protocol_version = protocol_version;
+        h.min_cluster_version = min_cluster_version;
+        h.max_cluster_version = max_cluster_version;
+    }
+
+    /**
+     * Return `true` when any live probed remote member reports a different CoordinatorDB
+     * binary version or `max_cluster_version` than the local node (rolling upgrade in progress).
+     */
+    pub fn has_mixed_versions(&self) -> bool {
+        let local = self.local_health();
+        let snap = self.snapshot();
+        for member in &snap.all_remote_members {
+            let h = member.health();
+            if !h.probed || !h.alive {
+                continue;
+            }
+            if !local.server_version.is_empty()
+                && !h.server_version.is_empty()
+                && h.server_version != local.server_version
+            {
+                return true;
+            }
+            if !local.max_cluster_version.is_empty()
+                && !h.max_cluster_version.is_empty()
+                && h.max_cluster_version != local.max_cluster_version
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /**

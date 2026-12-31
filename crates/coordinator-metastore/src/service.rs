@@ -729,7 +729,10 @@ impl MetastoreService {
         Ok(())
     }
 
-    /** Gracefully transfer Raft leadership to another voting member (`SYSTEM STEP DOWN METASTORE`). */
+    /**
+     * Gracefully transfer Raft leadership to another non-draining voting member
+     * (`SYSTEM STEP DOWN METASTORE`).
+     */
     pub async fn step_down(&self) -> Result<()> {
         let metrics = self.raft.metrics().borrow_watched().clone();
         if metrics.current_leader != Some(self.raft_id) {
@@ -738,11 +741,26 @@ impl MetastoreService {
                 "this node is not the current metastore Raft leader",
             ));
         }
-        let target = metrics
+        let now_ms = self.monotonic_now_ms();
+        let st = self.state();
+        let voters: Vec<RaftNodeId> = metrics
             .membership_config
             .membership()
             .voter_ids()
-            .find(|&id| id != self.raft_id);
+            .filter(|&id| id != self.raft_id)
+            .collect();
+        // Prefer a voter that is not currently draining; fall back to any other voter.
+        let target = {
+            let failover = self.failover.lock().unwrap_or_else(PoisonError::into_inner);
+            voters
+                .iter()
+                .copied()
+                .find(|&id| {
+                    st.find_node_by_raft_id(id)
+                        .is_none_or(|n| !failover.is_node_draining(&n.node_id, now_ms))
+                })
+                .or_else(|| voters.first().copied())
+        };
         let Some(target_id) = target else {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
@@ -759,6 +777,112 @@ impl MetastoreService {
                     format!("failed to trigger Raft leadership transfer: {e}"),
                 )
             })
+    }
+
+    /**
+     * Proactively transfer Raft leadership away from this node during graceful shutdown
+     * or rolling restart, waiting up to `timeout` for another voter to become leader.
+     *
+     * Returns `Ok(true)` when leadership was transferred, `Ok(false)` when this node was
+     * not leader or no other voter exists.
+     */
+    pub async fn graceful_step_down(&self, timeout: Duration) -> Result<bool> {
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        if metrics.current_leader != Some(self.raft_id) {
+            return Ok(false);
+        }
+        let has_other_voter = metrics
+            .membership_config
+            .membership()
+            .voter_ids()
+            .any(|id| id != self.raft_id);
+        if !has_other_voter {
+            return Ok(false);
+        }
+        self.step_down().await?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        while tokio::time::Instant::now() < deadline {
+            if self.raft.current_leader().await != Some(self.raft_id) {
+                return Ok(true);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Ok(self.raft.current_leader().await != Some(self.raft_id))
+    }
+
+    /**
+     * Atomically finalize the cluster compatibility version to `target` (or this binary's
+     * [`ClusterVersion::BINARY_MAX_CLUSTER_VERSION`] when `None`).
+     *
+     * Refuses with [`ErrorCode::ClusterUpgradeBlocked`] when any peer has not negotiated
+     * [`WireCapabilities::CLUSTER_VERSION_GATE`] or has not yet upgraded to `target`.
+     */
+    pub async fn finalize_cluster_upgrade(
+        &self,
+        target: Option<coordinator_types::ClusterVersion>,
+    ) -> Result<coordinator_types::ClusterVersion> {
+        let target =
+            target.unwrap_or(coordinator_types::ClusterVersion::BINARY_MAX_CLUSTER_VERSION);
+        if !target.is_supported_by_binary() {
+            return Err(Error::new(
+                ErrorCode::ClusterUpgradeBlocked,
+                format!(
+                    "target cluster version {target} is outside this binary's supported range {}..={}",
+                    coordinator_types::ClusterVersion::BINARY_MIN_CLUSTER_VERSION,
+                    coordinator_types::ClusterVersion::BINARY_MAX_CLUSTER_VERSION
+                ),
+            ));
+        }
+        let st = self.state();
+        let peer_addrs: Vec<String> = st
+            .nodes
+            .values()
+            .filter(|n| n.raft_id != self.raft_id)
+            .map(|n| n.address.clone())
+            .collect();
+        if !peer_addrs.is_empty() && !self.transport.peers_support_version_gate(&peer_addrs) {
+            return Err(Error::new(
+                ErrorCode::ClusterUpgradeBlocked,
+                format!(
+                    "cannot finalize cluster upgrade to {target}: one or more cluster peers still speak legacy protocol v23"
+                ),
+            ));
+        }
+        // Best-effort sync any newly observed heartbeat versions before finalizing when leader.
+        self.reconcile_node_versions_and_upgrade(false).await;
+        let _ = self
+            .write_command(MetaCommand::FinalizeClusterUpgrade { target })
+            .await?;
+        Ok(target)
+    }
+
+    /** Return the current authoritative active cluster compatibility version. */
+    pub fn active_cluster_version(&self) -> coordinator_types::ClusterVersion {
+        self.state().cluster_version
+    }
+
+    /** Trigger a graceful drain switchover for `shard_id` away from the draining primary. */
+    pub async fn graceful_switchover_shard(
+        &self,
+        shard_id: String,
+        target_replica_id: Option<String>,
+    ) -> Result<u64> {
+        let state = self.state();
+        let Some(shard) = state.shards.get(&shard_id) else {
+            return Err(Error::new(
+                ErrorCode::UnknownNode,
+                format!("unknown shard '{shard_id}'"),
+            ));
+        };
+        if shard.replica_node_ids.is_empty() {
+            return Err(Error::new(
+                ErrorCode::ShardFailoverInProgress,
+                format!("shard '{shard_id}' has no replica eligible for graceful switchover"),
+            ));
+        }
+        // Delegate through `failover_shard` so non-leader primaries automatically forward to
+        // the Raft leader, which picks the most caught-up non-draining replica.
+        self.failover_shard(shard_id, target_replica_id).await
     }
 
     /** Send a local shard liveness heartbeat to the current Raft leader (or record locally if leader). */
@@ -966,6 +1090,7 @@ impl MetastoreService {
             .non_write_voter_ids()
             .collect();
         let quorum_healthy = m.current_leader.is_some() && m.running_state.is_ok();
+        let mixed_versions = st.has_mixed_versions();
         MetastoreMetricsSnapshot {
             node_id: self.node_id.clone(),
             raft_id: self.raft_id,
@@ -982,6 +1107,9 @@ impl MetastoreService {
             quorum_healthy,
             voter_ids,
             learner_ids,
+            cluster_version: st.cluster_version,
+            upgrade_state: st.upgrade_state.clone(),
+            mixed_versions,
         }
     }
 
@@ -1248,6 +1376,13 @@ impl MetastoreService {
                         free_bytes: 0,
                         total_bytes: 0,
                         applied_catalog_version: 0,
+                        binary_version: String::new(),
+                        min_cluster_version:
+                            coordinator_types::ClusterVersion::BINARY_MIN_CLUSTER_VERSION,
+                        max_cluster_version:
+                            coordinator_types::ClusterVersion::BINARY_MAX_CLUSTER_VERSION,
+                        protocol_version: 24,
+                        is_draining: false,
                     };
                     match svc
                         .transport
@@ -1403,6 +1538,66 @@ impl MetastoreService {
                             .mark_election_failed(&shard_id, self.monotonic_now_ms());
                     }
                 }
+            }
+        }
+
+        // 4. Sync changed node versions and optionally auto-finalize cluster upgrades once
+        //    every peer speaks `CAP_CLUSTER_VERSION_GATE` (never emitting new Raft commands
+        //    while any legacy v23 follower is still in the quorum).
+        self.reconcile_node_versions_and_upgrade(self.config.auto_finalize_upgrade)
+            .await;
+    }
+
+    async fn reconcile_node_versions_and_upgrade(&self, auto_finalize: bool) {
+        if self.raft.current_leader().await != Some(self.raft_id) {
+            return;
+        }
+        let state = self.state();
+        if !state.initialized {
+            return;
+        }
+        let peer_addrs: Vec<String> = state
+            .nodes
+            .values()
+            .filter(|n| n.raft_id != self.raft_id)
+            .map(|n| n.address.clone())
+            .collect();
+        if !peer_addrs.is_empty() && !self.transport.peers_support_version_gate(&peer_addrs) {
+            return;
+        }
+        let now_ms = self.monotonic_now_ms();
+        let observed = self
+            .failover
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .observed_node_versions(now_ms);
+        for (node_id, ver) in observed {
+            if !state.nodes.contains_key(&node_id) {
+                continue;
+            }
+            if state.node_versions.get(&node_id) != Some(&ver) {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    self.raft.client_write(MetaCommand::UpdateNodeVersion {
+                        node_id,
+                        version: ver,
+                    }),
+                )
+                .await;
+            }
+        }
+        if auto_finalize {
+            let refreshed = self.state();
+            if let Some(common_max) = refreshed.min_supported_max_cluster_version()
+                && common_max > refreshed.cluster_version
+                && common_max.is_supported_by_binary()
+            {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    self.raft
+                        .client_write(MetaCommand::FinalizeClusterUpgrade { target: common_max }),
+                )
+                .await;
             }
         }
     }

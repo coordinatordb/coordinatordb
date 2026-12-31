@@ -214,11 +214,7 @@ impl Superblock {
             return Err(Error::format("not a CoordinatorDB database file"));
         }
         let version = cursor.read_u32()?;
-        if version != FORMAT_VERSION {
-            return Err(Error::format(format!(
-                "unsupported database container version {version}"
-            )));
-        }
+        coordinator_types::CONTAINER_FORMAT_WINDOW.check_read(version, "database container")?;
         let db_uuid = cursor.read_fixed::<16>()?;
         let generation = cursor.read_u64()?;
         let max_segment_size = cursor.read_u64()?;
@@ -303,11 +299,7 @@ impl SegmentHeader {
             return Err(Error::format("not a CoordinatorDB segment file"));
         }
         let version = cursor.read_u32()?;
-        if version != FORMAT_VERSION {
-            return Err(Error::format(format!(
-                "unsupported database segment version {version}"
-            )));
-        }
+        coordinator_types::CONTAINER_FORMAT_WINDOW.check_read(version, "database segment")?;
         let db_uuid = cursor.read_fixed::<16>()?;
         let segment_id = cursor.read_u32()?;
         Ok(Self {
@@ -390,11 +382,7 @@ impl CheckpointImage {
             return Err(Error::format("invalid database checkpoint magic"));
         }
         let version = cursor.read_u32()?;
-        if version != FORMAT_VERSION {
-            return Err(Error::format(format!(
-                "unsupported checkpoint version {version}"
-            )));
-        }
+        coordinator_types::CONTAINER_FORMAT_WINDOW.check_read(version, "database checkpoint")?;
         let next_inode_id = cursor.read_u64()?;
         let segment_count = cursor.read_u32()?;
         let root_exists = cursor.read_u8()? != 0;

@@ -523,6 +523,10 @@ pub enum SystemAction {
     ReloadConfig,
     /** `RELOAD TLS` (validate and hot-reload native TLS certificate chain and private key). */
     ReloadTls,
+    /** `UPGRADE CLUSTER FINALIZE [TO '<major>.<minor>']` (commit cluster compatibility version via Raft). */
+    UpgradeClusterFinalize { target: Option<String> },
+    /** `DRAIN` (mark this node draining and proactively transfer Raft/shard leadership). */
+    Drain,
 }
 
 /**
