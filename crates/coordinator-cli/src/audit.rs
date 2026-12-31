@@ -1,45 +1,118 @@
-/*! Optional structured security audit, one JSON object per completed statement. */
+/*! Optional structured security audit, one JSON object per completed statement or authentication event. */
 
 use crate::CliResult;
-use crate::log::QueryId;
+use crate::config::SecurityConfig;
+use crate::log::{Destination, QueryId, resolve_path};
 use coordinator::ErrorCode;
 use std::fmt::Write as _;
-use std::fs::File;
-use std::io::Write as _;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-static AUDIT: OnceLock<Option<Audit>> = OnceLock::new();
+/** Log source name used when reporting audit file I/O or rotation errors to stderr. */
+const AUDIT_SOURCE: &str = "AuditLog";
 
-struct Audit {
-    file: Mutex<File>,
+static AUDIT: OnceLock<Option<AuditWriter>> = OnceLock::new();
+
+/**
+ * Rotating JSON Lines writer backing `<security><audit_log>`.
+ *
+ * Uses [`Destination`] so audit files rotate cleanly before exceeding
+ * `<audit_log_size>` without splitting a JSON record across files, keep at most
+ * `<audit_log_count>` numbered archives (`.1` newest), and rate-limit stderr error
+ * diagnostics when the disk is full.
+ */
+struct AuditWriter {
+    destination: Mutex<Destination>,
 }
 
-/** Open the configured append-only audit destination. */
-pub(crate) fn init(path: Option<&Path>) -> CliResult<()> {
-    let audit = match path {
-        Some(path) => {
-            if let Some(parent) = path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent)?;
-            }
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)?;
-            Some(Audit {
-                file: Mutex::new(file),
-            })
-        }
+impl AuditWriter {
+    /**
+     * Resolve `path`, prune archives numbered above `count`, and open the audit
+     * destination for appending with size-based rotation.
+     *
+     * # Errors
+     *
+     * * `CONFIGURATION_ERROR` when `path` does not name a file.
+     * * `IO_ERROR` when parent directories cannot be created, stale archives cannot
+     *   be removed, or the file cannot be opened.
+     */
+    fn open(path: &Path, limit: u64, count: usize) -> CliResult<Self> {
+        let resolved = resolve_path(path, "audit log")?;
+        let destination =
+            Destination::open_with_label(resolved, limit, count, AUDIT_SOURCE, "audit log")?;
+        Ok(Self {
+            destination: Mutex::new(destination),
+        })
+    }
+
+    /** Write one pre-formatted JSON Lines audit record, rotating beforehand if needed. */
+    fn write_line(&self, line: &str) {
+        self.destination
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .write(line.as_bytes());
+    }
+
+    /** Format and append one completed-query audit record without SQL text or credentials. */
+    #[allow(clippy::too_many_arguments)]
+    fn write_query(
+        &self,
+        interface: &str,
+        user: &str,
+        peer: &str,
+        id: QueryId,
+        statement: &str,
+        success: bool,
+        error: Option<ErrorCode>,
+        elapsed: Duration,
+    ) {
+        let line = format_query_record(
+            interface, user, peer, id, statement, success, error, elapsed,
+        );
+        self.write_line(&line);
+    }
+
+    /** Format and append one authentication audit record without retaining passwords. */
+    fn write_authentication(
+        &self,
+        interface: &str,
+        user: &str,
+        peer: &str,
+        success: bool,
+        error: Option<ErrorCode>,
+    ) {
+        let line = format_authentication_record(interface, user, peer, success, error);
+        self.write_line(&line);
+    }
+}
+
+/**
+ * Open the configured rotating security audit destination.
+ *
+ * Nothing is opened when `config.audit_log` is `None`. Only the first call takes
+ * effect; the server calls this once at startup after validating that `<audit_log>`
+ * does not collide with `<logger><log>` or `<logger><errorlog>`.
+ *
+ * # Errors
+ *
+ * * `CONFIGURATION_ERROR` when the configured path does not name a file.
+ * * `IO_ERROR` when the audit directory or file cannot be prepared.
+ */
+pub(crate) fn init(config: &SecurityConfig) -> CliResult<()> {
+    let audit = match config.audit_log.as_deref() {
+        Some(path) => Some(AuditWriter::open(
+            path,
+            config.audit_log_size,
+            config.audit_log_count,
+        )?),
         None => None,
     };
     let _ = AUDIT.set(audit);
     Ok(())
 }
 
-/** Record an outcome without retaining query text or credentials. */
+/** Record a completed statement outcome without retaining query text or credentials. */
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn query(
     interface: &str,
@@ -54,61 +127,9 @@ pub(crate) fn query(
     let Some(Some(audit)) = AUDIT.get() else {
         return;
     };
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let mut line = String::with_capacity(256);
-    write!(
-        line,
-        "{{\"timestamp_ns\":{timestamp},\"query_id\":\"{id}\",\"interface\":"
-    )
-    .expect("writing JSON to a string");
-    quoted(&mut line, interface);
-    line.push_str(",\"user\":");
-    quoted(&mut line, user);
-    line.push_str(",\"peer\":");
-    quoted(&mut line, peer);
-    line.push_str(",\"statement\":");
-    quoted(&mut line, statement);
-    write!(
-        line,
-        ",\"success\":{success},\"elapsed_ms\":{:.3}",
-        elapsed.as_secs_f64() * 1000.0
-    )
-    .expect("writing JSON to a string");
-    if let Some(error) = error {
-        line.push_str(",\"error_code\":");
-        quoted(&mut line, error.name());
-    }
-    line.push_str("}\n");
-    let result = audit
-        .file
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .write_all(line.as_bytes());
-    if let Err(error) = result {
-        eprintln!("CoordinatorDB audit write failed: {error}");
-    }
-}
-
-/** Append one JSON string, escaping every control character and preserving UTF-8. */
-fn quoted(out: &mut String, value: &str) {
-    out.push('"');
-    for character in value.chars() {
-        match character {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            character if character <= '\u{1f}' => {
-                write!(out, "\\u{:04x}", character as u32).expect("writing JSON to a string");
-            }
-            character => out.push(character),
-        }
-    }
-    out.push('"');
+    audit.write_query(
+        interface, user, peer, id, statement, success, error, elapsed,
+    );
 }
 
 /** Record a successful or refused authentication without retaining the password. */
@@ -122,33 +143,217 @@ pub(crate) fn authentication(
     let Some(Some(audit)) = AUDIT.get() else {
         return;
     };
+    audit.write_authentication(interface, user, peer, success, error);
+}
+
+/** Format one completed-query audit event as a single newline-terminated JSON object. */
+#[allow(clippy::too_many_arguments)]
+fn format_query_record(
+    interface: &str,
+    user: &str,
+    peer: &str,
+    id: QueryId,
+    statement: &str,
+    success: bool,
+    error: Option<ErrorCode>,
+    elapsed: Duration,
+) -> String {
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let mut line = String::with_capacity(192);
-    write!(
+    let mut line = String::with_capacity(256);
+    // Writing to a `String` cannot fail.
+    let _ = write!(
         line,
-        "{{\"timestamp_ns\":{timestamp},\"event\":\"authentication\",\"interface\":"
-    )
-    .expect("writing JSON to a string");
+        "{{\"timestamp_ns\":{timestamp},\"query_id\":\"{id}\",\"interface\":"
+    );
     quoted(&mut line, interface);
     line.push_str(",\"user\":");
     quoted(&mut line, user);
     line.push_str(",\"peer\":");
     quoted(&mut line, peer);
-    write!(line, ",\"success\":{success}").expect("writing JSON to a string");
+    line.push_str(",\"statement\":");
+    quoted(&mut line, statement);
+    let _ = write!(
+        line,
+        ",\"success\":{success},\"elapsed_ms\":{:.3}",
+        elapsed.as_secs_f64() * 1000.0
+    );
     if let Some(error) = error {
         line.push_str(",\"error_code\":");
         quoted(&mut line, error.name());
     }
     line.push_str("}\n");
-    let result = audit
-        .file
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .write_all(line.as_bytes());
-    if let Err(error) = result {
-        eprintln!("CoordinatorDB audit write failed: {error}");
+    line
+}
+
+/** Format one authentication audit event as a single newline-terminated JSON object. */
+fn format_authentication_record(
+    interface: &str,
+    user: &str,
+    peer: &str,
+    success: bool,
+    error: Option<ErrorCode>,
+) -> String {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut line = String::with_capacity(192);
+    // Writing to a `String` cannot fail.
+    let _ = write!(
+        line,
+        "{{\"timestamp_ns\":{timestamp},\"event\":\"authentication\",\"interface\":"
+    );
+    quoted(&mut line, interface);
+    line.push_str(",\"user\":");
+    quoted(&mut line, user);
+    line.push_str(",\"peer\":");
+    quoted(&mut line, peer);
+    let _ = write!(line, ",\"success\":{success}");
+    if let Some(error) = error {
+        line.push_str(",\"error_code\":");
+        quoted(&mut line, error.name());
+    }
+    line.push_str("}\n");
+    line
+}
+
+/** Append one JSON string, escaping every control character and preserving UTF-8. */
+fn quoted(out: &mut String, value: &str) {
+    out.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            character if character <= '\u{1f}' => {
+                // Writing to a `String` cannot fail.
+                let _ = write!(out, "\\u{:04x}", character as u32);
+            }
+            character => out.push(character),
+        }
+    }
+    out.push('"');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn temp_dir() -> tempfile::TempDir {
+        tempfile::tempdir().expect("create temp dir for audit rotation test")
+    }
+
+    fn parse_json_lines(path: &Path) -> Vec<serde_json::Value> {
+        let content = fs::read_to_string(path).expect("read audit file");
+        assert!(
+            !content.is_empty(),
+            "expected non-empty audit file {}",
+            path.display()
+        );
+        content
+            .lines()
+            .map(|line| {
+                serde_json::from_str(line).unwrap_or_else(|err| {
+                    panic!("invalid JSON line in {}: {err}: {line}", path.display())
+                })
+            })
+            .collect()
+    }
+
+    fn archive_path(base: &Path, number: usize) -> PathBuf {
+        let mut path = base.as_os_str().to_os_string();
+        path.push(format!(".{number}"));
+        path.into()
+    }
+
+    #[test]
+    fn rotates_audit_jsonl_by_size_and_caps_archive_count() {
+        let dir = temp_dir();
+        let path = dir.path().join("audit.jsonl");
+
+        // Size limit smaller than two records so every record rotates cleanly
+        // without ever splitting a JSON line.
+        let writer = AuditWriter::open(&path, 180, 2).expect("open rotating audit writer");
+        for i in 0..5u128 {
+            writer.write_query(
+                "native",
+                &format!("user_{i}"),
+                "127.0.0.1:12345",
+                QueryId::from_bits(i + 1),
+                "Select",
+                true,
+                None,
+                Duration::from_millis(2),
+            );
+        }
+
+        // Active file holds user_4; .1 holds user_3; .2 holds user_2; .3 must not exist.
+        let current = parse_json_lines(&path);
+        let first = parse_json_lines(&archive_path(&path, 1));
+        let second = parse_json_lines(&archive_path(&path, 2));
+        assert_eq!(current.len(), 1);
+        assert_eq!(first.len(), 1);
+        assert_eq!(second.len(), 1);
+        assert_eq!(current[0]["user"], "user_4");
+        assert_eq!(first[0]["user"], "user_3");
+        assert_eq!(second[0]["user"], "user_2");
+        assert!(!archive_path(&path, 3).exists());
+    }
+
+    #[test]
+    fn zero_archive_count_truncates_audit_log_in_place() {
+        let dir = temp_dir();
+        let path = dir.path().join("audit.jsonl");
+
+        let writer = AuditWriter::open(&path, 160, 0).expect("open zero-count audit writer");
+        writer.write_authentication("http", "alice", "127.0.0.1:5000", true, None);
+        writer.write_authentication(
+            "http",
+            "bob",
+            "127.0.0.1:5001",
+            false,
+            Some(ErrorCode::AuthenticationFailed),
+        );
+
+        let current = parse_json_lines(&path);
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0]["user"], "bob");
+        assert_eq!(current[0]["error_code"], "AUTHENTICATION_FAILED");
+        assert!(!archive_path(&path, 1).exists());
+    }
+
+    #[test]
+    fn reopen_prunes_excess_archives_and_continues_size_tracking() {
+        let dir = temp_dir();
+        let path = dir.path().join("audit.jsonl");
+
+        let sample = format_authentication_record("native", "existing", "127.0.0.1:1", true, None);
+        fs::write(&path, &sample).expect("seed active audit file");
+        fs::write(archive_path(&path, 1), &sample).expect("seed .1");
+        fs::write(archive_path(&path, 2), &sample).expect("seed .2");
+        fs::write(archive_path(&path, 3), &sample).expect("seed .3");
+
+        // Reopen with count = 1: .2 and .3 are pruned immediately on startup,
+        // and the existing file's byte length counts toward the size limit.
+        let writer = AuditWriter::open(&path, sample.len() as u64 + 10, 1)
+            .expect("reopen rotating audit writer");
+        assert!(archive_path(&path, 1).exists());
+        assert!(!archive_path(&path, 2).exists());
+        assert!(!archive_path(&path, 3).exists());
+
+        writer.write_authentication("native", "fresh", "127.0.0.1:2", true, None);
+
+        let current = parse_json_lines(&path);
+        let archived = parse_json_lines(&archive_path(&path, 1));
+        assert_eq!(current[0]["user"], "fresh");
+        assert_eq!(archived[0]["user"], "existing");
+        assert!(!archive_path(&path, 2).exists());
     }
 }
