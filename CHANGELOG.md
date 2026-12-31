@@ -4,6 +4,9 @@
 
 ### Added
 
+- logging: add structured single-line JSON Lines logging and independent `stderr` level control under `<logger>` in `config.xml`:
+  - `<format>` (`text` by default, or `json` with UTC RFC 3339 `timestamp`, `timestamp_ns`, lowercase `level`, `source`, `thread_id`, optional `query_id`, and secret-redacted `message`)
+  - `<console_level>` (optional override for `stderr` severity; inherits `<level>` when omitted)
 - ci: add `.github/workflows/nightly-hardening.yml` running nightly Miri and AddressSanitizer checks across core low-level crates
 - metrics: add `coordinatordb_query_worker_panics_total` Prometheus counter tracking recovered panics in `main` and `internal` SQL worker lanes
 
@@ -43,6 +46,7 @@
 
 ### Fixed
 
+- logging: apply `<logger><level>` to `stderr` output (and skip disabled-level formatting and SQL secret redaction on the query hot path) so container and server deployments configured at `information` or higher no longer emit per-query `Debug` records to `stderr`
 - server: log caught `QueryWorkerPool` panic payloads to the server error log instead of silently discarding them
 
 ## [0.1.48] - 2026-12-31

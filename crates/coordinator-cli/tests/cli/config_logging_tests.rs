@@ -5,7 +5,7 @@
 use super::harness::*;
 use coordinator_types::{ErrorCode, Value};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -842,9 +842,11 @@ fn log_files_take_the_records_their_level_allows() {
     );
     drop(server);
 
-    // `error`: the general log has only the errors; the console still has everything.
-    let config =
-        "<coordinator><logger><level>error</level><log>server.log</log></logger></coordinator>";
+    // `error` on files with `<console_level>debug</console_level>`: the general log
+    // has only the errors while the console still emits everything.
+    let config = "<coordinator><logger>\
+                  <level>error</level><console_level>debug</console_level><log>server.log</log>\
+                  </logger></coordinator>";
     let server = Server::with_config(config);
     let mut socket = server.socket();
     assert_eq!(query(&mut socket, "SELECT 1").0, 0);
@@ -856,13 +858,322 @@ fn log_files_take_the_records_their_level_allows() {
     assert_eq!(log[0].0.message, failed.message);
     drop(server);
 
-    // `none`: no file is even created.
-    let config =
-        "<coordinator><logger><level>none</level><log>server.log</log></logger></coordinator>";
+    // `none` on files with `<console_level>debug</console_level>`: no file is created,
+    // while console logging still runs at debug.
+    let config = "<coordinator><logger>\
+                  <level>none</level><console_level>debug</console_level><log>server.log</log>\
+                  </logger></coordinator>";
     let server = Server::with_config(config);
     assert_eq!(query(&mut server.socket(), "SELECT 1").0, 0);
     server.query_record("SELECT 1");
     assert!(!server.directory.join("server.log").exists());
+}
+
+/** Captured `stderr` and temporary directory of a finished server run. */
+struct CapturedRun {
+    stderr: String,
+    directory: PathBuf,
+    _cleanup: Cleanup,
+}
+
+/**
+ * Start a server with `xml` config, run `body(address, directory)` once its PID file
+ * reports its bound address and accepts TCP connections, stop it gracefully, and return
+ * the full captured `stderr` text alongside the run directory (for post-shutdown log inspection).
+ *
+ * Works even when `stderr` is silenced (`<level>none</level>`, `<console_level>none</console_level>`,
+ * `<level>error</level>`) or encoded in JSON (`<format>json</format>`).
+ */
+fn run_with_captured_stderr(xml: &str, body: impl FnOnce(&str, &Path)) -> CapturedRun {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    let directory = temp_directory();
+    let mut cleanup = Cleanup {
+        child: None,
+        directories: vec![directory.clone()],
+    };
+    let config_path = directory.join("config.xml");
+    let data_dir = directory.join("data");
+    std::fs::write(&config_path, xml).unwrap();
+
+    let mut child = Command::new(BINARY)
+        .args(["serve", "--addr", "127.0.0.1:0", "--path"])
+        .arg(&data_dir)
+        .arg("--config")
+        .arg(&config_path)
+        .current_dir(&directory)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr_pipe = child.stderr.take().unwrap();
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = String::new();
+        let _ = stderr_pipe.read_to_string(&mut buf);
+        buf
+    });
+
+    let pid_file = data_dir.join("coordinatordb.pid");
+    let deadline = Instant::now() + SERVER_STARTUP_TIMEOUT;
+    let address = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            let captured = stderr_reader.join().unwrap_or_default();
+            panic!("server exited early ({status}): {captured}");
+        }
+        if let Ok(text) = std::fs::read_to_string(&pid_file)
+            && let Ok(meta) = serde_json::from_str::<serde_json::Value>(&text)
+            && let Some(addr) = meta["native_addr"].as_str()
+            && TcpStream::connect(addr).is_ok()
+        {
+            break addr.to_owned();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "server did not write {} within timeout",
+            pid_file.display()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    body(&address, &directory);
+
+    let stop = Command::new(BINARY)
+        .args(["stop", "--path"])
+        .arg(&data_dir)
+        .output()
+        .unwrap();
+    assert!(stop.status.success(), "stop failed: {stop:?}");
+    let _ = child.wait();
+    cleanup.child = None;
+    let stderr = stderr_reader.join().unwrap();
+    CapturedRun {
+        stderr,
+        directory,
+        _cleanup: cleanup,
+    }
+}
+
+#[test]
+fn stderr_respects_level_and_console_level() {
+    // 1. `<level>information</level>` without `<log>` (the default container setup):
+    //    `Information` and `Error` reach `stderr`, while per-query `Debug` records do not.
+    let run = run_with_captured_stderr(
+        "<coordinator><http><enabled>false</enabled></http><logger><level>information</level></logger></coordinator>",
+        |address, _| {
+            let ok = run_client(BINARY.as_ref(), address, "SELECT 1 AS ok;\n");
+            assert!(ok.status.success(), "{ok:?}");
+            let bad = run_client(BINARY.as_ref(), address, "SELECT * FROM missing_tbl;\n");
+            assert!(!bad.status.success(), "{bad:?}");
+        },
+    );
+    let records: Vec<_> = run.stderr.lines().filter_map(parse_record).collect();
+    assert!(
+        records.iter().any(|r| r.level == "Information"),
+        "expected Information startup records on stderr: {}",
+        run.stderr
+    );
+    assert!(
+        records
+            .iter()
+            .any(|r| r.level == "Error" && r.message.contains("missing_tbl")),
+        "expected Error query record on stderr: {}",
+        run.stderr
+    );
+    assert!(
+        records.iter().all(|r| r.level != "Debug"),
+        "Debug records must not appear on stderr at level=information: {}",
+        run.stderr
+    );
+    assert!(
+        !run.stderr.contains("SELECT 1 AS ok"),
+        "successful query SQL must not leak to stderr at level=information: {}",
+        run.stderr
+    );
+
+    // 2. `<level>error</level>` without `<console_level>`: only Error records reach stderr.
+    let run = run_with_captured_stderr(
+        "<coordinator><http><enabled>false</enabled></http><logger><level>error</level></logger></coordinator>",
+        |address, _| {
+            let ok = run_client(BINARY.as_ref(), address, "SELECT 42;\n");
+            assert!(ok.status.success(), "{ok:?}");
+            let bad = run_client(BINARY.as_ref(), address, "SELECT * FROM missing_err;\n");
+            assert!(!bad.status.success(), "{bad:?}");
+        },
+    );
+    let records: Vec<_> = run.stderr.lines().filter_map(parse_record).collect();
+    assert_eq!(
+        records.len(),
+        1,
+        "expected only the single Error record: {}",
+        run.stderr
+    );
+    assert_eq!(records[0].level, "Error");
+    assert!(records[0].message.contains("missing_err"), "{}", run.stderr);
+
+    // 3. `<level>none</level>` without `<console_level>`: stderr is silent and no file is created.
+    let run = run_with_captured_stderr(
+        "<coordinator><http><enabled>false</enabled></http><logger><level>none</level><log>server.log</log></logger></coordinator>",
+        |address, _| {
+            let ok = run_client(BINARY.as_ref(), address, "SELECT 1;\n");
+            assert!(ok.status.success(), "{ok:?}");
+            let bad = run_client(BINARY.as_ref(), address, "SELECT * FROM missing_none;\n");
+            assert!(!bad.status.success(), "{bad:?}");
+        },
+    );
+    assert!(!run.directory.join("server.log").exists());
+    assert!(
+        run.stderr.is_empty(),
+        "expected silent stderr at level=none: {}",
+        run.stderr
+    );
+
+    // 4. `<level>debug</level><console_level>none</console_level><log>server.log</log>`:
+    //    stderr is silent while `server.log` captures Information, Debug, and Error.
+    let run = run_with_captured_stderr(
+        "<coordinator><http><enabled>false</enabled></http><logger><level>debug</level><console_level>none</console_level><log>server.log</log></logger></coordinator>",
+        |address, _| {
+            let ok = run_client(BINARY.as_ref(), address, "SELECT 77;\n");
+            assert!(ok.status.success(), "{ok:?}");
+            let bad = run_client(BINARY.as_ref(), address, "SELECT * FROM missing_quiet;\n");
+            assert!(!bad.status.success(), "{bad:?}");
+        },
+    );
+    let file_text = std::fs::read_to_string(run.directory.join("server.log")).unwrap();
+    assert!(
+        run.stderr.is_empty(),
+        "expected silent stderr with console_level=none: {}",
+        run.stderr
+    );
+    assert!(file_text.contains("<Information>"), "{file_text}");
+    assert!(
+        file_text.contains("<Debug>") && file_text.contains("SELECT 77"),
+        "{file_text}"
+    );
+    assert!(
+        file_text.contains("<Error>") && file_text.contains("missing_quiet"),
+        "{file_text}"
+    );
+}
+
+#[test]
+fn json_format_writes_valid_single_line_json_to_stderr_and_files() {
+    // 1. Full debug JSON logging across stderr, <log>, and <errorlog>, including
+    //    multiline SQL and SQL secret redaction.
+    let run = run_with_captured_stderr(
+        "<coordinator><http><enabled>false</enabled></http>\
+         <logger><level>debug</level><format>json</format>\
+         <log>server.jsonl</log><errorlog>errors.jsonl</errorlog></logger></coordinator>",
+        |address, _| {
+            let multiline = run_client(BINARY.as_ref(), address, "SELECT\n1 AS ok;\n");
+            assert!(multiline.status.success(), "{multiline:?}");
+            let secret = run_client(
+                BINARY.as_ref(),
+                address,
+                "SELECT * FROM r2('r2://b/a.parquet', SETTINGS secret_access_key = 'top-secret-value');\n",
+            );
+            assert!(!secret.status.success(), "{secret:?}");
+            let bad = run_client(BINARY.as_ref(), address, "SELECT * FROM missing_json;\n");
+            assert!(!bad.status.success(), "{bad:?}");
+        },
+    );
+    let log_text = std::fs::read_to_string(run.directory.join("server.jsonl")).unwrap();
+    let err_text = std::fs::read_to_string(run.directory.join("errors.jsonl")).unwrap();
+
+    let parse_jsonl = |label: &str, text: &str| -> Vec<serde_json::Value> {
+        let lines: Vec<_> = text.lines().collect();
+        assert!(!lines.is_empty(), "{label} was empty");
+        lines
+            .into_iter()
+            .map(|line| {
+                let value: serde_json::Value = serde_json::from_str(line)
+                    .unwrap_or_else(|e| panic!("{label} invalid JSON ({e}): {line}"));
+                let ts = value["timestamp"].as_str().expect("timestamp string");
+                assert!(ts.ends_with('Z') && ts.contains('T'), "{label}: {line}");
+                assert!(value["timestamp_ns"].as_u64().is_some(), "{label}: {line}");
+                assert!(value["level"].as_str().is_some(), "{label}: {line}");
+                assert!(value["source"].as_str().is_some(), "{label}: {line}");
+                assert!(value["thread_id"].as_u64().is_some(), "{label}: {line}");
+                assert!(value["message"].as_str().is_some(), "{label}: {line}");
+                value
+            })
+            .collect()
+    };
+
+    let stderr_records = parse_jsonl("stderr", &run.stderr);
+    let log_records = parse_jsonl("server.jsonl", &log_text);
+    let err_records = parse_jsonl("errors.jsonl", &err_text);
+
+    assert_eq!(stderr_records.len(), log_records.len());
+    // Startup Application records omit query_id.
+    assert!(
+        stderr_records.iter().any(|r| {
+            r["source"] == "Application"
+                && r["level"] == "information"
+                && r.get("query_id").is_none()
+        }),
+        "{}",
+        run.stderr
+    );
+    // Multiline SQL stays one JSON line with embedded `\n` and a query_id.
+    assert!(
+        log_records.iter().any(|r| {
+            r["source"] == "executeQuery"
+                && r["level"] == "debug"
+                && r["query_id"].as_str().is_some_and(|id| id.len() == 36)
+                && r["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("SELECT\n1 AS ok"))
+        }),
+        "{log_text}"
+    );
+    // Secrets are redacted inside JSON without leaking plaintext.
+    assert!(!run.stderr.contains("top-secret-value"), "{}", run.stderr);
+    assert!(!log_text.contains("top-secret-value"), "{log_text}");
+    assert!(!err_text.contains("top-secret-value"), "{err_text}");
+    assert!(
+        log_text.contains("secret_access_key = '***'"),
+        "expected redacted secret marker in JSON log: {log_text}"
+    );
+    // Error log contains only error records.
+    assert!(
+        err_records.iter().all(|r| r["level"] == "error"),
+        "{err_text}"
+    );
+    assert!(
+        err_records.iter().any(|r| {
+            r["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("missing_json"))
+        }),
+        "{err_text}"
+    );
+
+    // 2. Production container pattern: `<level>information</level><format>json</format>`
+    //    writes valid JSON Lines to stderr with zero `debug` records.
+    let prod = run_with_captured_stderr(
+        "<coordinator><http><enabled>false</enabled></http>\
+         <logger><level>information</level><format>json</format></logger></coordinator>",
+        |address, _| {
+            let ok = run_client(BINARY.as_ref(), address, "SELECT 99;\n");
+            assert!(ok.status.success(), "{ok:?}");
+            let bad = run_client(
+                BINARY.as_ref(),
+                address,
+                "SELECT * FROM missing_prod_json;\n",
+            );
+            assert!(!bad.status.success(), "{bad:?}");
+        },
+    );
+    let prod_records = parse_jsonl("prod-stderr", &prod.stderr);
+    assert!(prod_records.iter().any(|r| r["level"] == "information"));
+    assert!(prod_records.iter().any(|r| r["level"] == "error"));
+    assert!(
+        prod_records.iter().all(|r| r["level"] != "debug"),
+        "expected no debug records in JSON stderr at level=information: {}",
+        prod.stderr
+    );
 }
 
 #[test]
