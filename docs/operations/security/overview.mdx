@@ -154,7 +154,7 @@ Enable `<security><audit_log>` in `config.xml` to log every login attempt and co
 Every official CoordinatorDB release is cryptographically signed in GitHub Actions with keyless Sigstore certificates and ships with Software Bill of Materials (SBOM) files listing every dependency included in the release:
 
 - **GitHub release assets**: `coordinatordb.spdx.json` (SPDX), `coordinatordb.cdx.json` (CycloneDX), `SHA256SUMS.txt`, and `SHA256SUMS.txt.sigstore.json` (Cosign bundle), plus GitHub Artifact Attestations for SLSA build provenance and SBOMs.
-- **Docker images** (`ghcr.io/coordinatordb/coordinatordb` and `coordinatordb/coordinatordb`): embedded BuildKit SLSA provenance and per-architecture SPDX SBOMs, GitHub Artifact Attestations pushed to GHCR, and keyless Cosign image signatures. Images are scanned for `CRITICAL` and `HIGH` vulnerabilities with Trivy before signing.
+- **Docker images** (`ghcr.io/coordinatordb/coordinatordb` and `coordinatordb/coordinatordb`): embedded BuildKit SLSA provenance and per-architecture SPDX SBOMs, GitHub Artifact Attestations pushed to GHCR, and keyless Cosign image signatures. Both `linux/amd64` and `linux/arm64` images are scanned for `CRITICAL` and `HIGH` vulnerabilities with Trivy before publishing or signing.
 
 ### Verify a Release Archive
 
