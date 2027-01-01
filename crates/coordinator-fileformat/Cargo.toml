@@ -21,7 +21,7 @@ protobuf = "=3.7.2"
 protobuf-parse = "=3.7.2"
 tempfile = { workspace = true }
 # Pure-Rust spreadsheet and archive readers (XLSX, ZIP, TAR, 7Z).
-calamine = { version = "0.40", default-features = false, features = ["dates"] }
+calamine = { version = "0.41", default-features = false, features = ["dates"] }
 zip = { workspace = true }
 tar = { workspace = true }
 sevenz-rust2 = { workspace = true }
