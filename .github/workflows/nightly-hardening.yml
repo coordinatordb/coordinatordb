@@ -66,6 +66,7 @@ jobs:
       - name: Run AddressSanitizer tests
         env:
           RUSTFLAGS: "-Zsanitizer=address"
+          RUSTDOCFLAGS: "-Zsanitizer=address"
           ASAN_OPTIONS: "detect_leaks=0"
           RUST_MIN_STACK: "16777216"
         run: |
