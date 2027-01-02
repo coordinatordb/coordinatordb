@@ -625,7 +625,7 @@ mod tests {
     fn a_slot_never_keeps_a_generation_whose_cleanup_ran() {
         use std::sync::RwLock;
         use std::sync::atomic::AtomicBool;
-        const PUBLICATIONS: usize = 20_000;
+        const PUBLICATIONS: usize = if cfg!(miri) { 200 } else { 20_000 };
         let pins = SnapshotPins::new();
         let objects = Arc::new(RwLock::new(vec![Arc::new(AtomicBool::new(true))]));
         let done = Arc::new(AtomicBool::new(false));

@@ -310,9 +310,13 @@ fn stored_type_name(name: &str) -> Result<DataType> {
 }
 
 /** The height of an already bounded SQL type, including its root. */
-fn type_depth(ty: &DataType) -> usize {
+fn type_depth(mut ty: &DataType) -> usize {
+    let mut wrappers = 0usize;
+    while let DataType::Array(t) | DataType::Nullable(t) | DataType::LowCardinality(t) = ty {
+        wrappers += 1;
+        ty = t;
+    }
     let children = match ty {
-        DataType::Array(t) | DataType::Nullable(t) | DataType::LowCardinality(t) => type_depth(t),
         DataType::Tuple(t) | DataType::Nested(t) => {
             t.elements.iter().map(type_depth).max().unwrap_or(0)
         }
@@ -330,7 +334,7 @@ fn type_depth(ty: &DataType) -> usize {
         DataType::QBit(t) => type_depth(&t.element),
         _ => 0,
     };
-    1 + children
+    wrappers + 1 + children
 }
 
 /**

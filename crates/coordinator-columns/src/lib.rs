@@ -527,7 +527,14 @@ mod tests {
     #[test]
     fn low_cardinality_index_width_follows_the_largest_index() {
         let t = ty("LowCardinality(UInt32)");
-        for (distinct, code) in [(255usize, 0u8), (256, 1), (65_535, 1), (65_536, 2)] {
+        // Under Miri's interpreter, 65k-row dictionary builds take ~3 hours; test the
+        // `u8 -> u16` promotion boundary under Miri and full `u8 -> u16 -> u32` natively.
+        let cases: &[(usize, u8)] = if cfg!(miri) {
+            &[(255, 0), (256, 1)]
+        } else {
+            &[(255, 0), (256, 1), (65_535, 1), (65_536, 2)]
+        };
+        for &(distinct, code) in cases {
             let values: Vec<Value> = (1..=distinct as u64).map(Value::UInt64).collect();
             let bytes = round_trip(&t, &values);
             assert_eq!(bytes[8], code, "{distinct} distinct values");

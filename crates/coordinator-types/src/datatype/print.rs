@@ -46,8 +46,26 @@ impl fmt::Display for DataType {
                 f.write_str(")")
             }
             DataType::Interval(kind) => write!(f, "Interval{}", kind.name()),
-            DataType::Nullable(t) | DataType::LowCardinality(t) | DataType::Array(t) => {
-                write!(f, "{}({t})", self.family_name())
+            DataType::Nullable(_) | DataType::LowCardinality(_) | DataType::Array(_) => {
+                // Peel consecutive single-child wrappers iteratively so deeply nested
+                // inferred array types (up to `MAX_TYPE_DEPTH`) do not recurse once per
+                // layer through `fmt::write`.
+                let mut depth = 0usize;
+                let mut current = self;
+                while let DataType::Nullable(inner)
+                | DataType::LowCardinality(inner)
+                | DataType::Array(inner) = current
+                {
+                    f.write_str(current.family_name())?;
+                    f.write_str("(")?;
+                    depth += 1;
+                    current = inner;
+                }
+                fmt::Display::fmt(current, f)?;
+                for _ in 0..depth {
+                    f.write_str(")")?;
+                }
+                Ok(())
             }
             DataType::Tuple(def) | DataType::Nested(def) => {
                 f.write_str(self.family_name())?;
