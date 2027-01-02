@@ -29,6 +29,7 @@
 ### Changed
 
 - build: enforce `clippy::unwrap_used` denial in production code across all 30 workspace crates and document all `unsafe` blocks
+- ci: expand nightly AddressSanitizer matrix in `.github/workflows/nightly-hardening.yml` to cover all unsafe-bearing workspace crates and enforce coverage in `scripts/check-repo-hygiene.sh`
 - docker: switch container `HEALTHCHECK` commands to `coordinatordb ping --ready`
 
 ### Fixed

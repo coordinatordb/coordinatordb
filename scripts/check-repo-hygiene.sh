@@ -284,6 +284,161 @@ if git_check.returncode == 0:
         if entry and forbidden_tracked_re.search(entry):
             fail(f"forbidden local artifact is tracked in git: {entry}")
 
+# 8. Ensure every crate with production `unsafe` is covered by nightly AddressSanitizer
+UNSAFE_CODE_RE = re.compile(
+    r"\bunsafe\s*(?:\{|fn\b|impl\b|trait\b|extern\b)|#\s*\[\s*unsafe\s*\("
+)
+CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+
+
+def strip_rust_comments_and_strings(src: str) -> str:
+    """Remove Rust comments and string/char literals so keyword scans ignore non-code text."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        c = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if c == "/" and nxt == "/":
+            end = src.find("\n", i)
+            if end == -1:
+                break
+            out.append("\n")
+            i = end + 1
+            continue
+        if c == "/" and nxt == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if src[i] == "/" and i + 1 < n and src[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    if src[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            out.append(" ")
+            continue
+        if (c == "r" or (c == "b" and nxt == "r")) and (
+            (c == "r" and nxt in ('"', "#"))
+            or (c == "b" and i + 2 < n and src[i + 2] in ('"', "#"))
+        ):
+            j = i + (2 if c == "b" else 1)
+            hashes = 0
+            while j < n and src[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and src[j] == '"':
+                j += 1
+                closer = '"' + ("#" * hashes)
+                end = src.find(closer, j)
+                if end == -1:
+                    break
+                out.append(" ")
+                i = end + len(closer)
+                continue
+        if c == '"' or (c == "b" and nxt == '"'):
+            j = i + (2 if c == "b" else 1)
+            while j < n:
+                if src[j] == "\\":
+                    j += 2
+                elif src[j] == '"':
+                    j += 1
+                    break
+                else:
+                    j += 1
+            out.append(" ")
+            i = j
+            continue
+        if c == "'" and i + 1 < n:
+            if src[i + 1] == "\\":
+                end = src.find("'", i + 2)
+                if end != -1 and end - i <= 12:
+                    out.append(" ")
+                    i = end + 1
+                    continue
+            elif i + 2 < n and src[i + 2] == "'":
+                out.append(" ")
+                i = i + 3
+                continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def strip_cfg_test_items(code: str) -> str:
+    """Remove `#[cfg(test)]`-annotated items so test-only `unsafe` is excluded."""
+    out: list[str] = []
+    i = 0
+    n = len(code)
+    while i < n:
+        match = CFG_TEST_RE.search(code, i)
+        if not match:
+            out.append(code[i:])
+            break
+        out.append(code[i : match.start()])
+        j = match.end()
+        brace_depth = 0
+        saw_brace = False
+        while j < n:
+            ch = code[j]
+            if ch == "{":
+                brace_depth += 1
+                saw_brace = True
+            elif ch == "}":
+                brace_depth -= 1
+                if saw_brace and brace_depth == 0:
+                    j += 1
+                    break
+            elif ch == ";" and not saw_brace:
+                j += 1
+                break
+            j += 1
+        i = j
+    return "".join(out)
+
+
+unsafe_crates: set[str] = set()
+for crate in workspace_crates:
+    src_dir = root / "crates" / crate / "src"
+    if not src_dir.is_dir():
+        continue
+    for rs_path in sorted(src_dir.rglob("*.rs")):
+        rel_in_src = rs_path.relative_to(src_dir).as_posix()
+        if rs_path.name == "tests.rs" or "/tests/" in f"/{rel_in_src}":
+            continue
+        raw_text = rs_path.read_text(encoding="utf-8")
+        if "unsafe" not in raw_text:
+            continue
+        cleaned = strip_cfg_test_items(strip_rust_comments_and_strings(raw_text))
+        if UNSAFE_CODE_RE.search(cleaned):
+            unsafe_crates.add(crate)
+            break
+
+hardening_rel = ".github/workflows/nightly-hardening.yml"
+hardening_text = read_text(hardening_rel)
+asan_crates: set[str] = set()
+if hardening_text:
+    asan_match = re.search(r"(?m)^  asan:\s*$", hardening_text)
+    if not asan_match:
+        fail(f"{hardening_rel}: missing `asan` job")
+    else:
+        rest = hardening_text[asan_match.end() :]
+        next_job = re.search(r"(?m)^  [A-Za-z0-9_-]+:\s*$", rest)
+        asan_section = rest[: next_job.start()] if next_job else rest
+        asan_crates = set(re.findall(r"-p\s+(coordinator(?:-[a-z0-9-]+)?)", asan_section))
+
+for crate in sorted(unsafe_crates - asan_crates):
+    fail(
+        f"{hardening_rel}: crate `{crate}` contains production `unsafe` code "
+        "and must be covered by the `asan` job"
+    )
+for crate in sorted(asan_crates - set(workspace_crates)):
+    fail(f"{hardening_rel}: `asan` job references unknown crate `{crate}`")
+
 if errors:
     print("Repository hygiene check FAILED:", file=sys.stderr)
     for err in errors:
@@ -293,6 +448,7 @@ if errors:
 print(
     f"Repository hygiene check passed "
     f"({len(workspace_crates)} crates documented & owned, {len(seen_patterns)} CODEOWNERS rules, "
-    f"{len(workspace_deps)} shared workspace deps, {len(doc_files)} docs link-checked)."
+    f"{len(workspace_deps)} shared workspace deps, {len(asan_crates)} ASan unsafe crates, "
+    f"{len(doc_files)} docs link-checked)."
 )
 PY
