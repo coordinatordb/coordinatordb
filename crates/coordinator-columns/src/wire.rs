@@ -381,11 +381,17 @@ mod tests {
     use coordinator_types::{DataType, Value};
 
     fn roundtrip_all_methods(block: &Block) {
-        for method in [
+        #[cfg(not(miri))]
+        let methods = [
             WireCompression::None,
             WireCompression::Lz4,
             WireCompression::Zstd,
-        ] {
+        ];
+        // Miri cannot invoke C FFI (`libzstd`); exercise `None` and pure-Rust `Lz4`
+        // under Miri while native CI and AddressSanitizer cover `Zstd`.
+        #[cfg(miri)]
+        let methods = [WireCompression::None, WireCompression::Lz4];
+        for method in methods {
             let mut bytes = Vec::new();
             encode_block_wire(block, method, &mut bytes).unwrap();
             let decoded =

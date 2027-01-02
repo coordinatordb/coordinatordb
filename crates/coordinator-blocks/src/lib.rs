@@ -479,6 +479,9 @@ pub fn read_block_with_dict(
             "{} stored bytes, {size} recorded",
             data.len()
         ))),
+        // Under Miri, fall through to the pure-Rust `lz4_flex` arm below because
+        // Miri cannot invoke foreign C functions (`lz4_sys::LZ4_decompress_safe`).
+        #[cfg(not(miri))]
         Some(Method::Lz4)
             if let (Ok(input_len), Ok(output_len)) =
                 (i32::try_from(data.len()), i32::try_from(size)) =>

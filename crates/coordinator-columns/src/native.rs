@@ -33,6 +33,22 @@ pub(crate) enum Prefix {
     Json(Box<dynamic::JsonPrefix>),
 }
 
+impl Drop for Prefix {
+    fn drop(&mut self) {
+        // Unwind nested prefix chains iteratively so deeply nested inferred arrays
+        // (up to `MAX_TYPE_DEPTH`) cannot overflow small thread stacks on drop.
+        let mut stack = Vec::new();
+        if let Prefix::Nested(children) = self {
+            stack.append(children);
+        }
+        while let Some(mut node) = stack.pop() {
+            if let Prefix::Nested(children) = &mut node {
+                stack.append(children);
+            }
+        }
+    }
+}
+
 /**
  * Check that `count` values of `ty` can be in the `left` bytes that remain, before a
  * reader allocates for them: every value of every type takes at least one byte (an empty
@@ -92,10 +108,11 @@ pub(crate) fn write(
             low_cardinality::write_prefix(prefix);
             low_cardinality::write_data(keys, nullable, values, data)
         }
-        DataType::Array(element) => {
+        DataType::Array(element) if !matches!(element.as_ref(), DataType::Array(_)) => {
             let items = offsets(ty, values, data)?;
             write(element, &items, prefix, data)
         }
+        DataType::Array(_) => write_arrays(ty, values, prefix, data),
         DataType::Nested(_) | DataType::Geo(_) => write(&ty.storage_type(), values, prefix, data),
         DataType::Tuple(def) if def.elements.is_empty() => {
             // A byte per row, so that the column has a length.
@@ -172,6 +189,31 @@ pub(crate) fn write(
 }
 
 /**
+ * Encode consecutive array layers without one `write` stack frame per layer.
+ *
+ * JSON may infer up to 1000 nested array layers; writing each layer's offsets
+ * in a loop keeps stack usage constant regardless of nesting depth.
+ *
+ * # Errors
+ *
+ * `INTERNAL_ERROR` when any element does not match its expected array or leaf type.
+ */
+fn write_arrays(
+    mut ty: &DataType,
+    values: &[&Value],
+    prefix: &mut Vec<u8>,
+    data: &mut Vec<u8>,
+) -> Result<()> {
+    let mut owned: Option<Vec<&Value>> = None;
+    while let DataType::Array(element) = ty {
+        let next = offsets(ty, owned.as_deref().unwrap_or(values), data)?;
+        owned = Some(next);
+        ty = element;
+    }
+    write(ty, owned.as_deref().unwrap_or(values), prefix, data)
+}
+
+/**
  * Write the end offset of each array of `values` (of the array type `ty`) to `data`, and
  * return their elements in order.
  */
@@ -240,8 +282,20 @@ fn write_variant(
 pub(crate) fn read_prefix(ty: &DataType, input: &mut &[u8], eof: ErrorCode) -> Result<Prefix> {
     Ok(match ty {
         DataType::SimpleAggregateFunction(sig) => read_prefix(&sig.args[0], input, eof)?,
-        DataType::Nullable(inner) | DataType::Array(inner) => {
-            Prefix::Nested(vec![read_prefix(inner, input, eof)?])
+        DataType::Nullable(_) | DataType::Array(_) => {
+            // Peel consecutive single-child wrappers iteratively so deeply nested
+            // inferred array types (up to `MAX_TYPE_DEPTH`) do not recurse per layer.
+            let mut depth = 0usize;
+            let mut current = ty;
+            while let DataType::Nullable(inner) | DataType::Array(inner) = current {
+                depth += 1;
+                current = inner;
+            }
+            let mut prefix = read_prefix(current, input, eof)?;
+            for _ in 0..depth {
+                prefix = Prefix::Nested(vec![prefix]);
+            }
+            prefix
         }
         DataType::LowCardinality(_) => {
             low_cardinality::read_prefix_with_eof(input, eof)?;

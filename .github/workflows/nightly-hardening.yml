@@ -37,7 +37,7 @@ jobs:
 
       - name: Run Miri tests
         env:
-          MIRIFLAGS: "-Zmiri-disable-isolation"
+          MIRIFLAGS: "-Zmiri-disable-isolation -Zmiri-deterministic-floats"
         run: |
           cargo +nightly miri test --locked \
             -p coordinator-memory \
@@ -67,6 +67,7 @@ jobs:
         env:
           RUSTFLAGS: "-Zsanitizer=address"
           ASAN_OPTIONS: "detect_leaks=0"
+          RUST_MIN_STACK: "16777216"
         run: |
           cargo +nightly test --locked \
             -Zbuild-std \
