@@ -45,8 +45,35 @@ jobs:
             -p coordinator-columns
 
   asan:
-    name: AddressSanitizer (Unsafe-Bearing Crates)
+    name: AddressSanitizer (${{ matrix.group }})
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: core
+            packages: >-
+              -p coordinator-arrow
+              -p coordinator-blocks
+              -p coordinator-columns
+              -p coordinator-expr
+              -p coordinator-files
+              -p coordinator-system
+            install_python_decoders: false
+          - group: query
+            packages: >-
+              -p coordinator-exec
+              -p coordinator-functions
+            install_python_decoders: false
+          - group: storage
+            packages: >-
+              -p coordinator-storage-columnstore
+              -p coordinator-storage-vectorstore
+            install_python_decoders: false
+          - group: cli
+            packages: >-
+              -p coordinator-cli
+            install_python_decoders: true
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -61,7 +88,15 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: asan
+          key: asan-${{ matrix.group }}
+
+      - name: Install Python format decoders and protoc
+        if: matrix.install_python_decoders
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler python3-pip
+          python3 -m pip install --break-system-packages --only-binary=:all: -r .github/requirements-ci.txt
+          python3 -c "import pyarrow, pyarrow.parquet, msgpack, numpy"
 
       - name: Run AddressSanitizer tests
         env:
@@ -73,7 +108,4 @@ jobs:
           cargo +nightly test --locked \
             -Zbuild-std \
             --target x86_64-unknown-linux-gnu \
-            -p coordinator-blocks \
-            -p coordinator-columns \
-            -p coordinator-expr \
-            -p coordinator-files
+            ${{ matrix.packages }}
